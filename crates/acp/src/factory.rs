@@ -197,10 +197,12 @@ pub trait SessionFactory: Send + Sync {
     async fn catalog(&self, context: &FactoryContext) -> AcpResult<Vec<RouteSnapshot>>;
 }
 
+type ChildSamplerFactory = Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>;
+
 pub struct ShellSessionFactory {
     storage: SessionStorageLayout,
     sampler_factory: Option<Arc<dyn Fn() -> SamplerHandle + Send + Sync>>,
-    child_sampler_factory: Option<Arc<dyn Fn(&ChildSessionConfig) -> SamplerHandle + Send + Sync>>,
+    child_sampler_factory: Option<ChildSamplerFactory>,
     max_turns: Option<u32>,
     route: Option<RouteSnapshot>,
     extra_routes: Vec<RouteSnapshot>,

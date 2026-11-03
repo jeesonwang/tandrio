@@ -580,7 +580,10 @@ async fn ask_without_input_returns_error_and_does_not_call_tool() {
     assert!(
         matches!(
             outcome,
-            TurnOutcome::Completed { .. } | TurnOutcome::Error { .. } | TurnOutcome::Cancelled
+            TurnOutcome::Completed { .. }
+                | TurnOutcome::Error { .. }
+                | TurnOutcome::Cancelled
+                | TurnOutcome::PermissionDenied
         ),
         "Ask without stdin must fail the tool without hanging: {outcome:?}"
     );

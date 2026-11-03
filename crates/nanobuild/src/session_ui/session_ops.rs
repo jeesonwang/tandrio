@@ -575,11 +575,15 @@ pub async fn handle_exit(handle: &SessionHandle, turn_running: bool) {
     }
     if session_is_empty(handle).await {
         let _ = handle.delete().await;
-        let _ = handle.shutdown().await;
+        if handle.shutdown().await.is_ok() {
+            let _ = handle.shutdown_history().await;
+        }
         return;
     }
     let _ = handle.shutdown_subagents().await;
-    let _ = handle.shutdown().await;
+    if handle.shutdown().await.is_ok() {
+        let _ = handle.shutdown_history().await;
+    }
 }
 
 pub(crate) async fn session_is_empty(handle: &SessionHandle) -> bool {

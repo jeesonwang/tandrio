@@ -299,6 +299,53 @@ impl FileBackend for NativeFileBackend {
         self.read_bytes(&path.logical_path)
     }
 
+    async fn read_image(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<Option<Vec<u8>>> {
+        Self::ensure_active(op)?;
+        self.ensure_identity(path)?;
+        self.authorize(&path.logical_path, FileIntent::Read, op)?;
+        let root = self.anchor(&path.logical_path)?;
+        let mut file = if let Some(root) = self.pinned_root(&path.logical_path)? {
+            root.open_read(&path.logical_path, self.read_limits.is_some())
+        } else if self.read_limits.is_some() {
+            open_regular_nofollow(&root, &path.logical_path)
+        } else {
+            open_nofollow(&root, &path.logical_path)
+        }
+        .map_err(map_read_error)?;
+        let mut prefix = [0_u8; 12];
+        let mut count = 0;
+        while count < prefix.len() {
+            match file.read(&mut prefix[count..]) {
+                Ok(0) => break,
+                Ok(n) => count += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(map_read_error(error)),
+            }
+        }
+        if !super::is_image_signature(&prefix[..count]) {
+            return Ok(None);
+        }
+        let cap = self
+            .read_limits
+            .map_or(protocol::MAX_RAW_IMAGE_BYTES + 1, |(max, _)| {
+                max.saturating_add(1).min(protocol::MAX_RAW_IMAGE_BYTES + 1)
+            });
+        let mut bytes = prefix[..count.min(cap)].to_vec();
+        file.take(cap.saturating_sub(bytes.len()) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(map_read_error)?;
+        if self.read_limits.is_some_and(|(max, _)| bytes.len() > max) {
+            return Err(BackendError::unsupported(
+                "native read content limit exceeded",
+            ));
+        }
+        Ok(Some(bytes))
+    }
+
     async fn list_dir(
         &self,
         path: &PathIdentity,
@@ -384,10 +431,7 @@ impl FileBackend for NativeFileBackend {
                 ));
             }
         }
-        let after = match self.read_snapshot(&path.logical_path) {
-            Ok(snapshot) => Some(snapshot),
-            Err(_) => None,
-        };
+        let after = self.read_snapshot(&path.logical_path).ok();
         Ok(WriteReceipt {
             operation_id,
             after,

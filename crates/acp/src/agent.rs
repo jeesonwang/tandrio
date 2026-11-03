@@ -73,7 +73,7 @@ fn v1_agent(
                             responder: Responder<v1::NewSessionResponse>,
                             connection| {
                     inner.ensure_ready()?;
-                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None, crate::ProtocolFlavor::V1) {
                         return responder.respond_with_error(error);
                     }
                     let bytes = message_bytes(&request);
@@ -91,7 +91,10 @@ fn v1_agent(
                                 }
                                 let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
                             },
-                            Err(error) => responder.respond_with_error(error),
+                            Err(error) => {
+                                let key = agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_error(&inner, &setup_response, key, move || responder.respond_with_error(error)).await
+                            },
                         }
                     })
                 }
@@ -114,15 +117,16 @@ fn v1_agent(
                     let session_id = request.session_id.to_string();
                     if !inner.lifecycle.contains(&session_id) {
                         return responder
-                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                            .respond_with_error(unknown_session_error());
                     }
                     let Some(cell) = inner.lifecycle.session(&session_id) else {
                         return responder
-                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                            .respond_with_error(unknown_session_error());
                     };
                     if let Err(error) = crate::auth_wire::prompt_authorized(
                         &inner,
                         cell.active_provider().as_deref(),
+                        crate::ProtocolFlavor::V1,
                     ) {
                         return responder.respond_with_error(error);
                     }
@@ -236,7 +240,10 @@ fn v1_agent(
                                 let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
                                 let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v1::LoadSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
                             },
-                            Err(error) => responder.respond_with_error(error),
+                            Err(error) => {
+                                let key = agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_error(&inner, &setup_response, key, move || responder.respond_with_error(error)).await
+                            },
                         }
                     })
                 }
@@ -256,7 +263,10 @@ fn v1_agent(
                                 let view = config_cell(&inner,&setup.session.handle.session_id())?.config_view().await.map_err(to_sdk)?;
                                 let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v1::ResumeSessionResponse::new().config_options(view.v1_options).modes(view.modes))).await
                             },
-                            Err(error) => responder.respond_with_error(error),
+                            Err(error) => {
+                                let key = agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_error(&inner, &setup_response, key, move || responder.respond_with_error(error)).await
+                            },
                         }
                     })
                 }
@@ -297,7 +307,10 @@ fn v1_agent(
                                 let key=agent_client_protocol::response_admit_key(responder.id());
                                 publish_session_response(&inner,setup,key,move||responder.respond(response)).await
                             },
-                            Err(error)=>responder.respond_with_error(error),
+                            Err(error) => {
+                                let key = agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_error(&inner, &setup_response, key, move || responder.respond_with_error(error)).await
+                            },
                         }
                     })
                 }
@@ -308,7 +321,7 @@ fn v1_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v1::ListSessionsRequest, responder: Responder<v1::ListSessionsResponse>, connection| {
                     inner.ensure_ready()?;
-                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None, crate::ProtocolFlavor::V1) {
                         return responder.respond_with_error(error);
                     }
                     let guard=inner.admit_inbound(message_bytes(&request))?;
@@ -535,7 +548,7 @@ fn v2_agent(
                             responder: Responder<v2::NewSessionResponse>,
                             connection| {
                     inner.ensure_ready()?;
-                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None, crate::ProtocolFlavor::V2) {
                         return responder.respond_with_error(error);
                     }
                     let bytes = message_bytes(&request);
@@ -550,7 +563,10 @@ fn v2_agent(
                                 let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
                                 let response=v2::NewSessionResponse::new(setup.session.handle.session_id()).config_options(view.v2_options).available_commands(commands);let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(response)).await
                             },
-                            Err(error)=>responder.respond_with_error(error),
+                            Err(error) => {
+                                let key = agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_error(&inner, &setup_response, key, move || responder.respond_with_error(error)).await
+                            },
                         }
                     })
                 }
@@ -573,15 +589,16 @@ fn v2_agent(
                     let session_id = request.session_id.to_string();
                     if !inner.lifecycle.contains(&session_id) {
                         return responder
-                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                            .respond_with_error(unknown_session_error());
                     }
                     let Some(cell) = inner.lifecycle.session(&session_id) else {
                         return responder
-                            .respond_with_error(Error::invalid_params().data("unknown session"));
+                            .respond_with_error(unknown_session_error());
                     };
                     if let Err(error) = crate::auth_wire::prompt_authorized(
                         &inner,
                         cell.active_provider().as_deref(),
+                        crate::ProtocolFlavor::V2,
                     ) {
                         return responder.respond_with_error(error);
                     }
@@ -589,7 +606,8 @@ fn v2_agent(
                     let task_cell = cell.clone();
                     let cancellation = responder.cancellation();
                     let batch = responder.batch_id();
-                    cell.arm_v2(rpc, cancellation, move |result| match result {
+                    let wire_id = agent_client_protocol::response_admit_key(responder.id());
+                    cell.arm_v2(rpc, wire_id, cancellation, move |result| match result {
                         Ok(response) => responder.respond(response),
                         Err(error) => responder.respond_with_error(to_sdk(error)),
                     });
@@ -651,7 +669,10 @@ fn v2_agent(
                                 let commands=crate::commands::v2_commands(&crate::commands::catalog_for_handle(&setup.session.handle));
                                 let key=agent_client_protocol::response_admit_key(responder.id());publish_session_response(&inner,setup,key,move||responder.respond(v2::ResumeSessionResponse::new().config_options(view.v2_options).available_commands(commands))).await
                             },
-                            Err(error) => responder.respond_with_error(error),
+                            Err(error) => {
+                                let key = agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_error(&inner, &setup_response, key, move || responder.respond_with_error(error)).await
+                            },
                         }
                     })
                 }
@@ -693,7 +714,10 @@ fn v2_agent(
                                 let key=agent_client_protocol::response_admit_key(responder.id());
                                 publish_session_response(&inner,setup,key,move||responder.respond(response)).await
                             },
-                            Err(error)=>responder.respond_with_error(error),
+                            Err(error) => {
+                                let key = agent_client_protocol::response_admit_key(responder.id());
+                                publish_session_error(&inner, &setup_response, key, move || responder.respond_with_error(error)).await
+                            },
                         }
                     })
                 }
@@ -704,7 +728,7 @@ fn v2_agent(
                 let inner = Arc::clone(&inner);
                 async move |request: v2::ListSessionsRequest, responder: Responder<v2::ListSessionsResponse>, connection| {
                     inner.ensure_ready()?;
-                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None) {
+                    if let Err(error) = crate::auth_wire::prompt_authorized(&inner, None, crate::ProtocolFlavor::V2) {
                         return responder.respond_with_error(error);
                     }
                     let guard=inner.admit_inbound(message_bytes(&request))?;
@@ -896,6 +920,29 @@ async fn publish_close_response(
     Ok(())
 }
 
+async fn publish_session_error(
+    inner: &GatewayInner,
+    setup: &crate::session_lifecycle::SetupResponse,
+    key: String,
+    respond: impl FnOnce() -> Result<(), Error>,
+) -> Result<(), Error> {
+    let gate = inner.lifecycle.response_gate();
+    let _gate = gate.lock().await;
+    let ticket = inner
+        .outbox
+        .enqueue_reply(setup.rpc(), &key)
+        .map_err(to_sdk)?;
+    inner.lifecycle.submit_receipt(setup.rpc(), vec![ticket]);
+    // All setup work has ended. The real ticket, not this task, now owns
+    // the lifecycle guard until the response is written or transport ends.
+    inner.lifecycle.finish_receipt_operation(setup.rpc());
+    if let Err(error) = respond() {
+        inner.outbox.release_unsent(ticket);
+        return Err(error);
+    }
+    Ok(())
+}
+
 async fn publish_session_response(
     inner: &GatewayInner,
     setup: crate::SessionSetup,
@@ -903,7 +950,9 @@ async fn publish_session_response(
     respond: impl FnOnce() -> Result<(), Error>,
 ) -> Result<(), Error> {
     let cell = config_cell(inner, &setup.session.handle.session_id())?;
-    let rpc = setup.receipt.ok_or_else(|| Error::internal_error().data("setup response ownership missing"))?;
+    let rpc = setup
+        .receipt
+        .ok_or_else(|| Error::internal_error().data("setup response ownership missing"))?;
     drop(setup);
     if let Ok(ticket) = cell.publish_commands().await {
         let _ = inner.outbox.barrier(&[ticket]).await;
@@ -914,14 +963,13 @@ async fn publish_session_response(
     let gate = inner.lifecycle.response_gate();
     let _gate = gate.lock().await;
     let outbox = inner.outbox.clone();
-    let ticket = outbox
-        .enqueue_reply(rpc, &key)
-        .map_err(to_sdk)?;
+    let ticket = outbox.enqueue_reply(rpc, &key).map_err(to_sdk)?;
+    inner.lifecycle.submit_receipt(rpc, vec![ticket]);
+    inner.lifecycle.finish_receipt_operation(rpc);
     if let Err(error) = respond() {
         outbox.release_unsent(ticket);
         return Err(error);
     }
-    inner.lifecycle.submit_receipt(rpc, vec![ticket]);
     Ok(())
 }
 
@@ -978,7 +1026,12 @@ async fn open_session(
     servers: Vec<Value>,
     request: SetupRequest<'_>,
 ) -> Result<crate::SessionSetup, Error> {
-    let SetupRequest { bytes, flavor, cancellation, response } = request;
+    let SetupRequest {
+        bytes,
+        flavor,
+        cancellation,
+        response,
+    } = request;
     inner.ensure_ready()?;
     let _guard = inner.admit_inbound(bytes)?;
     let origin = crate::session_lifecycle::SessionOrigin {
@@ -1000,12 +1053,21 @@ async fn open_session(
     });
     let result = if let Some(id) = restore_id {
         if replay && flavor == crate::ProtocolFlavor::V1 {
-            inner.lifecycle.load_with_response(&id, start, bindings, Some(response)).await
+            inner
+                .lifecycle
+                .load_with_response(&id, start, bindings, Some(response))
+                .await
         } else {
-            inner.lifecycle.resume_with_response(&id, start, bindings, Some(response)).await
+            inner
+                .lifecycle
+                .resume_with_response(&id, start, bindings, Some(response))
+                .await
         }
     } else {
-        inner.lifecycle.create_for_response(start, bindings, response).await
+        inner
+            .lifecycle
+            .create_for_response(start, bindings, response)
+            .await
     }
     .map_err(to_sdk);
     watcher.abort();
@@ -1028,6 +1090,13 @@ async fn open_session(
     result
 }
 
+fn unknown_session_error() -> Error {
+    to_sdk(crate::ProtocolError::new(
+        crate::ProtocolError::RESOURCE_NOT_FOUND,
+        "unknown session",
+    ))
+}
+
 fn config_cell(
     inner: &GatewayInner,
     session_id: &str,
@@ -1036,7 +1105,7 @@ fn config_cell(
     inner
         .lifecycle
         .session(session_id)
-        .ok_or_else(|| Error::invalid_params().data("unknown session"))
+        .ok_or_else(unknown_session_error)
 }
 
 fn start_v1_peer(
@@ -1324,7 +1393,9 @@ async fn drive_peer<C, T, F, N>(
             workspace,
             content,
         } => {
-            let sent = protocol::with_content_workspace_sync(workspace.as_ref(), || notify(connection, &method, &params));
+            let sent = protocol::with_content_workspace_sync(workspace.as_ref(), || {
+                notify(connection, &method, &params)
+            });
             drop(content);
             if sent.is_err() {
                 outbox.release_unsent(ticket);
@@ -1474,7 +1545,12 @@ async fn fork_session(
     servers: Vec<Value>,
     request: SetupRequest<'_>,
 ) -> Result<crate::SessionSetup, Error> {
-    let SetupRequest { bytes, flavor, cancellation, response } = request;
+    let SetupRequest {
+        bytes,
+        flavor,
+        cancellation,
+        response,
+    } = request;
     inner.ensure_ready()?;
     let _guard = inner.admit_inbound(bytes)?;
     crate::session_transactions::validate_id(&source).map_err(to_sdk)?;

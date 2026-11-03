@@ -668,6 +668,9 @@ async fn review_cursor_from_another_connection_is_rejected() {
         url_home,
     )
     .await;
+    url_rig.gateway().set_secure_entry_url(Some(
+        acp::SecureEntryUrl::parse("https://auth.example.test/sign-in").unwrap(),
+    ));
     url_rig.set_client_capabilities(json!({"elicitation": {"url": {}}}));
     url_rig.initialize().await;
     let url_session = url_rig.open_session().await;

@@ -60,7 +60,7 @@ impl Tool for WriteFileTool {
                 Err(err) => {
                     return ToolRunResult::new(
                         false,
-                        format!("failed to read {}: {err}", path.display()),
+                        format!("failed to read {}: {}", path.display(), err.user_message()),
                         "write_file failed",
                     );
                 }
@@ -72,7 +72,7 @@ impl Tool for WriteFileTool {
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                 return ToolRunResult::new(false, "cancelled", "write_file failed");
             }
-            Err(err) => Err(std::io::Error::other(err.to_string())),
+            Err(err) => Err(std::io::Error::other(err.user_message())),
         };
         if let Some(fault) = crate::changes::take_write_fault(&path) {
             write_result = fault(write_result);
@@ -133,6 +133,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: None,
             read_phase: crate::rules::ReadGuardPhase::Preview,
             write_guard: Some(WritePathGuard::from_policy(
@@ -152,6 +154,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = WriteFileTool
             .run(

@@ -107,7 +107,7 @@ async fn list_via_backend(ctx: &ToolContext, args: &ListDirArgs, root: &Path) ->
         Err(err) => {
             return ToolRunResult::new(
                 false,
-                format!("not a directory: {} ({err})", root.display()),
+                format!("failed to list {}: {}", root.display(), err.user_message()),
                 "list_dir failed",
             );
         }
@@ -589,6 +589,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -608,6 +610,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let listed = ListDirTool
             .run(
@@ -647,6 +650,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -666,6 +671,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
 
         let listed = ListDirTool

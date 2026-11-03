@@ -50,6 +50,8 @@ pub struct ByteSpan {
     pub end: u64,
 }
 
+pub type ByteStream = Arc<dyn Fn(Vec<u8>, String) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct CommandSpec {
     pub command: String,
@@ -66,6 +68,9 @@ pub struct CommandSpec {
     /// Private cwd and exports. Client terminals must not copy this onto the wire.
     pub restored_shell: Option<ShellStateSnapshot>,
     pub stream: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub byte_stream: Option<ByteStream>,
+    /// Optional reliable output path; native preview callbacks remain best effort.
+    pub output_observer: Option<Arc<dyn crate::tool::ToolOutputObserver>>,
     pub live_output: Option<Arc<std::sync::Mutex<String>>>,
 }
 
@@ -90,6 +95,8 @@ impl CommandSpec {
             capture_shell_state: false,
             restored_shell: None,
             stream: None,
+            byte_stream: None,
+            output_observer: None,
             live_output: None,
         }
     }
@@ -210,14 +217,30 @@ pub struct CommandExit {
     pub shell: Option<ShellStateSnapshot>,
 }
 
+/// A backend-reported process result and any failure observed by the output source.
+/// `output_failed == false` does not confirm physical delivery to a client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandCompletion {
+    pub exit: CommandExit,
+    pub output_failed: bool,
+}
+
 #[async_trait]
 pub trait CommandHandle: Send + Sync {
     async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput>;
     async fn wait(&self) -> BackendResult<CommandExit>;
+    async fn wait_completion(&self) -> BackendResult<CommandCompletion> {
+        self.wait().await.map(|exit| CommandCompletion {
+            exit,
+            output_failed: false,
+        })
+    }
     /// Cancel the kill token without waiting for grace or exit.
     fn request_kill(&self);
     async fn kill(&self) -> BackendResult<()>;
     async fn release(&self) -> BackendResult<()>;
+    /// Bind the actual terminal reference receipt before the handle can release.
+    fn attach_presentation(&self, _receipt: crate::TerminalPresentation) {}
     /// Client terminal id, when this handle is a v1 client terminal.
     fn terminal_label(&self) -> Option<String> {
         None
@@ -316,6 +339,18 @@ pub struct HelperCommandBackend {
 
 pub struct ClientCommandBackend {
     counts: GateCounts,
+}
+
+impl Default for HelperCommandBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Default for ClientCommandBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HelperCommandBackend {

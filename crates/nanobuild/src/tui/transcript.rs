@@ -440,6 +440,12 @@ impl TranscriptModel {
                 call_id,
                 name,
                 text,
+            }
+            | SessionEvent::ToolOutputBytes {
+                call_id,
+                name,
+                text,
+                ..
             } => {
                 if name == "todo_write" || subagent_tool(name).is_some() {
                     return;
@@ -467,12 +473,14 @@ impl TranscriptModel {
             | SessionEvent::ImagesOmitted
             | SessionEvent::ModelWindows { .. }
             | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
             | SessionEvent::DisplayStarted { .. }
             | SessionEvent::CompactionStarted { .. }
             | SessionEvent::CompactionSummary { .. }
             | SessionEvent::CompactionFinished { .. }
             | SessionEvent::CommandTerminal { .. }
+            | SessionEvent::ToolTerminalAvailable { .. }
             | SessionEvent::Stopped { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
@@ -765,17 +773,17 @@ impl TranscriptModel {
             Some(TranscriptEntry::SubagentSlot { id, task_line, .. }) => (task_line.clone(), *id),
             _ => (None, self.alloc_id()),
         };
-        let mut entry = subagent_row_entry(
-            entry_id,
-            Some(call_id.to_string()),
+        let mut entry = subagent_row_entry(SubagentRowInput {
+            id: entry_id,
+            call_id: Some(call_id.to_string()),
             agent_id,
             submission_id,
             status,
             task_line,
-            None,
-            None,
+            follow_up: None,
+            segment_started_at: None,
             now,
-        );
+        });
         if let Some(snapshot) =
             entry_agent_id(&entry).and_then(|id| self.subagent_snapshots.get(id).cloned())
         {
@@ -1138,17 +1146,17 @@ impl TranscriptModel {
             return;
         }
         let task_line = hist.task_line.clone();
-        entries.push(subagent_row_entry(
-            self.alloc_id(),
-            Some(call_id.to_string()),
+        entries.push(subagent_row_entry(SubagentRowInput {
+            id: self.alloc_id(),
+            call_id: Some(call_id.to_string()),
             agent_id,
             submission_id,
             status,
             task_line,
-            None,
-            None,
+            follow_up: None,
+            segment_started_at: None,
             now,
-        ));
+        }));
     }
 
     fn place_history_send(
@@ -1227,17 +1235,17 @@ impl TranscriptModel {
         hist: &AgentHist,
         now: DateTime<Local>,
     ) -> TranscriptEntry {
-        subagent_row_entry(
-            self.alloc_id(),
-            None,
+        subagent_row_entry(SubagentRowInput {
+            id: self.alloc_id(),
+            call_id: None,
             agent_id,
-            hist.submission_id.clone(),
-            hist.status,
-            hist.task_line.clone(),
-            hist.follow_up,
-            None,
+            submission_id: hist.submission_id.clone(),
+            status: hist.status,
+            task_line: hist.task_line.clone(),
+            follow_up: hist.follow_up,
+            segment_started_at: None,
             now,
-        )
+        })
     }
 
     pub fn begin_turn(&mut self, at: Instant) {
@@ -1786,6 +1794,7 @@ impl TranscriptModel {
                 }
             }
             TurnOutcome::Cancelled => self.system("cancelled", SystemKind::Info),
+            TurnOutcome::PermissionDenied => self.system("permission denied", SystemKind::Info),
             // Same copy as session_ui::print_turn_outcome.
             TurnOutcome::StationarityEnded => {
                 self.system(
@@ -2094,7 +2103,7 @@ fn subagent_failure_entry(id: EntryId, call_id: &str, message: &str) -> Transcri
     }
 }
 
-fn subagent_row_entry(
+struct SubagentRowInput {
     id: EntryId,
     call_id: Option<String>,
     agent_id: String,
@@ -2104,7 +2113,20 @@ fn subagent_row_entry(
     follow_up: Option<tools::SubagentDelivery>,
     segment_started_at: Option<String>,
     now: DateTime<Local>,
-) -> TranscriptEntry {
+}
+
+fn subagent_row_entry(input: SubagentRowInput) -> TranscriptEntry {
+    let SubagentRowInput {
+        id,
+        call_id,
+        agent_id,
+        submission_id,
+        status,
+        task_line,
+        follow_up,
+        segment_started_at,
+        now,
+    } = input;
     let task_line = task_line
         .map(|line| first_task_line(&line))
         .filter(|line| !line.is_empty());
@@ -2593,43 +2615,98 @@ mod tests {
         let mut t = TranscriptModel::default();
         let started = tick();
         t.begin_turn(started);
-        t.apply_event(&SessionEvent::TextDelta { text: "foreground".into() }, now(), started);
+        t.apply_event(
+            &SessionEvent::TextDelta {
+                text: "foreground".into(),
+            },
+            now(),
+            started,
+        );
         let snapshot = tools::SubagentSnapshot {
-            agent_id: "child".into(), submission_id: Some("segment".into()),
-            status: tools::SubagentStatus::Running, resident: true, reloadable: false,
-            message: None, result_truncated: false, session_path: Some("child.jsonl".into()),
-            reload_failure: None, task_line: Some("original task".into()),
-            activity_name: Some("shell".into()), activity_summary: Some("original activity".into()),
-            segment_started_at: Some(now().to_rfc3339()), follow_up: None,
+            agent_id: "child".into(),
+            submission_id: Some("segment".into()),
+            status: tools::SubagentStatus::Running,
+            resident: true,
+            reloadable: false,
+            message: None,
+            result_truncated: false,
+            session_path: Some("child.jsonl".into()),
+            reload_failure: None,
+            task_line: Some("original task".into()),
+            activity_name: Some("shell".into()),
+            activity_summary: Some("original activity".into()),
+            segment_started_at: Some(now().to_rfc3339()),
+            follow_up: None,
         };
-        t.push_entry(subagent_row_entry(EntryId(99), None, "child".into(), Some("segment".into()),
-            tools::SubagentStatus::Running, snapshot.task_line.clone(), None,
-            snapshot.segment_started_at.clone(), now()));
+        t.push_entry(subagent_row_entry(SubagentRowInput {
+            id: EntryId(99),
+            call_id: None,
+            agent_id: "child".into(),
+            submission_id: Some("segment".into()),
+            status: tools::SubagentStatus::Running,
+            task_line: snapshot.task_line.clone(),
+            follow_up: None,
+            segment_started_at: snapshot.segment_started_at.clone(),
+            now: now(),
+        }));
         t.apply_event(&SessionEvent::SubagentUpdated { snapshot }, now(), started);
-        t.apply_event(&SessionEvent::PromptCompletedBeforeStart {
-            prompt_id: "queued".into(), outcome: TurnOutcome::Cancelled,
-        }, now(), started);
+        t.apply_event(
+            &SessionEvent::PromptCompletedBeforeStart {
+                report_idle: false,
+                prompt_id: "queued".into(),
+                outcome: TurnOutcome::Cancelled,
+            },
+            now(),
+            started,
+        );
         assert_eq!(t.turn_started, Some(started));
-        assert!(matches!(&t.entries[0], TranscriptEntry::Assistant { live: true, .. }));
-        t.apply_event(&SessionEvent::SubagentStatusChanged { patch: tools::SubagentStatusPatch {
-            agent_id: "child".into(), submission_id: Some("segment".into()),
-            status: tools::SubagentStatus::Completed, resident: false, reloadable: true,
-            message: Some("finished".into()), result_truncated: true, cancellable: false,
-        } }, now(), started);
-        t.apply_event(&SessionEvent::SubagentStatusChanged { patch: tools::SubagentStatusPatch {
-            agent_id: "child".into(), submission_id: Some("older-segment".into()),
-            status: tools::SubagentStatus::Failed, resident: false, reloadable: false,
-            message: Some("stale".into()), result_truncated: false, cancellable: false,
-        } }, now(), started);
+        assert!(matches!(
+            &t.entries[0],
+            TranscriptEntry::Assistant { live: true, .. }
+        ));
+        t.apply_event(
+            &SessionEvent::SubagentStatusChanged {
+                patch: tools::SubagentStatusPatch {
+                    agent_id: "child".into(),
+                    submission_id: Some("segment".into()),
+                    status: tools::SubagentStatus::Completed,
+                    resident: false,
+                    reloadable: true,
+                    message: Some("finished".into()),
+                    result_truncated: true,
+                    cancellable: false,
+                },
+            },
+            now(),
+            started,
+        );
+        t.apply_event(
+            &SessionEvent::SubagentStatusChanged {
+                patch: tools::SubagentStatusPatch {
+                    agent_id: "child".into(),
+                    submission_id: Some("older-segment".into()),
+                    status: tools::SubagentStatus::Failed,
+                    resident: false,
+                    reloadable: false,
+                    message: Some("stale".into()),
+                    result_truncated: false,
+                    cancellable: false,
+                },
+            },
+            now(),
+            started,
+        );
         let saved = t.subagent_snapshots.get("child").unwrap();
         assert_eq!(saved.status, tools::SubagentStatus::Completed);
         assert_eq!(saved.message.as_deref(), Some("finished"));
         assert_eq!(saved.task_line.as_deref(), Some("original task"));
         assert_eq!(saved.activity_summary.as_deref(), Some("original activity"));
         assert_eq!(saved.session_path.as_deref(), Some("child.jsonl"));
-        assert!(matches!(&t.entries[t.row_index("child").unwrap()], TranscriptEntry::SubagentRow {
+        assert!(
+            matches!(&t.entries[t.row_index("child").unwrap()], TranscriptEntry::SubagentRow {
             status: tools::SubagentStatus::Completed, task_line: Some(task), activity_name: Some(activity), ..
-        } if task == "original task" && activity == "shell"));
+        } if task == "original task" && activity == "shell")
+        );
         assert_eq!(t.turn_started, Some(started));
     }
 
@@ -2806,10 +2883,11 @@ mod tests {
             tick(),
         );
         t.apply_event(
-            &SessionEvent::ToolOutputDelta {
+            &SessionEvent::ToolOutputBytes {
                 call_id: "c1".into(),
                 name: "bash".into(),
                 text: "\rlater终".into(),
+                bytes: "\rlater终".as_bytes().to_vec(),
             },
             now(),
             tick(),

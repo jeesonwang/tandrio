@@ -585,7 +585,12 @@ async fn sdk_fork_partial_native_projection_replays_twice_with_stable_order_and_
         let projection = chat::projection_path(&source_path);
         let original = std::fs::read_to_string(&projection).unwrap();
         let mut removed = 0;
-        let native = std::fs::read_to_string(&source_path).unwrap().lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).filter(|row| row["type"] == "assistant" && row["display"]["id"].is_string()).count();
+        let native = std::fs::read_to_string(&source_path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|row| row["type"] == "assistant" && row["display"]["id"].is_string())
+            .count();
         let rows = original
             .lines()
             .filter_map(|line| {
@@ -621,9 +626,17 @@ async fn sdk_fork_partial_native_projection_replays_twice_with_stable_order_and_
             .to_owned();
         assert_eq!(std::fs::read(&projection).unwrap(), before);
         let target_path = factory.handles.lock().unwrap()[1].session_path();
-        let target_native = std::fs::read_to_string(&target_path).unwrap().lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()).filter(|row| row["type"] == "assistant").collect::<Vec<_>>();
+        let target_native = std::fs::read_to_string(&target_path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|row| row["type"] == "assistant")
+            .collect::<Vec<_>>();
         assert_eq!(target_native.len(), 2);
-        assert!(target_native.iter().all(|row| row["display"]["id"].is_string() && row["display"]["source"]["owner"]["session_id"] == target_id));
+        assert!(target_native
+            .iter()
+            .all(|row| row["display"]["id"].is_string()
+                && row["display"]["source"]["owner"]["session_id"] == target_id));
         let mut previous = None;
         for _ in 0..2 {
             let close = rig

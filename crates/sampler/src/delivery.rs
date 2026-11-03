@@ -12,6 +12,15 @@ pub(crate) struct SamplingSink {
     inflight: Arc<Mutex<VecDequeInflight>>,
 }
 
+#[derive(Debug)]
+pub(crate) struct SamplingSendError;
+
+impl From<broadcast::error::SendError<SamplingEvent>> for SamplingSendError {
+    fn from(_: broadcast::error::SendError<SamplingEvent>) -> Self {
+        Self
+    }
+}
+
 struct VecDequeInflight {
     items: std::collections::VecDeque<ContentReservation>,
 }
@@ -74,12 +83,9 @@ impl SamplingSink {
         }
     }
 
-    pub(crate) fn send(
-        &self,
-        event: SamplingEvent,
-    ) -> Result<usize, broadcast::error::SendError<SamplingEvent>> {
+    pub(crate) fn send(&self, event: SamplingEvent) -> Result<usize, SamplingSendError> {
         let Some(budget) = self.budget() else {
-            return self.event_tx.send(event);
+            return self.event_tx.send(event).map_err(SamplingSendError::from);
         };
         let bytes = sampling_bytes(&event);
         match budget.try_reserve(1, bytes) {
@@ -90,7 +96,7 @@ impl SamplingSink {
                 }
                 Err(error) => {
                     drop(reservation);
-                    Err(error)
+                    Err(SamplingSendError::from(error))
                 }
             },
             Err(_) if sampling_is_body(&event) => {
@@ -116,7 +122,7 @@ impl SamplingSink {
         &self,
         budget: Arc<ContentBudget>,
         event: SamplingEvent,
-    ) -> Result<usize, broadcast::error::SendError<SamplingEvent>> {
+    ) -> Result<usize, SamplingSendError> {
         let marker = budget.try_reserve(0, 0).ok();
         let sent = self.event_tx.send(event)?;
         if let Some(marker) = marker {
@@ -179,5 +185,33 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
         | SamplingEvent::Retrying { request_id, .. }
         | SamplingEvent::Completed { request_id, .. }
         | SamplingEvent::Error { request_id, .. } => request_id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_send_keeps_no_reserved_content_or_error_allocation() {
+        let (tx, receiver) = broadcast::channel(2);
+        drop(receiver);
+        let sink = SamplingSink::new(tx);
+        assert_eq!(std::mem::size_of::<SamplingSendError>(), 0);
+        let event = || SamplingEvent::TextDelta {
+            request_id: "request".into(),
+            text: "x".into(),
+        };
+        assert!(sink.send(event()).is_err());
+
+        let budget = ContentBudget::new(1, 4);
+        sink.set_budget(Some(budget.clone()));
+        assert!(sink.send(event()).is_err());
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+        let held = budget.try_reserve(1, 4).expect("hold budget");
+        assert!(sink.send(event()).is_err());
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (1, 4));
+        drop(held);
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
     }
 }

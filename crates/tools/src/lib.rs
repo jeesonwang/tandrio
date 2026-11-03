@@ -1,3 +1,16 @@
+mod diagnostic_channel;
+pub use diagnostic_channel::{
+    diagnostic_channel, diagnostic_mutex_heap_metadata_bytes, diagnostic_oneshot_metadata_bytes,
+    diagnostic_raw_watch_metadata_bytes, diagnostic_watch, diagnostic_watch_metadata_bytes,
+    DiagnosticReceiver, DiagnosticSender, DiagnosticWatchProbe, DiagnosticWatchReceiver,
+    DiagnosticWatchSender,
+};
+mod diagnostic;
+pub use diagnostic::{Diagnostic, DiagnosticContext, PaidDiagnosticText, PreparedDiagnostic};
+mod subagent_owned;
+pub use subagent_owned::{
+    KnownSubagentError, OwnedSubagentError, OwnedSubagentErrors, OwnedSubagentResult,
+};
 mod agents_md;
 mod anchored;
 mod backends;
@@ -19,7 +32,11 @@ mod serde_lenient;
 mod shell_state;
 mod subagents;
 mod tasks;
+mod terminal_presentation;
 mod tool;
+pub use terminal_presentation::{
+    TerminalObserver, TerminalPresentation, TerminalPresentationAck, TerminalPresentationStatus,
+};
 
 pub use agents_md::{
     build_gitignore, format_agents_md_discovery_reminder, git_root,
@@ -32,15 +49,16 @@ pub use anchored::{
 pub use backends::{
     command_model_text, ensure_command_sandbox, job_token, BackendAuthorityId, BackendError,
     BackendErrorKind, BackendOperationContext, BackendResult, ByteSpan, ClientCommandBackend,
-    CommandBackend, CommandExit, CommandHandle, CommandOutput, CommandSpec, DirectoryEntry,
-    DirectoryEntryKind, FileBackend, FileIntent, HeartbeatReport, HelperCommandBackend,
-    HelperJobId, HelperOutput, HelperSnapshot, HelperStreamSnapshot, IdleCommandHandle, JobParams,
-    NativeCommandBackend, NativeFileBackend, OutputCursor, OutputParams, OutputView, OutputWire,
-    PathIdentity, PrepareParams, PreparedShellJob, SandboxRequirement, SandboxWire, SnapshotWire,
-    StateWire, StreamSnapshotWire, TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition,
-    WriteReceipt, HEARTBEAT_INTERVAL, HELPER_ROOT_ENV, HELPER_SERVER_NAME, HELPER_SNAPSHOT_BUDGET,
+    CommandBackend, CommandCompletion, CommandExit, CommandHandle, CommandOutput, CommandSpec,
+    DirectoryEntry, DirectoryEntryKind, FileBackend, FileIntent, HeartbeatReport,
+    HelperCommandBackend, HelperExit, HelperJobId, HelperJobStatus, HelperOutput, HelperSnapshot,
+    HelperStreamSnapshot, IdleCommandHandle, JobParams, NativeCommandBackend, NativeFileBackend,
+    OutputCursor, OutputParams, OutputView, OutputWire, PathIdentity, PrepareParams,
+    PreparedShellJob, SandboxRequirement, SandboxWire, SnapshotWire, StateWire, StreamSnapshotWire,
+    TextRevision, TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt,
+    HEARTBEAT_INTERVAL, HELPER_ROOT_ENV, HELPER_SERVER_NAME, HELPER_SNAPSHOT_BUDGET,
     JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE,
-    TOOL_RELEASE, TOOL_STATE,
+    TOOL_RELEASE, TOOL_START, TOOL_STATE, TOOL_STATUS,
 };
 pub use bridge::{BashRegistry, ToolBridge};
 pub use changes::{
@@ -49,7 +67,8 @@ pub use changes::{
 };
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{
-    workspace_mutations, FileOpLock, FileOpLockGuard, WorkspaceMutationCoordinator,
+    workspace_mutations, FileOpLock, FileOpLockGuard, TrackedWorkspaceWrite,
+    WorkspaceMutationCoordinator,
 };
 pub use implementations::bash::truncate_head_tail;
 pub use implementations::load_skill::LoadSkillTool;
@@ -59,8 +78,9 @@ pub use paths::{
     workspace_display_path,
 };
 pub use permission::{
-    grant_for, grant_for_registered, is_auto_allow, is_edit_tool, AtomicPermission,
-    PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, AUTO_ALLOW_TOOLS,
+    grant_for, grant_for_registered, grant_for_registered_mode, is_auto_allow, is_edit_tool,
+    AtomicPermission, PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview,
+    AUTO_ALLOW_TOOLS,
 };
 pub use presentation::{
     bounded_display_text, clamp_display_text, mcp_display, mcp_display_from_origin,
@@ -93,13 +113,14 @@ pub use shell_state::{private_state_file, OwnedStateDump, ShellState, ShellState
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
     SubagentAssociation, SubagentAssociations, SubagentControl, SubagentDelivery, SubagentError,
-    SubagentInterruptResult, SubagentListResult, SubagentListRow, SubagentSnapshot, SubagentStatusPatch,
-    SubagentSpawnResult, SubagentStatus, SubagentUpdate, SubagentWaitResult,
+    SubagentInterruptResult, SubagentListResult, SubagentListRow, SubagentSnapshot,
+    SubagentSpawnResult, SubagentStatus, SubagentStatusPatch, SubagentUpdate, SubagentWaitResult,
 };
 pub use tasks::{
     BackgroundTask, KillOutcome, RunningTaskSnapshot, TaskRegistry, TaskSnapshot, TaskStatus,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,
-    SnapshotObserver, Tool, ToolContext, ToolControl, ToolOutputDelta, ToolRunResult,
+    SnapshotObserver, Tool, ToolContext, ToolControl, ToolOutputDelta, ToolOutputObserver,
+    ToolRunResult, RELIABLE_OUTPUT_BLOCK_BYTES,
 };

@@ -483,10 +483,18 @@ async fn run(options: Options) -> Result<Report, ()> {
         }
     })
     .await;
-    // Always reap the direct process before the private state directory is dropped.
-    let _ = child.start_kill();
-    let reaped = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-    if !matches!(reaped, Ok(Ok(_))) {
+    // Dropping the SDK transport closes the child's stdin. A successful
+    // interop report requires the child to observe EOF and exit successfully.
+    // A timeout or failed session still kills and reaps the direct child.
+    let clean = if matches!(&result, Ok(Ok(_))) {
+        matches!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await,
+            Ok(Ok(status)) if status.success())
+    } else {
+        false
+    };
+    if !clean {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         return Err(());
     }
     drop(owned_state);
@@ -796,5 +804,48 @@ mod tests {
         .await
         .is_err());
         assert_eq!(std::fs::read_dir(state_root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sdk_reference_waits_for_clean_child_eof() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state_root = tempfile::tempdir().unwrap();
+        let script = workspace.path().join("steps.json");
+        let marker = workspace.path().join("clean-eof");
+        std::fs::write(&script, "[]").unwrap();
+        let peer = r#"IFS= read -r line || exit 1
+id=$(printf '%s' "$line" | sed -E 's/^.*"id":("[^"]*"|[0-9]+).*$/\1/')
+[ "$id" != "$line" ] || exit 1
+printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"
+cat >/dev/null
+sleep 0.2
+printf clean > "$1"
+"#;
+        let result = run(Options {
+            protocol: 1,
+            workspace: workspace.path().to_path_buf(),
+            state_root: state_root.path().to_path_buf(),
+            script,
+            permission: PermissionChoice::Cancel,
+            command: vec![
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                peer.into(),
+                OsString::from("fixture"),
+                marker.clone().into_os_string(),
+            ],
+            config: None,
+            state_dir: None,
+        })
+        .await;
+        assert!(
+            result.is_ok(),
+            "reference client should close the transport cleanly"
+        );
+        assert_eq!(
+            std::fs::read(marker).ok().as_deref(),
+            Some(b"clean".as_slice()),
+            "success must wait for the child to observe EOF, not kill it"
+        );
     }
 }

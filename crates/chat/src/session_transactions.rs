@@ -258,7 +258,7 @@ impl ForkCopyPlan {
             tree: &protocol::ForkTree,
             nodes: &BTreeMap<PathBuf, ForkNativeIdentity>,
             turns: &BTreeMap<PathBuf, BTreeMap<String, String>>,
-            agents: &mut BTreeMap<(PathBuf, String), (String, BTreeMap<String, String>)>,
+            agents: &mut ForkAgentEntries,
         ) -> ChatResult<()> {
             let native = parent
                 .file_stem()
@@ -723,7 +723,11 @@ impl SessionTransactions {
         let mut published = false;
         let mut output_content = None;
         let prepared = async {
-            (display_ids, child_ids, identity_map)=prepare_history_copy(source,&staged,&path,source_id,&target.session_id,&target.workspace,&mut items,&raw_lines,&plan).await?;
+            (display_ids, child_ids, identity_map)=prepare_history_copy(
+                HistoryCopyPaths { source, staged: &staged, path: &path },
+                ForkIds { source_id, target_id: &target.session_id },
+                &target.workspace, &mut items, &raw_lines, &plan,
+            ).await?;
             prepare_children(&children,&staged,&path,&target.workspace,&mut child_ids,&mut identity_map,&plan).await?;
             if let Some(budget)=&self.budget {
                 let mut bytes=0usize;
@@ -1703,20 +1707,37 @@ mod transaction_boundary_tests {
     }
 }
 
+type ForkMappings = (
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    BTreeMap<ForkIdentityKey, String>,
+);
+type ForkAgentEntries = BTreeMap<(PathBuf, String), (String, BTreeMap<String, String>)>;
+
+struct ForkIds<'a> {
+    source_id: &'a str,
+    target_id: &'a str,
+}
+
+struct HistoryCopyPaths<'a> {
+    source: &'a Path,
+    staged: &'a Path,
+    path: &'a Path,
+}
+
 fn fork_journal(
     source: &Path,
     staged: &Path,
-    source_id: &str,
-    target_id: &str,
+    ids: ForkIds<'_>,
     originals: &[ConversationItem],
     items: &mut [ConversationItem],
     archive_len: usize,
     plan: &ForkCopyPlan,
-) -> ChatResult<(
-    BTreeMap<String, String>,
-    BTreeMap<String, String>,
-    BTreeMap<ForkIdentityKey, String>,
-)> {
+) -> ChatResult<ForkMappings> {
+    let ForkIds {
+        source_id,
+        target_id,
+    } = ids;
     let source_path = source;
     use crate::projection::JournalLine;
     use protocol::{DisplaySource, ExecutionOwner};
@@ -1957,13 +1978,39 @@ fn fork_journal(
             ConversationItem::Assistant(assistant) => {
                 if let Some(display) = &mut assistant.display {
                     let old_source = display.source.clone();
-                    display.id = allocate(plan, source_path, &mut map, &old_source, ForkIdentityKind::Display, &display.id, "assistant");
+                    display.id = allocate(
+                        plan,
+                        source_path,
+                        &mut map,
+                        &old_source,
+                        ForkIdentityKind::Display,
+                        &display.id,
+                        "assistant",
+                    );
                     if let Some(turn) = &mut display.source.owner.turn_id {
-                        *turn = allocate(plan, source_path, &mut map, &old_source, ForkIdentityKind::Turn, turn, "");
+                        *turn = allocate(
+                            plan,
+                            source_path,
+                            &mut map,
+                            &old_source,
+                            ForkIdentityKind::Turn,
+                            turn,
+                            "",
+                        );
                     }
                     if let Some(executor) = &mut display.source.owner.executor_id {
-                        *executor = if let Some(native) = plan.executor(source_path, executor)? { native } else {
-                            allocate(plan, source_path, &mut map, &root_source, ForkIdentityKind::Child, executor, "")
+                        *executor = if let Some(native) = plan.executor(source_path, executor)? {
+                            native
+                        } else {
+                            allocate(
+                                plan,
+                                source_path,
+                                &mut map,
+                                &root_source,
+                                ForkIdentityKind::Child,
+                                executor,
+                                "",
+                            )
                         };
                     }
                     display.source.owner.session_id = target_id.into();
@@ -2334,20 +2381,22 @@ fn fork_journal(
 }
 
 async fn prepare_history_copy(
-    source: &Path,
-    staged: &Path,
-    path: &Path,
-    source_id: &str,
-    target_id: &str,
+    paths: HistoryCopyPaths<'_>,
+    ids: ForkIds<'_>,
     workspace: &protocol::WorkspaceIdentity,
     items: &mut [ConversationItem],
     raw_lines: &[Vec<u8>],
     plan: &ForkCopyPlan,
-) -> ChatResult<(
-    BTreeMap<String, String>,
-    BTreeMap<String, String>,
-    BTreeMap<ForkIdentityKey, String>,
-)> {
+) -> ChatResult<ForkMappings> {
+    let HistoryCopyPaths {
+        source,
+        staged,
+        path,
+    } = paths;
+    let ForkIds {
+        source_id,
+        target_id,
+    } = ids;
     let rewind_path = crate::persist::rewind_history_path(source);
     let archive = match open_regular(&rewind_path) {
         Ok(_) => Some(crate::persist::read_jsonl_transcript(&rewind_path)?),
@@ -2414,16 +2463,16 @@ async fn prepare_history_copy(
     }
     copy_references(
         &crate::images::image_dir_for(source),
-        &crate::images::image_dir_for(&staged),
+        &crate::images::image_dir_for(staged),
         &image_names,
     )?;
     copy_references(
         &crate::client_content::client_dir_for(source),
-        &crate::client_content::client_dir_for(&staged),
+        &crate::client_content::client_dir_for(staged),
         &client_names,
     )?;
     let original_images = crate::images::image_dir_for(source);
-    let final_images = crate::images::image_dir_for(&path);
+    let final_images = crate::images::image_dir_for(path);
     for item in items.iter_mut() {
         let images = match item {
             ConversationItem::User(user) => Some(&mut user.images),
@@ -2440,19 +2489,21 @@ async fn prepare_history_copy(
             }
         }
     }
-    crate::catalog::write_session_manifest(&staged, workspace, false)?;
+    crate::catalog::write_session_manifest(staged, workspace, false)?;
     let mappings = fork_journal(
         source,
         staged,
-        source_id,
-        target_id,
+        ForkIds {
+            source_id,
+            target_id,
+        },
         &originals,
         items,
         archive_len,
         plan,
     )?;
     output_items.clone_from_slice(&items[archive_len..]);
-    crate::persist::write_jsonl_file_keeping_raw(&staged, output_items, raw_lines).await?;
+    crate::persist::write_jsonl_file_keeping_raw(staged, output_items, raw_lines).await?;
     if let Some(archive) = archive {
         crate::persist::write_jsonl_file_keeping_raw(
             &crate::persist::rewind_history_path(staged),
@@ -2547,11 +2598,15 @@ fn prepare_children<'a>(
             let child_final = final_dir.join(format!("{native}.jsonl"));
             let mut items = child.history.items.clone();
             let (_, mut local_children, local_ids) = prepare_history_copy(
-                &child.history.path,
-                &child_stage,
-                &child_final,
-                old,
-                &native,
+                HistoryCopyPaths {
+                    source: &child.history.path,
+                    staged: &child_stage,
+                    path: &child_final,
+                },
+                ForkIds {
+                    source_id: old,
+                    target_id: &native,
+                },
                 workspace,
                 &mut items,
                 &child.history.raw_lines,

@@ -1,0 +1,66 @@
+//! Real v1 editor file method evidence; all unexecuted matrix dimensions stay OPEN.
+//! This is a scripted protocol client, not a claim of external IDE validation.
+mod common;
+#[path = "common/method_executor.rs"]
+pub mod method_executor;
+mod method_file_reverse_support;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_both_file_capabilities_use_the_unsaved_buffer_through_real_tools() {
+    method_file_reverse_support::both_capabilities().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_read_only_capability_reads_the_unsaved_buffer() {
+    method_file_reverse_support::read_only_read().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_read_only_capability_keeps_a_disk_edit_in_one_explicit_source() {
+    method_file_reverse_support::disk_edit(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_write_only_capability_keeps_a_disk_edit_in_one_explicit_source() {
+    method_file_reverse_support::disk_edit(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_neither_file_capability_uses_the_shared_native_filesystem() {
+    method_file_reverse_support::no_capabilities().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_read_only_capability_keeps_real_binary_image_reads() {
+    method_file_reverse_support::binary_image(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_both_file_capabilities_keep_real_binary_image_reads() {
+    method_file_reverse_support::binary_image(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_remote_workspace_cannot_borrow_local_binary_image() {
+    method_file_reverse_support::remote_namespace_does_not_borrow_local_image().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_remote_workspace_cannot_edit_local_disk_with_partial_caps() {
+    method_file_reverse_support::remote_namespace_does_not_edit_local_disk().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_editor_text_with_image_suffix_keeps_unsaved_content() {
+    method_file_reverse_support::text_with_image_suffix_still_uses_editor().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_editor_error_never_falls_back_to_local_text() {
+    method_file_reverse_support::editor_text_error_never_falls_back_to_disk().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_child_editor_callbacks_use_the_announced_child_session() {
+    method_file_reverse_support::child_editor_session().await;
+}

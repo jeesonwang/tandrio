@@ -6,7 +6,10 @@ use futures::StreamExt;
 use protocol::conversation::chat_completions::encode_chat_completions_with_options;
 use protocol::conversation::messages::encode_messages_with_options;
 use protocol::conversation::responses::encode_responses_with_options;
-use protocol::{ApiBackend, ConversationRequest, RequestPayload, ConversationResponse, ProviderScope, StopReason};
+use protocol::{
+    ApiBackend, ConversationRequest, ConversationResponse, ProviderScope, RequestPayload,
+    StopReason,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -124,8 +127,12 @@ pub async fn run(
                             }
                         }
                     }
+                    // Authentication keeps the configured provider name, while
+                    // streamed opaque state belongs to the endpoint actually used.
+                    let mut execution_config = resolved;
+                    execution_config.provider_scope = permit.replay_scope.clone();
                     spawn_request(
-                        &resolved,
+                        &execution_config,
                         &client,
                         request_id,
                         request,
@@ -763,16 +770,26 @@ async fn run_request(
     event_tx: crate::delivery::SamplingSink,
 ) {
     if request.provider_scope.provider_id.trim().is_empty() || request.model.is_empty() {
-        let scope = if request.provider_scope.provider_id.trim().is_empty() { &config.provider_scope } else { &request.provider_scope };
+        let scope = if request.provider_scope.provider_id.trim().is_empty() {
+            &config.provider_scope
+        } else {
+            &request.provider_scope
+        };
         let routed = (|| {
             let mut builder = request.try_to_builder()?;
             builder.set_route(scope)?;
             Ok::<_, protocol::BudgetExceeded>(builder.freeze())
         })();
-        match routed { Ok(routed) => request = routed, Err(_) => {
-            let _ = event_tx.send(SamplingEvent::Error { request_id, error: SamplingError::BudgetExceeded { bytes: 0 } });
-            return;
-        }}
+        match routed {
+            Ok(routed) => request = routed,
+            Err(_) => {
+                let _ = event_tx.send(SamplingEvent::Error {
+                    request_id,
+                    error: SamplingError::BudgetExceeded { bytes: 0 },
+                });
+                return;
+            }
+        }
     }
     tracing::debug!(
         request_id = %request_id,

@@ -44,12 +44,25 @@ impl V1Events {
     }
 
     pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
-        if matches!(event, SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. }) {
-            let id = match event { SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => id, _ => unreachable!() };
-            let bound = self.retained_bytes().saturating_mul(2)
-                .saturating_add(id.len()).saturating_add(3 * 128);
-            self.processing_retained.prepare_storage(bound)
-                .map_err(|_| crate::ProtocolError::internal("retained projection budget exhausted"))?;
+        if matches!(
+            event,
+            SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. }
+        ) {
+            let id = match event {
+                SessionEvent::CompactionStarted { id, .. }
+                | SessionEvent::CompactionSummary { id, .. } => id,
+                _ => unreachable!(),
+            };
+            let bound = self
+                .retained_bytes()
+                .saturating_mul(2)
+                .saturating_add(id.len())
+                .saturating_add(3 * 128);
+            self.processing_retained
+                .prepare_storage(bound)
+                .map_err(|_| {
+                    crate::ProtocolError::internal("retained projection budget exhausted")
+                })?;
         }
         Ok(())
     }
@@ -58,7 +71,10 @@ impl V1Events {
         self.translate_prepared(event)
     }
     /// The successful preflight above is the only fallible step before mutation.
-    pub(crate) fn translate_prepared(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
+    pub(crate) fn translate_prepared(
+        &mut self,
+        event: &SessionEvent,
+    ) -> AcpResult<Vec<v1::SessionUpdate>> {
         let translated = self.translate_inner(event);
         // Publish even on a partially applied translation error. The source
         // growth claim is retired only after this actual owner was updated.
@@ -68,8 +84,13 @@ impl V1Events {
 
     fn translate_inner(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
         Ok(match event {
-            SessionEvent::CommandsChanged { commands } => vec![v1::SessionUpdate::AvailableCommandsUpdate(
-                v1::AvailableCommandsUpdate::new(crate::commands::v1_catalog_commands(commands)))],
+            SessionEvent::CommandsChanged { commands } => {
+                vec![v1::SessionUpdate::AvailableCommandsUpdate(
+                    v1::AvailableCommandsUpdate::new(crate::commands::v1_catalog_commands(
+                        commands,
+                    )),
+                )]
+            }
             SessionEvent::TextDelta { text } => {
                 vec![v1::SessionUpdate::AgentMessageChunk(chunk(text, "agent"))]
             }
@@ -105,18 +126,31 @@ impl V1Events {
                 v1::ToolCallStatus::InProgress,
                 None,
             ))],
+            SessionEvent::ToolTerminalAvailable {
+                call_id,
+                terminal_id,
+                ..
+            } => {
+                vec![v1::SessionUpdate::ToolCallUpdate(v1::ToolCallUpdate::new(
+                    call_id.clone(),
+                    v1::ToolCallUpdateFields::new().content(vec![v1::ToolCallContent::Terminal(
+                        v1::Terminal::new(terminal_id.clone()),
+                    )]),
+                ))]
+            }
             SessionEvent::ToolPhaseChanged { call_id, phase } => {
                 vec![v1::SessionUpdate::ToolCallUpdate(v1::ToolCallUpdate::new(
                     call_id.clone(),
                     v1::ToolCallUpdateFields::new().status(phase_status(*phase)),
                 ))]
             }
-            SessionEvent::ToolOutputDelta { call_id, text, .. } => {
+            SessionEvent::ToolOutputDelta { call_id, text, .. }
+            | SessionEvent::ToolOutputBytes { call_id, text, .. } => {
                 vec![v1::SessionUpdate::ToolCallUpdate(v1::ToolCallUpdate::new(
                     call_id.clone(),
-                    v1::ToolCallUpdateFields::new()
-                        .status(v1::ToolCallStatus::InProgress)
-                        .content(vec![text_tool(text)]),
+                    // The tool may have already returned a background task.
+                    // Output alone does not change its last published status.
+                    v1::ToolCallUpdateFields::new().content(vec![text_tool(text)]),
                 ))]
             }
             SessionEvent::ToolFinished {
@@ -261,11 +295,18 @@ impl V1Events {
                 ))]
             }
             SessionEvent::SubagentStatusChanged { patch } => {
-                let state = if matches!(patch.status, tools::SubagentStatus::Pending | tools::SubagentStatus::Running) {
+                let state = if matches!(
+                    patch.status,
+                    tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+                ) {
                     v1::StateUpdate::Running(v1::RunningStateUpdate::new())
-                } else { v1::StateUpdate::Idle(v1::IdleStateUpdate::new()) };
+                } else {
+                    v1::StateUpdate::Idle(v1::IdleStateUpdate::new())
+                };
                 let mut update = v1::SubagentUpdate::new(patch.agent_id.clone()).state(state);
-                if let Some(message) = &patch.message { update = update.description(message.clone()); }
+                if let Some(message) = &patch.message {
+                    update = update.description(message.clone());
+                }
                 vec![v1::SessionUpdate::SubagentUpdate(update)]
             }
             SessionEvent::SubagentUpdated { snapshot } => {
@@ -295,6 +336,7 @@ impl V1Events {
             }
             SessionEvent::PromptCompletedBeforeStart { .. }
             | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
             | SessionEvent::StreamStarted
             | SessionEvent::ToolCallWriting { .. }
@@ -494,47 +536,6 @@ fn tool_update(
     )
 }
 
-#[cfg(test)]
-mod child_usage_tests {
-    use super::*;
-
-    #[test]
-    fn child_usage_does_not_change_root_context() {
-        let mut events = V1Events::default();
-        assert!(events
-            .translate(&SessionEvent::Usage { used_tokens: 40 })
-            .unwrap()
-            .is_empty());
-        let paired = events
-            .translate(&SessionEvent::ModelWindows {
-                context_window: 100,
-                max_completion_tokens: 8,
-            })
-            .unwrap();
-        let wire = serde_json::to_value(&paired[0]).unwrap();
-        assert_eq!(wire["used"], 40);
-        assert!(wire.get("cost").is_none());
-        let child = events
-            .translate(&SessionEvent::SubagentTranscript {
-                written: None,
-                source: None,
-                generation: 1,
-                agent_id: "child".into(),
-                event: Box::new(SessionEvent::Usage {
-                    used_tokens: 9_000_000,
-                }),
-            })
-            .unwrap();
-        assert!(child.is_empty(), "{child:?}");
-        let again = events
-            .translate(&SessionEvent::Usage { used_tokens: 41 })
-            .unwrap();
-        let wire = serde_json::to_value(&again[0]).unwrap();
-        assert_eq!(wire["used"], 41);
-        assert_eq!(wire["size"], 100);
-    }
-}
-
 fn summary_or<'a>(summary: &'a str, name: &'a str) -> String {
     if summary.trim().is_empty() {
         name.to_string()
@@ -713,4 +714,45 @@ fn diff_texts(hunks: &[DiffHunk], preview: Option<&str>) -> (String, String) {
         }
     }
     (old_text, new_text)
+}
+
+#[cfg(test)]
+mod child_usage_tests {
+    use super::*;
+
+    #[test]
+    fn child_usage_does_not_change_root_context() {
+        let mut events = V1Events::default();
+        assert!(events
+            .translate(&SessionEvent::Usage { used_tokens: 40 })
+            .unwrap()
+            .is_empty());
+        let paired = events
+            .translate(&SessionEvent::ModelWindows {
+                context_window: 100,
+                max_completion_tokens: 8,
+            })
+            .unwrap();
+        let wire = serde_json::to_value(&paired[0]).unwrap();
+        assert_eq!(wire["used"], 40);
+        assert!(wire.get("cost").is_none());
+        let child = events
+            .translate(&SessionEvent::SubagentTranscript {
+                written: None,
+                source: None,
+                generation: 1,
+                agent_id: "child".into(),
+                event: Box::new(SessionEvent::Usage {
+                    used_tokens: 9_000_000,
+                }),
+            })
+            .unwrap();
+        assert!(child.is_empty(), "{child:?}");
+        let again = events
+            .translate(&SessionEvent::Usage { used_tokens: 41 })
+            .unwrap();
+        let wire = serde_json::to_value(&again[0]).unwrap();
+        assert_eq!(wire["used"], 41);
+        assert_eq!(wire["size"], 100);
+    }
 }

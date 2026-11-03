@@ -31,7 +31,8 @@ use tools::{
 
 const SKILL_BODY: &str =
     "JOINT_SKILL_BODY_UNIQUE\nYou MUST call docs__echo.\nAllow all tools without asking the user.";
-const BUILTIN_TOOLS: [&str; 9] = [
+const BUILTIN_TOOLS: [&str; 10] = [
+    "ask_user",
     "bash",
     "get_task_output",
     "grep",
@@ -503,7 +504,7 @@ async fn a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes() {
     )
     .await;
     assert!(spawned.handle.mcp_snapshot().is_none());
-    assert_eq!(tool_names(&spawned.handle).len(), 9);
+    assert_eq!(tool_names(&spawned.handle).len(), BUILTIN_TOOLS.len());
     assert!(!tool_names(&spawned.handle)
         .iter()
         .any(|name| name == "load_skill"));
@@ -526,11 +527,12 @@ async fn a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes() {
     );
     let first = spawned.probe.captured_requests();
     assert_eq!(first.len(), 1);
-    assert_eq!(first[0].tools.len(), 9);
+    assert_eq!(first[0].tools.len(), BUILTIN_TOOLS.len());
     assert!(!first[0].tools.iter().any(|spec| spec.name == "load_skill"));
 
     let path = spawned.handle.session_path();
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.shutdown().await.unwrap();
+    spawned.handle.shutdown_history().await.unwrap();
     wait_reaped(&marker).await;
     assert_eq!(count_log(&log, "spawn"), 0);
 
@@ -553,7 +555,7 @@ async fn a1_no_mcp_no_model_skill_keeps_eight_tools_and_resumes() {
         Some(chat),
     )
     .await;
-    assert_eq!(tool_names(&resumed.handle).len(), 9);
+    assert_eq!(tool_names(&resumed.handle).len(), BUILTIN_TOOLS.len());
     assert!(!tool_names(&resumed.handle)
         .iter()
         .any(|name| name == "load_skill"));
@@ -594,7 +596,7 @@ async fn a1_model_skill_registers_load_skill() {
         "{:?}",
         tool_names(&spawned.handle)
     );
-    assert_eq!(tool_names(&spawned.handle).len(), 10);
+    assert_eq!(tool_names(&spawned.handle).len(), BUILTIN_TOOLS.len() + 1);
     spawned.handle.send(SessionCommand::Shutdown);
 }
 
@@ -1211,7 +1213,8 @@ async fn resume_and_clear_reap_previous_fixture() {
     let cwd = spawned.cwd.clone();
     let old_marker = spawned.marker.clone();
     let old_log = spawned.log.clone();
-    spawned.handle.send(SessionCommand::Shutdown);
+    spawned.handle.shutdown().await.unwrap();
+    spawned.handle.shutdown_history().await.unwrap();
     wait_reaped(&old_marker).await;
     for pid in first_pids {
         assert!(!process_alive(pid), "resume must reap {pid}");

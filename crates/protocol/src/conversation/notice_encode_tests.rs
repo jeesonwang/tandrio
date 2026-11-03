@@ -249,12 +249,21 @@ fn subagent_notice_encodes_reasoning_prefix() {
         Vec::new(),
     ))
     .expect("chat");
-    let body = blob(&chat);
-    let think = body.find("think-prefix").expect(&body);
-    let call = body.find("call-a").expect(&body);
-    let result = body.find("result-a").expect(&body);
-    let note = body.find("notice-prefix").expect(&body);
-    assert!(think < call && call < result && result < note, "{body}");
+    // JSON object key order is not message order: reasoning and the tool call
+    // belong to the same assistant message before the tool result and notice.
+    let messages = chat["messages"].as_array().expect("chat messages");
+    assert_eq!(messages.len(), 3, "{chat}");
+    assert_eq!(messages[0]["role"], "assistant");
+    assert_eq!(messages[0]["reasoning_content"], "think-prefix");
+    assert_eq!(messages[0]["tool_calls"][0]["id"], "call-a");
+    assert_eq!(messages[1]["role"], "tool");
+    assert_eq!(messages[1]["tool_call_id"], "call-a");
+    assert_eq!(messages[1]["content"], "result-a");
+    assert_eq!(messages[2]["role"], "user");
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("notice-prefix"));
 
     let responses_scope = scope(ApiBackend::Responses);
     let raw = ProviderRawItem::new(r#"{"type":"reasoning","marker":"raw-prefix-marker"}"#.into())

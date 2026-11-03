@@ -10,6 +10,13 @@ pub struct McpSource {
     pub session_id: String,
 }
 
+/// Identity of the actual MCP connection and its current reverse generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McpElicitationScope {
+    pub connection: u64,
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpElicitation {
     Form {
@@ -125,6 +132,22 @@ pub trait McpInteractionHandler: Send + Sync {
         request: McpElicitation,
         cancel: CancellationToken,
     ) -> Result<McpElicitationReply, McpInteractionError>;
+
+    async fn elicit_scoped(
+        &self,
+        source: McpSource,
+        _scope: McpElicitationScope,
+        request: McpElicitation,
+        cancel: CancellationToken,
+    ) -> Result<McpElicitationReply, McpInteractionError> {
+        self.elicit(source, request, cancel).await
+    }
+
+    fn url_completed(&self, _source: &McpSource, _scope: McpElicitationScope, _id: &str) -> bool {
+        false
+    }
+
+    fn connection_closed(&self, _source: &McpSource, _connection: u64) {}
 }
 
 pub struct DeclineHandler;

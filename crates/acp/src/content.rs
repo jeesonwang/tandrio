@@ -39,6 +39,11 @@ pub struct PreparedPrompt {
     pub images: Vec<ImageSpan>,
     pub client_submission: ClientSubmission,
 }
+struct ImageInput<'a> {
+    mime: &'a str,
+    data: &'a str,
+}
+
 pub struct ContentNormalizer {
     limits: ServerLimits,
     budget: Arc<ContentBudget>,
@@ -163,8 +168,7 @@ impl ContentNormalizer {
                         }
                         append_text(&mut text, uri, self.limits.text_bytes)?;
                         self.image_parts(
-                            mime,
-                            blob,
+                            ImageInput { mime, data: blob },
                             &mut text,
                             &mut images,
                             &mut attachment_bytes,
@@ -233,8 +237,10 @@ impl ContentNormalizer {
         cancel: &CancellationToken,
     ) -> AcpResult<()> {
         self.image_parts(
-            field(block, "mimeType")?,
-            field(block, "data")?,
+            ImageInput {
+                mime: field(block, "mimeType")?,
+                data: field(block, "data")?,
+            },
             text,
             images,
             total,
@@ -245,14 +251,14 @@ impl ContentNormalizer {
     }
     async fn image_parts(
         &self,
-        mime: &str,
-        data: &str,
+        input: ImageInput<'_>,
         text: &mut String,
         images: &mut Vec<ImageSpan>,
         total: &mut usize,
         staged_images: &mut Option<StagedImages>,
         cancel: &CancellationToken,
     ) -> AcpResult<()> {
+        let ImageInput { mime, data } = input;
         if images.len() >= self.limits.max_images {
             return Err(invalid("too many images"));
         }

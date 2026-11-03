@@ -17,7 +17,7 @@ mod workspace_backend;
 
 pub use adapter::{
     insert_controlled_tool, prepare_image_blocks, read_mcp_resource_tool, McpToolAdapter,
-    ResourceToolConfig,
+    ResourcePermit, ResourceToolConfig,
 };
 pub use catalog::normalize_input_schema;
 pub use client::McpClient;
@@ -29,7 +29,7 @@ pub use config::{
 pub use helper_client::HelperClient;
 pub use interaction::{
     dispatch_mcp_input, record_elicitation_event, split_mcp_input, McpElicitation,
-    McpElicitationEvent, McpElicitationReply, McpInbound, McpInteractionError,
+    McpElicitationEvent, McpElicitationReply, McpElicitationScope, McpInbound, McpInteractionError,
     McpInteractionHandler, McpSource, MAX_ELICITATION_EVENTS,
 };
 pub use names::qualified_name;

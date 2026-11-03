@@ -1017,7 +1017,7 @@ pub(crate) async fn write_file_short_item(
         let bytes = jsonl_item_bytes(item)?;
         let mut prefix = Prefix {
             file,
-            remaining: ((bytes + 1) / 2).max(1),
+            remaining: bytes.div_ceil(2).max(1),
         };
         serde_json::to_writer(&mut prefix, item).map_err(stream_json_error)?;
         prefix.flush()?;
@@ -1107,7 +1107,7 @@ pub(crate) async fn rewrite_jsonl_keeping_raw(
     raw_lines: &[Vec<u8>],
 ) -> ChatResult<PrivateFile> {
     write_jsonl_file_atomic_keeping_raw(path, items, raw_lines).await?;
-    Ok(open_private_append(path).await?)
+    open_private_append(path).await
 }
 
 /// Upgrade a v1/v2 transcript by rewriting it with the new route under header 3.
@@ -1140,6 +1140,19 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw(
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
 ) -> ChatResult<()> {
+    write_jsonl_file_atomic_keeping_raw_if(path, items, raw_lines, None, None, None)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+    precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    commit: Option<crate::commands::WaitingCommit>,
+) -> ChatResult<Option<PrivateFile>> {
     let tmp = {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");
@@ -1147,18 +1160,62 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw(
     };
     let result = async {
         write_jsonl_file_keeping_raw(&tmp, items, raw_lines).await?;
+        // A waiting-answer commit must not leave the question consumed if a
+        // subsequent reopen fails. Open and fund the exact replacement inode
+        // before admission and rename; the handle follows the atomic rename.
+        let replacement = if admit.is_some() {
+            if fault::take_fail_waiting_preopen(path) {
+                return Err(ChatError::PersistenceFailed(
+                    "injected waiting writer preparation failure".into(),
+                ));
+            }
+            Some(open_private_append(&tmp).await?)
+        } else {
+            None
+        };
+        crate::lease::pause_if_armed(path, crate::lease::WriterPause::Rewrite).await;
+        if precondition.is_some_and(|check| {
+            !std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or(false)
+        }) {
+            return Err(ChatError::PreconditionRejected);
+        }
+        if precondition.is_some() {
+            crate::lease::pause_if_armed(path, crate::lease::WriterPause::RewriteAfterPrecondition)
+                .await;
+        }
         if fault::take_fail_atomic_replace(path) {
             return Err(ChatError::PersistenceFailed(
                 "injected atomic replace failure".into(),
             ));
         }
-        crate::lease::pause_if_armed(path, crate::lease::WriterPause::Rewrite).await;
-        tokio::fs::rename(&tmp, path).await?;
+        if admit.is_some_and(|claim| {
+            !std::panic::catch_unwind(std::panic::AssertUnwindSafe(claim)).unwrap_or(false)
+        }) {
+            return Err(ChatError::PreconditionRejected);
+        }
+        if admit.is_some() {
+            crate::lease::pause_if_armed(path, crate::lease::WriterPause::RewriteAfterAdmission)
+                .await;
+        }
+        if let Some(commit) = commit {
+            let from = tmp.clone();
+            let to = path.to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&from, &to)))
+                    .unwrap_or_else(|_| {
+                        Err(ChatError::PersistenceFailed("waiting commit failed".into()))
+                    })
+            })
+            .await
+            .map_err(|_| ChatError::PersistenceFailed("waiting commit task failed".into()))??;
+        } else {
+            tokio::fs::rename(&tmp, path).await?;
+        }
         // Rename is the commit point. Mode/dir-sync failures must not look
         // like an uncommitted write: the destination already has the new bytes.
         let _ = tighten_file_mode(path);
         let _ = sync_parent_dir(path);
-        Ok(())
+        Ok(replacement)
     }
     .await;
     if result.is_err() {
@@ -1256,10 +1313,14 @@ pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
 pub mod fault {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
-    static FAIL_REAPER_START: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    pub fn fail_next_history_reaper_start_for_test() { FAIL_REAPER_START.store(true, std::sync::atomic::Ordering::SeqCst); }
-    pub(crate) fn take_fail_history_reaper_start() -> bool { FAIL_REAPER_START.swap(false, std::sync::atomic::Ordering::SeqCst) }
-
+    static FAIL_REAPER_START: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    pub fn fail_next_history_reaper_start_for_test() {
+        FAIL_REAPER_START.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub(crate) fn take_fail_history_reaper_start() -> bool {
+        FAIL_REAPER_START.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
 
     #[derive(Clone, Copy)]
     pub(crate) enum StreamFailure {
@@ -1320,6 +1381,7 @@ pub mod fault {
     static FAIL_ATOMIC_REPLACE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_ROUTE_SAVE: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
     static FAIL_REOPEN_AFTER_REWRITE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static FAIL_WAITING_PREOPEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static SHORT_APPEND: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FAIL_REMOVE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static FAIL_PARENT_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -1366,6 +1428,23 @@ pub mod fault {
 
     pub fn fail_atomic_replace_for(path: PathBuf) {
         fail_atomic_replace_after(path, 0);
+    }
+
+    pub fn fail_waiting_preopen_for(path: PathBuf) {
+        FAIL_WAITING_PREOPEN
+            .lock()
+            .expect("persist fault")
+            .push(path);
+    }
+
+    pub(crate) fn take_fail_waiting_preopen(path: &Path) -> bool {
+        let mut pending = FAIL_WAITING_PREOPEN.lock().expect("persist fault");
+        if let Some(index) = pending.iter().position(|candidate| candidate == path) {
+            pending.remove(index);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn fail_reopen_after_rewrite_for(path: PathBuf) {

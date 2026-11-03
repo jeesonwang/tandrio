@@ -10,28 +10,40 @@ use rmcp::ServiceExt;
 use serde::{Deserialize, Serialize};
 use tools::{
     ensure_command_sandbox, job_token, BackendError, BackendErrorKind, CommandSpec, ExecutionOwner,
-    HeartbeatReport, HelperJobId, PrepareParams, PreparedShellJob, SandboxRequirement, StateWire,
-    HELPER_ROOT_ENV, HELPER_SERVER_NAME, JOB_ARG_PREFIX, LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL,
-    TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_STATE,
+    HeartbeatReport, HelperExit, HelperJobId, HelperJobStatus, PrepareParams, PreparedShellJob,
+    SandboxRequirement, StateWire, HELPER_ROOT_ENV, HELPER_SERVER_NAME, JOB_ARG_PREFIX,
+    LEASE_TIMEOUT, TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_START,
+    TOOL_STATE, TOOL_STATUS,
 };
 
 #[cfg(unix)]
 pub async fn run_acp_helper() -> i32 {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("--parent") if args.next().is_none() => run_parent(),
-        Some(arg) if job_token(arg).is_some() && args.next().is_none() => exec_job(arg).await,
-        Some(_) => {
-            eprintln!("nanobuild-acp-helper: arguments must be empty or only a job id");
-            2
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "--parent" {
+        return run_parent();
+    }
+    if args.len() == 1 && job_token(&args[0]).is_some() {
+        return exec_job(&args[0]).await;
+    }
+    let mut roots = Vec::new();
+    let mut pairs = args.chunks_exact(2);
+    for pair in &mut pairs {
+        if pair[0] != "--workspace-root" || !Path::new(&pair[1]).is_absolute() {
+            eprintln!("nanobuild-acp-helper: invalid workspace root arguments");
+            return 2;
         }
-        None => match serve().await {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("nanobuild-acp-helper: {err}");
-                1
-            }
-        },
+        roots.push(PathBuf::from(&pair[1]));
+    }
+    if !pairs.remainder().is_empty() {
+        eprintln!("nanobuild-acp-helper: invalid workspace root arguments");
+        return 2;
+    }
+    match serve(roots).await {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("nanobuild-acp-helper: {err}");
+            1
+        }
     }
 }
 
@@ -69,8 +81,8 @@ fn run_parent() -> i32 {
 }
 
 #[cfg(unix)]
-async fn serve() -> Result<(), String> {
-    let app = App::boot()?;
+async fn serve(roots: Vec<PathBuf>) -> Result<(), String> {
+    let app = App::boot(roots)?;
     let origin = std::os::unix::process::parent_id();
     app.spawn_watch(origin);
     let server = HelperServer {
@@ -106,12 +118,16 @@ struct JobRecord {
     group: Option<i32>,
     execution: ExecutionState,
     execution_attempt: Option<String>,
+    owned_runner: bool,
+    runner_exited: bool,
+    kill_requested: bool,
 }
 
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExecutionState {
     Prepared,
+    Starting,
     Running,
     Settled,
 }
@@ -121,6 +137,8 @@ const MAX_HELPER_JOBS: usize = 16;
 #[cfg(unix)]
 struct App {
     root: PathBuf,
+    trusted_roots: Vec<PathBuf>,
+    trusted_root_identities: Vec<TrustedRootIdentity>,
     lease_id: String,
     jobs: Mutex<HashMap<String, JobRecord>>,
     last_beat: Mutex<Instant>,
@@ -157,7 +175,23 @@ impl Drop for PreparedDir<'_> {
 
 #[cfg(unix)]
 impl App {
-    fn boot() -> Result<Arc<Self>, String> {
+    fn boot(roots: Vec<PathBuf>) -> Result<Arc<Self>, String> {
+        let mut trusted_roots = Vec::new();
+        let mut trusted_root_identities = Vec::new();
+        for root in roots {
+            if !root.is_absolute() {
+                return Err("helper workspace root must be absolute".into());
+            }
+            let root = fs::canonicalize(root)
+                .map_err(|_| "helper workspace root unavailable".to_string())?;
+            if !trusted_roots.contains(&root) {
+                trusted_root_identities.push(
+                    trusted_root_identity(&root)
+                        .map_err(|_| "helper workspace root unavailable".to_string())?,
+                );
+                trusted_roots.push(root);
+            }
+        }
         unsafe {
             libc::umask(0o077);
         }
@@ -172,6 +206,8 @@ impl App {
         let lease_id = random_hex(16).map_err(|_| "helper could not open a lease".to_string())?;
         let app = Arc::new(Self {
             root,
+            trusted_roots,
+            trusted_root_identities,
             lease_id,
             jobs: Mutex::new(HashMap::new()),
             last_beat: Mutex::new(Instant::now()),
@@ -234,6 +270,13 @@ impl App {
         spec.acp_confirmed = params.acp_confirmed;
         spec.client_terminal = params.client_terminal;
         ensure_command_sandbox(&spec, false)?;
+        if !cwd_in_roots(&params.cwd, &self.trusted_roots)
+            || !cwd_in_roots(&params.shell_cwd, &self.trusted_roots)
+        {
+            return Err(BackendError::denied(
+                "helper execution cwd is outside trusted roots",
+            ));
+        }
 
         let token =
             random_hex(32).map_err(|_| BackendError::io("helper could not prepare a job"))?;
@@ -256,6 +299,9 @@ impl App {
                 group: None,
                 execution: ExecutionState::Prepared,
                 execution_attempt: None,
+                owned_runner: false,
+                runner_exited: false,
+                kill_requested: false,
             },
         );
         drop(jobs);
@@ -272,6 +318,8 @@ impl App {
             command: params.command,
             cwd: params.cwd.clone(),
             shell_cwd: params.shell_cwd.clone(),
+            trusted_roots: self.trusted_roots.clone(),
+            trusted_root_identities: self.trusted_root_identities.clone(),
             env: params.env,
             deadline_ms: params.deadline_ms,
             exports: params.exports.clone(),
@@ -344,16 +392,101 @@ impl App {
     }
 
     fn kill(&self, id: &HelperJobId) -> Result<(), BackendError> {
-        let recorded = {
-            let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
-            let job = jobs
-                .get(&id.token)
-                .ok_or_else(|| BackendError::not_found("helper job not found"))?;
-            binding_ok(job, id, &self.lease_id)?;
-            job.group
-        };
-        signal_recorded(recorded);
+        self.kill_with(id, signal_recorded)
+    }
+
+    fn kill_with(
+        &self,
+        id: &HelperJobId,
+        signal: impl FnOnce(Option<i32>),
+    ) -> Result<(), BackendError> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        let job = jobs
+            .get_mut(&id.token)
+            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
+        binding_ok(job, id, &self.lease_id)?;
+        job.kill_requested = true;
+        // Group retirement also takes this lock. Do not deliver a copied group
+        // after its recorded owner has been retired by a concurrent request.
+        signal(job.group);
         Ok(())
+    }
+
+    fn start(self: &Arc<Self>, id: &HelperJobId) -> Result<(), BackendError> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        let job = jobs
+            .get_mut(&id.token)
+            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
+        binding_ok(job, id, &self.lease_id)?;
+        if job.owned_runner {
+            return Ok(());
+        }
+        if job.execution != ExecutionState::Prepared || job.kill_requested {
+            return Err(BackendError::denied("helper job cannot be started"));
+        }
+        job.execution = ExecutionState::Starting;
+        job.owned_runner = true;
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(_) => {
+                job.execution = ExecutionState::Prepared;
+                job.owned_runner = false;
+                return Err(BackendError::io("helper executable unavailable"));
+            }
+        };
+        let mut command = tokio::process::Command::new(exe);
+        command
+            .arg(id.opaque_arg())
+            .env(HELPER_ROOT_ENV, &self.root)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(_) => {
+                job.execution = ExecutionState::Prepared;
+                job.owned_runner = false;
+                return Err(BackendError::io("helper could not start a job"));
+            }
+        };
+        let app = Arc::clone(self);
+        let id = id.clone();
+        tokio::spawn(async move {
+            loop {
+                if child.wait().await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let mut jobs = app.jobs.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(job) = jobs.get_mut(&id.token) {
+                if binding_ok(job, &id, &app.lease_id).is_ok() && job.owned_runner {
+                    job.runner_exited = true;
+                    if job.execution == ExecutionState::Starting {
+                        job.execution = ExecutionState::Settled;
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn status(&self, id: &HelperJobId) -> Result<HelperJobStatus, BackendError> {
+        let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        let job = jobs
+            .get(&id.token)
+            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
+        binding_ok(job, id, &self.lease_id)?;
+        if !job.owned_runner {
+            return Err(BackendError::denied("helper job has no owned runner"));
+        }
+        if !job.runner_exited || job.execution != ExecutionState::Settled {
+            return Ok(HelperJobStatus::Running);
+        }
+        let exit = read_json::<HelperExit>(&job.dir.join("exit.json"))
+            .ok_or_else(|| BackendError::io("helper exit status unavailable"))?;
+        Ok(HelperJobStatus::Exited { exit })
     }
 
     fn begin_exec(&self, id: &HelperJobId, attempt: &str) -> bool {
@@ -364,7 +497,11 @@ impl App {
         if attempt.is_empty()
             || attempt.len() > 64
             || binding_ok(job, id, &self.lease_id).is_err()
-            || job.execution != ExecutionState::Prepared
+            || job.kill_requested
+            || !matches!(
+                job.execution,
+                ExecutionState::Prepared | ExecutionState::Starting
+            )
         {
             return false;
         }
@@ -384,6 +521,9 @@ impl App {
         {
             return false;
         }
+        // The exec owner settles only after reaping its shell. A numeric group
+        // id cannot authorize signals once that owner has exited and may be reused.
+        job.group = None;
         job.execution = ExecutionState::Settled;
         true
     }
@@ -400,6 +540,7 @@ impl App {
             return false;
         }
         if job.execution != ExecutionState::Running
+            || job.kill_requested
             || job.execution_attempt.as_deref() != Some(attempt)
         {
             return false;
@@ -492,8 +633,13 @@ impl App {
 
     fn cleanup_token(&self, token: &str) -> Result<(), HelperFailure> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(job) = jobs.get(token) {
-            if job.execution == ExecutionState::Running {
+        if let Some(job) = jobs.get_mut(token) {
+            if matches!(
+                job.execution,
+                ExecutionState::Starting | ExecutionState::Running
+            ) || job.owned_runner && !job.runner_exited
+            {
+                job.kill_requested = true;
                 signal_recorded(job.group);
                 return Err(HelperFailure::CleanupUnconfirmed);
             }
@@ -563,6 +709,10 @@ struct Manifest {
     command: String,
     cwd: PathBuf,
     shell_cwd: PathBuf,
+    #[serde(default)]
+    trusted_roots: Vec<PathBuf>,
+    #[serde(default)]
+    trusted_root_identities: Vec<TrustedRootIdentity>,
     env: std::collections::BTreeMap<String, String>,
     deadline_ms: u64,
     exports: String,
@@ -658,7 +808,20 @@ impl rmcp::handler::server::ServerHandler for HelperServer {
             .arguments
             .map(serde_json::Value::Object)
             .unwrap_or_else(|| serde_json::json!({}));
-        let result = dispatch(&self.app, &name, args);
+        let result = if name == TOOL_START {
+            match serde_json::from_value::<tools::JobParams>(args) {
+                Ok(params) => self
+                    .app
+                    .start(&params.job)
+                    .map(|_| serde_json::json!({"ok":true}))
+                    .map_err(HelperFailure::Backend),
+                Err(_) => Err(HelperFailure::Backend(BackendError::denied(
+                    "invalid helper arguments",
+                ))),
+            }
+        } else {
+            dispatch(&self.app, &name, args)
+        };
         std::future::ready(Ok(match result {
             Ok(value) => {
                 rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(
@@ -702,6 +865,12 @@ fn dispatch_backend(
             let prepared = app.prepare(params)?;
             serde_json::to_value(prepared)
                 .map_err(|_| BackendError::io("helper could not prepare a job"))
+        }
+        TOOL_STATUS => {
+            let params: tools::JobParams = serde_json::from_value(args)
+                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+            serde_json::to_value(app.status(&params.job)?)
+                .map_err(|_| BackendError::io("helper status unavailable"))
         }
         TOOL_OUTPUT => {
             let params: tools::OutputParams = serde_json::from_value(args)
@@ -753,6 +922,8 @@ fn helper_error_wire(failure: &HelperFailure) -> serde_json::Value {
 fn helper_tools() -> Vec<rmcp::model::Tool> {
     [
         (TOOL_PREPARE, "Prepare a private shell job"),
+        (TOOL_START, "Start a private helper-owned shell job"),
+        (TOOL_STATUS, "Read the private helper-owned job status"),
         (TOOL_OUTPUT, "Read private stdout and stderr bytes"),
         (TOOL_STATE, "Read private shell cwd and exports"),
         (TOOL_KILL, "Kill a private shell job"),
@@ -918,11 +1089,45 @@ async fn socket_ok_with_timeout(root: &Path, body: &serde_json::Value, deadline:
 
 #[cfg(unix)]
 async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i32, String> {
+    run_manifest_with(root, dir, manifest, || {}).await
+}
+
+// The hook permits tests to change the real path after validation and before spawn.
+#[cfg(unix)]
+async fn run_manifest_with(
+    root: &Path,
+    dir: &Path,
+    manifest: &Manifest,
+    after_check: impl FnOnce(),
+) -> Result<i32, String> {
+    if !cwd_in_roots(&manifest.cwd, &manifest.trusted_roots)
+        || !cwd_in_roots(&manifest.shell_cwd, &manifest.trusted_roots)
+    {
+        return Err("helper execution cwd is outside trusted roots".into());
+    }
+    let shell_dir = if manifest.trusted_roots.is_empty() {
+        None
+    } else {
+        if manifest.trusted_root_identities.len() != manifest.trusted_roots.len() {
+            return Err("helper trusted root identity is unavailable".into());
+        }
+        let _cwd = pin_trusted_directory(&manifest.cwd, &manifest.trusted_root_identities)
+            .map_err(|_| "helper execution cwd is outside trusted roots".to_string())?;
+        Some(
+            pin_trusted_directory(&manifest.shell_cwd, &manifest.trusted_root_identities)
+                .map_err(|_| "helper execution cwd is outside trusted roots".to_string())?,
+        )
+    };
+    after_check();
     let dump = dir.join("state.raw");
     write_0600(&dump, b"").map_err(|_| "helper exec rejected".to_string())?;
     let ready = dir.join("ready");
     let shell = tools::ShellState {
-        cwd: manifest.shell_cwd.clone(),
+        cwd: if shell_dir.is_some() {
+            PathBuf::from(".")
+        } else {
+            manifest.shell_cwd.clone()
+        },
         exports: manifest.exports.clone(),
     };
     // Hold the user command until the helper has recorded this process group.
@@ -935,7 +1140,6 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
     write_0600(&script_path, script.as_bytes()).map_err(|_| "helper exec rejected".to_string())?;
     let mut cmd = tokio::process::Command::new("/bin/sh");
     cmd.arg(&script_path)
-        .current_dir(&manifest.cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .stdin(std::process::Stdio::null())
@@ -943,6 +1147,23 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .process_group(0);
+    if let Some(shell_dir) = shell_dir {
+        use std::os::unix::io::AsRawFd;
+        cmd.current_dir("/");
+        // The child switches to the opened directory, never resolving the
+        // client-supplied path again after the boundary check.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fchdir(shell_dir.as_raw_fd()) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    } else {
+        cmd.current_dir(&manifest.cwd);
+    }
     for (key, value) in &manifest.env {
         if key.starts_with("NANOBUILD_") {
             continue;
@@ -989,21 +1210,24 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
     let stdout_task = tokio::spawn(async move { drain(stdout, stdout_log, false).await });
     let stderr_task = tokio::spawn(async move { drain(stderr, stderr_log, true).await });
     let deadline = Duration::from_millis(manifest.deadline_ms);
-    let status = match tokio::time::timeout(deadline, child.wait()).await {
-        Ok(Ok(status)) => status,
+    let (status, timed_out) = match tokio::time::timeout(deadline, child.wait()).await {
+        Ok(Ok(status)) => (status, false),
         _ => {
             signal_recorded(recorded);
             let _ = child.start_kill();
-            confirm_child_exit(
-                &mut child,
-                recorded,
-                Duration::from_secs(30),
-                std::future::ready(()),
-                || {
-                    eprintln!("helper cleanup unconfirmed; supervisor retains child");
-                },
+            (
+                confirm_child_exit(
+                    &mut child,
+                    recorded,
+                    Duration::from_secs(30),
+                    std::future::ready(()),
+                    || {
+                        eprintln!("helper cleanup unconfirmed; supervisor retains child");
+                    },
+                )
+                .await,
+                true,
             )
-            .await
         }
     };
     let _ = stdout_task.await;
@@ -1023,6 +1247,14 @@ async fn run_manifest(root: &Path, dir: &Path, manifest: &Manifest) -> Result<i3
     }
     let _ = fs::remove_file(&script_path);
     let _ = fs::remove_file(&dump);
+    use std::os::unix::process::ExitStatusExt;
+    let exit = HelperExit {
+        code: status.code(),
+        signal: status.signal(),
+        timed_out,
+    };
+    write_json_0600(&dir.join("exit.json"), &exit)
+        .map_err(|_| "helper exit status unavailable".to_string())?;
     let _ = write_0600(&dir.join("done"), b"1");
     let code = status.code().unwrap_or(1);
     if recorded.is_some() {
@@ -1201,10 +1433,15 @@ pub fn helper_reap_recorded_job(root: &Path, token: &str, pid: i32) {
             group: Some(pid),
             execution: ExecutionState::Settled,
             execution_attempt: None,
+            owned_runner: false,
+            runner_exited: false,
+            kill_requested: false,
         },
     );
     let app = App {
         root: root.to_path_buf(),
+        trusted_roots: Vec::new(),
+        trusted_root_identities: Vec::new(),
         lease_id: "lease".into(),
         jobs: Mutex::new(jobs),
         last_beat: Mutex::new(Instant::now()),
@@ -1216,6 +1453,8 @@ pub fn helper_reap_recorded_job(root: &Path, token: &str, pid: i32) {
 pub fn helper_release_token(root: &Path, token: &str) -> Result<(), String> {
     let app = App {
         root: root.to_path_buf(),
+        trusted_roots: Vec::new(),
+        trusted_root_identities: Vec::new(),
         lease_id: "lease".into(),
         jobs: Mutex::new(HashMap::new()),
         last_beat: Mutex::new(Instant::now()),
@@ -1233,6 +1472,100 @@ pub fn helper_release_token(root: &Path, token: &str) -> Result<(), String> {
     .map_err(|err| match err {
         HelperFailure::Backend(err) => err.message,
         HelperFailure::CleanupUnconfirmed => "helper cleanup unconfirmed".into(),
+    })
+}
+
+#[cfg(unix)]
+#[derive(Clone, Serialize, Deserialize)]
+struct TrustedRootIdentity {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+fn open_child_directory(parent: &File, name: &std::ffi::OsStr) -> std::io::Result<File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_absolute_directory(path: &Path) -> std::io::Result<File> {
+    use std::path::Component;
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    let mut current = File::open("/")?;
+    for component in components {
+        let Component::Normal(name) = component else {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        };
+        current = open_child_directory(&current, name)?;
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn trusted_root_identity(path: &Path) -> std::io::Result<TrustedRootIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let root = open_absolute_directory(path)?;
+    let metadata = root.metadata()?;
+    Ok(TrustedRootIdentity {
+        path: path.to_path_buf(),
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+#[cfg(unix)]
+fn pin_trusted_directory(path: &Path, roots: &[TrustedRootIdentity]) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    let resolved = fs::canonicalize(path)?;
+    for identity in roots {
+        let Ok(relative) = resolved.strip_prefix(&identity.path) else {
+            continue;
+        };
+        let mut current = open_absolute_directory(&identity.path)?;
+        let metadata = current.metadata()?;
+        if metadata.dev() != identity.device || metadata.ino() != identity.inode {
+            continue;
+        }
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+            };
+            current = open_child_directory(&current, name)?;
+        }
+        return Ok(current);
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+}
+
+#[cfg(unix)]
+fn cwd_in_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    if roots.is_empty() {
+        return true;
+    }
+    if !path.is_absolute() {
+        return false;
+    }
+    fs::canonicalize(path).ok().is_some_and(|resolved| {
+        resolved.is_dir() && roots.iter().any(|root| resolved.starts_with(root))
     })
 }
 
@@ -1391,6 +1724,8 @@ mod helper_fix_tests {
         fs::create_dir(root.join("jobs")).unwrap();
         App {
             root: root.into(),
+            trusted_roots: Vec::new(),
+            trusted_root_identities: Vec::new(),
             lease_id: "lease".into(),
             jobs: Mutex::new(HashMap::new()),
             last_beat: Mutex::new(Instant::now()),
@@ -1566,6 +1901,8 @@ mod helper_fix_tests {
             command: format!("touch {}", sh_quote(&marker)),
             cwd: root.path().into(),
             shell_cwd: root.path().into(),
+            trusted_roots: Vec::new(),
+            trusted_root_identities: Vec::new(),
             env: Default::default(),
             deadline_ms: 2000,
             exports: String::new(),
@@ -1967,6 +2304,133 @@ mod helper_fix_tests {
     }
 
     #[test]
+    fn signal_is_serialized_with_group_retirement() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        assert!(app.begin_exec(&job, "signal-lock-attempt"));
+        assert!(app.record_group(&job, 4242, "signal-lock-attempt"));
+
+        app.kill_with(&job, |recorded| {
+            assert_eq!(recorded, Some(4242));
+            assert!(
+                matches!(
+                    app.jobs.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "the group may be retired between observation and signal delivery"
+            );
+        })
+        .unwrap();
+
+        assert!(app.settle_exec(&job, "signal-lock-attempt"));
+        app.kill_with(&job, |recorded| assert_eq!(recorded, None))
+            .unwrap();
+        app.release(&job).unwrap();
+    }
+
+    #[test]
+    fn signal_and_settlement_are_serialized_between_threads() {
+        use std::sync::mpsc;
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        assert!(app.begin_exec(&job, "signal-race-attempt"));
+        assert!(app.record_group(&job, 4242, "signal-race-attempt"));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (settled_tx, settled_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let app_ref = &app;
+            let job_ref = &job;
+            scope.spawn(move || {
+                app_ref
+                    .kill_with(job_ref, |recorded| {
+                        assert_eq!(recorded, Some(4242));
+                        entered_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    })
+                    .unwrap();
+            });
+            entered_rx.recv().unwrap();
+            let app_ref = &app;
+            let job_ref = &job;
+            scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                settled_tx
+                    .send(app_ref.settle_exec(job_ref, "signal-race-attempt"))
+                    .unwrap();
+            });
+            started_rx.recv().unwrap();
+            let early = settled_rx.recv_timeout(Duration::from_millis(100));
+            release_tx.send(()).unwrap();
+            let premature = early.is_ok();
+            let settled = match early {
+                Ok(value) => value,
+                Err(_) => settled_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            };
+            assert!(
+                !premature,
+                "settlement retired the group before signal delivery returned"
+            );
+            assert!(settled);
+        });
+        app.kill_with(&job, |recorded| assert_eq!(recorded, None))
+            .unwrap();
+        app.release(&job).unwrap();
+    }
+
+    #[test]
+    fn signal_rejects_invalid_binding_without_changing_the_job() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let mut foreign = job.clone();
+        foreign.lease_id.push('x');
+        let mut signalled = false;
+        assert!(app.kill_with(&foreign, |_| signalled = true).is_err());
+        assert!(!signalled);
+        assert!(
+            !app.jobs
+                .lock()
+                .unwrap()
+                .get(&job.token)
+                .unwrap()
+                .kill_requested
+        );
+        app.release(&job).unwrap();
+    }
+
+    #[test]
+    fn settled_job_never_signals_a_reused_process_group() {
+        use std::os::unix::process::CommandExt;
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let job = app.prepare(params(root.path())).unwrap().job;
+        let mut unrelated = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(unrelated.id()).unwrap();
+        assert!(app.begin_exec(&job, "old-attempt"));
+        assert!(app.record_group(&job, pid, "old-attempt"));
+        assert!(app.settle_exec(&job, "old-attempt"));
+        app.kill(&job).unwrap();
+        app.release(&job).unwrap();
+        let still_alive = unrelated.try_wait().unwrap().is_none();
+        if still_alive {
+            unrelated.kill().unwrap();
+        }
+        let _ = unrelated.wait();
+        assert!(
+            still_alive,
+            "settled group identity cannot authorize a later signal"
+        );
+    }
+
+    #[test]
     fn tool_failure_wire_is_typed_and_redacted() {
         let root = tempfile::tempdir().unwrap();
         let app = app(root.path());
@@ -1979,5 +2443,59 @@ mod helper_fix_tests {
         let wire = helper_error_wire(&result);
         assert_eq!(wire["helper_error_v1"]["kind"], "denied");
         assert!(!wire.to_string().contains("SECRET_CANARY"));
+    }
+
+    #[tokio::test]
+    async fn helper_spawn_uses_the_checked_directory_when_path_is_swapped() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::fs::symlink;
+        let private = tempfile::tempdir().unwrap();
+        let trusted = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let trusted_root = fs::canonicalize(trusted.path()).unwrap();
+        let outside_root = fs::canonicalize(outside.path()).unwrap();
+        let work = trusted_root.join("work");
+        let original = trusted_root.join("original");
+        fs::create_dir(&work).unwrap();
+        let job = private.path().join("job");
+        fs::create_dir(&job).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(private.path().join("s")).unwrap();
+        let gate = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let claim: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(claim["op"], "group");
+            stream.write_all(b"{\"ok\":true}\n").unwrap();
+        });
+        let manifest = Manifest {
+            lease_id: "lease".into(),
+            owner: params(&work).owner,
+            namespace: "remote".into(),
+            token: "b".repeat(64),
+            command: "printf SAFE > marker".into(),
+            cwd: work.clone(),
+            shell_cwd: work.clone(),
+            trusted_roots: vec![trusted_root.clone()],
+            trusted_root_identities: vec![trusted_root_identity(&trusted_root).unwrap()],
+            env: Default::default(),
+            deadline_ms: 2000,
+            exports: String::new(),
+            execution_attempt: "test".into(),
+        };
+        let result = run_manifest_with(private.path(), &job, &manifest, || {
+            fs::rename(&work, &original).unwrap();
+            symlink(&outside_root, &work).unwrap();
+        })
+        .await;
+        gate.join().unwrap();
+        assert!(
+            !outside_root.join("marker").exists(),
+            "a swapped path must not redirect the command outside trusted roots"
+        );
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(fs::read(original.join("marker")).unwrap(), b"SAFE");
     }
 }

@@ -267,7 +267,12 @@ async fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisp
         Err(err) if err.kind() == BackendErrorKind::Cancelled => {
             return Err(format!("{file_path}: cancelled"));
         }
-        Err(err) => return Err(format!("{file_path}: failed to read: {err}")),
+        Err(err) => {
+            return Err(format!(
+                "{file_path}: failed to read: {}",
+                err.user_message()
+            ))
+        }
     };
     let count = src.matches(&old_string).count();
     if count == 0 {
@@ -305,6 +310,8 @@ mod permission_preview_tests {
             cwd: cwd.to_path_buf(),
             cancel: tokio_util::sync::CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: None,
             read_phase: crate::ReadGuardPhase::Preview,
             write_guard: None,
@@ -321,6 +328,7 @@ mod permission_preview_tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         }
     }
 

@@ -73,10 +73,7 @@ pub fn write_nofollow_anchored(root: &Path, path: &Path, contents: &[u8]) -> Anc
         Ok(()) => {
             #[cfg(test)]
             if fault::take_unconfirmed_write(path) {
-                return AnchoredWrite::Unconfirmed(io::Error::new(
-                    io::ErrorKind::Other,
-                    "commit result unconfirmed",
-                ));
+                return AnchoredWrite::Unconfirmed(io::Error::other("commit result unconfirmed"));
             }
             AnchoredWrite::Committed
         }

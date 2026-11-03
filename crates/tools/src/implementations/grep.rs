@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -23,6 +24,12 @@ const CONTENT_LINE_LIMIT: usize = 2_000;
 const MAX_CHARS_PER_LINE: usize = 1_000;
 const GREP_TIMEOUT: Duration = Duration::from_secs(20);
 const STDERR_BYTE_LIMIT: usize = 64 * 1024;
+const MAX_BACKEND_SEARCH_ENTRIES: usize = 65_536;
+const MAX_BACKEND_SEARCH_DEPTH: usize = 128;
+const MAX_BACKEND_PATH_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BACKEND_INPUT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_BACKEND_IGNORE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BACKEND_FILE_BYTES: usize = 5 * 1024 * 1024;
 
 fn rg_path() -> PathBuf {
     if let Ok(path) = std::env::var("RG_BIN_PATH") {
@@ -127,6 +134,35 @@ fn effective_head_limit(args: &GrepArgs) -> usize {
     args.head_limit
         .unwrap_or(CONTENT_LINE_DEFAULT)
         .min(CONTENT_LINE_LIMIT)
+}
+
+/// With one requested result, reserve a separate line for its filename.
+fn output_line_limit(head_limit: usize) -> usize {
+    if head_limit == 1 {
+        2
+    } else {
+        head_limit
+    }
+}
+
+fn stop_for_capped_output(
+    child: &mut tokio::process::Child,
+    signal: Result<(), tokio::sync::oneshot::error::RecvError>,
+) -> bool {
+    signal.is_ok() && child.start_kill().is_ok()
+}
+
+fn exited_on_signal(status: &std::process::ExitStatus, signal: i32) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(signal)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (status, signal);
+        false
+    }
 }
 
 #[async_trait]
@@ -245,14 +281,16 @@ impl Tool for GrepTool {
         if args.multiline {
             cmd.arg("-U").arg("--multiline-dotall");
         }
-        if let Some(c) = args.context.filter(|c| *c > 0) {
-            cmd.arg("-C").arg(c.to_string());
-        }
-        if let Some(b) = args.before_context.filter(|b| *b > 0) {
-            cmd.arg("-B").arg(b.to_string());
-        }
-        if let Some(a) = args.after_context.filter(|a| *a > 0) {
-            cmd.arg("-A").arg(a.to_string());
+        if head_limit != 1 {
+            if let Some(c) = args.context.filter(|c| *c > 0) {
+                cmd.arg("-C").arg(c.to_string());
+            }
+            if let Some(b) = args.before_context.filter(|b| *b > 0) {
+                cmd.arg("-B").arg(b.to_string());
+            }
+            if let Some(a) = args.after_context.filter(|a| *a > 0) {
+                cmd.arg("-A").arg(a.to_string());
+            }
         }
         cmd.arg("-e").arg(&args.pattern);
         cmd.arg("--");
@@ -284,10 +322,10 @@ impl Tool for GrepTool {
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
         let max_stdout_bytes = head_limit.saturating_mul(2048).max(4096);
-        let (capped_tx, capped_rx) = tokio::sync::oneshot::channel::<()>();
+        let (capped_tx, mut capped_rx) = tokio::sync::oneshot::channel::<()>();
         let stdout_task = tokio::spawn(async move {
             let (buf, capped) = if let Some(mut pipe) = stdout_pipe.take() {
-                read_capped(&mut pipe, max_stdout_bytes, head_limit).await
+                read_capped(&mut pipe, max_stdout_bytes, output_line_limit(head_limit)).await
             } else {
                 (Vec::new(), false)
             };
@@ -308,36 +346,42 @@ impl Tool for GrepTool {
         let stdout_abort = stdout_task.abort_handle();
         let stderr_abort = stderr_task.abort_handle();
 
-        let status = tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => {
-                let _ = child.start_kill();
-                stdout_abort.abort();
-                stderr_abort.abort();
-                let _ = child.wait().await;
-                return ToolRunResult::new(false, "grep cancelled", "grep cancelled");
+        let deadline = tokio::time::sleep(GREP_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut cap_signal_observed = false;
+        let mut killed_by_cap = false;
+        let status = loop {
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => {
+                    let _ = child.start_kill();
+                    stdout_abort.abort();
+                    stderr_abort.abort();
+                    let _ = child.wait().await;
+                    return ToolRunResult::new(false, "grep cancelled", "grep cancelled");
+                }
+                _ = &mut deadline => {
+                    let _ = child.start_kill();
+                    stdout_abort.abort();
+                    stderr_abort.abort();
+                    let _ = child.wait().await;
+                    return ToolRunResult::new(
+                        false,
+                        format!(
+                            "Ripgrep search timed out after {} seconds. \
+                             The search may have matched files but did not complete in time. \
+                             Try searching a more specific path or pattern.",
+                            GREP_TIMEOUT.as_secs()
+                        ),
+                        "grep failed",
+                    );
+                }
+                signal = &mut capped_rx, if !cap_signal_observed => {
+                    cap_signal_observed = true;
+                    killed_by_cap = stop_for_capped_output(&mut child, signal);
+                }
+                status = child.wait() => break status,
             }
-            _ = tokio::time::sleep(GREP_TIMEOUT) => {
-                let _ = child.start_kill();
-                stdout_abort.abort();
-                stderr_abort.abort();
-                let _ = child.wait().await;
-                return ToolRunResult::new(
-                    false,
-                    format!(
-                        "Ripgrep search timed out after {} seconds. \
-                         The search may have matched files but did not complete in time. \
-                         Try searching a more specific path or pattern.",
-                        GREP_TIMEOUT.as_secs()
-                    ),
-                    "grep failed",
-                );
-            }
-            _ = capped_rx => {
-                let _ = child.start_kill();
-                child.wait().await
-            }
-            status = child.wait() => status,
         };
 
         let status = match status {
@@ -359,18 +403,24 @@ impl Tool for GrepTool {
         let stderr = String::from_utf8_lossy(&stderr);
         let code = status.code().unwrap_or(-1);
         if (code == 1 && stdout.is_empty())
-            || (code == 2 && stderr.contains("No files were searched"))
+            || (code == 2
+                && stdout.is_empty()
+                && !read_capped
+                && stderr.contains("No files were searched"))
         {
             return no_matches();
         }
-        if !read_capped && code == 2 {
+        if code == 2 {
             return ToolRunResult::new(
                 false,
                 format!("Error calling tool: {} (exit 2)", stderr.trim()),
                 "grep failed",
             );
         }
-        if !read_capped && code != 0 && code != 1 {
+        let stopped_for_limit = read_capped
+            && (exited_on_signal(&status, libc::SIGPIPE)
+                || (killed_by_cap && exited_on_signal(&status, libc::SIGKILL)));
+        if code != 0 && !stopped_for_limit {
             return ToolRunResult::new(
                 false,
                 format!("Error calling tool: unknown error (exit {code})"),
@@ -378,8 +428,11 @@ impl Tool for GrepTool {
             );
         }
 
-        let (prompt_text, match_count, truncated) =
-            format_content_output(&stdout, head_limit, read_capped);
+        let (prompt_text, match_count, truncated) = format_content_output(
+            &stdout,
+            output_line_limit(head_limit),
+            read_capped || head_limit == 1,
+        );
         let summary = if truncated {
             format!("{match_count} matches (truncated)")
         } else {
@@ -392,7 +445,7 @@ impl Tool for GrepTool {
                 scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
                 groups: parse_search_groups(
                     &stdout,
-                    head_limit,
+                    output_line_limit(head_limit),
                     &args.pattern,
                     args.case_insensitive,
                     args.multiline,
@@ -408,109 +461,761 @@ fn no_matches() -> ToolRunResult {
 }
 
 async fn grep_via_backend(ctx: &ToolContext, args: &GrepArgs, root: &Path) -> ToolRunResult {
-    let pattern = if args.case_insensitive {
-        format!("(?i){}", args.pattern)
-    } else {
-        args.pattern.clone()
-    };
-    let regex = match regex::Regex::new(&pattern) {
-        Ok(regex) => regex,
-        Err(err) => {
-            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+    match remote_grep(ctx, args, root).await {
+        Ok(result) => result,
+        Err(RemoteGrepError::Cancelled) => {
+            ToolRunResult::new(false, "grep cancelled", "grep cancelled")
         }
+        Err(RemoteGrepError::Timeout) => ToolRunResult::new(
+            false,
+            format!(
+                "remote grep timed out after {} seconds",
+                GREP_TIMEOUT.as_secs()
+            ),
+            "grep failed",
+        ),
+        Err(RemoteGrepError::Failure(message) | RemoteGrepError::Backend(_, message)) => {
+            ToolRunResult::new(
+                false,
+                format!("Error calling tool: {message}"),
+                "grep failed",
+            )
+        }
+    }
+}
+
+#[derive(Debug)]
+enum RemoteGrepError {
+    Cancelled,
+    Timeout,
+    Failure(String),
+    Backend(crate::BackendErrorKind, String),
+}
+
+impl RemoteGrepError {
+    fn failure(message: impl Into<String>) -> Self {
+        Self::Failure(message.into())
+    }
+}
+
+async fn remote_read(
+    ctx: &ToolContext,
+    path: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<TextSnapshot, RemoteGrepError> {
+    tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Err(RemoteGrepError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => Err(RemoteGrepError::Timeout),
+        result = ctx.read_text_snapshot(path) => result.map_err(|error| {
+            if error.kind() == crate::BackendErrorKind::Cancelled {
+                RemoteGrepError::Cancelled
+            } else {
+                RemoteGrepError::Backend(error.kind(), error.user_message())
+            }
+        }),
+    }
+}
+
+async fn remote_list(
+    ctx: &ToolContext,
+    path: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<crate::DirectoryEntry>, RemoteGrepError> {
+    tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => Err(RemoteGrepError::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => Err(RemoteGrepError::Timeout),
+        result = ctx.list_backend_dir(path) => result.map_err(|error| {
+            if error.kind() == crate::BackendErrorKind::Cancelled {
+                RemoteGrepError::Cancelled
+            } else {
+                RemoteGrepError::Backend(error.kind(), error.user_message())
+            }
+        }),
+    }
+}
+
+/// Run the same rg flags used by the local path, with the remote file on stdin.
+/// Pipe futures are not detached; cancellation or the shared deadline kills and
+/// waits for this child before returning.
+async fn remote_rg_file(
+    ctx: &ToolContext,
+    args: &GrepArgs,
+    contents: &str,
+    deadline: tokio::time::Instant,
+) -> Result<Option<(String, bool)>, RemoteGrepError> {
+    use tokio::io::AsyncWriteExt;
+
+    if ctx.cancel.is_cancelled() {
+        return Err(RemoteGrepError::Cancelled);
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(RemoteGrepError::Timeout);
+    }
+    let head_limit = effective_head_limit(args);
+    let mut cmd = Command::new(rg_path());
+    cmd.arg("--heading")
+        .arg("--with-filename")
+        .arg("--line-number")
+        .arg("--color=never")
+        .arg("--max-columns")
+        .arg("1000")
+        .arg("--max-columns-preview")
+        .arg("--max-filesize")
+        .arg("5M")
+        .arg("-m")
+        .arg(head_limit.to_string());
+    if args.case_insensitive {
+        cmd.arg("--ignore-case");
+    }
+    if let Some(glob) = args.glob.as_deref().filter(|glob| !glob.is_empty()) {
+        cmd.arg("--glob").arg(glob);
+    }
+    if let Some(kind) = args.r#type.as_deref().filter(|kind| !kind.is_empty()) {
+        cmd.arg("--type").arg(kind);
+    }
+    if args.multiline {
+        cmd.arg("-U").arg("--multiline-dotall");
+    }
+    if head_limit != 1 {
+        if let Some(context) = args.context.filter(|context| *context > 0) {
+            cmd.arg("-C").arg(context.to_string());
+        }
+        if let Some(before) = args.before_context.filter(|before| *before > 0) {
+            cmd.arg("-B").arg(before.to_string());
+        }
+        if let Some(after) = args.after_context.filter(|after| *after > 0) {
+            cmd.arg("-A").arg(after.to_string());
+        }
+    }
+    cmd.arg("-e")
+        .arg(&args.pattern)
+        .arg("--")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            RemoteGrepError::failure("rg not found; install ripgrep")
+        } else {
+            RemoteGrepError::failure(error.to_string())
+        }
+    })?;
+    let mut stdin = child.stdin.take().expect("piped rg stdin");
+    let mut stdout = child.stdout.take().expect("piped rg stdout");
+    let mut stderr = child.stderr.take().expect("piped rg stderr");
+    let max_stdout_bytes = head_limit.saturating_mul(2048).max(4096);
+    let mut io = Box::pin(async move {
+        let write = async {
+            let result = stdin.write_all(contents.as_bytes()).await;
+            drop(stdin);
+            result
+        };
+        let output = async {
+            let result =
+                read_capped(&mut stdout, max_stdout_bytes, output_line_limit(head_limit)).await;
+            drop(stdout);
+            result
+        };
+        let errors = async {
+            let result = read_capped(&mut stderr, STDERR_BYTE_LIMIT, usize::MAX).await;
+            drop(stderr);
+            result
+        };
+        tokio::join!(write, output, errors)
+    });
+    let (written, (output, capped), (errors, _)) = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => {
+            drop(io);
+            if !stop_remote_rg(&mut child).await {
+                return Err(RemoteGrepError::failure("grep cancelled; rg cleanup was not confirmed"));
+            }
+            return Err(RemoteGrepError::Cancelled);
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            drop(io);
+            if !stop_remote_rg(&mut child).await {
+                return Err(RemoteGrepError::failure("grep timed out; rg cleanup was not confirmed"));
+            }
+            return Err(RemoteGrepError::Timeout);
+        }
+        result = &mut io => result,
+    };
+    drop(io);
+    let status = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => {
+            if !stop_remote_rg(&mut child).await {
+                return Err(RemoteGrepError::failure("grep cancelled; rg cleanup was not confirmed"));
+            }
+            return Err(RemoteGrepError::Cancelled);
+        }
+        _ = tokio::time::sleep_until(deadline) => {
+            if !stop_remote_rg(&mut child).await {
+                return Err(RemoteGrepError::failure("grep timed out; rg cleanup was not confirmed"));
+            }
+            return Err(RemoteGrepError::Timeout);
+        }
+        result = child.wait() => result.map_err(|error| RemoteGrepError::failure(error.to_string()))?,
+    };
+    let code = status.code().unwrap_or(-1);
+    if let Err(error) = written {
+        // rg may stop reading stdin after reaching -m or when it detects binary data.
+        if error.kind() != ErrorKind::BrokenPipe || (!capped && code != 0 && code != 1) {
+            return Err(RemoteGrepError::failure(
+                "failed to send file contents to rg",
+            ));
+        }
+    }
+    if code == 1 && output.is_empty() {
+        return Ok(None);
+    }
+    let stopped_for_limit = capped && exited_on_signal(&status, libc::SIGPIPE);
+    if code != 0 && !stopped_for_limit {
+        let error = String::from_utf8_lossy(&errors);
+        return Err(RemoteGrepError::failure(format!(
+            "{} (exit {code})",
+            error.trim()
+        )));
+    }
+    Ok(Some((
+        String::from_utf8_lossy(&output).into_owned(),
+        capped,
+    )))
+}
+
+async fn stop_remote_rg(child: &mut tokio::process::Child) -> bool {
+    let _ = child.start_kill();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), child.wait()).await,
+        Ok(Ok(_))
+    )
+}
+
+/// Each directory owns only its own compiled rules; siblings and descendants
+/// share ancestor frames instead of repeatedly cloning their matchers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteIgnoreKind {
+    GitExclude,
+    GitIgnore,
+    DotIgnore,
+    RgIgnore,
+}
+
+struct RemoteIgnoreFrame {
+    parent: Option<std::sync::Arc<RemoteIgnoreFrame>>,
+    rules: Vec<(RemoteIgnoreKind, ignore::gitignore::Gitignore)>,
+}
+
+fn remote_path_ignored(
+    rules: &Option<std::sync::Arc<RemoteIgnoreFrame>>,
+    path: &Path,
+    is_directory: bool,
+) -> bool {
+    for kind in [
+        RemoteIgnoreKind::RgIgnore,
+        RemoteIgnoreKind::DotIgnore,
+        RemoteIgnoreKind::GitIgnore,
+        RemoteIgnoreKind::GitExclude,
+    ] {
+        let mut frame = rules.as_deref();
+        while let Some(current) = frame {
+            for (_, rule) in current
+                .rules
+                .iter()
+                .rev()
+                .filter(|(rule_kind, _)| *rule_kind == kind)
+            {
+                let matched = rule.matched(path, is_directory);
+                if matched.is_ignore() {
+                    return true;
+                }
+                if matched.is_whitelist() {
+                    return false;
+                }
+            }
+            frame = current.parent.as_deref();
+        }
+    }
+    false
+}
+
+fn charge_remote_entry_paths(
+    directory: &Path,
+    entries: &[crate::DirectoryEntry],
+    total: &mut usize,
+) -> Result<(), RemoteGrepError> {
+    for entry in entries {
+        let entry_len = entry.path.as_os_str().len();
+        let path_len = if entry.path.is_absolute() {
+            entry_len
+        } else {
+            directory
+                .as_os_str()
+                .len()
+                .saturating_add(1)
+                .saturating_add(entry_len)
+        };
+        *total = total
+            .checked_add(path_len)
+            .filter(|total| *total <= MAX_BACKEND_PATH_BYTES)
+            .ok_or_else(|| RemoteGrepError::failure("remote search path byte limit exceeded"))?;
+    }
+    Ok(())
+}
+
+fn validate_remote_directory_entries(
+    directory: &Path,
+    entries: &[crate::DirectoryEntry],
+) -> Result<(), RemoteGrepError> {
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let path = if entry.path.is_absolute() {
+            entry.path.clone()
+        } else {
+            directory.join(&entry.path)
+        };
+        let normalized = protocol::workspace::normalize_lexically(&path);
+        if path.as_os_str() != normalized.as_os_str()
+            || normalized.parent() != Some(directory)
+            || !seen.insert(normalized)
+        {
+            return Err(RemoteGrepError::failure(
+                "remote search returned an invalid or repeated directory entry",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn remote_directory_rules(
+    ctx: &ToolContext,
+    directory: &Path,
+    entries: &[crate::DirectoryEntry],
+    inherited_git: bool,
+    inherited_rules: &Option<std::sync::Arc<RemoteIgnoreFrame>>,
+    deadline: tokio::time::Instant,
+    total_ignore_bytes: &mut usize,
+) -> Result<(bool, Option<std::sync::Arc<RemoteIgnoreFrame>>), RemoteGrepError> {
+    use ignore::gitignore::GitignoreBuilder;
+    use std::sync::Arc;
+
+    validate_remote_directory_entries(directory, entries)?;
+    let git_entry = entries
+        .iter()
+        .find(|entry| entry.path.file_name().is_some_and(|name| name == ".git"));
+    let git = inherited_git || git_entry.is_some();
+    let mut current_rules = Vec::new();
+    let mut sources: Vec<(PathBuf, bool, RemoteIgnoreKind)> = Vec::new();
+    if !inherited_git && git_entry.is_some_and(|entry| entry.kind == DirectoryEntryKind::Directory)
+    {
+        sources.push((
+            directory.join(".git/info/exclude"),
+            true,
+            RemoteIgnoreKind::GitExclude,
+        ));
+    }
+    for (filename, kind) in [
+        (".gitignore", RemoteIgnoreKind::GitIgnore),
+        (".ignore", RemoteIgnoreKind::DotIgnore),
+        (".rgignore", RemoteIgnoreKind::RgIgnore),
+    ] {
+        if filename == ".gitignore" && !git {
+            continue;
+        }
+        if let Some(entry) = entries.iter().find(|entry| {
+            entry.kind == DirectoryEntryKind::File
+                && entry.path.file_name().is_some_and(|name| name == filename)
+        }) {
+            let path = if entry.path.is_absolute() {
+                entry.path.clone()
+            } else {
+                directory.join(&entry.path)
+            };
+            if path.parent() != Some(directory)
+                || path.as_os_str() != protocol::workspace::normalize_lexically(&path).as_os_str()
+            {
+                return Err(RemoteGrepError::failure(
+                    "remote search returned an invalid ignore path",
+                ));
+            }
+            sources.push((path, false, kind));
+        }
+    }
+    for (ignore_path, optional, kind) in sources {
+        let text = match remote_read(ctx, &ignore_path, deadline).await {
+            Ok(TextSnapshot::Present { text, .. }) => text,
+            Ok(TextSnapshot::Missing) if optional => continue,
+            Err(RemoteGrepError::Backend(crate::BackendErrorKind::NotFound, _)) if optional => {
+                continue
+            }
+            Ok(TextSnapshot::Missing) => {
+                return Err(RemoteGrepError::failure("remote ignore file disappeared"))
+            }
+            Err(error) => return Err(error),
+        };
+        *total_ignore_bytes = total_ignore_bytes
+            .checked_add(text.len())
+            .filter(|total| *total <= MAX_BACKEND_IGNORE_BYTES)
+            .ok_or_else(|| {
+                RemoteGrepError::failure("remote search ignore-file byte limit exceeded")
+            })?;
+        let mut builder = GitignoreBuilder::new(directory);
+        for line in text.lines() {
+            builder
+                .add_line(Some(ignore_path.clone()), line)
+                .map_err(|_| RemoteGrepError::failure("invalid remote ignore rule"))?;
+        }
+        current_rules.push((
+            kind,
+            builder
+                .build()
+                .map_err(|_| RemoteGrepError::failure("invalid remote ignore file"))?,
+        ));
+    }
+    let rules = if current_rules.is_empty() {
+        inherited_rules.clone()
+    } else {
+        Some(Arc::new(RemoteIgnoreFrame {
+            parent: inherited_rules.clone(),
+            rules: current_rules,
+        }))
+    };
+    Ok((git, rules))
+}
+
+async fn remote_grep(
+    ctx: &ToolContext,
+    args: &GrepArgs,
+    root: &Path,
+) -> Result<ToolRunResult, RemoteGrepError> {
+    use ignore::overrides::OverrideBuilder;
+    use ignore::types::TypesBuilder;
+    use std::sync::Arc;
+
+    let deadline = tokio::time::Instant::now() + GREP_TIMEOUT;
+    let root = protocol::workspace::normalize_lexically(root);
+    let authorized_root = if let Some(workspace) = &ctx.workspace {
+        Some(
+            workspace
+                .roots()
+                .iter()
+                .filter(|candidate| root.starts_with(candidate))
+                .min_by_key(|candidate| candidate.components().count())
+                .cloned()
+                .ok_or_else(|| {
+                    RemoteGrepError::failure("search path is outside authorized workspace")
+                })?,
+        )
+    } else {
+        None
     };
     let head_limit = effective_head_limit(args);
-    let mut files = Vec::new();
-    if let Err(err) = collect_backend_files(ctx, root, &mut files).await {
-        return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+    let mut overrides = OverrideBuilder::new(&ctx.cwd);
+    if let Some(glob) = args.glob.as_deref().filter(|glob| !glob.is_empty()) {
+        overrides
+            .add(glob)
+            .map_err(|error| RemoteGrepError::failure(error.to_string()))?;
     }
-    let mut lines = Vec::new();
-    for file in files {
-        if lines.len() >= head_limit {
-            break;
-        }
-        if let Some(glob) = args.glob.as_deref().filter(|glob| !glob.is_empty()) {
-            let name = file
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
-            if !glob_match(glob, name) && !glob_match(glob, &file.display().to_string()) {
-                continue;
+    let overrides = overrides
+        .build()
+        .map_err(|error| RemoteGrepError::failure(error.to_string()))?;
+    let mut types = TypesBuilder::new();
+    types.add_defaults();
+    if let Some(kind) = args.r#type.as_deref().filter(|kind| !kind.is_empty()) {
+        types.select(kind);
+    }
+    let types = types
+        .build()
+        .map_err(|error| RemoteGrepError::failure(error.to_string()))?;
+    // The real rg validates regex syntax even when the remote directory is empty.
+    // With -m 0, rg deliberately does not compile the pattern.
+    let _ = remote_rg_file(ctx, args, "", deadline).await?;
+    if head_limit == 0 {
+        match remote_read(ctx, &root, deadline).await {
+            Ok(TextSnapshot::Present { .. }) => {}
+            Ok(TextSnapshot::Missing)
+            | Err(RemoteGrepError::Backend(
+                crate::BackendErrorKind::NotFound
+                | crate::BackendErrorKind::Unsupported
+                | crate::BackendErrorKind::Io,
+                _,
+            )) => {
+                remote_list(ctx, &root, deadline).await?;
             }
+            Err(other) => return Err(other),
         }
-        let text = match ctx.read_text_snapshot(&file).await {
-            Ok(TextSnapshot::Present { text, .. }) => text,
-            _ => continue,
-        };
-        for (index, line) in text.lines().enumerate() {
-            if regex.is_match(line) {
-                lines.push(format!("{}:{}:{line}", file.display(), index + 1));
-                if lines.len() >= head_limit {
+        return Ok(no_matches());
+    }
+
+    enum Work {
+        Directory {
+            path: PathBuf,
+            depth: usize,
+            git: bool,
+            rules: Option<Arc<RemoteIgnoreFrame>>,
+        },
+        File {
+            path: PathBuf,
+            initial: Option<String>,
+        },
+    }
+    let mut pending = Vec::new();
+    let mut total_entries = 0usize;
+    let mut total_path_bytes = 0usize;
+    let mut total_input_bytes = 0usize;
+    let mut total_ignore_bytes = 0usize;
+    match remote_read(ctx, &root, deadline).await {
+        Ok(TextSnapshot::Present { text, .. }) => pending.push(Work::File {
+            path: root.clone(),
+            initial: Some(text),
+        }),
+        root_result => {
+            match root_result {
+                Ok(TextSnapshot::Missing)
+                | Err(RemoteGrepError::Backend(
+                    crate::BackendErrorKind::NotFound
+                    | crate::BackendErrorKind::Unsupported
+                    | crate::BackendErrorKind::Io,
+                    _,
+                )) => {}
+                Err(other) => return Err(other),
+                Ok(TextSnapshot::Present { .. }) => unreachable!(),
+            }
+            let mut inherited_git = false;
+            let mut inherited_rules = None;
+            let cwd = protocol::workspace::normalize_lexically(&ctx.cwd);
+            let anchor = authorized_root.unwrap_or(cwd);
+            if root.starts_with(&anchor) {
+                let mut ancestor = anchor;
+                while ancestor != root {
+                    let entries = remote_list(ctx, &ancestor, deadline).await?;
+                    total_entries = total_entries
+                        .checked_add(entries.len())
+                        .filter(|total| *total <= MAX_BACKEND_SEARCH_ENTRIES)
+                        .ok_or_else(|| {
+                            RemoteGrepError::failure("remote search directory entry limit exceeded")
+                        })?;
+                    charge_remote_entry_paths(&ancestor, &entries, &mut total_path_bytes)?;
+                    (inherited_git, inherited_rules) = remote_directory_rules(
+                        ctx,
+                        &ancestor,
+                        &entries,
+                        inherited_git,
+                        &inherited_rules,
+                        deadline,
+                        &mut total_ignore_bytes,
+                    )
+                    .await?;
+                    let next = root
+                        .strip_prefix(&ancestor)
+                        .ok()
+                        .and_then(|relative| relative.components().next())
+                        .ok_or_else(|| RemoteGrepError::failure("invalid remote search root"))?;
+                    ancestor.push(next.as_os_str());
+                }
+            }
+            pending.push(Work::Directory {
+                path: root.clone(),
+                depth: 0,
+                git: inherited_git,
+                rules: inherited_rules,
+            });
+        }
+    }
+    let mut seen = HashSet::from([root.clone()]);
+    let mut output = String::new();
+    let mut truncated = false;
+    let max_output_bytes = head_limit.saturating_mul(2048).max(4096);
+
+    while let Some(work) = pending.pop() {
+        match work {
+            Work::Directory {
+                path: directory,
+                depth,
+                git,
+                rules,
+            } => {
+                if depth > MAX_BACKEND_SEARCH_DEPTH {
+                    return Err(RemoteGrepError::failure(
+                        "remote search directory depth limit exceeded",
+                    ));
+                }
+                let entries = remote_list(ctx, &directory, deadline).await?;
+                total_entries = total_entries
+                    .checked_add(entries.len())
+                    .filter(|total| *total <= MAX_BACKEND_SEARCH_ENTRIES)
+                    .ok_or_else(|| {
+                        RemoteGrepError::failure("remote search directory entry limit exceeded")
+                    })?;
+                charge_remote_entry_paths(&directory, &entries, &mut total_path_bytes)?;
+                let (git, current_rules) = remote_directory_rules(
+                    ctx,
+                    &directory,
+                    &entries,
+                    git,
+                    &rules,
+                    deadline,
+                    &mut total_ignore_bytes,
+                )
+                .await?;
+                for entry in entries.into_iter().rev() {
+                    let child = if entry.path.is_absolute() {
+                        entry.path
+                    } else {
+                        directory.join(entry.path)
+                    };
+                    let normalized = protocol::workspace::normalize_lexically(&child);
+                    if child.as_os_str() != normalized.as_os_str()
+                        || normalized.parent() != Some(directory.as_path())
+                        || !seen.insert(normalized.clone())
+                    {
+                        return Err(RemoteGrepError::failure(
+                            "remote search returned an invalid or repeated directory entry",
+                        ));
+                    }
+                    if ctx
+                        .read_guard
+                        .as_ref()
+                        .is_some_and(|guard| guard.blocks_read(&normalized, &ctx.read_phase))
+                    {
+                        continue;
+                    }
+                    let is_directory = entry.kind == DirectoryEntryKind::Directory;
+                    let override_match = overrides.matched(&normalized, is_directory);
+                    if override_match.is_ignore() {
+                        continue;
+                    }
+                    if !override_match.is_whitelist() {
+                        if normalized
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.starts_with('.'))
+                        {
+                            continue;
+                        }
+                        if remote_path_ignored(&current_rules, &normalized, is_directory) {
+                            continue;
+                        }
+                    }
+                    match entry.kind {
+                        DirectoryEntryKind::Directory => pending.push(Work::Directory {
+                            path: normalized,
+                            depth: depth + 1,
+                            git,
+                            rules: current_rules.clone(),
+                        }),
+                        DirectoryEntryKind::File
+                            if override_match.is_whitelist()
+                                || !types.matched(&normalized, false).is_ignore() =>
+                        {
+                            pending.push(Work::File {
+                                path: normalized,
+                                initial: None,
+                            });
+                        }
+                        DirectoryEntryKind::File | DirectoryEntryKind::Symlink => {}
+                    }
+                }
+            }
+            Work::File { path, initial } => {
+                let explicit_root = initial.is_some();
+                let text = match initial {
+                    Some(text) => text,
+                    None => match remote_read(ctx, &path, deadline).await? {
+                        TextSnapshot::Present { text, .. } => text,
+                        TextSnapshot::Missing => {
+                            return Err(RemoteGrepError::failure(format!(
+                                "failed to read {}: file not found",
+                                path.display()
+                            )))
+                        }
+                    },
+                };
+                total_input_bytes = total_input_bytes
+                    .checked_add(text.len())
+                    .filter(|total| *total <= MAX_BACKEND_INPUT_BYTES)
+                    .ok_or_else(|| {
+                        RemoteGrepError::failure("remote search input byte limit exceeded")
+                    })?;
+                if !explicit_root
+                    && (text.len() > MAX_BACKEND_FILE_BYTES || text.as_bytes().contains(&0))
+                {
+                    continue;
+                }
+                let Some((found, capped)) = remote_rg_file(ctx, args, &text, deadline).await?
+                else {
+                    continue;
+                };
+                let label = if explicit_root {
+                    args.path
+                        .clone()
+                        .unwrap_or_else(|| search_arg(&ctx.cwd, &root, args.path.as_deref()))
+                } else {
+                    let relative = path
+                        .strip_prefix(&root)
+                        .map_err(|_| RemoteGrepError::failure("remote search path left root"))?;
+                    PathBuf::from(search_arg(&ctx.cwd, &root, args.path.as_deref()))
+                        .join(relative)
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                let found = relabel_stdin(&found, &label);
+                if !output.is_empty() && !found.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(&found);
+                if capped
+                    || output.lines().count() > output_line_limit(head_limit)
+                    || output.len() > max_output_bytes
+                {
+                    if output.len() > max_output_bytes {
+                        let mut end = max_output_bytes;
+                        while !output.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        output.truncate(end);
+                    }
+                    truncated = true;
                     break;
                 }
             }
         }
     }
-    if lines.is_empty() {
-        return no_matches();
+    if output.is_empty() {
+        return Ok(no_matches());
     }
-    let truncated = lines.len() >= head_limit;
-    let match_count = lines.len();
-    let prompt_text = lines.join("\n");
+    let (prompt_text, match_count, truncated) = format_content_output(
+        &output,
+        output_line_limit(head_limit),
+        truncated || head_limit == 1,
+    );
     let summary = if truncated {
         format!("{match_count} matches (truncated)")
     } else {
         format!("{match_count} matches")
     };
-    ToolRunResult::new(true, prompt_text, summary)
-}
-
-fn glob_match(glob: &str, name: &str) -> bool {
-    if glob.contains('*') {
-        let pattern = glob.replace('.', "\\.").replace('*', ".*");
-        regex::Regex::new(&format!("^{pattern}$"))
-            .map(|regex| regex.is_match(name))
-            .unwrap_or(false)
-    } else {
-        name.ends_with(glob)
-    }
-}
-
-async fn collect_backend_files(
-    ctx: &ToolContext,
-    root: &Path,
-    files: &mut Vec<PathBuf>,
-) -> Result<(), String> {
-    match ctx.read_text_snapshot(root).await {
-        Ok(TextSnapshot::Present { .. }) => {
-            files.push(root.to_path_buf());
-            return Ok(());
-        }
-        Ok(TextSnapshot::Missing) => {}
-        Err(err) if err.kind() == crate::BackendErrorKind::NotFound => {}
-        Err(_) => {}
-    }
-    let entries = ctx
-        .list_backend_dir(root)
-        .await
-        .map_err(|err| err.to_string())?;
-    for entry in entries {
-        if ctx
-            .read_guard
-            .as_ref()
-            .is_some_and(|guard| guard.blocks_read(&entry.path, &ctx.read_phase))
-        {
-            continue;
-        }
-        match entry.kind {
-            DirectoryEntryKind::Directory => {
-                Box::pin(collect_backend_files(ctx, &entry.path, files)).await?;
-            }
-            DirectoryEntryKind::File => files.push(entry.path),
-            DirectoryEntryKind::Symlink => {}
-        }
-    }
-    Ok(())
+    let scope = args.path.as_deref().or(args.glob.as_deref()).unwrap_or(".");
+    Ok(
+        ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::Search(
+            SearchDisplay {
+                pattern: clamp_display_text(&args.pattern, MAX_DISPLAY_BYTES),
+                scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
+                groups: parse_search_groups(
+                    &output,
+                    output_line_limit(head_limit),
+                    &args.pattern,
+                    args.case_insensitive,
+                    args.multiline,
+                ),
+                truncated,
+            },
+        )),
+    )
 }
 
 fn is_nofollow_open_err(err: &std::io::Error) -> bool {
@@ -797,6 +1502,55 @@ mod tests {
         deny_session("**/.env")
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closed_cap_sender_never_kills_the_process() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("IFS= read -r line")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        drop(sender);
+        assert!(!stop_for_capped_output(&mut child, receiver.await));
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"continue\n").await.unwrap();
+        drop(stdin);
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            status.success(),
+            "a closed sender must leave the process alive: {status:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn actual_cap_signal_kills_and_reaps_the_process() {
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg("IFS= read -r line")
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        sender.send(()).unwrap();
+        assert!(stop_for_capped_output(&mut child, receiver.await));
+        let status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            exited_on_signal(&status, libc::SIGKILL),
+            "actual cap must kill the process: {status:?}"
+        );
+    }
+
     #[test]
     fn parse_search_groups_keeps_date_prefixed_heading_as_path() {
         let groups = parse_search_groups(
@@ -904,6 +1658,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(read_guard.clone()),
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
@@ -920,6 +1676,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = grep
             .run(
@@ -959,6 +1716,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -978,6 +1737,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = GrepTool
             .run(
@@ -1052,6 +1812,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -1071,6 +1833,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let swap_target = target.clone();
         crate::anchored::fault::set_before_open_for(target.clone(), move || {
@@ -1105,6 +1868,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -1124,6 +1889,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = GrepTool
             .run(
@@ -1158,6 +1924,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -1177,6 +1945,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
 
         let result = GrepTool
@@ -1213,6 +1982,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -1232,6 +2003,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
 
         let result = GrepTool
@@ -1286,6 +2058,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -1305,6 +2079,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let walked = GrepTool
             .run(

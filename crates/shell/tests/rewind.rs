@@ -325,7 +325,7 @@ async fn denied_write_does_not_snapshot() {
         test_wiring(),
     );
     let outcome = prompt_and_wait(&handle, "p1", "write").await;
-    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert_eq!(outcome, TurnOutcome::PermissionDenied);
     let loaded = load_points(&rewind_points_path(&session_path(&cwd)))
         .await
         .unwrap();

@@ -1777,11 +1777,14 @@ async fn subagent_busy_accept_is_not_evicted() {
     let oldest = spawn_ok(&manager, "oldest").await;
     wait_status(&manager, &oldest, SubagentStatus::Completed).await;
     *fixture.next_shutdown_hold.lock().expect("hold") = None;
-    let peer_started = Arc::new(Notify::new()); let peer_release = Arc::new(Notify::new());
+    let peer_started = Arc::new(Notify::new());
+    let peer_release = Arc::new(Notify::new());
     let mut peers = Vec::new();
     for index in 0..3 {
         *fixture.next_shutdown_hold.lock().expect("peer hold") = Some(ShutdownTestHold {
-            started: peer_started.clone(), release: peer_release.clone(), fail_with: None,
+            started: peer_started.clone(),
+            release: peer_release.clone(),
+            fail_with: None,
         });
         let id = spawn_ok(&manager, &format!("peer-{index}")).await;
         wait_status(&manager, &id, SubagentStatus::Completed).await;
@@ -1791,8 +1794,19 @@ async fn subagent_busy_accept_is_not_evicted() {
     let accept_release = Arc::new(Notify::new());
     let sent = Arc::new(Notify::new());
     struct ReleaseHeldChildren(Vec<Arc<Notify>>);
-    impl Drop for ReleaseHeldChildren { fn drop(&mut self) { for release in &self.0 { release.notify_one(); } } }
-    let _release_on_failure = ReleaseHeldChildren(vec![release.clone(), peer_release.clone(), accept_release.clone(), fixture.release_turn.clone()]);
+    impl Drop for ReleaseHeldChildren {
+        fn drop(&mut self) {
+            for release in &self.0 {
+                release.notify_one();
+            }
+        }
+    }
+    let _release_on_failure = ReleaseHeldChildren(vec![
+        release.clone(),
+        peer_release.clone(),
+        accept_release.clone(),
+        fixture.release_turn.clone(),
+    ]);
     manager.set_resident_accept_send_hold(
         &oldest,
         Some(shell::SubagentAcceptSendHold {
@@ -2103,55 +2117,118 @@ async fn save_points(session: &Path, points: &[RewindPoint]) {
 
 use std::os::unix::fs::PermissionsExt;
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_all_busy_accepts_return_capacity_and_recover_after_release() {
-    let scripts = (0..5).map(|_| vec![completed("seed"), completed("follow-up")]).collect();
+    let scripts = (0..5)
+        .map(|_| vec![completed("seed"), completed("follow-up")])
+        .collect();
     let fixture = ParentFixture::boot_with_scripts(1, scripts).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let mut ids = Vec::new(); let mut holds = Vec::new(); let mut sends = Vec::new();
+    let mut ids = Vec::new();
+    let mut holds = Vec::new();
+    let mut sends = Vec::new();
     struct ReleaseAccepts(Vec<Arc<Notify>>);
-    impl Drop for ReleaseAccepts { fn drop(&mut self) { for release in &self.0 { release.notify_one(); } } }
+    impl Drop for ReleaseAccepts {
+        fn drop(&mut self) {
+            for release in &self.0 {
+                release.notify_one();
+            }
+        }
+    }
     let mut release_on_failure = ReleaseAccepts(vec![fixture.release_turn.clone()]);
     for index in 0..4 {
         let id = spawn_ok(&manager, &format!("seed-{index}")).await;
         wait_status(&manager, &id, SubagentStatus::Completed).await;
-        let hold = shell::SubagentAcceptSendHold { after_sent: None, reached: Arc::new(Notify::new()),
-            release: Arc::new(Notify::new()), sent: Arc::new(Notify::new()) };
+        let hold = shell::SubagentAcceptSendHold {
+            after_sent: None,
+            reached: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            sent: Arc::new(Notify::new()),
+        };
         manager.set_resident_accept_send_hold(&id, Some(hold.clone()));
         release_on_failure.0.push(hold.release.clone());
-        let send_manager = manager.clone(); let send_id = id.clone();
-        sends.push(tokio::spawn(async move { send_manager.send_message(&send_id, "actual held accept".into(),
-            SubagentDelivery::Queue, &CancellationToken::new()).await }));
-        timeout(Duration::from_secs(3), hold.reached.notified()).await.expect("actual child accept holds its operation mutex");
-        ids.push(id); holds.push(hold);
+        let send_manager = manager.clone();
+        let send_id = id.clone();
+        sends.push(tokio::spawn(async move {
+            send_manager
+                .send_message(
+                    &send_id,
+                    "actual held accept".into(),
+                    SubagentDelivery::Queue,
+                    &CancellationToken::new(),
+                )
+                .await
+        }));
+        timeout(Duration::from_secs(3), hold.reached.notified())
+            .await
+            .expect("actual child accept holds its operation mutex");
+        ids.push(id);
+        holds.push(hold);
     }
-    let full = timeout(Duration::from_secs(3), manager.spawn("all busy".into(), &CancellationToken::new()))
-        .await.expect("busy candidate locks must not create an unbounded wait");
+    let full = timeout(
+        Duration::from_secs(3),
+        manager.spawn("all busy".into(), &CancellationToken::new()),
+    )
+    .await
+    .expect("busy candidate locks must not create an unbounded wait");
     assert_eq!(full.unwrap_err(), SubagentError::CapacityExceeded);
     assert_eq!(fixture.factory.create_count(), 4);
     assert!(ids.iter().all(|id| manager.lookup(id).unwrap().resident));
-    let cancelled = CancellationToken::new(); cancelled.cancel();
-    assert_eq!(manager.spawn("cancelled admission".into(), &cancelled).await.unwrap_err(), SubagentError::Cancelled);
-    for hold in &holds { hold.release.notify_one(); }
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        manager
+            .spawn("cancelled admission".into(), &cancelled)
+            .await
+            .unwrap_err(),
+        SubagentError::Cancelled
+    );
+    for hold in &holds {
+        hold.release.notify_one();
+    }
     let mut landed = Vec::new();
     for task in sends {
-        let submission = timeout(Duration::from_secs(3), task).await.unwrap().unwrap().unwrap();
-        assert!(!submission.is_empty()); landed.push(submission);
+        let submission = timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!submission.is_empty());
+        landed.push(submission);
     }
     for (id, submission) in ids.iter().zip(&landed) {
         timeout(Duration::from_secs(3), async {
             loop {
                 let row = manager.lookup(id).unwrap();
-                if row.status == SubagentStatus::Completed && row.submission_id.as_deref() == Some(submission.as_str()) { break; }
+                if row.status == SubagentStatus::Completed
+                    && row.submission_id.as_deref() == Some(submission.as_str())
+                {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
-        }).await.expect("the actual newly accepted segment completed");
+        })
+        .await
+        .expect("the actual newly accepted segment completed");
     }
-    let replacement = timeout(Duration::from_secs(3), manager.spawn("after real accept release".into(), &CancellationToken::new()))
-        .await.unwrap().unwrap();
+    let replacement = timeout(
+        Duration::from_secs(3),
+        manager.spawn(
+            "after real accept release".into(),
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(!ids.contains(&replacement.agent_id));
-    assert_eq!(ids.iter().filter(|id| !manager.lookup(id).unwrap().resident).count(), 1);
-    manager.shutdown().await.unwrap(); fixture.release_turn.notify_one();
+    assert_eq!(
+        ids.iter()
+            .filter(|id| !manager.lookup(id).unwrap().resident)
+            .count(),
+        1
+    );
+    manager.shutdown().await.unwrap();
+    fixture.release_turn.notify_one();
 }

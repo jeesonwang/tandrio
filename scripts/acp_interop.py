@@ -555,13 +555,38 @@ def _shutdown_counts(text):
     )
     if line is None:
         return None
-    live = line.split("live_owned_resources=", 1)[-1].split()[0]
-    if not live.isdigit():
+    fields = line.split()[1:]
+    live_fields = [field.removeprefix("live_owned_resources=") for field in fields if field.startswith("live_owned_resources=")]
+    if len(live_fields) != 1 or not live_fields[0].isdigit():
         return None
-    if "unconfirmed=" not in line:
-        return int(live), 0
-    names = [item for item in line.split("unconfirmed=", 1)[1].split() if item]
-    return int(live), len(names)
+    live = int(live_fields[0])
+    stdio_fields = [field.removeprefix("stdio_unconfirmed=") for field in fields if field.startswith("stdio_unconfirmed=")]
+    if len(stdio_fields) > 1:
+        return None
+    stdio_count = 0
+    if stdio_fields:
+        stdio = stdio_fields[0].split(",")
+        if len(stdio) != 3 or any(not item for item in stdio):
+            return None
+        stdio_count = sum(item != "-" for item in stdio)
+    starts = [index for index, field in enumerate(fields) if field.startswith("unconfirmed=")]
+    if len(starts) > 1:
+        return None
+    names = []
+    if starts:
+        index = starts[0]
+        first = fields[index].removeprefix("unconfirmed=")
+        if first:
+            names.append(first)
+        for field in fields[index + 1 :]:
+            if "=" in field:
+                break
+            names.append(field)
+        if not names:
+            return None
+    if live < len(names) + stdio_count:
+        return None
+    return live, len(names)
 
 
 def _config(port):

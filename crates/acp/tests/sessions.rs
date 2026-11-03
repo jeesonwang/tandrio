@@ -112,7 +112,7 @@ async fn cwd_identity_roots_and_invalid_ids_are_checked_on_the_wire() {
         let listed = rig.call("session/list", json!({"cwd":cwd})).await;
         assert_eq!(
             listed["result"]["sessions"][0]["additionalDirectories"],
-            json!([extra]),
+            json!([std::fs::canonicalize(&extra).unwrap()]),
             "{listed}"
         );
         let second = rig
@@ -200,15 +200,27 @@ struct CaptureFactory {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_v1_consumer_faults_on_corrupt_journal() {
-    idle_consumer_fault("journal").await;
+    idle_consumer_fault(ProtocolFlavor::V1, "journal").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_v2_consumer_faults_on_corrupt_journal() {
+    idle_consumer_fault(ProtocolFlavor::V2, "journal").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_v2_transient_journal_fault_preserves_connection_for_retry() {
+    idle_consumer_fault(ProtocolFlavor::V2, "transient").await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_v1_consumer_faults_on_required_config_rejection() {
-    idle_consumer_fault("config").await;
+    idle_consumer_fault(ProtocolFlavor::V1, "config").await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_v1_transient_journal_fault_preserves_connection_for_retry() {
+    idle_consumer_fault(ProtocolFlavor::V1, "transient").await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_v1_consumer_faults_on_partial_outbox_admission_and_waits_writer() {
-    idle_consumer_fault("outbox").await;
+    idle_consumer_fault(ProtocolFlavor::V1, "outbox").await;
 }
 #[tokio::test]
 async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
@@ -269,7 +281,7 @@ async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
         rig.content_bytes() > 0,
         "barrier timeout does not prove the source content was flushed or discarded"
     );
-    let failed = tokio::time::timeout(std::time::Duration::from_secs(12), cell.close())
+    let failed = tokio::time::timeout(std::time::Duration::from_secs(2), cell.close())
         .await
         .expect("close must return a bounded diagnostic")
         .expect_err("unconfirmed writer must keep its source guards");
@@ -304,7 +316,7 @@ async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
     assert_eq!(rig.content_bytes(), 0);
 }
 
-async fn idle_consumer_fault(kind: &str) {
+async fn idle_consumer_fault(flavor: ProtocolFlavor, kind: &str) {
     let home = tempfile::tempdir().unwrap();
     let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let factory = std::sync::Arc::new(CaptureFactory {
@@ -318,17 +330,21 @@ async fn idle_consumer_fault(kind: &str) {
         limits.outbound_items = 1;
         limits.outbound_reserved_items = 0;
     }
-    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory, home).await;
+    let mut rig = AcpTestRig::start_with_factory(flavor, limits, factory, home).await;
     rig.initialize().await;
     let id = rig.open_session().await;
     let handle = handles.lock().unwrap()[0].clone();
     let cell = rig.gateway().lifecycle().session(&id).unwrap();
-    if kind == "journal" {
-        std::fs::write(
-            chat::projection_path(&handle.session_path()),
-            b"corrupt-public-journal\n",
-        )
-        .unwrap();
+    if kind == "journal" || kind == "transient" {
+        if kind == "journal" {
+            std::fs::write(
+                chat::projection_path(&handle.session_path()),
+                b"corrupt-public-journal\n",
+            )
+            .unwrap();
+        } else {
+            acp::fail_next_journal_appends(&handle.session_path(), 1);
+        }
         let (reply, _receipt) = tokio::sync::oneshot::channel();
         handle.send(shell::SessionCommand::Prompt {
             prompt_id: "idle-failure".into(),
@@ -385,6 +401,17 @@ async fn idle_consumer_fault(kind: &str) {
         assert!(rig.session_count() > 0);
         rig.gate().resume();
         let _ = rig.wait_id(&pending).await;
+    } else if kind == "transient" {
+        let list = rig.call("session/list", json!({})).await;
+        assert!(
+            list.get("result").is_some(),
+            "temporary journal failure must preserve the connection: {list}"
+        );
+        let closed = rig.call("session/close", json!({"sessionId":id})).await;
+        assert!(
+            closed.get("result").is_some(),
+            "the retained journal owner must be retried: {closed}"
+        );
     } else {
         let closed = rig.wait_id("connection-must-close-after-idle-fault").await;
         assert_eq!(closed["error"]["message"], "connection closed");
@@ -641,6 +668,160 @@ async fn close_waits_for_actor_and_keeps_failed_shutdown_diagnosable() {
     }
 }
 
+fn image_route_for_replay() -> shell::RouteSnapshot {
+    shell::RouteSnapshot {
+        route_name: "local".into(),
+        model_id: "images".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: vec![],
+            query_params: vec![],
+            model: "images".into(),
+            context_window: 64000,
+            max_completion_tokens: 4096,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: true,
+        },
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: Default::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_route_resume_notice_uses_prepaid_source_and_closes() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let storage = tempfile::tempdir().unwrap();
+        let cwd = storage.path().join("workspace");
+        std::fs::create_dir(&cwd).unwrap();
+        let first_factory = std::sync::Arc::new(
+            acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+                root: storage.path().into(),
+            })
+            .with_route(image_route_for_replay())
+            .with_sampler_factory(|| {
+                sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("seeded", vec![]),
+                    },
+                ])])
+                .0
+            }),
+        );
+        let mut first = AcpTestRig::start_with_factory(
+            flavor,
+            acp::ServerLimits::default(),
+            first_factory,
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        first.initialize().await;
+        let opened = first
+            .call("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .await;
+        let id = opened["result"]["sessionId"].as_str().unwrap().to_owned();
+        let begin = first.trace().frames.len();
+        let submitted = first
+            .call(
+                "session/prompt",
+                json!({"sessionId":id,"prompt":[{"type":"text","text":"persisted client input"}]}),
+            )
+            .await;
+        assert!(submitted.get("result").is_some(), "{submitted}");
+        if flavor == ProtocolFlavor::V2 {
+            let message = submitted["result"]["messageId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let frames = &first.trace().frames[begin..];
+                    let user = frames.iter().position(|frame| {
+                        frame["params"]["update"]["sessionUpdate"] == "user_message"
+                            && frame["params"]["update"]["messageId"] == message
+                    });
+                    if user.is_some_and(|user| {
+                        frames[user + 1..]
+                            .iter()
+                            .any(|frame| frame["params"]["update"]["state"] == "idle")
+                    }) {
+                        return;
+                    }
+                    first.collect().await;
+                }
+            })
+            .await
+            .expect("real first turn reaches idle before close");
+        } else {
+            assert_eq!(submitted["result"]["stopReason"], "end_turn");
+        }
+        assert!(first
+            .call("session/close", json!({"sessionId":id}))
+            .await
+            .get("result")
+            .is_some());
+        drop(first);
+        let resumed_factory = std::sync::Arc::new(
+            acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+                root: storage.path().into(),
+            })
+            .with_sampler_factory(|| sampler::scripted_handle(vec![]).0),
+        );
+        let mut resumed = AcpTestRig::start_with_factory(
+            flavor,
+            acp::ServerLimits::default(),
+            resumed_factory,
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        resumed.initialize().await;
+        let before = resumed.trace().frames.len();
+        let method = if flavor == ProtocolFlavor::V1 {
+            "session/load"
+        } else {
+            "session/resume"
+        };
+        let loaded = resumed
+            .call(method, json!({"cwd":cwd,"sessionId":id,"mcpServers":[]}))
+            .await;
+        assert!(loaded.get("result").is_some(), "{loaded}");
+        let cell = resumed.gateway().lifecycle().session(&id).unwrap();
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if resumed.trace().frames[before..].iter().any(|frame| {
+                    frame
+                        .to_string()
+                        .contains("route not in config: local/images")
+                }) {
+                    return true;
+                }
+                if cell.consumer_failure().is_some() {
+                    return false;
+                }
+                resumed.collect().await;
+            }
+        })
+        .await
+        .expect("resume route notice outcome");
+        assert!(
+            observed,
+            "resume route notice failed: {:?}",
+            cell.consumer_failure()
+        );
+        let closed = resumed.call("session/close", json!({"sessionId":id})).await;
+        assert!(closed.get("result").is_some(), "{closed}");
+    }
+}
+
 #[tokio::test]
 async fn subprocess_resume_helper() {
     let Some(root) = std::env::var_os("TANDRIO_TEST_RESUME_ROOT") else {
@@ -708,31 +889,7 @@ async fn legal_32mib_raw_image_loads_with_original_block_in_another_process() {
     let storage = tempfile::tempdir().unwrap();
     let cwd = storage.path().join("persistent-cwd");
     std::fs::create_dir(&cwd).unwrap();
-    let route = shell::RouteSnapshot {
-        route_name: "local".into(),
-        model_id: "images".into(),
-        endpoint: sampler::EndpointUpdate {
-            base_url: "http://127.0.0.1:9/v1".into(),
-            api_key: None,
-            api_backend: protocol::ApiBackend::ChatCompletions,
-            auth_scheme: protocol::AuthScheme::None,
-            headers: vec![],
-            query_params: vec![],
-            model: "images".into(),
-            context_window: 64000,
-            max_completion_tokens: 4096,
-            context_window_overridden: true,
-            max_completion_tokens_overridden: true,
-            model_discovery: false,
-            models_url: None,
-            models_inherit_request_config: false,
-            include_stream_options: false,
-            accepts_images: true,
-        },
-        reasoning: false,
-        startup_thinking: None,
-        thinking_map: Default::default(),
-    };
+    let route = image_route_for_replay();
     let factory = std::sync::Arc::new(
         acp::ShellSessionFactory::new(acp::SessionStorageLayout {
             root: storage.path().into(),
@@ -1069,7 +1226,10 @@ async fn resume_rebuilds_actual_roots_mcp_and_permission_bindings() {
     let old = handles.lock().unwrap()[0].clone();
     assert_eq!(
         old.inheritance().unwrap().workspace.roots(),
-        &[cwd.clone(), extra.clone()]
+        &[
+            std::fs::canonicalize(&cwd).unwrap(),
+            std::fs::canonicalize(&extra).unwrap()
+        ]
     );
     assert!(old
         .mcp_snapshot()
@@ -1102,7 +1262,10 @@ async fn resume_rebuilds_actual_roots_mcp_and_permission_bindings() {
     assert!(resumed.get("result").is_some(), "{resumed}");
     let new = handles.lock().unwrap()[1].clone();
     assert_eq!(new.session_id(), old.session_id());
-    assert_eq!(new.inheritance().unwrap().workspace.roots(), &[cwd]);
+    assert_eq!(
+        new.inheritance().unwrap().workspace.roots(),
+        &[std::fs::canonicalize(cwd).unwrap()]
+    );
     assert!(!new
         .mcp_snapshot()
         .is_some_and(|snapshot| snapshot.statuses.contains_key("old-client-mcp")));
@@ -1357,4 +1520,67 @@ async fn replacement_keeps_the_resident_slot_reserved_until_publish() {
     release.notify_one();
     assert!(rig.wait_id(&resumed).await.get("result").is_some());
     assert_eq!(rig.session_count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn soft_close_timeout_keeps_the_actual_cleanup_running_until_writer_stops() {
+    let home = tempfile::tempdir().unwrap();
+    let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory = std::sync::Arc::new(CaptureFactory {
+        shell: acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        })
+        .with_sampler_factory(|| sampler::scripted_handle(vec![]).0),
+        handles: handles.clone(),
+    });
+    let limits = acp::ServerLimits {
+        cleanup_soft: std::time::Duration::from_millis(100),
+        cleanup_hard: std::time::Duration::from_secs(3),
+        ..Default::default()
+    };
+    let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory, home).await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let handle = handles.lock().unwrap()[0].clone();
+    let path = handle.session_path();
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+        started: started.clone(),
+        release: release.clone(),
+        fail_with: None,
+    }));
+    let cell = rig.gateway().lifecycle().session(&id).unwrap();
+    let close = tokio::spawn({
+        let cell = cell.clone();
+        async move { cell.close().await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(2), close)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.message.contains("not confirmed"), "{error:?}");
+    assert!(
+        chat::SessionWriteLease::acquire(&path).is_err(),
+        "the real writer lease remains held at the soft deadline"
+    );
+    release.notify_one();
+    // Do not issue a second close or shutdown here: the owned cleanup must
+    // progress on its own until the actual history writer has joined.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Ok(lease) = chat::SessionWriteLease::acquire(&path) {
+                drop(lease);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the same owned cleanup must finish after the soft waiter returns");
+    assert!(cell.close().await.is_ok());
 }

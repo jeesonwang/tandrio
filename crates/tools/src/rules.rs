@@ -143,6 +143,7 @@ struct CompiledRule {
 #[derive(Clone, Default)]
 pub struct PermissionPolicy {
     rules: Arc<Vec<CompiledRule>>,
+    remote_paths: bool,
 }
 
 impl std::fmt::Debug for PermissionPolicy {
@@ -204,8 +205,7 @@ impl ReadPathGuard {
             Some(PolicyVerdict::Ask(_)) => match phase {
                 ReadGuardPhase::Preview => true,
                 ReadGuardPhase::Execute(set) => {
-                    let canonical = canonicalize_nearest_existing(path)
-                        .unwrap_or_else(|_| normalize_lexically(path));
+                    let canonical = self.policy.path_identity(path);
                     !evaluated
                         .ask_matches
                         .iter()
@@ -235,7 +235,9 @@ impl WritePathGuard {
             return Err(reason);
         }
         if self.enforce_workspace_boundary
-            && !within_write_boundary(path, &self.cwd, &self.writable_roots)
+            && !self
+                .policy
+                .contains_write_path(path, &self.cwd, &self.writable_roots)
         {
             return Err("path is outside configured writable roots".into());
         }
@@ -269,7 +271,42 @@ impl PermissionPolicy {
         }
         Ok(Self {
             rules: Arc::new(compiled),
+            remote_paths: false,
         })
+    }
+
+    /// Match logical paths for an independently verified remote workspace.
+    pub fn with_remote_paths(mut self) -> Self {
+        self.remote_paths = true;
+        self
+    }
+
+    /// Workspace identity, not persisted policy data, selects the path mode.
+    pub fn with_workspace_path_mode(mut self, remote: bool) -> Self {
+        self.remote_paths = remote;
+        self
+    }
+
+    pub fn uses_remote_paths(&self) -> bool {
+        self.remote_paths
+    }
+
+    pub fn path_identity(&self, path: &Path) -> PathBuf {
+        if self.remote_paths {
+            normalize_lexically(path)
+        } else {
+            canonicalize_nearest_existing(path).unwrap_or_else(|_| normalize_lexically(path))
+        }
+    }
+
+    pub fn contains_write_path(&self, path: &Path, cwd: &Path, roots: &[PathBuf]) -> bool {
+        if !self.remote_paths {
+            return within_write_boundary(path, cwd, roots);
+        }
+        let target = normalize_lexically(path);
+        std::iter::once(cwd)
+            .chain(roots.iter().map(PathBuf::as_path))
+            .any(|root| target.starts_with(normalize_lexically(root)))
     }
 
     /// Rules this policy was compiled from, in order. Glob matchers stay private.
@@ -349,7 +386,11 @@ impl PermissionPolicy {
     }
 
     fn evaluate_path_inner(&self, path: &Path, cwd: &Path, tool: RuleTool) -> PolicyEvaluation {
-        let canonical = canonicalize_nearest_existing(path).ok();
+        let canonical = if self.remote_paths {
+            None
+        } else {
+            canonicalize_nearest_existing(path).ok()
+        };
         let exact = canonical
             .clone()
             .unwrap_or_else(|| normalize_lexically(path));
@@ -359,7 +400,7 @@ impl PermissionPolicy {
             if !tool_applies(rule.tool, tool) {
                 continue;
             }
-            if !path_rule_matches(rule, path, cwd, canonical.as_deref()) {
+            if !path_rule_matches(rule, path, cwd, canonical.as_deref(), self.remote_paths) {
                 continue;
             }
             match rule.action {
@@ -610,6 +651,7 @@ fn path_rule_matches(
     path: &Path,
     cwd: &Path,
     canonical: Option<&Path>,
+    remote: bool,
 ) -> bool {
     if rule.raw_pattern.is_none() {
         return true;
@@ -624,7 +666,7 @@ fn path_rule_matches(
         }
     }
     candidates.iter().any(|candidate| {
-        path_match_forms(candidate, cwd).iter().any(|form| {
+        path_match_forms(candidate, cwd, remote).iter().any(|form| {
             rule.path_matchers
                 .iter()
                 .any(|matcher| matcher.is_match(form))
@@ -652,9 +694,16 @@ fn mcp_rule_matches(rule: &CompiledRule, qualified: &str) -> bool {
     }
 }
 
-fn path_match_forms(path: &Path, cwd: &Path) -> Vec<String> {
-    let abs = canonicalize_nearest_existing(path).unwrap_or_else(|_| normalize_lexically(path));
-    let cwd_abs = canonicalize_nearest_existing(cwd).unwrap_or_else(|_| normalize_lexically(cwd));
+fn path_match_forms(path: &Path, cwd: &Path, remote: bool) -> Vec<String> {
+    let resolve = |path: &Path| {
+        if remote {
+            normalize_lexically(path)
+        } else {
+            canonicalize_nearest_existing(path).unwrap_or_else(|_| normalize_lexically(path))
+        }
+    };
+    let abs = resolve(path);
+    let cwd_abs = resolve(cwd);
     let mut forms = vec![path_to_unix(&abs)];
     if let Ok(rel) = abs.strip_prefix(&cwd_abs) {
         let rel_s = path_to_unix(rel);

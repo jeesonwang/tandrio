@@ -111,6 +111,8 @@ async fn unsaved_buffer_and_four_capability_combinations() {
         .insert(&unicode, UNICODE_CRLF)
         .insert(&timeout_path, "timeout-before");
     let workspace = tools::WorkspaceIdentity::new("editor-ns".into(), cwd.clone(), vec![]).unwrap();
+    let native_workspace =
+        tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
     let peer = rig.gateway().peer();
     let client_caps = FsCaps::new(true, true)
         .with_peer(peer.clone(), "sess-editor")
@@ -149,26 +151,34 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     )
     .with_transport(transport.clone(), "sess-editor");
 
-    let both = select_file_backend(client_caps.clone(), &workspace, Some(foreign.clone()))
-        .expect("both caps use the client");
+    let both = select_file_backend(
+        client_caps.clone(),
+        &native_workspace,
+        Some(foreign.clone()),
+    )
+    .expect("both caps use the client");
     assert_eq!(both.authority(), "client");
     assert!(!both.disk_edit());
     let read_only = select_file_backend(FsCaps::new(true, false), &workspace, Some(same_origin))
         .expect("read-only prefers same-origin mcp");
     assert_eq!(read_only.authority(), "mcp:editor-ns");
-    let write_only = select_file_backend(FsCaps::new(false, true), &workspace, None)
+    let write_only = select_file_backend(FsCaps::new(false, true), &native_workspace, None)
         .expect("write-only without mcp is a disk edit");
     assert_eq!(write_only.authority(), "native");
     assert!(write_only.disk_edit());
-    let omitted = select_file_backend(FsCaps::new(true, false), &workspace, Some(omitted_write))
-        .expect("omitted mcp write falls back to one native disk edit");
+    let omitted = select_file_backend(
+        FsCaps::new(true, false),
+        &native_workspace,
+        Some(omitted_write),
+    )
+    .expect("omitted mcp write falls back to one native disk edit");
     assert!(omitted.disk_edit());
     assert_eq!(omitted.authority(), "native");
     let v2 = select_file_backend(
         FsCaps::new(true, true)
             .v2()
             .with_peer(peer.clone(), "sess-editor"),
-        &workspace,
+        &native_workspace,
         None,
     )
     .expect("v2 stays on native");
@@ -183,14 +193,17 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     assert_eq!(std::fs::read_to_string(&note).unwrap(), DISK_ORIGINAL);
 
     let op = operation();
-    match v2.read_text(&native_identity(&workspace, &note), &op).await {
+    match v2
+        .read_text(&native_identity(&native_workspace, &note), &op)
+        .await
+    {
         Ok(TextSnapshot::Present { text, .. }) => assert_eq!(text, DISK_ORIGINAL),
         other => panic!("v2 native read must see the disk, not the editor: {other:?}"),
     }
     let v2_client = ClientFileBackend::new(
         peer.clone(),
         "sess-editor".into(),
-        workspace.clone(),
+        native_workspace.clone(),
         FsCaps::new(true, true).v2(),
     );
     let v2_id = v2_client
@@ -214,7 +227,7 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     let backend = Arc::new(ClientFileBackend::new(
         peer,
         "sess-editor".into(),
-        workspace.clone(),
+        native_workspace.clone(),
         client_caps,
     ));
     let (mut ctx, ledger) = context(&cwd, backend.clone());
@@ -408,7 +421,7 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     let slow = Arc::new(ClientFileBackend::new(
         rig.gateway().peer(),
         "sess-editor".into(),
-        workspace,
+        native_workspace,
         FsCaps::new(true, true)
             .with_peer(rig.gateway().peer(), "sess-editor")
             .with_timeout(Duration::from_millis(300)),
@@ -434,7 +447,7 @@ async fn unsaved_buffer_and_four_capability_combinations() {
         Arc::new(ClientFileBackend::new(
             rig.gateway().peer(),
             "sess-editor".into(),
-            tools::WorkspaceIdentity::new("editor-ns".into(), cwd.clone(), vec![]).unwrap(),
+            tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap(),
             FsCaps::new(true, true).with_timeout(Duration::from_millis(300)),
         )),
     );
@@ -455,6 +468,171 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     answer_held_writes(&mut rig, &editor).await;
     assert_eq!(editor.text(&note), EDITOR_AFTER);
     assert_eq!(std::fs::read_to_string(&note).unwrap(), DISK_ORIGINAL);
+}
+
+#[tokio::test]
+async fn client_file_read_errors_do_not_leak_into_tool_results_or_preview() {
+    const CANARY: &str = "CLIENT_FILE_READ_SECRET_CANARY_5391";
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let mut leaks = Vec::new();
+    for action in ["read_file", "write_file", "search_replace", "preview"] {
+        let path = client.touch(&format!("redact-{action}.txt"));
+        let (ctx, logical) = client.context_for(&path, CancellationToken::new());
+        let name = logical.to_string_lossy().into_owned();
+        let count = fs_count(&client.rig, "fs/read_text_file");
+        let task =
+            tokio::spawn(async move {
+                match action {
+                    "read_file" => {
+                        tools::implementations::read_file::ReadFileTool
+                            .run(
+                                &ctx,
+                                tools::implementations::read_file::ReadFileArgs {
+                                    target_file: name,
+                                    offset: None,
+                                    limit: None,
+                                },
+                            )
+                            .await
+                            .prompt_text
+                    }
+                    "write_file" => {
+                        tools::implementations::write_file::WriteFileTool
+                            .run(
+                                &ctx,
+                                tools::implementations::write_file::WriteFileArgs {
+                                    path: name,
+                                    content: "after".into(),
+                                },
+                            )
+                            .await
+                            .prompt_text
+                    }
+                    "search_replace" => {
+                        tools::implementations::search_replace::SearchReplaceTool
+                            .run(
+                                &ctx,
+                                tools::implementations::search_replace::SearchReplaceArgs {
+                                    file_path: name,
+                                    old_string: "before".into(),
+                                    new_string: "after".into(),
+                                    replace_all: false,
+                                },
+                            )
+                            .await
+                            .prompt_text
+                    }
+                    "preview" => {
+                        format!("{:?}", tools::permission_preview(&ctx, "redact", "search_replace",
+                    &json!({"file_path":name,"old_string":"before","new_string":"after"})).await)
+                    }
+                    _ => unreachable!(),
+                }
+            });
+        let id = wait_method_id(&mut client.rig, "fs/read_text_file", count + 1).await;
+        client.rig.send_value(json!({"jsonrpc":"2.0", "id":id,
+            "error":{"code":-32603,"message":format!("private {CANARY}"),"data":{"nested":[CANARY]}}})).await;
+        let shown = task.await.unwrap();
+        assert!(
+            shown.contains("file request failed"),
+            "{action} must process the actual client error: {shown}"
+        );
+        wait_pending(&client.rig, 0).await;
+        if shown.contains(CANARY) {
+            leaks.push(action);
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "client error secret reached model output or preview through {leaks:?}"
+    );
+}
+
+#[tokio::test]
+async fn client_file_commit_errors_hide_secrets_and_keep_quarantine() {
+    const CANARY: &str = "CLIENT_FILE_WRITE_SECRET_CANARY_9128";
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let mut leaks = Vec::new();
+    for action in ["write_file", "search_replace"] {
+        let path = client.touch(&format!("commit-redact-{action}.txt"));
+        let context = ToolContext::new(client.cwd.clone(), CancellationToken::new())
+            .with_files(client.files.clone())
+            .with_execution(ExecutionOwner {
+                session_id: "sess-editor".into(),
+                executor_id: None,
+                turn_id: Some("turn-1".into()),
+            });
+        let name = path.to_string_lossy().into_owned();
+        let reads = fs_count(&client.rig, "fs/read_text_file");
+        let writes = fs_count(&client.rig, "fs/write_text_file");
+        let task = tokio::spawn(async move {
+            match action {
+                "write_file" => {
+                    tools::implementations::write_file::WriteFileTool
+                        .run(
+                            &context,
+                            tools::implementations::write_file::WriteFileArgs {
+                                path: name,
+                                content: "after".into(),
+                            },
+                        )
+                        .await
+                        .prompt_text
+                }
+                "search_replace" => {
+                    tools::implementations::search_replace::SearchReplaceTool
+                        .run(
+                            &context,
+                            tools::implementations::search_replace::SearchReplaceArgs {
+                                file_path: name,
+                                old_string: "before".into(),
+                                new_string: "after".into(),
+                                replace_all: false,
+                            },
+                        )
+                        .await
+                        .prompt_text
+                }
+                _ => unreachable!(),
+            }
+        });
+        for index in 1..=2 {
+            let id = wait_method_id(&mut client.rig, "fs/read_text_file", reads + index).await;
+            client
+                .rig
+                .send_value(json!({"jsonrpc":"2.0", "id":id, "result":{"content":"before"}}))
+                .await;
+        }
+        let id = wait_method_id(&mut client.rig, "fs/write_text_file", writes + 1).await;
+        client.rig.send_value(json!({"jsonrpc":"2.0", "id":id,
+            "error":{"code":-32603,"message":format!("private {CANARY}"),"data":{"nested":[CANARY]}}})).await;
+        let shown = task.await.unwrap();
+        assert!(
+            shown.contains("commit unknown") && shown.contains("write outcome is unconfirmed"),
+            "the actual client write error must remain explicitly unconfirmed: {shown}"
+        );
+        assert!(
+            shown.contains("client-write-") && shown.contains("owned by sess-editor"),
+            "the local operation identity and owner must remain visible: {shown}"
+        );
+        wait_pending(&client.rig, 0).await;
+        assert!(
+            client_quarantined(&path),
+            "an uncertain write must remain quarantined"
+        );
+        assert_eq!(
+            fs_count(&client.rig, "fs/write_text_file"),
+            writes + 1,
+            "no automatic retry"
+        );
+        if shown.contains(CANARY) {
+            leaks.push(action);
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "client commit error secret reached model output through {leaks:?}"
+    );
 }
 
 #[tokio::test]
@@ -875,6 +1053,58 @@ async fn review_fix_read_timeout_releases_lease_without_quarantine() {
     );
 }
 
+#[tokio::test]
+async fn cancelled_client_write_late_success_clears_only_its_own_quarantine() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("late-success-after-cancel.txt");
+    let cancel = CancellationToken::new();
+    let (ctx, logical) = client.context_for(&path, cancel.clone());
+    let write = tokio::spawn(async move {
+        ctx.commit_text(&logical, "first", WritePrecondition::None)
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(2), write)
+        .await
+        .expect("cancelled write did not finish")
+        .expect("write task panicked")
+        .unwrap_err();
+    assert_eq!(error.kind(), BackendErrorKind::CommitUnknown);
+    assert!(!error.operation_id.as_deref().unwrap_or("").is_empty());
+    assert!(
+        client_quarantined(&path),
+        "the sent write must remain unknown before its reply"
+    );
+
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id, "result":{}}))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while client_quarantined(&path) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !client_quarantined(&path),
+        "a single late receipt must settle its own unknown once"
+    );
+    wait_pending(&client.rig, 0).await;
+
+    let editor = Editor::new().insert(&path, "first");
+    let (retry, logical) = client.context_for(&path, CancellationToken::new());
+    let task = tokio::spawn(async move {
+        retry
+            .commit_text(&logical, "second", WritePrecondition::None)
+            .await
+    });
+    drive(&mut client.rig, &editor, Drive::All, task)
+        .await
+        .expect("settled path must be writable");
+    assert_eq!(editor.text(&path), "second");
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), 2);
+}
+
 struct RunningClient {
     rig: AcpTestRig,
     cwd: PathBuf,
@@ -889,7 +1119,7 @@ impl RunningClient {
         let init = rig.initialize().await;
         assert!(init.get("result").is_some(), "{init}");
         let workspace =
-            tools::WorkspaceIdentity::new("editor-ns".into(), cwd.clone(), vec![]).unwrap();
+            tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
         let files: Arc<dyn FileBackend> = Arc::new(ClientFileBackend::new(
             rig.gateway().peer(),
             "sess-editor".into(),
@@ -1184,4 +1414,1634 @@ fn trace_text(rig: &AcpTestRig) -> String {
 #[allow(dead_code)]
 fn _path(path: &Path) -> PathBuf {
     path.to_path_buf()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_task_join_does_not_send_two_concurrent_client_writes() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("same-task-join.txt");
+    let backend = client.files.clone();
+    let id = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let (second_polled_tx, second_polled_rx) = tokio::sync::oneshot::channel();
+    let joined = tokio::spawn(async move {
+        let first_op = operation();
+        let second_op = operation();
+        let second = async {
+            let mut call =
+                Box::pin(backend.write_text(&id, "second", WritePrecondition::None, &second_op));
+            let initial = futures::poll!(call.as_mut());
+            let _ = second_polled_tx.send(());
+            match initial {
+                std::task::Poll::Ready(result) => result,
+                std::task::Poll::Pending => call.await,
+            }
+        };
+        tokio::join!(
+            backend.write_text(&id, "first", WritePrecondition::None, &first_op),
+            second
+        )
+    });
+    tokio::time::timeout(Duration::from_secs(2), second_polled_rx)
+        .await
+        .expect("second write was not polled")
+        .expect("joined task exited early");
+    let first_id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    // The second future has actually been polled; keep receiving for a bounded
+    // interval before releasing the first reply so a delayed frame is observed.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+    while fs_count(&client.rig, "fs/write_text_file") < 2 && tokio::time::Instant::now() < deadline
+    {
+        client.rig.collect().await;
+    }
+    let before_reply = fs_frames(&client.rig, "fs/write_text_file");
+    let already_sent = before_reply.len();
+    for frame in &before_reply {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    assert_eq!(before_reply[0]["id"], first_id);
+    // A correct implementation may queue the second write or reject it. If it
+    // queues, respond only after the first receipt has been delivered.
+    if already_sent == 1 {
+        if let Ok(second_id) = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_method_id(&mut client.rig, "fs/write_text_file", 2),
+        )
+        .await
+        {
+            client
+                .rig
+                .send_value(json!({"jsonrpc":"2.0", "id":second_id, "result":{}}))
+                .await;
+        }
+    }
+    let (first, second) = tokio::time::timeout(Duration::from_secs(3), joined)
+        .await
+        .expect("joined writes did not settle")
+        .expect("joined task panicked");
+    assert_eq!(
+        already_sent, 1,
+        "two independent writes were sent before any receipt: first={first:?}, second={second:?}"
+    );
+    assert!(
+        first.is_ok() || second.is_ok(),
+        "at least the first admitted write must succeed"
+    );
+    assert!(
+        first.is_ok()
+            || matches!(first, Err(ref error) if error.kind() == BackendErrorKind::Conflict)
+    );
+    assert!(
+        second.is_ok()
+            || matches!(second, Err(ref error) if error.kind() == BackendErrorKind::Conflict)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_client_write_rechecks_unknown_after_lock_handoff() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("queued-after-unknown.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+
+    // An independent owner holds the shared path lock. Poll both writes once
+    // while there is no quarantine so they must already be queued before the
+    // first write obtains the lock or sends any RPC.
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let lock_key = path.display().to_string();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        let _guard = lock.wait_for_path(&lock_key).await;
+        let _ = held_tx.send(());
+        let _ = release_rx.await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), held_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let first_backend = backend.clone();
+    let first_identity = identity.clone();
+    let mut first = Box::pin(async move {
+        first_backend
+            .write_text(
+                &first_identity,
+                "first",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let second_op = operation();
+    let mut second =
+        Box::pin(backend.write_text(&identity, "second", WritePrecondition::None, &second_op));
+    assert!(
+        futures::poll!(first.as_mut()).is_pending(),
+        "first write must be queued"
+    );
+    assert!(
+        futures::poll!(second.as_mut()).is_pending(),
+        "second write must be queued"
+    );
+    assert!(
+        !client_quarantined(&path),
+        "both entered while no unknown existed"
+    );
+    let first = tokio::spawn(first);
+    release_tx.send(()).unwrap();
+    holder.await.unwrap();
+
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id,
+        "error":{"code":-32603,"message":"internal error"}}))
+        .await;
+    let first_result = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    let recorded_before_handoff = client_quarantined(&path);
+    let second_result = tokio::time::timeout(Duration::from_millis(300), second.as_mut()).await;
+    let blocked =
+        matches!(second_result, Ok(Err(ref error)) if error.kind() == BackendErrorKind::Conflict);
+    // If the broken implementation sent a second request, answer it before
+    // reporting the regression so its background owner is not leaked.
+    if !blocked {
+        if let Ok(second_id) = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_method_id(&mut client.rig, "fs/write_text_file", 2),
+        )
+        .await
+        {
+            client
+                .rig
+                .send_value(json!({"jsonrpc":"2.0", "id":second_id, "result":{}}))
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), second.as_mut()).await;
+        }
+    }
+    client.rig.collect().await;
+    assert!(matches!(first_result, Err(ref error) if error.kind() == BackendErrorKind::CommitUnknown)
+        && recorded_before_handoff && blocked && fs_count(&client.rig, "fs/write_text_file") == 1,
+        "handoff passed an unknown write: first={first_result:?}, recorded={recorded_before_handoff}, blocked={blocked}, writes={}",
+        fs_count(&client.rig, "fs/write_text_file"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_write_survives_outer_reentrant_lock_owner_abort() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("outer-lock-abort.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let lock_key = path.display().to_string();
+    let first_backend = backend.clone();
+    let first_id = identity.clone();
+    let first = tokio::spawn(async move {
+        let _outer = lock.wait_for_path(&lock_key).await;
+        first_backend
+            .write_text(&first_id, "first", WritePrecondition::None, &operation())
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    first.abort();
+    let _ = first.await;
+    let guarded_after_abort = client_quarantined(&path);
+    let second_backend = backend.clone();
+    let second_id = identity.clone();
+    let mut second = tokio::spawn(async move {
+        second_backend
+            .write_text(&second_id, "second", WritePrecondition::None, &operation())
+            .await
+    });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    let blocked =
+        matches!(early, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict);
+    client.rig.collect().await;
+    let before_first_reply = fs_count(&client.rig, "fs/write_text_file");
+    let second_frame = fs_frames(&client.rig, "fs/write_text_file").get(1).cloned();
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id, "result":{}}))
+        .await;
+    if let Some(frame) = second_frame {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    if !second.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
+        if !second.is_finished() {
+            second.abort();
+            let _ = second.await;
+        }
+    }
+    wait_pending(&client.rig, 0).await;
+    assert!(guarded_after_abort && blocked && before_first_reply == 1,
+        "outer owner abort exposed an active write: guarded={guarded_after_abort}, blocked={blocked}, writes={before_first_reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_write_does_not_send_through_forged_lexical_alias() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("lexical-alias.txt");
+    let directory = client.cwd.join("alias-directory");
+    std::fs::create_dir_all(&directory).unwrap();
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let mut alias = identity.clone();
+    alias.logical_path = directory.join("..").join(path.file_name().unwrap());
+    let first_backend = backend.clone();
+    let first_identity = identity.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(
+                &first_identity,
+                "first",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let first_id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    let mut second = tokio::spawn(async move {
+        backend
+            .write_text(&alias, "second", WritePrecondition::None, &operation())
+            .await
+    });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    let rejected = matches!(early, Ok(Ok(Err(ref error)))
+        if matches!(error.kind(), BackendErrorKind::Denied | BackendErrorKind::Conflict));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while fs_count(&client.rig, "fs/write_text_file") < 2 && tokio::time::Instant::now() < deadline
+    {
+        client.rig.collect().await;
+    }
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    assert_eq!(frames[0]["id"], first_id);
+    for frame in &frames {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    if !second.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
+        if !second.is_finished() {
+            second.abort();
+            let _ = second.await;
+        }
+    }
+    assert!(
+        rejected && frames.len() == 1,
+        "forged lexical path escaped the pending write: rejected={rejected}, writes={}",
+        frames.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_late_success_keeps_another_same_id_unknown() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("late-success-same-id.txt");
+    let cancel = CancellationToken::new();
+    let (ctx, logical) = client.context_for(&path, cancel.clone());
+    let write = tokio::spawn(async move {
+        ctx.commit_text(&logical, "first", WritePrecondition::None)
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(2), write)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), BackendErrorKind::CommitUnknown);
+    let operation_id = error.operation_id.unwrap();
+    let authority = "client".to_string();
+    workspace_mutations().note_unconfirmed(&authority, &path, &operation_id, &operation().owner);
+    assert!(
+        !workspace_mutations().clear_rejected(&authority, &path, &operation_id),
+        "one ID cannot identify two separate unresolved operations"
+    );
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id, "result":{}}))
+        .await;
+    wait_pending(&client.rig, 0).await;
+    assert!(
+        client_quarantined(&path),
+        "the receipt must not clear another operation"
+    );
+    // Once this receipt's ticket is settled, a separate proof can uniquely
+    // identify and resolve the independently registered legacy obligation.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !workspace_mutations().clear_rejected(&authority, &path, &operation_id) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "own ticket did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!client_quarantined(&path));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_client_write_during_revision_read_releases_admission() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("drop-during-revision-read.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first_backend = backend.clone();
+    let first_identity = identity.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(
+                &first_identity,
+                "first",
+                WritePrecondition::CheckRevision(tools::TextRevision {
+                    token: "not-used-before-read".into(),
+                }),
+                &operation(),
+            )
+            .await
+    });
+    let read_id = wait_method_id(&mut client.rig, "fs/read_text_file", 1).await;
+    assert!(
+        client_quarantined(&path),
+        "revision preflight must already hold admission"
+    );
+    first.abort();
+    let _ = first.await;
+    assert!(
+        !client_quarantined(&path),
+        "dropping before the write must release admission"
+    );
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":read_id,
+        "result":{"content":DISK_ORIGINAL}}))
+        .await;
+    wait_pending(&client.rig, 0).await;
+    let editor = Editor::new().insert(&path, DISK_ORIGINAL);
+    let retry = tokio::spawn(async move {
+        backend
+            .write_text(&identity, "second", WritePrecondition::None, &operation())
+            .await
+    });
+    drive(&mut client.rig, &editor, Drive::All, retry)
+        .await
+        .expect("admission should be reusable");
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_client_writer_keeps_unknown_after_background_error() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("drop-before-background-error.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first_backend = backend.clone();
+    let first_identity = identity.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(
+                &first_identity,
+                "first",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    first.abort();
+    let _ = first.await;
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id,
+        "error":{"code":-32603,"message":"internal error"}}))
+        .await;
+    wait_pending(&client.rig, 0).await;
+    // The background owner has now released its actual path guard; the
+    // remaining quarantine must not depend on that guard still being live.
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let key = path.display().to_string();
+    let guard = tokio::time::timeout(Duration::from_secs(2), lock.wait_for_path(&key))
+        .await
+        .expect("background path guard was not released");
+    drop(guard);
+    assert!(
+        client_quarantined(&path),
+        "internal error after abort must remain unknown"
+    );
+    let retry = backend
+        .write_text(&identity, "second", WritePrecondition::None, &operation())
+        .await;
+    assert!(matches!(retry, Err(ref error) if error.kind() == BackendErrorKind::Conflict));
+    client.rig.collect().await;
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_write_blocks_local_symlink_alias_while_pending() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("symlink-target.txt");
+    let alias = client.cwd.join("symlink-alias.txt");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let backend = client.files.clone();
+    let first_identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let alias_identity = backend
+        .resolve(&alias, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    assert_ne!(first_identity.logical_path, alias_identity.logical_path);
+    let first_backend = backend.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(
+                &first_identity,
+                "first",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let first_id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    let mut second = tokio::spawn(async move {
+        backend
+            .write_text(
+                &alias_identity,
+                "second",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    let rejected =
+        matches!(early, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while fs_count(&client.rig, "fs/write_text_file") < 2 && tokio::time::Instant::now() < deadline
+    {
+        client.rig.collect().await;
+    }
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    assert_eq!(frames[0]["id"], first_id);
+    for frame in &frames {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    if !second.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
+        if !second.is_finished() {
+            second.abort();
+            let _ = second.await;
+        }
+    }
+    assert!(
+        rejected && frames.len() == 1,
+        "symlink alias escaped the pending write: rejected={rejected}, writes={}",
+        frames.len()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_symlink_preflight_drop_releases_both_admissions() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let target = client.touch("symlink-preflight-target.txt");
+    let alias = client.cwd.join("symlink-preflight-alias.txt");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&alias, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first = tokio::spawn(async move {
+        backend
+            .write_text(
+                &identity,
+                "first",
+                WritePrecondition::CheckRevision(tools::TextRevision {
+                    token: "unanswered-read".into(),
+                }),
+                &operation(),
+            )
+            .await
+    });
+    let read_id = wait_method_id(&mut client.rig, "fs/read_text_file", 1).await;
+    assert!(
+        client_quarantined(&alias) && client_quarantined(&target),
+        "both logical and verified physical paths need preflight admission"
+    );
+    first.abort();
+    let _ = first.await;
+    assert!(
+        !client_quarantined(&alias) && !client_quarantined(&target),
+        "dropping an unsent write must release both admissions"
+    );
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":read_id,
+        "result":{"content":DISK_ORIGINAL}}))
+        .await;
+    wait_pending(&client.rig, 0).await;
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_symlink_receipts_settle_own_admissions_only() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let authority = "client".to_string();
+    for (index, rejected) in [false, true].into_iter().enumerate() {
+        let target = client.touch(&format!("symlink-receipt-target-{index}.txt"));
+        let alias = client
+            .cwd
+            .join(format!("symlink-receipt-alias-{index}.txt"));
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        let backend = client.files.clone();
+        let identity = backend
+            .resolve(&alias, FileIntent::Write, &operation())
+            .await
+            .unwrap();
+        let first = tokio::spawn(async move {
+            backend
+                .write_text(&identity, "first", WritePrecondition::None, &operation())
+                .await
+        });
+        let id = wait_method_id(&mut client.rig, "fs/write_text_file", index + 1).await;
+        assert!(client_quarantined(&alias) && client_quarantined(&target));
+        let other_id = format!("independent-unknown-{index}");
+        workspace_mutations().note_unconfirmed(&authority, &target, &other_id, &operation().owner);
+        let response = if rejected {
+            json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32602,"message":"invalid"}})
+        } else {
+            json!({"jsonrpc":"2.0", "id":id, "result":{}})
+        };
+        client.rig.send_value(response).await;
+        let result = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap();
+        if rejected {
+            assert!(
+                matches!(result, Err(ref error) if error.kind() != BackendErrorKind::CommitUnknown)
+            );
+        } else {
+            assert!(
+                result.is_ok(),
+                "valid success receipt must settle its tickets: {result:?}"
+            );
+        }
+        assert!(
+            !client_quarantined(&alias),
+            "logical admission was not settled"
+        );
+        assert!(
+            client_quarantined(&target),
+            "another unknown was incorrectly cleared"
+        );
+        assert!(
+            workspace_mutations().clear_rejected(&authority, &target, &other_id),
+            "the remaining physical-path obligation must be the independent one"
+        );
+        assert!(!client_quarantined(&target));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_symlink_unknown_retains_both_admissions() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let target = client.touch("symlink-unknown-target.txt");
+    let alias = client.cwd.join("symlink-unknown-alias.txt");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&alias, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let target_identity = backend
+        .resolve(&target, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first_backend = backend.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(&identity, "first", WritePrecondition::None, &operation())
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id,
+        "error":{"code":-32603,"message":"internal error"}}))
+        .await;
+    let result = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(ref error) if error.kind() == BackendErrorKind::CommitUnknown
+        && error.quarantine_recorded())
+    );
+    assert!(
+        client_quarantined(&alias) && client_quarantined(&target),
+        "unknown client write must retain both admissions"
+    );
+    let retry = backend
+        .write_text(
+            &target_identity,
+            "second",
+            WritePrecondition::None,
+            &operation(),
+        )
+        .await;
+    assert!(matches!(retry, Err(ref error) if error.kind() == BackendErrorKind::Conflict));
+    client.rig.collect().await;
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_write_keeps_logical_admission_after_symlink_retarget() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let first_target = client.touch("retarget-old.txt");
+    let second_target = client.touch("retarget-new.txt");
+    let alias = client.cwd.join("retarget-alias.txt");
+    std::os::unix::fs::symlink(&first_target, &alias).unwrap();
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&alias, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first_backend = backend.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(&identity, "first", WritePrecondition::None, &operation())
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&second_target, &alias).unwrap();
+    let retargeted = backend
+        .resolve(&alias, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let retry = tokio::time::timeout(
+        Duration::from_millis(500),
+        backend.write_text(&retargeted, "second", WritePrecondition::None, &operation()),
+    )
+    .await;
+    let blocked = matches!(retry, Ok(Err(ref error)) if error.kind() == BackendErrorKind::Conflict);
+    client.rig.collect().await;
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    assert_eq!(frames[0]["id"], id);
+    for frame in &frames {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        blocked && frames.len() == 1,
+        "retargeting removed protection for the same logical client path"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirmed_client_reply_is_not_requarantined_when_caller_polls_cancel_later() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("reply-before-caller-poll.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let op = operation();
+    let cancel = op.cancel.clone();
+    let mut write = Box::pin(backend.write_text(&identity, "first", WritePrecondition::None, &op));
+    assert!(
+        futures::poll!(write.as_mut()).is_pending(),
+        "write must be waiting on the client"
+    );
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    // Leave the caller future unpolled while both cancellation and a valid
+    // receipt become ready. An independent lock waiter proves the background
+    // owner finished handling the receipt before the caller polls again.
+    cancel.cancel();
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id, "result":{}}))
+        .await;
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let key = path.display().to_string();
+    let waiter = tokio::spawn(async move {
+        let _guard = lock.wait_for_path(&key).await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("background receipt owner still holds the path")
+        .expect("lock waiter failed");
+    let result = write.await;
+    assert!(
+        result.is_ok(),
+        "a confirmed write must not become unknown: {result:?}"
+    );
+    assert!(
+        !client_quarantined(&path),
+        "a confirmed write must not be quarantined again"
+    );
+    wait_pending(&client.rig, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_close_retains_sent_client_write_until_late_receipt() {
+    let limits = acp::ServerLimits {
+        cleanup_soft: Duration::from_millis(200),
+        cleanup_hard: Duration::from_millis(700),
+        ..Default::default()
+    };
+    let mut rig = AcpTestRig::start_with(ProtocolFlavor::V1, limits).await;
+    rig.set_client_capabilities(json!({"fs":{"readTextFile":true,"writeTextFile":true}}));
+    assert!(rig.initialize().await["result"].is_object());
+    let session = rig.open_session().await;
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let path = cwd.join("session-close-late-write.txt");
+    std::fs::write(&path, DISK_ORIGINAL).unwrap();
+    let workspace = tools::WorkspaceIdentity::new("native".into(), cwd, vec![]).unwrap();
+    let peer = rig.gateway().peer();
+    let backend = Arc::new(ClientFileBackend::new(
+        peer.clone(),
+        session.clone(),
+        workspace,
+        FsCaps::new(true, true)
+            .with_peer(peer, session.clone())
+            .with_timeout(Duration::from_secs(5)),
+    ));
+    let mut op = operation();
+    op.owner.session_id = session.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &op)
+        .await
+        .unwrap();
+    let first = tokio::spawn(async move {
+        backend
+            .write_text(&identity, "first", WritePrecondition::None, &op)
+            .await
+    });
+    let id = wait_method_id(&mut rig, "fs/write_text_file", 1).await;
+    first.abort();
+    let _ = first.await;
+    let close = tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.call("session/close", json!({"sessionId":session})),
+    )
+    .await
+    .expect("session close must be bounded");
+    let pending_after_close = rig.pending_reverse_requests();
+    let preserved_session = rig.gateway().lifecycle().session(&session).is_some();
+    rig.send_value(json!({"jsonrpc":"2.0", "id":id, "result":{}}))
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while client_quarantined(&path) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let settled = !client_quarantined(&path);
+    let retry = if close.get("error").is_some() && settled {
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(4),
+                rig.call("session/close", json!({"sessionId":session})),
+            )
+            .await
+            .expect("session close retry must be bounded"),
+        )
+    } else {
+        None
+    };
+    assert!(close.get("error").is_some() && preserved_session && pending_after_close == 1 && settled
+        && retry.as_ref().is_some_and(|reply| reply.get("result").is_some()),
+        "unconfirmed close must retain original reply owner until the late receipt: close={close}, preserved={preserved_session}, pending={pending_after_close}, settled={settled}, retry={retry:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_disconnect_leaves_sent_write_unknown_after_actual_owner_exits() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("disconnect-write-owner.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first = tokio::spawn(async move {
+        backend
+            .write_text(&identity, "first", WritePrecondition::None, &operation())
+            .await
+    });
+    let _id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    first.abort();
+    let _ = first.await;
+    client.rig.close_client().await;
+    client.rig.join_agent().await;
+    wait_pending(&client.rig, 0).await;
+    // Acquire from a different task so task-ID reentrancy cannot counterfeit
+    // the background owner's exit.
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let key = path.display().to_string();
+    let waiter = tokio::spawn(async move {
+        let _guard = lock.wait_for_path(&key).await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("write task retained its guard after disconnect")
+        .expect("lock waiter failed");
+    assert!(
+        client_quarantined(&path),
+        "a disconnected sent write is still unknown"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_close_rejects_client_write_queued_before_task_registration() {
+    let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"fs":{"readTextFile":true,"writeTextFile":true}}));
+    assert!(rig.initialize().await["result"].is_object());
+    let session = rig.open_session().await;
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let path = cwd.join("close-before-write-registration.txt");
+    std::fs::write(&path, DISK_ORIGINAL).unwrap();
+    let backend = rig
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .unwrap()
+        .handle()
+        .tool_bridge()
+        .unwrap()
+        .files()
+        .unwrap();
+    assert_eq!(
+        backend.authority(),
+        "client",
+        "exercise the actual session client backend"
+    );
+    let mut op = operation();
+    op.owner.session_id = session.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &op)
+        .await
+        .unwrap();
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let key = path.display().to_string();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        let _guard = lock.wait_for_path(&key).await;
+        let _ = held_tx.send(());
+        let _ = release_rx.await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), held_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut write = Box::pin(backend.write_text(&identity, "late", WritePrecondition::None, &op));
+    assert!(
+        futures::poll!(write.as_mut()).is_pending(),
+        "write must already be queued before close"
+    );
+    let close = tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.call("session/close", json!({"sessionId":session})),
+    )
+    .await
+    .unwrap();
+    assert!(
+        close.get("result").is_some(),
+        "nothing was sent before close: {close}"
+    );
+    release_tx.send(()).unwrap();
+    holder.await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(400), write.as_mut()).await;
+    let refused = matches!(early, Ok(Err(ref error))
+        if matches!(error.kind(), BackendErrorKind::Cancelled | BackendErrorKind::Denied));
+    rig.collect().await;
+    let frames = fs_frames(&rig, "fs/write_text_file");
+    for frame in &frames {
+        rig.send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    if !refused {
+        let _ = tokio::time::timeout(Duration::from_secs(2), write.as_mut()).await;
+    }
+    assert!(
+        refused && frames.is_empty(),
+        "a write registered after session close: refused={refused}, frames={}",
+        frames.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_reverse_rpc_quota_rejection_is_proved_unsent() {
+    let limits = acp::ServerLimits {
+        reverse_rpcs_per_connection: 1,
+        ..Default::default()
+    };
+    let mut rig = AcpTestRig::start_with(ProtocolFlavor::V1, limits).await;
+    rig.set_client_capabilities(json!({"fs":{"readTextFile":true,"writeTextFile":true}}));
+    assert!(rig.initialize().await["result"].is_object());
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let first_path = cwd.join("quota-held.txt");
+    let target = cwd.join("quota-rejected.txt");
+    std::fs::write(&first_path, DISK_ORIGINAL).unwrap();
+    std::fs::write(&target, DISK_ORIGINAL).unwrap();
+    let workspace = tools::WorkspaceIdentity::new("native".into(), cwd, vec![]).unwrap();
+    let peer = rig.gateway().peer();
+    let backend: Arc<dyn FileBackend> = Arc::new(ClientFileBackend::new(
+        peer.clone(),
+        "sess-editor".into(),
+        workspace,
+        FsCaps::new(true, true)
+            .with_peer(peer, "sess-editor")
+            .with_timeout(Duration::from_secs(5)),
+    ));
+    let first_id = backend
+        .resolve(&first_path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let target_id = backend
+        .resolve(&target, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first_backend = backend.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(&first_id, "held", WritePrecondition::None, &operation())
+            .await
+    });
+    let held_id = wait_method_id(&mut rig, "fs/write_text_file", 1).await;
+    assert_eq!(
+        rig.pending_reverse_requests(),
+        1,
+        "first request must consume the actual quota"
+    );
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        backend.write_text(&target_id, "second", WritePrecondition::None, &operation()),
+    )
+    .await
+    .expect("quota rejection must be bounded")
+    .unwrap_err();
+    let quarantined = client_quarantined(&target);
+    rig.collect().await;
+    let frames_before_release = fs_count(&rig, "fs/write_text_file");
+    rig.send_value(json!({"jsonrpc":"2.0", "id":held_id, "result":{}}))
+        .await;
+    assert!(tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_ok());
+    wait_pending(&rig, 0).await;
+    let retry = if !quarantined && error.kind() != BackendErrorKind::CommitUnknown {
+        let editor = Editor::new().insert(&target, DISK_ORIGINAL);
+        let task = tokio::spawn(async move {
+            backend
+                .write_text(&target_id, "retry", WritePrecondition::None, &operation())
+                .await
+        });
+        Some(drive(&mut rig, &editor, Drive::All, task).await)
+    } else {
+        None
+    };
+    assert!(error.kind() != BackendErrorKind::CommitUnknown && !quarantined
+        && frames_before_release == 1 && matches!(retry.as_ref(), Some(Ok(_))),
+        "locally rejected write is known unsent: error={error:?}, quarantined={quarantined}, frames={frames_before_release}, retry={retry:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_closed_peer_queue_rejection_is_proved_unsent() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let target = client.touch("peer-queue-closed.txt");
+    let backend = client.files.clone();
+    let target_id = backend
+        .resolve(&target, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let peer = client.rig.gateway().peer();
+    client.rig.close_client().await;
+    client.rig.join_agent().await;
+    // This separate read has no mutation and proves that the actual peer
+    // queue rejects sends. Merely seeing an internal error would not prove it.
+    let probe = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer.request(
+            acp::ClientMethod::ReadTextFile,
+            json!({"sessionId":"sess-editor", "path":target.display().to_string()}),
+            acp::ResourceOwner::new(peer.connection_id(), "sess-editor"),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("closed queue probe must be bounded")
+    .unwrap_err();
+    assert_eq!(
+        probe.message, "peer loop closed",
+        "the peer queue must be closed before the write"
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        backend.write_text(
+            &target_id,
+            "never-sent",
+            WritePrecondition::None,
+            &operation(),
+        ),
+    )
+    .await
+    .expect("closed queue rejection must be bounded");
+    let error = result.unwrap_err();
+    assert!(
+        error.kind() != BackendErrorKind::CommitUnknown && !client_quarantined(&target),
+        "a write rejected by the closed send queue must release admission: {error:?}"
+    );
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_client_call_before_worker_dispatch_never_sends_write() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("drop-before-worker-dispatch.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let op = operation();
+    let mut write = Box::pin(backend.write_text(&identity, "first", WritePrecondition::None, &op));
+    assert!(futures::poll!(write.as_mut()).is_pending());
+    // On a current-thread runtime a freshly spawned task cannot run until this
+    // test yields. The ticket exists, while the peer has received no request.
+    assert!(
+        client_quarantined(&path),
+        "preflight admission must be present"
+    );
+    assert_eq!(
+        client.rig.pending_reverse_requests(),
+        0,
+        "worker has not run"
+    );
+    drop(write);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while client_quarantined(&path) && tokio::time::Instant::now() < deadline {
+        tokio::task::yield_now().await;
+    }
+    let guarded = client_quarantined(&path);
+    client.rig.collect().await;
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    for frame in &frames {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    if !frames.is_empty() {
+        wait_pending(&client.rig, 0).await;
+    }
+    assert!(!guarded && frames.is_empty(),
+        "a dropped unsent call must release admission without sending: quarantined={guarded}, frames={}", frames.len());
+    let editor = Editor::new().insert(&path, DISK_ORIGINAL);
+    let retry = tokio::spawn(async move {
+        backend
+            .write_text(&identity, "second", WritePrecondition::None, &operation())
+            .await
+    });
+    drive(&mut client.rig, &editor, Drive::All, retry)
+        .await
+        .expect("known-unsent path must be reusable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_close_rejects_direct_backend_queued_before_task_registration() {
+    let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"fs":{"readTextFile":true,"writeTextFile":true}}));
+    assert!(rig.initialize().await["result"].is_object());
+    let session = rig.open_session().await;
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let path = cwd.join("close-before-direct-write-registration.txt");
+    std::fs::write(&path, DISK_ORIGINAL).unwrap();
+    // Construct through the public API, with the same real session id but no
+    // SessionPermit. It must not enqueue an RPC after that session is closed.
+    let workspace = tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let peer = rig.gateway().peer();
+    let backend: Arc<dyn FileBackend> = Arc::new(ClientFileBackend::new(
+        peer.clone(),
+        session.clone(),
+        workspace,
+        FsCaps::new(true, true)
+            .with_peer(peer, session.clone())
+            .with_timeout(Duration::from_secs(5)),
+    ));
+    let mut op = operation();
+    op.owner.session_id = session.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &op)
+        .await
+        .unwrap();
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let key = path.display().to_string();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        let _guard = lock.wait_for_path(&key).await;
+        let _ = held_tx.send(());
+        let _ = release_rx.await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), held_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut write = Box::pin(backend.write_text(&identity, "late", WritePrecondition::None, &op));
+    assert!(
+        futures::poll!(write.as_mut()).is_pending(),
+        "write must already be queued before close"
+    );
+    let close = tokio::time::timeout(
+        Duration::from_secs(4),
+        rig.call("session/close", json!({"sessionId":session})),
+    )
+    .await
+    .unwrap();
+    assert!(
+        close.get("result").is_some(),
+        "nothing was sent before close: {close}"
+    );
+    release_tx.send(()).unwrap();
+    holder.await.unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(400), write.as_mut()).await;
+    let refused = matches!(early, Ok(Err(ref error))
+        if matches!(error.kind(), BackendErrorKind::Cancelled | BackendErrorKind::Denied));
+    rig.collect().await;
+    let frames = fs_frames(&rig, "fs/write_text_file");
+    for frame in &frames {
+        rig.send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    if !refused {
+        let _ = tokio::time::timeout(Duration::from_secs(2), write.as_mut()).await;
+    }
+    assert!(
+        refused && frames.is_empty(),
+        "a write registered after session close: refused={refused}, frames={}",
+        frames.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reloaded_session_does_not_reauthorize_old_direct_client_backend() {
+    let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"fs":{"readTextFile":true,"writeTextFile":true}}));
+    assert!(rig.initialize().await["result"].is_object());
+    let session = rig.open_session().await;
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let path = cwd.join("direct-backend-session-generation.txt");
+    std::fs::write(&path, DISK_ORIGINAL).unwrap();
+    let workspace = tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let peer = rig.gateway().peer();
+    let old: Arc<dyn FileBackend> = Arc::new(ClientFileBackend::new(
+        peer.clone(),
+        session.clone(),
+        workspace.clone(),
+        FsCaps::new(true, true)
+            .with_peer(peer.clone(), session.clone())
+            .with_timeout(Duration::from_secs(5)),
+    ));
+    let mut op = operation();
+    op.owner.session_id = session.clone();
+    let old_identity = old.resolve(&path, FileIntent::Write, &op).await.unwrap();
+    let close = rig
+        .call("session/close", json!({"sessionId":session}))
+        .await;
+    assert!(
+        close.get("result").is_some(),
+        "initial close failed: {close}"
+    );
+    let closed_backend = ClientFileBackend::new(
+        peer.clone(),
+        session.clone(),
+        workspace.clone(),
+        FsCaps::new(true, true).with_peer(peer.clone(), session.clone()),
+    );
+    let closed = tokio::time::timeout(
+        Duration::from_millis(400),
+        closed_backend.write_text(&old_identity, "closed", WritePrecondition::None, &op),
+    )
+    .await;
+    rig.collect().await;
+    let closed_frames = fs_frames(&rig, "fs/write_text_file");
+    for frame in &closed_frames {
+        rig.send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    assert!(matches!(closed, Ok(Err(ref error)) if error.kind() == BackendErrorKind::Denied)
+        && closed_frames.is_empty(),
+        "a backend constructed after close must reject without a frame: closed={closed:?}, frames={}", closed_frames.len());
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId":session, "cwd":cwd.display().to_string(), "mcpServers":[]}),
+        )
+        .await;
+    assert!(
+        loaded.get("result").is_some(),
+        "same-session load failed: {loaded}"
+    );
+    let mut stale = Box::pin(old.write_text(&old_identity, "stale", WritePrecondition::None, &op));
+    let early = tokio::time::timeout(Duration::from_millis(400), stale.as_mut()).await;
+    let refused = matches!(early, Ok(Err(ref error))
+        if matches!(error.kind(), BackendErrorKind::Cancelled | BackendErrorKind::Denied));
+    rig.collect().await;
+    let stale_frames = fs_frames(&rig, "fs/write_text_file");
+    for frame in &stale_frames {
+        rig.send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    if !refused {
+        let _ = tokio::time::timeout(Duration::from_secs(2), stale.as_mut()).await;
+    }
+    drop(stale);
+    let mut fresh_ok = false;
+    if refused && stale_frames.is_empty() {
+        let fresh: Arc<dyn FileBackend> = Arc::new(ClientFileBackend::new(
+            peer.clone(),
+            session.clone(),
+            workspace,
+            FsCaps::new(true, true)
+                .with_peer(peer, session.clone())
+                .with_timeout(Duration::from_secs(5)),
+        ));
+        let identity = fresh.resolve(&path, FileIntent::Write, &op).await.unwrap();
+        let editor = Editor::new().insert(&path, DISK_ORIGINAL);
+        let task = tokio::spawn(async move {
+            fresh
+                .write_text(&identity, "fresh", WritePrecondition::None, &op)
+                .await
+        });
+        fresh_ok = drive(&mut rig, &editor, Drive::All, task).await.is_ok();
+    }
+    assert!(refused && stale_frames.is_empty() && fresh_ok,
+        "a reloaded session must get a new backend generation: refused={refused}, stale_frames={}, fresh_ok={fresh_ok}",
+        stale_frames.len());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_write_blocks_local_hardlink_alias_while_pending() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("hardlink-target.txt");
+    let alias = client.cwd.join("hardlink-alias.txt");
+    std::fs::hard_link(&path, &alias).unwrap();
+    let backend = client.files.clone();
+    let first_identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let alias_identity = backend
+        .resolve(&alias, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    assert_ne!(first_identity.logical_path, alias_identity.logical_path);
+    let first_backend = backend.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(
+                &first_identity,
+                "first",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let first_id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    let mut second = tokio::spawn(async move {
+        backend
+            .write_text(
+                &alias_identity,
+                "second",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut second).await;
+    let rejected =
+        matches!(early, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while fs_count(&client.rig, "fs/write_text_file") < 2 && tokio::time::Instant::now() < deadline
+    {
+        client.rig.collect().await;
+    }
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    assert_eq!(frames[0]["id"], first_id);
+    for frame in &frames {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    if !second.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut second).await;
+        if !second.is_finished() {
+            second.abort();
+            let _ = second.await;
+        }
+    }
+    assert!(
+        rejected && frames.len() == 1,
+        "hardlink alias escaped the pending write: rejected={rejected}, writes={}",
+        frames.len()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_write_rejects_inode_change_during_revision_preflight() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("inode-change-preflight.txt");
+    let backend = client.files.clone();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let read_backend = backend.clone();
+    let read_id = identity.clone();
+    let read = tokio::spawn(async move { read_backend.read_text(&read_id, &operation()).await });
+    let first_read = wait_method_id(&mut client.rig, "fs/read_text_file", 1).await;
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":first_read,
+        "result":{"content":DISK_ORIGINAL}}))
+        .await;
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let revision = match snapshot {
+        TextSnapshot::Present { revision, .. } => revision,
+        other => panic!("expected present file: {other:?}"),
+    };
+    let write_backend = backend.clone();
+    let write_id = identity.clone();
+    let mut write = tokio::spawn(async move {
+        write_backend
+            .write_text(
+                &write_id,
+                "changed",
+                WritePrecondition::CheckRevision(revision),
+                &operation(),
+            )
+            .await
+    });
+    let second_read = wait_method_id(&mut client.rig, "fs/read_text_file", 2).await;
+    let old = client.cwd.join("inode-change-old.txt");
+    std::fs::rename(&path, &old).unwrap();
+    std::fs::write(&path, DISK_ORIGINAL).unwrap();
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":second_read,
+        "result":{"content":DISK_ORIGINAL}}))
+        .await;
+    let early = tokio::time::timeout(Duration::from_millis(400), &mut write).await;
+    let rejected =
+        matches!(early, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict);
+    client.rig.collect().await;
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    for frame in &frames {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    if !write.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), &mut write).await;
+    }
+    assert!(rejected && frames.is_empty() && !client_quarantined(&path),
+        "same-content inode replacement must fail before the write: rejected={rejected}, frames={}, quarantined={}",
+        frames.len(), client_quarantined(&path));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_hardlink_admission_settles_after_own_receipt() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let first_path = client.touch("hardlink-success-a.txt");
+    let second_path = client.cwd.join("hardlink-success-b.txt");
+    let third_path = client.cwd.join("hardlink-success-c.txt");
+    std::fs::hard_link(&first_path, &second_path).unwrap();
+    std::fs::hard_link(&first_path, &third_path).unwrap();
+    let backend = client.files.clone();
+    let first_id = backend
+        .resolve(&first_path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let second_id = backend
+        .resolve(&second_path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let third_id = backend
+        .resolve(&third_path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first_backend = backend.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(&first_id, "first", WritePrecondition::None, &operation())
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    let second_backend = backend.clone();
+    let second_identity = second_id.clone();
+    let mut second = tokio::spawn(async move {
+        second_backend
+            .write_text(
+                &second_identity,
+                "second",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let third_backend = backend.clone();
+    let third_identity = third_id.clone();
+    let mut third = tokio::spawn(async move {
+        third_backend
+            .write_text(
+                &third_identity,
+                "third",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let second_result = tokio::time::timeout(Duration::from_millis(400), &mut second).await;
+    let third_result = tokio::time::timeout(Duration::from_millis(400), &mut third).await;
+    let blocked = matches!(second_result, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict)
+        && matches!(third_result, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict);
+    client.rig.collect().await;
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    assert_eq!(frames[0]["id"], id);
+    for frame in &frames {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    let first_result = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    for task in [&mut second, &mut third] {
+        if !task.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut *task).await;
+            if !task.is_finished() {
+                task.abort();
+                let _ = (&mut *task).await;
+            }
+        }
+    }
+    let mut retry_ok = false;
+    if blocked && frames.len() == 1 && first_result.is_ok() {
+        let editor = Editor::new().insert(&third_path, DISK_ORIGINAL);
+        let retry = tokio::spawn(async move {
+            backend
+                .write_text(&third_id, "retry", WritePrecondition::None, &operation())
+                .await
+        });
+        retry_ok = drive(&mut client.rig, &editor, Drive::All, retry)
+            .await
+            .is_ok();
+    }
+    assert!(blocked && frames.len() == 1 && first_result.is_ok() && retry_ok,
+        "each hardlink must wait for its own shared inode's receipt: blocked={blocked}, frames={}, first={first_result:?}, retry={retry_ok}", frames.len());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_hardlink_unknown_blocks_all_aliases() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let first_path = client.touch("hardlink-unknown-a.txt");
+    let second_path = client.cwd.join("hardlink-unknown-b.txt");
+    let third_path = client.cwd.join("hardlink-unknown-c.txt");
+    std::fs::hard_link(&first_path, &second_path).unwrap();
+    std::fs::hard_link(&first_path, &third_path).unwrap();
+    let backend = client.files.clone();
+    let first_id = backend
+        .resolve(&first_path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let second_id = backend
+        .resolve(&second_path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let third_id = backend
+        .resolve(&third_path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let first_backend = backend.clone();
+    let first = tokio::spawn(async move {
+        first_backend
+            .write_text(&first_id, "first", WritePrecondition::None, &operation())
+            .await
+    });
+    let id = wait_method_id(&mut client.rig, "fs/write_text_file", 1).await;
+    client
+        .rig
+        .send_value(json!({"jsonrpc":"2.0", "id":id,
+        "error":{"code":-32603,"message":"internal error"}}))
+        .await;
+    let first_result = tokio::time::timeout(Duration::from_secs(2), first)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_backend = backend.clone();
+    let mut second = tokio::spawn(async move {
+        second_backend
+            .write_text(&second_id, "second", WritePrecondition::None, &operation())
+            .await
+    });
+    let mut third = tokio::spawn(async move {
+        backend
+            .write_text(&third_id, "third", WritePrecondition::None, &operation())
+            .await
+    });
+    let second_result = tokio::time::timeout(Duration::from_millis(400), &mut second).await;
+    let third_result = tokio::time::timeout(Duration::from_millis(400), &mut third).await;
+    let blocked = matches!(second_result, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict)
+        && matches!(third_result, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict);
+    client.rig.collect().await;
+    let frames = fs_frames(&client.rig, "fs/write_text_file");
+    for frame in frames.iter().skip(1) {
+        client
+            .rig
+            .send_value(json!({"jsonrpc":"2.0", "id":frame["id"], "result":{}}))
+            .await;
+    }
+    for task in [&mut second, &mut third] {
+        if !task.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut *task).await;
+            if !task.is_finished() {
+                task.abort();
+                let _ = (&mut *task).await;
+            }
+        }
+    }
+    assert!(matches!(first_result, Err(ref error) if error.kind() == BackendErrorKind::CommitUnknown)
+        && blocked && frames.len() == 1,
+        "a sent unknown must protect all hardlink aliases: first={first_result:?}, blocked={blocked}, frames={}", frames.len());
 }

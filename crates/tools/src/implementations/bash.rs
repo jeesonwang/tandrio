@@ -10,12 +10,13 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::backends::{
-    combine_model_text, CommandBackend, CommandExit, CommandHandle, CommandOutput, CommandSpec,
+    combine_model_text, command_model_text, ByteStream, CommandBackend, CommandCompletion,
+    CommandExit, CommandHandle, CommandOutput, CommandSpec,
 };
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::shell_state::ShellState;
-use crate::tasks::{cached_output, BackgroundTask, TaskRegistry, TaskStatus};
+use crate::tasks::{finished_status, BackgroundTask, TaskRegistry, TaskStatus};
 use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
 
 fn schema_default_timeout_ms() -> Option<u64> {
@@ -112,8 +113,38 @@ fn background_prompt(output: &str, id: &str) -> String {
     body
 }
 
-fn spawn_failed(summary: String, err: impl std::fmt::Display) -> ToolRunResult {
-    ToolRunResult::new(false, format!("failed to spawn command: {err}"), summary)
+fn backend_failure(summary: String, phase: &str, err: crate::BackendError) -> ToolRunResult {
+    use crate::BackendErrorKind;
+    let outcome = if err.kind() == BackendErrorKind::Cancelled {
+        protocol::InvocationOutcome::Cancelled
+    } else {
+        protocol::InvocationOutcome::Failed
+    };
+    // Backend messages can contain client responses, environment values or
+    // command output. Only controlled categories reach model-visible history.
+    let detail = match err.kind() {
+        BackendErrorKind::NotFound => "resource not found",
+        BackendErrorKind::Denied
+            if err.message == "sandbox required but no OS sandbox is available" =>
+        {
+            "sandbox required but no OS sandbox is available"
+        }
+        BackendErrorKind::Denied => "permission denied",
+        BackendErrorKind::Unsupported => "operation unsupported",
+        BackendErrorKind::Conflict => "operation conflict",
+        BackendErrorKind::CommitUnknown => "operation outcome unconfirmed",
+        BackendErrorKind::Cancelled => "cancelled",
+        BackendErrorKind::Io => "backend I/O error",
+    };
+    ToolRunResult::from_outcome(
+        outcome,
+        format!("failed to {phase} command: {detail}"),
+        summary,
+    )
+}
+
+fn spawn_failed(summary: String, err: crate::BackendError) -> ToolRunResult {
+    backend_failure(summary, "spawn", err)
 }
 
 fn execute_display(
@@ -174,26 +205,20 @@ fn fg_result(exit: &CommandExit) -> (bool, String) {
     }
 }
 
-fn status_from_exit(exit: &CommandExit) -> TaskStatus {
-    if exit.timed_out {
-        return TaskStatus::Killed;
-    }
-    if let Some(signal) = exit.signal {
-        return TaskStatus::Signaled(signal);
-    }
-    if let Some(code) = exit.code {
-        return TaskStatus::Exited(code);
-    }
-    if exit.cancelled {
-        return TaskStatus::Killed;
-    }
-    TaskStatus::Signaled(0)
-}
-
 fn stream_sink(ctx: &ToolContext) -> Option<Arc<dyn Fn(String) + Send + Sync>> {
     let tx = ctx.output.clone()?;
     Some(Arc::new(move |text: String| {
-        let _ = tx.try_send(ToolOutputDelta { text });
+        let _ = tx.try_send(ToolOutputDelta { text, bytes: None });
+    }))
+}
+
+fn byte_stream_sink(ctx: &ToolContext) -> Option<ByteStream> {
+    let tx = ctx.output.clone()?;
+    Some(Arc::new(move |bytes: Vec<u8>, text: String| {
+        let _ = tx.try_send(ToolOutputDelta {
+            text,
+            bytes: Some(bytes),
+        });
     }))
 }
 
@@ -219,21 +244,143 @@ fn spawn_waiter(
     tasks: Arc<TaskRegistry>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let (exit, text) = cached_output(&handle).await;
-        *output.lock().expect("task output") = text;
+        let completion = match handle.wait_completion().await {
+            Ok(completion) => completion,
+            Err(_) => {
+                let mut text = output.lock().expect("task output");
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("command completion unconfirmed");
+                drop(text);
+                let mut slot = status.lock().expect("task status");
+                if slot.is_running() {
+                    *slot = TaskStatus::Unconfirmed;
+                }
+                drop(slot);
+                notify.notify_waiters();
+                return;
+            }
+        };
         {
             let mut slot = status.lock().expect("task status");
             if slot.is_running() {
-                *slot = status_from_exit(&exit);
+                let exit = &completion.exit;
+                *slot = TaskStatus::CleanupPending {
+                    code: exit.code,
+                    signal: exit.signal,
+                    timed_out: exit.timed_out,
+                    cancelled: exit.cancelled,
+                    output_failed: completion.output_failed,
+                };
+            }
+        }
+        let mut text = match handle.output(None).await {
+            Ok(output) => command_model_text(&output),
+            Err(_) => String::new(),
+        };
+        if completion.output_failed {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("command output delivery failed");
+        }
+        *output.lock().expect("task output") = text;
+        if handle.release().await.is_err() {
+            let mut text = output.lock().expect("task output");
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("command cleanup unconfirmed");
+            drop(text);
+            let mut slot = status.lock().expect("task status");
+            if slot.is_running() {
+                let exit = &completion.exit;
+                *slot = TaskStatus::CleanupUnconfirmed {
+                    code: exit.code,
+                    signal: exit.signal,
+                    timed_out: exit.timed_out,
+                    cancelled: exit.cancelled,
+                    output_failed: completion.output_failed,
+                };
+            }
+            drop(slot);
+            notify.notify_waiters();
+            return;
+        }
+        {
+            let mut slot = status.lock().expect("task status");
+            if slot.is_running() {
+                let exit = &completion.exit;
+                *slot = finished_status(
+                    exit.code,
+                    exit.signal,
+                    exit.timed_out,
+                    exit.cancelled,
+                    completion.output_failed,
+                );
             }
         }
         notify.notify_waiters();
         tasks.mark_completed(&completed_seq);
-        let _ = handle.release().await;
     })
 }
 
+fn announce_terminal(
+    ctx: &ToolContext,
+    handle: &Arc<dyn CommandHandle>,
+) -> crate::BackendResult<()> {
+    if let (Some(observer), Some(id)) = (&ctx.terminal_observer, handle.terminal_label()) {
+        handle.attach_presentation(observer.created(&id)?);
+    }
+    Ok(())
+}
+
 impl BashTool {
+    fn retain_task(
+        &self,
+        handle: Arc<dyn CommandHandle>,
+        output: Arc<Mutex<String>>,
+        command: &str,
+        status: TaskStatus,
+    ) -> String {
+        self.tasks.insert(BackgroundTask {
+            command: command.to_string(),
+            handle,
+            output,
+            status: Arc::new(Mutex::new(status)),
+            notify: Arc::new(Notify::new()),
+            waiter: Mutex::new(None),
+            pump: Mutex::new(None),
+            completed_seq: Arc::new(AtomicU64::new(0)),
+            active_waiters: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    fn retain_unconfirmed(
+        &self,
+        handle: Arc<dyn CommandHandle>,
+        output: Option<Arc<Mutex<String>>>,
+        command: &str,
+        summary: String,
+        error: crate::BackendError,
+    ) -> ToolRunResult {
+        let output = output.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
+        {
+            let mut text = output.lock().expect("task output");
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("command completion unconfirmed");
+        }
+        let id = self.retain_task(handle, output, command, TaskStatus::Unconfirmed);
+        let mut result = backend_failure(summary, "wait for", error);
+        result
+            .prompt_text
+            .push_str(&format!("\ncommand completion unconfirmed\ntask_id: {id}"));
+        result
+    }
+
     fn register_background(
         &self,
         command: &str,
@@ -272,11 +419,12 @@ impl BashTool {
     async fn finish_foreground(
         &self,
         handle: Arc<dyn CommandHandle>,
-        exit: CommandExit,
+        completion: CommandCompletion,
         summary: String,
         command: &str,
         timeout_ms: Option<u64>,
     ) -> ToolRunResult {
+        let exit = completion.exit;
         if let Some(shell) = &exit.shell {
             apply_snapshot(&self.state, shell);
         }
@@ -285,8 +433,23 @@ impl BashTool {
             .output(None)
             .await
             .unwrap_or_else(|_| CommandOutput::empty(crate::OutputView::Snapshot));
-        let _ = handle.release().await;
-        let (ok, outcome) = if exit.timed_out {
+        let cleanup_id = if handle.release().await.is_err() {
+            Some(self.retain_task(
+                handle,
+                Arc::new(Mutex::new(command_model_text(&output))),
+                command,
+                TaskStatus::CleanupUnconfirmed {
+                    code: exit.code,
+                    signal: exit.signal,
+                    timed_out: exit.timed_out,
+                    cancelled: exit.cancelled,
+                    output_failed: completion.output_failed,
+                },
+            ))
+        } else {
+            None
+        };
+        let (mut ok, mut outcome) = if exit.timed_out {
             (
                 false,
                 format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
@@ -294,13 +457,31 @@ impl BashTool {
         } else {
             fg_result(&exit)
         };
-        foreground_result(
+        if completion.output_failed {
+            ok = false;
+            if !outcome.is_empty() {
+                outcome.push_str("; ");
+            }
+            outcome.push_str("command output delivery failed");
+        }
+        if let Some(id) = cleanup_id {
+            ok = false;
+            if !outcome.is_empty() {
+                outcome.push_str("; ");
+            }
+            outcome.push_str(&format!("command cleanup unconfirmed\ntask_id: {id}"));
+        }
+        let mut result = foreground_result(
             ok,
             prompt_text(output.stdout_text(), output.stderr_text(), outcome),
             summary,
             command,
             terminal_id,
-        )
+        );
+        if exit.cancelled && !exit.timed_out {
+            result.outcome = protocol::InvocationOutcome::Cancelled;
+        }
+        result
     }
 }
 
@@ -358,6 +539,8 @@ impl Tool for BashTool {
         spec.acp_confirmed = ctx.acp_confirmed;
         spec.capture_shell_state = !immediate_bg;
         spec.stream = stream_sink(ctx);
+        spec.byte_stream = byte_stream_sink(ctx);
+        spec.output_observer = ctx.output_observer.clone();
         spec.live_output = live.clone();
 
         let cancel = if immediate_bg {
@@ -381,6 +564,12 @@ impl Tool for BashTool {
                 Ok(handle) => handle,
                 Err(err) => return spawn_failed(summary, err),
             };
+            if let Err(err) = announce_terminal(ctx, &spawned) {
+                spawned.request_kill();
+                let _ = spawned.kill().await;
+                let _ = spawned.release().await;
+                return spawn_failed(summary, err);
+            }
             if let Some(block_ms) = block_ms {
                 // Grace keeps wait() pending after cancel or timeout; those arms
                 // stay ahead of block_until.
@@ -388,7 +577,7 @@ impl Tool for BashTool {
                     timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
                 let step = tokio::select! {
                     biased;
-                    exit = spawned.wait() => BlockStep::Exited(exit),
+                    exit = spawned.wait_completion() => BlockStep::Exited(exit),
                     _ = ctx.cancel.cancelled() => BlockStep::Cancelled,
                     _ = async {
                         if let Some(at) = deadline_at {
@@ -405,9 +594,9 @@ impl Tool for BashTool {
                     BlockStep::Exited(result) => result,
                     BlockStep::Cancelled => {
                         supervisor_cancel.cancel();
-                        spawned.wait().await
+                        spawned.wait_completion().await
                     }
-                    BlockStep::Deadline => spawned.wait().await,
+                    BlockStep::Deadline => spawned.wait_completion().await,
                     BlockStep::Background => {
                         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
                         return self.register_background(&args.command, summary, spawned, output);
@@ -420,23 +609,25 @@ impl Tool for BashTool {
                             .await;
                     }
                     Err(err) => {
-                        let _ = spawned.release().await;
-                        return ToolRunResult::new(
-                            false,
-                            format!("failed to wait for command: {err}"),
+                        return self.retain_unconfirmed(
+                            spawned,
+                            live.clone(),
+                            &args.command,
                             summary,
+                            err,
                         );
                     }
                 }
             }
-            let exit = match spawned.wait().await {
+            let exit = match spawned.wait_completion().await {
                 Ok(exit) => exit,
                 Err(err) => {
-                    let _ = spawned.release().await;
-                    return ToolRunResult::new(
-                        false,
-                        format!("failed to wait for command: {err}"),
+                    return self.retain_unconfirmed(
+                        spawned,
+                        live.clone(),
+                        &args.command,
                         summary,
+                        err,
                     );
                 }
             };
@@ -449,13 +640,19 @@ impl Tool for BashTool {
             Ok(handle) => handle,
             Err(err) => return spawn_failed(summary, err),
         };
+        if let Err(err) = announce_terminal(ctx, &handle) {
+            handle.request_kill();
+            let _ = handle.kill().await;
+            let _ = handle.release().await;
+            return spawn_failed(summary, err);
+        }
         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
         self.register_background(&args.command, summary, handle, output)
     }
 }
 
 enum BlockStep {
-    Exited(crate::BackendResult<CommandExit>),
+    Exited(crate::BackendResult<CommandCompletion>),
     Cancelled,
     Deadline,
     Background,

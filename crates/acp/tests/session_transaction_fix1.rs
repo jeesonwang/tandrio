@@ -432,11 +432,12 @@ async fn production_initialize_recovers_killed_transactions_and_skips_active_own
         }
         std::fs::remove_file(&paths[1].1).unwrap();
         let factory = Arc::new(ShellSessionFactory::new(storage.clone()));
-        let mut first = AcpTestRig::start_with_factory(
+        let mut first = AcpTestRig::start_with_namespace(
             flavor,
             ServerLimits::default(),
             factory.clone(),
             tempfile::tempdir().unwrap(),
+            "test",
         )
         .await;
         assert!(first.initialize().await["result"].is_object());
@@ -450,11 +451,12 @@ async fn production_initialize_recovers_killed_transactions_and_skips_active_own
         assert!(!transaction_artifact(&paths[2].1, "fork-intent").exists());
         process.0.kill().unwrap();
         process.0.wait().unwrap();
-        let mut restarted = AcpTestRig::start_with_factory(
+        let mut restarted = AcpTestRig::start_with_namespace(
             flavor,
             ServerLimits::default(),
             factory,
             tempfile::tempdir().unwrap(),
+            "test",
         )
         .await;
         assert!(restarted.initialize().await["result"].is_object());
@@ -483,11 +485,12 @@ async fn production_recovery_failure_does_not_open_namespace_admission() {
             .unwrap(),
     )
     .unwrap();
-    let mut rig = AcpTestRig::start_with_factory(
+    let mut rig = AcpTestRig::start_with_namespace(
         ProtocolFlavor::V2,
         ServerLimits::default(),
         Arc::new(ShellSessionFactory::new(storage)),
         home,
+        "test",
     )
     .await;
     assert!(rig.initialize().await["error"].is_object());

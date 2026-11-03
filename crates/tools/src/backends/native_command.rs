@@ -16,19 +16,26 @@ use tokio_util::sync::CancellationToken;
 use crate::shell_state::{append_shell_state_capture, OwnedStateDump};
 
 use super::command::{
-    command_model_text, ensure_command_sandbox, ByteSpan, CommandBackend, CommandExit,
-    CommandHandle, CommandOutput, CommandSpec, OutputCursor, OutputView,
+    command_model_text, ensure_command_sandbox, ByteSpan, ByteStream, CommandBackend,
+    CommandCompletion, CommandExit, CommandHandle, CommandOutput, CommandSpec, OutputCursor,
+    OutputView,
 };
 use super::{BackendError, BackendResult};
 
 const OUTPUT_BUDGET: usize = 32 * 1024;
 const STREAM_FLUSH: usize = 512;
 const SIGTERM_GRACE: Duration = Duration::from_millis(200);
-const REAP_TIMEOUT: Duration = Duration::from_millis(500);
+const WAIT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 pub struct NativeCommandBackend {
     creates: AtomicUsize,
     spawns: AtomicUsize,
+}
+
+impl Default for NativeCommandBackend {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NativeCommandBackend {
@@ -118,9 +125,10 @@ struct Shared {
     exit: Mutex<Option<CommandExit>>,
     notify: Notify,
     kill: CancellationToken,
+    output_failure: CancellationToken,
+    output_failed: AtomicBool,
     dump: Mutex<Option<OwnedStateDump>>,
     owner: protocol::ExecutionOwner,
-    released: AtomicBool,
     live: Option<Arc<Mutex<String>>>,
 }
 
@@ -131,9 +139,10 @@ struct NativeHandle {
 
 impl Drop for NativeHandle {
     fn drop(&mut self) {
-        if let Some(task) = self.supervisor.lock().expect("supervisor").take() {
-            task.abort();
-        }
+        // The supervisor owns the child and pipe readers. Ask it to stop and
+        // let it retain those resources until the actual child exit is reaped.
+        self.shared.kill.cancel();
+        self.supervisor.lock().expect("supervisor").take();
     }
 }
 
@@ -177,20 +186,26 @@ impl CommandBackend for NativeCommandBackend {
             exit: Mutex::new(None),
             notify: Notify::new(),
             kill: CancellationToken::new(),
+            output_failure: CancellationToken::new(),
+            output_failed: AtomicBool::new(false),
             dump: Mutex::new(dump),
             owner: spec.owner,
-            released: AtomicBool::new(false),
             live: spec.live_output,
         });
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let stdout_task = tokio::spawn(read_pipe(
-            stdout,
-            Arc::clone(&shared),
-            false,
-            spec.stream.clone(),
-        ));
-        let stderr_task = tokio::spawn(read_pipe(stderr, Arc::clone(&shared), true, spec.stream));
+        let sinks = StreamSinks {
+            text: spec.stream,
+            bytes: spec.byte_stream,
+            observer: spec.output_observer,
+            cancel: cancel.clone(),
+            stop: shared.kill.clone(),
+            failure: shared.output_failure.clone(),
+            deadline,
+        };
+        let stdout_task =
+            tokio::spawn(read_pipe(stdout, Arc::clone(&shared), false, sinks.clone()));
+        let stderr_task = tokio::spawn(read_pipe(stderr, Arc::clone(&shared), true, sinks));
         let supervisor = tokio::spawn(supervise(
             child,
             pgid,
@@ -214,12 +229,23 @@ impl CommandHandle for NativeHandle {
     }
 
     async fn wait(&self) -> BackendResult<CommandExit> {
+        let completion = self.wait_completion().await?;
+        if completion.output_failed {
+            return Err(BackendError::io("command output delivery failed"));
+        }
+        Ok(completion.exit)
+    }
+
+    async fn wait_completion(&self) -> BackendResult<CommandCompletion> {
         loop {
             let notified = self.shared.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(exit) = self.shared.exit.lock().expect("exit").clone() {
-                return Ok(exit);
+                return Ok(CommandCompletion {
+                    exit,
+                    output_failed: self.shared.output_failed.load(Ordering::Acquire),
+                });
             }
             notified.await;
         }
@@ -231,17 +257,20 @@ impl CommandHandle for NativeHandle {
 
     async fn kill(&self) -> BackendResult<()> {
         self.request_kill();
-        let _ = self.wait().await?;
+        let _ = self.wait_completion().await?;
         Ok(())
     }
 
     async fn release(&self) -> BackendResult<()> {
-        if self.shared.released.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        let finished = self.shared.exit.lock().expect("exit").is_some();
+        if !finished {
+            return Err(BackendError::io("command completion is not confirmed"));
         }
-        if let Some(mut dump) = self.shared.dump.lock().expect("state dump").take() {
+        let mut slot = self.shared.dump.lock().expect("state dump");
+        if let Some(dump) = slot.as_mut() {
             dump.cleanup(&self.shared.owner)
                 .map_err(|err| BackendError::io(err.to_string()))?;
+            slot.take();
         }
         Ok(())
     }
@@ -270,20 +299,25 @@ fn spawn_shell(
 async fn supervise(
     mut child: Child,
     pgid: i32,
-    stdout_task: JoinHandle<()>,
-    stderr_task: JoinHandle<()>,
+    stdout_task: JoinHandle<Option<StreamStop>>,
+    stderr_task: JoinHandle<Option<StreamStop>>,
     deadline: Option<tokio::time::Instant>,
     cancel: CancellationToken,
     shared: Arc<Shared>,
 ) {
     enum Stop {
-        Exited(Option<ExitStatus>),
-        Timeout,
-        Cancelled,
-        Killed,
+        Exited(ExitStatus),
+        Timeout(ExitStatus),
+        Cancelled(ExitStatus),
+        Killed(ExitStatus),
+        OutputFailed(ExitStatus),
     }
     let stop = tokio::select! {
-        waited = child.wait() => Stop::Exited(waited.ok()),
+        biased;
+        waited = child.wait() => Stop::Exited(match waited {
+            Ok(status) => status,
+            Err(_) => wait_until_reaped(&mut child).await,
+        }),
         _ = async {
             if let Some(at) = deadline {
                 tokio::time::sleep_until(at).await;
@@ -292,57 +326,49 @@ async fn supervise(
             }
         } => {
             signal_group(pgid, libc::SIGTERM);
-            let _ = reap_after_signal(&mut child, pgid).await;
-            Stop::Timeout
+            Stop::Timeout(reap_after_signal(&mut child, pgid).await)
         }
         _ = cancel.cancelled() => {
             signal_group(pgid, libc::SIGTERM);
-            let _ = reap_after_signal(&mut child, pgid).await;
-            Stop::Cancelled
+            Stop::Cancelled(reap_after_signal(&mut child, pgid).await)
         }
         _ = shared.kill.cancelled() => {
             signal_group(pgid, libc::SIGTERM);
-            let _ = reap_after_signal(&mut child, pgid).await;
-            Stop::Killed
+            Stop::Killed(reap_after_signal(&mut child, pgid).await)
+        }
+        _ = shared.output_failure.cancelled() => {
+            signal_group(pgid, libc::SIGTERM);
+            Stop::OutputFailed(reap_after_signal(&mut child, pgid).await)
         }
     };
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
+    let stdout_stop = stdout_task.await.ok().flatten();
+    let stderr_stop = stderr_task.await.ok().flatten();
     publish_live(&shared);
     let shell = {
         let dump = shared.dump.lock().expect("state dump");
         dump.as_ref().and_then(OwnedStateDump::read_snapshot)
     };
-    let mut exit = match stop {
-        Stop::Exited(status) => status.map(exit_from_status).unwrap_or(CommandExit {
-            code: None,
-            signal: Some(0),
-            timed_out: false,
-            cancelled: false,
-            shell: None,
-        }),
-        Stop::Timeout => CommandExit {
-            code: None,
-            signal: None,
-            timed_out: true,
-            cancelled: false,
-            shell: None,
-        },
-        Stop::Cancelled => CommandExit {
-            code: None,
-            signal: None,
-            timed_out: false,
-            cancelled: true,
-            shell: None,
-        },
-        Stop::Killed => CommandExit {
-            code: None,
-            signal: Some(libc::SIGKILL),
-            timed_out: false,
-            cancelled: false,
-            shell: None,
-        },
+    let (status, timed_out, cancelled) = match stop {
+        Stop::Exited(status) | Stop::Killed(status) | Stop::OutputFailed(status) => {
+            (status, false, false)
+        }
+        Stop::Timeout(status) => (status, true, false),
+        Stop::Cancelled(status) => (status, false, true),
     };
+    let mut exit = exit_from_status(status);
+    exit.timed_out = timed_out;
+    exit.cancelled = cancelled;
+    let stream_stops = [stdout_stop, stderr_stop];
+    if !exit.timed_out && !exit.cancelled && !shared.output_failed.load(Ordering::Acquire) {
+        if stream_stops.contains(&Some(StreamStop::TimedOut)) {
+            exit.timed_out = true;
+        } else if stream_stops
+            .iter()
+            .any(|stop| matches!(stop, Some(StreamStop::Cancelled | StreamStop::Killed)))
+        {
+            exit.cancelled = true;
+        }
+    }
     exit.shell = shell;
     *shared.exit.lock().expect("exit") = Some(exit);
     shared.notify.notify_waiters();
@@ -380,15 +406,19 @@ fn exit_from_status(status: ExitStatus) -> CommandExit {
     }
 }
 
-async fn reap_after_signal(child: &mut Child, pgid: i32) -> Option<ExitStatus> {
-    tokio::select! {
-        status = child.wait() => status.ok(),
-        _ = tokio::time::sleep(SIGTERM_GRACE) => {
-            signal_group(pgid, libc::SIGKILL);
-            match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
-                Ok(Ok(status)) => Some(status),
-                _ => None,
-            }
+async fn reap_after_signal(child: &mut Child, pgid: i32) -> ExitStatus {
+    // Keep the group leader unreaped during the grace period. Its PID cannot
+    // then be reused while descendants still need the final group signal.
+    tokio::time::sleep(SIGTERM_GRACE).await;
+    signal_group(pgid, libc::SIGKILL);
+    wait_until_reaped(child).await
+}
+
+async fn wait_until_reaped(child: &mut Child) -> ExitStatus {
+    loop {
+        match child.wait().await {
+            Ok(status) => return status,
+            Err(_) => tokio::time::sleep(WAIT_RETRY_DELAY).await,
         }
     }
 }
@@ -536,19 +566,97 @@ fn publish_live(shared: &Shared) {
     *live.lock().expect("live output") = command_model_text(&output);
 }
 
+#[derive(Clone)]
+struct StreamSinks {
+    text: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    bytes: Option<ByteStream>,
+    observer: Option<Arc<dyn crate::tool::ToolOutputObserver>>,
+    cancel: CancellationToken,
+    stop: CancellationToken,
+    failure: CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamStop {
+    Rejected,
+    Cancelled,
+    Killed,
+    TimedOut,
+    PeerFailed,
+    ReadFailed,
+}
+
+async fn stream_interrupted(sinks: &StreamSinks) -> StreamStop {
+    tokio::select! {
+        biased;
+        _ = async {
+            if let Some(at) = sinks.deadline {
+                tokio::time::sleep_until(at).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => StreamStop::TimedOut,
+        _ = sinks.cancel.cancelled() => StreamStop::Cancelled,
+        _ = sinks.stop.cancelled() => StreamStop::Killed,
+        _ = sinks.failure.cancelled() => StreamStop::PeerFailed,
+    }
+}
+
+impl Shared {
+    fn fail_output(&self) {
+        self.output_failed.store(true, Ordering::Release);
+        self.output_failure.cancel();
+    }
+}
+
+struct ReaderGuard {
+    shared: Arc<Shared>,
+    finished: bool,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.shared.fail_output();
+        }
+    }
+}
+
 async fn read_pipe(
     pipe: Option<impl AsyncRead + Unpin>,
     shared: Arc<Shared>,
     is_stderr: bool,
-    stream: Option<Arc<dyn Fn(String) + Send + Sync>>,
-) {
-    let Some(mut reader) = pipe else {
-        return;
+    sinks: StreamSinks,
+) -> Option<StreamStop> {
+    let mut guard = ReaderGuard {
+        shared: shared.clone(),
+        finished: false,
     };
+    let result = read_pipe_inner(pipe, shared.clone(), is_stderr, sinks).await;
+    if matches!(result, Some(StreamStop::Rejected | StreamStop::ReadFailed)) {
+        shared.fail_output();
+    }
+    guard.finished = true;
+    result
+}
+
+async fn read_pipe_inner(
+    pipe: Option<impl AsyncRead + Unpin>,
+    shared: Arc<Shared>,
+    is_stderr: bool,
+    sinks: StreamSinks,
+) -> Option<StreamStop> {
+    let mut reader = pipe?;
     let mut buf = vec![0u8; 8192];
     let mut pending = Vec::new();
     loop {
-        match reader.read(&mut buf).await {
+        let read = tokio::select! {
+            biased;
+            reason = stream_interrupted(&sinks) => return Some(reason),
+            read = reader.read(&mut buf) => read,
+        };
+        match read {
             Ok(0) => break,
             Ok(n) => {
                 {
@@ -560,16 +668,19 @@ async fn read_pipe(
                     acc.push(&buf[..n]);
                 }
                 publish_live(&shared);
-                if stream.is_some() {
-                    push_stream(&mut pending, &buf[..n], stream.as_ref());
+                if let Err(reason) = push_stream(&mut pending, &buf[..n], &sinks).await {
+                    return Some(reason);
                 }
             }
-            Err(_) => break,
+            Err(_) => return Some(StreamStop::ReadFailed),
         }
     }
     let emit_len = pending.len();
-    flush_stream(&mut pending, emit_len, stream.as_ref());
+    if let Err(reason) = flush_stream(&mut pending, emit_len, &sinks).await {
+        return Some(reason);
+    }
     publish_live(&shared);
+    None
 }
 
 fn complete_utf8_prefix(bytes: &[u8]) -> usize {
@@ -586,35 +697,52 @@ fn complete_utf8_prefix(bytes: &[u8]) -> usize {
     bytes.len()
 }
 
-fn flush_stream(
+async fn flush_stream(
     pending: &mut Vec<u8>,
     emit_len: usize,
-    stream: Option<&Arc<dyn Fn(String) + Send + Sync>>,
-) {
+    sinks: &StreamSinks,
+) -> Result<(), StreamStop> {
     if emit_len == 0 {
-        return;
+        return Ok(());
     }
-    if let Some(stream) = stream {
-        let text = String::from_utf8_lossy(&pending[..emit_len]).into_owned();
+    let text = String::from_utf8_lossy(&pending[..emit_len]).into_owned();
+    if let Some(observer) = &sinks.observer {
+        let delta = crate::tool::ToolOutputDelta {
+            text,
+            bytes: Some(pending[..emit_len].to_vec()),
+        };
+        tokio::select! {
+            biased;
+            reason = stream_interrupted(sinks) => return Err(reason),
+            admitted = observer.send(delta) => {
+                if !admitted {
+                    return Err(StreamStop::Rejected);
+                }
+            }
+        };
+    } else if let Some(stream) = &sinks.bytes {
+        stream(pending[..emit_len].to_vec(), text);
+    } else if let Some(stream) = &sinks.text {
         stream(text);
     }
     pending.drain(..emit_len);
+    Ok(())
 }
 
-fn push_stream(
+async fn push_stream(
     pending: &mut Vec<u8>,
     chunk: &[u8],
-    stream: Option<&Arc<dyn Fn(String) + Send + Sync>>,
-) {
-    if stream.is_none() {
-        return;
+    sinks: &StreamSinks,
+) -> Result<(), StreamStop> {
+    if sinks.text.is_none() && sinks.bytes.is_none() && sinks.observer.is_none() {
+        return Ok(());
     }
     let mut start = 0;
     for (index, byte) in chunk.iter().copied().enumerate() {
         if byte == b'\n' {
             pending.extend_from_slice(&chunk[start..=index]);
             let emit_len = pending.len();
-            flush_stream(pending, emit_len, stream);
+            flush_stream(pending, emit_len, sinks).await?;
             start = index + 1;
         }
     }
@@ -626,6 +754,84 @@ fn push_stream(
         if emit_len == 0 {
             break;
         }
-        flush_stream(pending, emit_len, stream);
+        flush_stream(pending, emit_len, sinks).await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod release_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn native_release_does_not_confirm_failed_state_file_cleanup() {
+        struct RemoveBlocker(std::path::PathBuf);
+        impl Drop for RemoveBlocker {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+
+        let owner = protocol::ExecutionOwner {
+            session_id: "cleanup-test".into(),
+            executor_id: None,
+            turn_id: None,
+        };
+        let dump = OwnedStateDump::create(owner.clone()).unwrap();
+        let path = dump.path().to_path_buf();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let _blocker = RemoveBlocker(path.clone());
+        let handle = Arc::new(NativeHandle {
+            shared: Arc::new(Shared {
+                stdout: Mutex::new(CappedAcc::new(0)),
+                stderr: Mutex::new(CappedAcc::new(0)),
+                exit: Mutex::new(Some(CommandExit {
+                    code: Some(0),
+                    signal: None,
+                    timed_out: false,
+                    cancelled: false,
+                    shell: None,
+                })),
+                notify: Notify::new(),
+                kill: CancellationToken::new(),
+                output_failure: CancellationToken::new(),
+                output_failed: AtomicBool::new(false),
+                dump: Mutex::new(Some(dump)),
+                owner,
+                live: None,
+            }),
+            supervisor: Mutex::new(None),
+        });
+
+        assert!(handle.release().await.is_err());
+        assert!(
+            handle.release().await.is_err(),
+            "a failed release must remain unconfirmed"
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let runtime = tokio::runtime::Handle::current();
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let handle = handle.clone();
+                let barrier = barrier.clone();
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    runtime.block_on(handle.release())
+                })
+            })
+            .collect();
+        barrier.wait();
+        for thread in threads {
+            assert!(
+                thread.join().unwrap().is_err(),
+                "concurrent failed release remains unconfirmed"
+            );
+        }
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(handle.release().await.is_ok());
+        assert!(handle.release().await.is_ok());
     }
 }

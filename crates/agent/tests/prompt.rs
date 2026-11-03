@@ -40,12 +40,14 @@ fn builtin_tools_are_the_mvp_names() {
 #[test]
 fn tool_descriptions_stay_small() {
     let bridge = ToolBridge::mvp();
-    assert_eq!(bridge.tool_definitions().len(), 9);
-    let joined: String = bridge
-        .tool_definitions()
-        .iter()
-        .map(|t| t.description.clone())
-        .collect();
+    let definitions = bridge.tool_definitions();
+    let names: std::collections::BTreeSet<_> =
+        definitions.iter().map(|tool| tool.name.as_str()).collect();
+    let mut expected = AgentDefinition::builtin().tools;
+    expected.push("ask_user".into());
+    let expected: std::collections::BTreeSet<_> = expected.iter().map(String::as_str).collect();
+    assert_eq!(names, expected);
+    let joined: String = definitions.iter().map(|t| t.description.clone()).collect();
     assert!(
         joined.len() < 20_000,
         "tool descriptions grew past the budget: {}",
@@ -327,4 +329,23 @@ fn builtin_prompt_stays_under_size_budget() {
         "builtin prompt is {} bytes",
         BUILTIN_SYSTEM_PROMPT.len()
     );
+}
+
+#[test]
+fn remote_builder_never_scans_host_agents_or_git() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    write(
+        &root.join(".git/HEAD"),
+        "ref: refs/heads/HOST_ONLY_BRANCH\n",
+    );
+    write(&root.join("AGENTS.md"), "HOST_ONLY_RULES\n");
+    let agent = AgentBuilder::new(root.to_path_buf(), AgentDefinition::builtin())
+        .with_remote_workspace()
+        .build();
+    assert!(!agent.system_prompt.contains("HOST_ONLY_RULES"));
+    assert!(!agent.environment_context.contains("HOST_ONLY_BRANCH"));
+    assert!(agent.environment_context.contains("<os>unknown</os>"));
+    assert!(agent.environment_context.contains("<shell>unknown</shell>"));
 }

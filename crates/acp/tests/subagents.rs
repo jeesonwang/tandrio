@@ -341,6 +341,15 @@ async fn rig_scripts(
     native: bool,
     children: Vec<Vec<sampler::ScriptedResponse>>,
 ) -> (AcpTestRig, Arc<Factory>) {
+    rig_scripts_with_gate(flavor, native, children, None).await
+}
+
+async fn rig_scripts_with_gate(
+    flavor: ProtocolFlavor,
+    native: bool,
+    children: Vec<Vec<sampler::ScriptedResponse>>,
+    gate: Option<Arc<common::write_gate::FinalGate>>,
+) -> (AcpTestRig, Arc<Factory>) {
     let home = tempfile::tempdir().unwrap();
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -386,8 +395,15 @@ async fn rig_scripts(
         started,
         release,
     });
-    let mut r =
-        AcpTestRig::start_with_factory(flavor, acp::ServerLimits::default(), f.clone(), home).await;
+    let mut r = AcpTestRig::start_with_write_gate(
+        flavor,
+        acp::ServerLimits::default(),
+        f.clone(),
+        home,
+        "native",
+        gate,
+    )
+    .await;
     if native {
         r.set_client_capabilities(json!({"subagents":{}}));
     }
@@ -1420,7 +1436,7 @@ async fn identical_provider_call_ids_are_scoped_to_root_and_each_child() {
             }
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{flavor:?}: expected three real permission requests, frames={:?}, pending_reverse={}, outbox_bytes={}", r.trace().frames, r.pending_reverse_requests(), r.outbox_queued_bytes()));
         let mut ids = std::collections::HashSet::new();
         let mut sessions = std::collections::HashSet::new();
         for request in requests {
@@ -1878,10 +1894,11 @@ async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
         limits,
         f.clone(),
         tempfile::tempdir().unwrap(),
-        "test",
+        "native",
         Some(gate.clone()),
     )
     .await;
+    partial.set_client_capabilities(json!({"subagents":{}}));
     partial.initialize().await;
     let response = partial
         .begin_call(
@@ -1899,7 +1916,9 @@ async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
         .unwrap()
         .expect_err("partial child replay cannot retire before the actual prefix is written");
     assert!(
-        error.message.contains("write") || error.message.contains("barrier"),
+        error.message.contains("write")
+            || error.message.contains("barrier")
+            || error.message.contains("not confirmed"),
         "{error:?}"
     );
     assert!(
@@ -2125,6 +2144,10 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
         history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
     };
     let generation = row.payload["generation"].as_u64().unwrap();
+    if native {
+        let wire_id = row.payload["wireId"].as_str().unwrap();
+        settle_live_native_child(&mut r, &h, &source, generation, &child.agent_id, wire_id).await;
+    }
     r.gate().pause();
     let root_text = "ROOT_UNWRITTEN".repeat(1000);
     sender
@@ -2216,7 +2239,10 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
             .get("result")
             .is_some());
     }
-    assert!(r.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
+    assert!(
+        r.content_bytes() > 0,
+        "the explicit frozen sender still owns paid source identity after close"
+    );
     drop(sender);
     assert_eq!(r.content_bytes(), 0);
 }
@@ -2305,38 +2331,31 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
     })
     .await
     .expect("event queue did not drain before the terminal barrier");
-    // The consumer is still in its read loop. This body becomes the ticket set
-    // whose barrier fails; the later canary is dequeued only after that loop exits.
-    let prefix = "N1_PREFIX_ROOT".repeat(400);
-    let before_prefix = r.outbox_queued_bytes();
+    // Hold the foreground reader at a real physical-write barrier while the
+    // turn is still live. The pump can then dequeue a subsequent root body
+    // into that reader without letting the reader admit it to the outbox.
+    let (reference_ack, reference) = tools::TerminalPresentation::channel(None);
+    let before_reference = r.outbox_queued_bytes();
     sender
-        .send(shell::SessionEvent::TextDelta {
-            text: prefix.clone(),
+        .send(shell::SessionEvent::ToolTerminalAvailable {
+            call_id: "N1_TERMINAL_CALL".into(),
+            terminal_id: "N1_TERMINAL_REF".into(),
+            written: reference_ack,
         })
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while r.outbox_queued_bytes() <= before_prefix {
+        while r.outbox_queued_bytes() <= before_reference {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("in-loop consumer should admit the prefix before TurnEnded");
-    // Actor publishes TurnEnded only after this release. Yield once so that
-    // publish is queued before the following barrier.
-    usage_release.notify_one();
-    tokio::task::yield_now().await;
-    let (done, ack) = tokio::sync::oneshot::channel();
-    sender
-        .send(shell::SessionEvent::ForkBarrier {
-            done: Arc::new(Mutex::new(Some(done))),
-        })
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
-        .await
-        .expect("pump did not reach the post-turn barrier")
-        .unwrap();
-    let admitted = r.outbox_queued_bytes();
-    let charged = r.content_bytes();
+    .expect("foreground must admit the terminal reference before waiting for its real write");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), reference.settled())
+            .await
+            .is_err(),
+        "the paused physical writer cannot confirm the reference"
+    );
     let canary = "N1_UNREAD_ROOT".repeat(1000);
     sender
         .send(shell::SessionEvent::TextDelta {
@@ -2351,27 +2370,17 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), ack)
         .await
-        .expect("canary was not dequeued")
+        .expect("pump must dequeue the canary while the foreground reader is held")
         .unwrap();
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
     assert_eq!(
         h.pending_event_content_bytes(),
         0,
-        "canary must already have left the reliable queue"
-    );
-    assert!(
-        r.content_bytes() >= charged.saturating_add(canary.len()),
-        "dequeued canary must stay charged, content={} charged={} canary={}",
-        r.content_bytes(),
-        charged,
-        canary.len()
+        "the canary must have left the reliable queue before the failure"
     );
     assert_eq!(
-        r.outbox_queued_bytes(),
-        admitted,
-        "consumer must not have admitted the canary before the failure exit"
+        count_wire(&r.trace().frames, "N1_UNREAD_ROOT"),
+        0,
+        "the paused writer cannot have published the unread canary"
     );
     let child_body = "N1_CHILD_BARRIER".repeat(200);
     let before_child = r.outbox_queued_bytes();
@@ -2381,9 +2390,7 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
             source: Some(source),
             generation,
             agent_id: child.agent_id.clone(),
-            event: Box::new(shell::SessionEvent::TextDelta {
-                text: child_body.clone(),
-            }),
+            event: Box::new(shell::SessionEvent::TextDelta { text: child_body }),
         })
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -2392,38 +2399,49 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
         }
     })
     .await
-    .expect("child barrier must have admitted tickets and be the pump's failure wait");
+    .expect("child barrier must admit a real write ticket");
     let cell = r.gateway().lifecycle().session(&root).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(13), async {
-        while cell.consumer_failure().is_none() {
+    tokio::time::timeout(std::time::Duration::from_secs(25), async {
+        while !cell.holds_unwritten_text_for_test(&canary).await {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("writer barrier must fail while the canary is still unread");
+    .expect("the exact dequeued canary and original paid source must survive failure exit");
     assert!(
-        r.content_bytes() >= canary.len(),
-        "failure exit refunded the dequeued canary before close"
+        cell.consumer_failure().is_some(),
+        "the physical write barrier must have failed"
     );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), reference.settled())
+            .await
+            .is_err(),
+        "a failed barrier is not a physical-write receipt"
+    );
+    // Only now let the actor emit TurnEnded, behind the already-dequeued body.
+    usage_release.notify_one();
     r.gate().resume();
     cell.close().await.expect("resumed close");
     let _ = r.wait_id(&prompt).await;
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        loop {
-            let _ = r.collect().await;
-            if r.trace()
-                .frames
-                .iter()
-                .any(|frame| frame.to_string().contains("N1_UNREAD_ROOT"))
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("close refunded an already-dequeued root body that was never written");
-    assert!(r.content_bytes() > 0, "frozen sender retains the actual source until its final use ends");
+    let _ = r.collect().await;
+    assert_eq!(
+        reference.settled().await,
+        Some(tools::TerminalPresentationStatus::Written)
+    );
+    assert_eq!(
+        count_wire(&r.trace().frames, "N1_UNREAD_ROOT"),
+        1,
+        "recovery must write the original unread body exactly once"
+    );
+    assert_eq!(
+        count_journal(&h.session_path(), "N1_UNREAD_ROOT"),
+        1,
+        "recovery must persist the original body exactly once"
+    );
+    assert!(
+        r.content_bytes() > 0,
+        "frozen sender retains the actual source until its final use ends"
+    );
     drop(sender);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while r.content_bytes() != 0 {
@@ -2535,6 +2553,8 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
         history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
     };
     let generation = row.payload["generation"].as_u64().unwrap();
+    let wire_id = row.payload["wireId"].as_str().unwrap();
+    settle_live_native_child(&mut r, &h, &source, generation, &child.agent_id, wire_id).await;
     let usage_started = Arc::new(tokio::sync::Notify::new());
     let usage_release = Arc::new(tokio::sync::Notify::new());
     h.set_inject_test_pause(Some(shell::InjectTestPause {
@@ -2568,18 +2588,9 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
     })
     .await
     .expect("prefix admitted before TurnEnded");
-    usage_release.notify_one();
-    tokio::task::yield_now().await;
-    let (done, ack) = tokio::sync::oneshot::channel();
-    sender
-        .send(shell::SessionEvent::ForkBarrier {
-            done: Arc::new(Mutex::new(Some(done))),
-        })
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), ack)
-        .await
-        .expect("post-turn barrier")
-        .unwrap();
+    // Keep the actor before TurnEnded until all of the following events have
+    // entered the reliable stream. A text event emitted after TurnEnded is
+    // stale and would not test recovery of a live turn's queued bodies.
     let child_body = "N2_CHILD_BARRIER".repeat(40);
     let before_child = r.outbox_queued_bytes();
     sender
@@ -2627,10 +2638,33 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
         "failure exit refunded parked root bodies before close, content={}",
         r.content_bytes()
     );
+    // The pending bodies precede TurnEnded in the actual reliable stream.
+    usage_release.notify_one();
     r.gate().resume();
-    cell.close()
-        .await
-        .expect("resumed close must admit every parked root body");
+    // Close uses a five-second soft waiter and a thirty-second owned cleanup.
+    // Under the parallel suite a soft timeout may precede confirmation even
+    // though that same cleanup still owns the parked bodies. Retry the real
+    // close, with the hard deadline, without treating a timeout as success.
+    let close_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match cell.close().await {
+            Ok(_) => break,
+            Err(error) => {
+                assert_eq!(
+                    error.message, "session shutdown not confirmed; retry close",
+                    "{error:?}"
+                );
+                assert!(
+                    r.content_bytes() > 0,
+                    "unconfirmed close must keep its source owner paid"
+                );
+                assert!(
+                    tokio::time::Instant::now() < close_deadline,
+                    "resumed close did not confirm within the hard deadline: {error:?}"
+                );
+            }
+        }
+    }
     let _ = r.wait_id(&prompt).await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
@@ -2649,7 +2683,22 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
     })
     .await
     .expect("close dropped already-dequeued root bodies after outbound budget rejection");
-    assert!(r.content_bytes() > 0, "frozen sender retains the actual source until its final use ends");
+    for marker in &markers {
+        assert_eq!(
+            count_wire(&r.trace().frames, marker),
+            1,
+            "root body must be written exactly once: {marker}"
+        );
+        assert_eq!(
+            count_journal(&h.session_path(), marker),
+            1,
+            "root body must be journaled exactly once: {marker}"
+        );
+    }
+    assert!(
+        r.content_bytes() > 0,
+        "frozen sender retains the actual source until its final use ends"
+    );
     drop(sender);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while r.content_bytes() != 0 {
@@ -2747,138 +2796,91 @@ async fn fix1_v1_partial_config_notify_keeps_mode_suffix() {
         .unwrap();
     child_started.notified().await;
     let sender = handle.frozen_event_sender_for_test().unwrap();
-    let (done, ack) = tokio::sync::oneshot::channel();
-    sender
-        .send(shell::SessionEvent::ForkBarrier {
-            done: Arc::new(Mutex::new(Some(done))),
-        })
-        .unwrap();
-    ack.await.unwrap();
+    let (_, _, wire_id) = child_turn_source(&handle, &child.agent_id).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let _ = rig.collect().await;
+            if rig.trace().frames.iter().any(|frame| {
+                frame["method"] == "session/update"
+                    && frame["params"]["update"]["sessionUpdate"] == "subagent_update"
+                    && frame["params"]["update"]["sessionId"] == wire_id
+                    && frame["params"]["update"]["state"]["state"] == "running"
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the actual client must receive the child's running update");
+    pump_checkpoint(&handle).await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while rig.outbox_queued_bytes() != 0 {
+            let _ = rig.collect().await;
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("startup writes did not flush");
+    .expect("child setup must drain before the budget test");
     let _ = rig.collect().await;
     let modes_before = count_wire(&rig.trace().frames, "current_mode_update");
     rig.gate().pause();
-    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
-    let (rows, _hold) =
-        chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget).unwrap();
-    let row = rows
-        .iter()
-        .rev()
-        .find(|row| {
-            row.payload["acpChildAssociation"] == 1 && row.payload["agentId"] == child.agent_id
-        })
-        .expect("child association");
-    let source = protocol::DisplaySource {
-        owner: protocol::ExecutionOwner {
-            session_id: row.payload["nativeId"].as_str().unwrap().into(),
-            executor_id: Some(row.payload["executorId"].as_str().unwrap().into()),
-            turn_id: Some(row.payload["turnId"].as_str().unwrap().into()),
-        },
-        history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
-    };
-    let generation = row.payload["generation"].as_u64().unwrap();
-    let before_child = rig.outbox_queued_bytes();
-    sender
-        .send(shell::SessionEvent::SubagentTranscript {
-            written: None,
-            source: Some(source),
-            generation,
-            agent_id: child.agent_id,
-            event: Box::new(shell::SessionEvent::TextDelta {
-                text: "N3_CHILD_HOLD".into(),
-            }),
-        })
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while rig.outbox_queued_bytes() <= before_child {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("child notify should occupy the first data slot");
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while rig.gateway().control().snapshot().internal_queued_items < 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("child notify was not queued");
-    // Data cap is 8. Leave exactly one queued item of room for the config
-    // option update; its mode update must then be rejected.
-    let mut seen = rig.gateway().control().snapshot().internal_queued_items;
+    let outbox = rig.outbox();
     let mut probe = 0;
-    while seen < 6 {
+    while outbox.notification_slots_for_test() > 1 {
         rig.peer_notify(
             "session/update",
             json!({"sessionUpdate":"n3_probe","n":probe}),
         )
-        .unwrap_or_else(|error| panic!("probe {probe} at {seen} items: {error}"));
+        .expect("real outbox must admit the measured free data slot");
         probe += 1;
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while rig.gateway().control().snapshot().internal_queued_items <= seen {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("probe {probe} did not queue, seen={seen}"));
-        seen = rig.gateway().control().snapshot().internal_queued_items;
-        assert!(probe < 8, "filled the data cap before leaving one slot");
+        assert!(probe <= 8);
     }
     assert_eq!(
-        seen, 6,
-        "expected two free data slots before the stray and config option, queued {seen}"
+        outbox.notification_slots_for_test(),
+        1,
+        "exactly the first of the two config notifications can be admitted"
     );
     let mut config = handle.config_snapshot().await.unwrap();
     config.revision = 1_000_000;
     config.mode = shell::PermissionMode::Bypass;
     config.route.model_id = "N3_SUFFIX_MODEL".into();
-    let charged = rig.content_bytes();
-    let occupied = rig.outbox_queued_bytes();
-    let queued_before = rig.gateway().control().snapshot().internal_queued_items;
+    let revision = config.revision;
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
     sender
         .send(shell::SessionEvent::ConfigCommitted {
             config: Box::new(config),
         })
         .unwrap();
-    root_release.notify_one();
-    let cell = rig.gateway().lifecycle().session(&root).unwrap();
-    let started = std::time::Instant::now();
-    loop {
-        if cell.consumer_failure().is_some()
-            && rig.gateway().control().snapshot().internal_queued_items >= 8
-            && rig.outbox_queued_bytes() >= occupied.saturating_add(200)
-        {
-            break;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
         }
-        if started.elapsed() > std::time::Duration::from_secs(13) {
-            panic!(
-                "partial config not observed failure={:?} items={} bytes={} occupied={}",
-                cell.consumer_failure().is_some(),
-                rig.gateway().control().snapshot().internal_queued_items,
-                rig.outbox_queued_bytes(),
-                occupied
-            );
-        }
-        tokio::task::yield_now().await;
-    }
-    let _ = queued_before;
+    })
+    .await
+    .expect("the second real configuration notify must hit the data budget");
+    let error = cell.consumer_failure().unwrap();
     assert!(
-        rig.content_bytes() >= charged,
-        "unwritten suffix must not refund source credit, content={} charged={}",
-        rig.content_bytes(),
-        charged
+        error.message.contains("outbound budget exceeded"),
+        "{error:?}"
+    );
+    assert_eq!(
+        cell.config_retry_cursor_for_test(),
+        (revision, 1),
+        "the first configuration update is admitted and only the mode suffix remains"
     );
     assert_eq!(
         count_wire(&rig.trace().frames, "N3_SUFFIX_MODEL"),
         0,
-        "mode suffix fixture flushed before the rejected notify"
+        "the actual writer has not flushed the first update yet"
     );
+    // The consumer may still be handing the held packet back to its owner.
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while !cell.holds_unwritten_config_for_test(revision).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the exact partially published configuration remains owned");
     root_release.notify_one();
     child_release.notify_one();
     rig.gate().resume();
@@ -3090,7 +3092,6 @@ async fn fix1_v1_rejected_text_delta_is_journaled_once() {
         cell.consumer_failure().is_none(),
         "child barrier expired before the chunk was parked"
     );
-    let charged = rig.content_bytes();
     let occupied = rig.outbox_queued_bytes();
     root_release.notify_one();
     let started = std::time::Instant::now();
@@ -3120,10 +3121,16 @@ async fn fix1_v1_rejected_text_delta_is_journaled_once() {
         0,
         "rejected chunk reached the wire while the writer was paused"
     );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !cell.holds_unwritten_text_for_test(marker).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the exact unwritten root text and its paid source token remain owned");
     assert!(
-        rig.content_bytes() >= charged,
-        "unwritten chunk refunded source credit, content={} charged={charged}",
-        rig.content_bytes()
+        rig.content_bytes() >= marker.len(),
+        "unwritten root text is still charged"
     );
     root_release.notify_one();
     child_release.notify_one();
@@ -3160,9 +3167,13 @@ async fn idle_v1_pump(
         .with_route(test_route())
         .with_sampler_factory(|| {
             sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "N5_JOURNAL_ONCE".into(),
+                },
                 sampler::SamplingEvent::Completed {
                     request_id: String::new(),
-                    response: protocol::ConversationResponse::assistant("unused", vec![]),
+                    response: protocol::ConversationResponse::assistant("N5_JOURNAL_ONCE", vec![]),
                 },
             ])])
             .0
@@ -3290,43 +3301,451 @@ async fn fix1_v1_inline_partial_config_keeps_mode_suffix() {
 async fn fix1_v1_journal_append_failure_replays_once() {
     let (mut rig, handle, root) = idle_v1_pump(acp::ServerLimits::default()).await;
     let marker = "N5_JOURNAL_ONCE";
-    acp::fail_next_journal_appends(&handle.session_path(), 1);
-    let sender = handle.frozen_event_sender_for_test().unwrap();
-    sender
-        .send(shell::SessionEvent::TextDelta {
-            text: marker.into(),
-        })
-        .unwrap();
+    let path = handle.session_path();
+    acp::fail_journal_appends_with_text(&path, marker.into(), 1000);
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    handle.send(shell::SessionCommand::Prompt {
+        prompt_id: "journal-retry-real-source".into(),
+        text: "Run a real native prompt".into(),
+        image_spans: vec![],
+        route: shell::session::FollowUpRoute::Queue,
+        respond_to: reply,
+        accepted_to: None,
+        client_submission: None,
+    });
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let _ = rig.collect().await;
-            if count_wire(&rig.trace().frames, marker) >= 1 {
+            if count_wire(&rig.trace().frames, marker) >= 1 && cell.consumer_failure().is_some() {
                 break;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("notified chunk did not reach the wire");
-    let live = count_wire(&rig.trace().frames, marker);
-    assert_eq!(live, 1, "notified chunk was sent more than once");
-    let cwd = rig.cwd().display().to_string();
-    let before = rig.trace().frames.len();
-    let loaded = rig
+    .expect("the notified real-source chunk and injected journal failure were not observed");
+    let _outcome = tokio::time::timeout(std::time::Duration::from_secs(5), outcome)
+        .await
+        .expect("native turn did not settle")
+        .expect("native turn response dropped");
+    assert_eq!(
+        count_wire(&rig.trace().frames, marker),
+        1,
+        "notified chunk was sent more than once"
+    );
+    assert_eq!(
+        count_journal(&path, marker),
+        0,
+        "injected append must actually fail before retry"
+    );
+
+    acp::fail_journal_appends_with_text(&path, marker.into(), 0);
+    let cwd = rig.cwd().to_path_buf();
+    let closed = rig.call("session/close", json!({"sessionId":root})).await;
+    assert!(
+        closed.get("result").is_some(),
+        "retained journal retry must settle before close: {closed}"
+    );
+    assert_eq!(
+        count_journal(&path, marker),
+        1,
+        "retry must persist exactly one notified row"
+    );
+
+    // The first rig still owns its temporary storage; a fresh connection uses that
+    // same real storage rather than loading an already-live session.
+    let factory = Arc::new(
+        acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: cwd.parent().unwrap().to_path_buf(),
+        })
+        .with_route(test_route())
+        .with_sampler_factory(|| sampler::scripted_handle(vec![]).0),
+    );
+    let mut resumed = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    resumed.initialize().await;
+    let before = resumed.trace().frames.len();
+    let loaded = resumed
         .call(
             "session/load",
             json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
         )
         .await;
     assert!(loaded.get("result").is_some(), "{loaded}");
-    let _ = rig.collect().await;
-    let replay = count_wire(&rig.trace().frames[before..], marker);
+    let _ = resumed.collect().await;
     assert_eq!(
-        replay,
+        count_wire(&resumed.trace().frames[before..], marker),
         1,
-        "notified chunk missing from replay (journal={}, wire={live})",
-        count_journal(&handle.session_path(), marker)
+        "notified chunk must replay exactly once; frames={:?}",
+        &resumed.trace().frames[before..]
     );
+    assert_eq!(
+        count_journal(&path, marker),
+        1,
+        "replay must not append a duplicate row"
+    );
+    let closed = resumed
+        .call("session/close", json!({"sessionId":root}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_and_acp_turns_replay_in_order_across_protocols() {
+    async fn acp_turn(rig: &mut AcpTestRig, flavor: ProtocolFlavor, root: &str, text: &str) {
+        let begin = rig.trace().frames.len();
+        let reply = rig
+            .call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+        assert!(reply.get("result").is_some(), "{reply}");
+        if flavor == ProtocolFlavor::V2 {
+            let id = reply["result"]["messageId"].as_str().unwrap().to_string();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let frames = &rig.trace().frames[begin..];
+                    let user = frames.iter().position(|frame| {
+                        frame["params"]["update"]["sessionUpdate"] == "user_message"
+                            && frame["params"]["update"]["messageId"] == id
+                    });
+                    if user.is_some_and(|user| {
+                        frames[user + 1..]
+                            .iter()
+                            .any(|frame| frame["params"]["update"]["state"] == "idle")
+                    }) {
+                        break;
+                    }
+                    rig.collect().await;
+                }
+            })
+            .await
+            .expect("accepted v2 prompt did not reach idle");
+        }
+    }
+
+    async fn native_turn(
+        rig: &mut AcpTestRig,
+        handle: &shell::SessionHandle,
+        id: &str,
+        input: &str,
+        output: &str,
+        completed: bool,
+    ) {
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        handle.send(shell::SessionCommand::Prompt {
+            prompt_id: id.into(),
+            text: input.into(),
+            image_spans: vec![],
+            route: shell::session::FollowUpRoute::Queue,
+            respond_to: reply,
+            accepted_to: None,
+            client_submission: None,
+        });
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), outcome).await.unwrap_or_else(|_| panic!("native prompt {id} timeout; running={:?}, queue={:?}, consumer failure={:?}, frames={:?}", handle.running_turn(), handle.queued_previews().len(), rig.gateway().lifecycle().session(&handle.session_id()).and_then(|cell| cell.consumer_failure()), rig.trace().frames)).expect("native prompt response dropped");
+        assert_eq!(
+            matches!(outcome, shell::TurnOutcome::Completed { .. }),
+            completed,
+            "{outcome:?}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while count_wire(&rig.trace().frames, output) == 0 {
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("native output was not sent on the real ACP connection");
+    }
+
+    for source in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        for target in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+            eprintln!("mixed native replay: {source:?} -> {target:?}");
+            let home = tempfile::tempdir().unwrap();
+            let storage = chat::SessionStorageLayout {
+                root: home.path().into(),
+            };
+            let factory = Arc::new(Factory {
+                catalogs: Mutex::new(vec![]),
+                handles: Mutex::new(vec![]),
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+                inner: acp::ShellSessionFactory::new(storage.clone())
+                    .with_route(test_route())
+                    .with_sampler_factory(|| {
+                        let complete = |text: &str| {
+                            sampler::ScriptedResponse::Events(vec![
+                                sampler::SamplingEvent::TextDelta {
+                                    request_id: String::new(),
+                                    text: text.into(),
+                                },
+                                sampler::SamplingEvent::Completed {
+                                    request_id: String::new(),
+                                    response: protocol::ConversationResponse::assistant(
+                                        text,
+                                        vec![],
+                                    ),
+                                },
+                            ])
+                        };
+                        sampler::scripted_handle(vec![
+                            complete("ACP_FIRST_ANSWER"),
+                            complete("NATIVE_COMPLETE_ANSWER"),
+                            sampler::ScriptedResponse::Events(vec![
+                                sampler::SamplingEvent::TextDelta {
+                                    request_id: String::new(),
+                                    text: "NATIVE_PARTIAL_ANSWER".into(),
+                                },
+                                sampler::SamplingEvent::Error {
+                                    request_id: String::new(),
+                                    error: sampler::SamplingError::Config {
+                                        message: "controlled test failure".into(),
+                                    },
+                                },
+                            ]),
+                            complete("ACP_LAST_ANSWER"),
+                        ])
+                        .0
+                    }),
+            });
+            let mut rig = AcpTestRig::start_with_factory(
+                source,
+                acp::ServerLimits::default(),
+                factory.clone(),
+                home,
+            )
+            .await;
+            rig.initialize().await;
+            let root = rig.open_session().await;
+            let handle = factory.handles.lock().unwrap()[0].clone();
+            acp_turn(&mut rig, source, &root, "ACP_FIRST_INPUT").await;
+            native_turn(
+                &mut rig,
+                &handle,
+                "native-complete",
+                "NATIVE_COMPLETE_INPUT",
+                "NATIVE_COMPLETE_ANSWER",
+                true,
+            )
+            .await;
+            native_turn(
+                &mut rig,
+                &handle,
+                "native-partial",
+                "NATIVE_PARTIAL_INPUT",
+                "NATIVE_PARTIAL_ANSWER",
+                false,
+            )
+            .await;
+            acp_turn(&mut rig, source, &root, "ACP_LAST_INPUT").await;
+            let cwd = rig.cwd().to_path_buf();
+            let closed = rig.call("session/close", json!({"sessionId":root})).await;
+            assert!(closed.get("result").is_some(), "{closed}");
+            let resumed_factory =
+                Arc::new(acp::ShellSessionFactory::new(storage).with_route(test_route()));
+            let mut resumed = AcpTestRig::start_with_factory(
+                target,
+                acp::ServerLimits::default(),
+                resumed_factory,
+                tempfile::tempdir().unwrap(),
+            )
+            .await;
+            resumed.initialize().await;
+            let begin = resumed.trace().frames.len();
+            let method = if target == ProtocolFlavor::V1 {
+                "session/load"
+            } else {
+                "session/resume"
+            };
+            let loaded = resumed.call(method, json!({"sessionId":root,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}})).await;
+            assert!(
+                loaded.get("result").is_some(),
+                "{source:?} -> {target:?}: {loaded}"
+            );
+            let _ = resumed.collect().await;
+            let frames = &resumed.trace().frames[begin..];
+            let mut markers = vec![
+                "ACP_FIRST_INPUT",
+                "ACP_FIRST_ANSWER",
+                "NATIVE_COMPLETE_INPUT",
+                "NATIVE_COMPLETE_ANSWER",
+                "NATIVE_PARTIAL_INPUT",
+                "NATIVE_PARTIAL_ANSWER",
+            ];
+            if source == ProtocolFlavor::V1 {
+                markers.push("Error: sampler config: controlled test failure");
+            } else {
+                assert_eq!(
+                    count_wire(frames, "controlled test failure"),
+                    0,
+                    "v2 notices are transient"
+                );
+            }
+            markers.extend(["ACP_LAST_INPUT", "ACP_LAST_ANSWER"]);
+            let mut previous = None;
+            for marker in markers {
+                let matches: Vec<_> = frames
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, frame)| {
+                        matches!(
+                            frame["params"]["update"]["sessionUpdate"].as_str(),
+                            Some(
+                                "user_message"
+                                    | "user_message_chunk"
+                                    | "agent_message"
+                                    | "agent_message_chunk"
+                            )
+                        ) && frame["params"]["update"]["content"]
+                            .to_string()
+                            .contains(marker)
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                assert_eq!(
+                    matches.len(),
+                    1,
+                    "{source:?} -> {target:?}: {marker}, frames={frames:?}"
+                );
+                if let Some(previous) = previous {
+                    assert!(
+                        previous < matches[0],
+                        "{source:?} -> {target:?}: {marker} out of order, frames={frames:?}"
+                    );
+                }
+                previous = Some(matches[0]);
+            }
+            let closed = resumed
+                .call("session/close", json!({"sessionId":root}))
+                .await;
+            assert!(closed.get("result").is_some(), "{closed}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_native_turn_releases_successor_only_after_real_write() {
+    let home = tempfile::tempdir().unwrap();
+    let probe = Arc::new(Mutex::new(None));
+    let probe_slot = probe.clone();
+    let factory = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            let complete = |text: &str| {
+                sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: text.into(),
+                    },
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant(text, vec![]),
+                    },
+                ])
+            };
+            let (sampler, current) = sampler::scripted_handle(vec![
+                complete("GATED_NATIVE_FIRST"),
+                complete("GATED_NATIVE_SECOND"),
+            ]);
+            *probe_slot.lock().unwrap() = Some(current);
+            sampler
+        }),
+    });
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory.clone(),
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let root = rig.open_session().await;
+    let handle = factory.handles.lock().unwrap()[0].clone();
+    let probe = probe.lock().unwrap().clone().expect("sampler probe");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 || handle.pending_event_content_bytes() != 0 {
+            rig.collect().await;
+        }
+    })
+    .await
+    .expect("startup writes did not drain");
+    rig.gate().pause();
+    let submit = |id: &str, body: &str| {
+        let (reply, outcome) = tokio::sync::oneshot::channel();
+        handle.send(shell::SessionCommand::Prompt {
+            prompt_id: id.into(),
+            text: body.into(),
+            image_spans: vec![],
+            route: shell::session::FollowUpRoute::Queue,
+            respond_to: reply,
+            accepted_to: None,
+            client_submission: None,
+        });
+        outcome
+    };
+    let first = submit("gated-native-first", "first native input");
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap(),
+        shell::TurnOutcome::Completed { .. }
+    ));
+    let second = submit("gated-native-second", "second native input");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while handle.queued_previews().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("successor did not queue behind the unwritten first turn");
+    assert_eq!(probe.submits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        rig.content_bytes() > 0,
+        "unwritten source must stay charged"
+    );
+    assert_eq!(count_wire(&rig.trace().frames, "GATED_NATIVE_FIRST"), 0);
+    rig.gate().resume();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("successor remained queued after the real write")
+            .unwrap(),
+        shell::TurnOutcome::Completed { .. }
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while count_wire(&rig.trace().frames, "GATED_NATIVE_SECOND") == 0 {
+            rig.collect().await;
+        }
+    })
+    .await
+    .expect("successor output was not actually written");
+    assert_eq!(probe.submits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let frames = &rig.trace().frames;
+    let first = frames
+        .iter()
+        .position(|frame| frame.to_string().contains("GATED_NATIVE_FIRST"))
+        .unwrap();
+    let second = frames
+        .iter()
+        .position(|frame| frame.to_string().contains("GATED_NATIVE_SECOND"))
+        .unwrap();
+    assert!(first < second);
+    let closed = rig.call("session/close", json!({"sessionId":root})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
 }
 
 fn count_frames(frames: &[serde_json::Value], pred: impl Fn(&serde_json::Value) -> bool) -> usize {
@@ -3419,9 +3838,20 @@ async fn holding_root_with_writer(
             json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
         )
         .await;
-    if tokio::time::timeout(std::time::Duration::from_secs(3), root_started.notified()).await.is_err() {
+    if tokio::time::timeout(std::time::Duration::from_secs(3), root_started.notified())
+        .await
+        .is_err()
+    {
         rig.collect().await;
-        panic!("root sampler did not start; bytes={}, replies={:?}", rig.content_bytes(), rig.trace().frames.iter().filter(|frame| frame.get("error").is_some()).collect::<Vec<_>>());
+        panic!(
+            "root sampler did not start; bytes={}, replies={:?}",
+            rig.content_bytes(),
+            rig.trace()
+                .frames
+                .iter()
+                .filter(|frame| frame.get("error").is_some())
+                .collect::<Vec<_>>()
+        );
     }
     // Transfer the fixture's actual root reader to the caller. Keeping a
     // second inventory clone here would keep QueuePreviews paid after close.
@@ -3498,6 +3928,34 @@ async fn fix1_v1_live_child_body_survives_partial_notify() {
     })
     .await
     .expect("startup child writes did not drain");
+    // Settle the actual child source and all notifications already admitted
+    // before filling the outbox; keep the full-queue checkpoint below too.
+    child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.outbox_queued_bytes() != 0 {
+            let _ = rig.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child source setup did not drain");
+    let wire_id = row.payload["wireId"].as_str().unwrap().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let _ = rig.collect().await;
+            if rig.trace().frames.iter().any(|frame| {
+                frame["method"] == "session/update"
+                    && frame["params"]["update"]["sessionUpdate"] == "subagent_update"
+                    && frame["params"]["update"]["sessionId"] == wire_id
+                    && frame["params"]["update"]["state"]["state"] == "running"
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the actual client must receive the child's running update");
     rig.gate().pause();
     let mut seen = rig.gateway().control().snapshot().internal_queued_items;
     let mut probe = 0;
@@ -3525,8 +3983,36 @@ async fn fix1_v1_live_child_body_survives_partial_notify() {
         seen = rig.gateway().control().snapshot().internal_queued_items;
     }
     assert!(probe > 0, "outbound data cap was not full, seen={seen}");
+    assert!(
+        rig.gateway()
+            .lifecycle()
+            .session(&root)
+            .unwrap()
+            .consumer_failure()
+            .is_none(),
+        "consumer failed before the no-output checkpoint, queued={}",
+        rig.outbox_queued_bytes()
+    );
     let marker = "N5_CHILD_BODY".repeat(8);
-    child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
+    let (checkpoint, receipt) = shell::SubagentWriteReceipt::channel();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(checkpoint),
+            source: Some(source.clone()),
+            generation,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::HistoryPosition {
+                before_assistant_ordinal: 0,
+            }),
+        })
+        .unwrap();
+    let status = tokio::time::timeout(std::time::Duration::from_secs(3), receipt).await
+        .unwrap_or_else(|error| panic!("child checkpoint timeout {error:?}, consumer={:?}, event={:?}, items={}, bytes={}, source={source:?}, generation={generation}",
+            rig.gateway().lifecycle().session(&root).unwrap().consumer_failure(),
+            rig.gateway().lifecycle().session(&root).unwrap().consumer_failure_event_for_test(),
+            rig.gateway().control().snapshot().internal_queued_items, rig.outbox_queued_bytes()))
+        .unwrap();
+    assert_eq!(status, shell::SubagentWriteStatus::Discarded);
     let charged = rig.content_bytes();
     sender
         .send(shell::SessionEvent::SubagentTranscript {
@@ -3567,10 +4053,16 @@ async fn fix1_v1_live_child_body_survives_partial_notify() {
         0,
         "rejected child body reached the wire"
     );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !cell.holds_unwritten_text_for_test(&marker).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the exact child event and its paid source token must remain owned while unwritten");
     assert!(
-        rig.content_bytes() > charged,
-        "source credit refunded while the child body was unwritten, content={} charged={charged}",
-        rig.content_bytes()
+        rig.content_bytes() >= marker.len(),
+        "unwritten child payload is still charged"
     );
     rig.gate().resume();
     cell.close().await.expect("retry close");
@@ -3634,6 +4126,24 @@ async fn fix1_v2_live_child_body_survives_partial_notify() {
         history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
     };
     let generation = row.payload["generation"].as_u64().unwrap();
+    let wire_id = row.payload["wireId"].as_str().unwrap().to_owned();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let _ = rig.collect().await;
+            if rig.trace().frames.iter().any(|frame| {
+                frame["method"] == "session/update"
+                    && frame["params"]["update"]["sessionUpdate"] == "subagent_update"
+                    && frame["params"]["update"]["sessionId"] == wire_id
+                    && frame["params"]["update"]["state"]["state"] == "running"
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the actual client must receive the child's running update");
+    child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while rig.outbox_queued_bytes() != 0 {
             let _ = rig.collect().await;
@@ -3683,13 +4193,6 @@ async fn fix1_v2_live_child_body_survives_partial_notify() {
         })
         .unwrap();
     let cell = rig.gateway().lifecycle().session(&root).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while handle.pending_event_content_bytes() < marker.len() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("child body was not queued");
     let started = std::time::Instant::now();
     loop {
         if cell.consumer_failure().is_some() {
@@ -3710,10 +4213,16 @@ async fn fix1_v2_live_child_body_survives_partial_notify() {
         0,
         "rejected child body reached the wire"
     );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !cell.holds_unwritten_text_for_test(&marker).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the exact v2 child event and its paid source token must remain owned while unwritten");
     assert!(
-        rig.content_bytes() > charged,
-        "source credit refunded while the child body was unwritten, content={} charged={charged}",
-        rig.content_bytes()
+        rig.content_bytes() >= marker.len(),
+        "unwritten child payload is still charged"
     );
     rig.gate().resume();
     cell.close().await.expect("retry close");
@@ -3783,7 +4292,7 @@ async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
     .await
     .expect("startup child writes did not drain");
     let marker = "N6_CHILD_JOURNAL";
-    acp::fail_next_journal_appends(&handle.session_path(), 64);
+    acp::fail_journal_appends_with_text(&handle.session_path(), marker.into(), 64);
     let (receipt, mut receipt_rx) = shell::SubagentWriteReceipt::channel();
     sender
         .send(shell::SessionEvent::SubagentTranscript {
@@ -3806,7 +4315,12 @@ async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
         }
     })
     .await
-    .expect("child chunk did not reach the wire");
+    .unwrap_or_else(|error| panic!(
+        "child chunk did not reach the wire: {error:?}, consumer={:?}, receipt={:?}, journal={}, wire={}, queued={}",
+        rig.gateway().lifecycle().session(&root).unwrap().consumer_failure(),
+        receipt_rx.try_recv(), count_journal(&handle.session_path(), marker),
+        count_wire(&rig.trace().frames, marker), rig.outbox_queued_bytes()
+    ));
     let live = count_wire(&rig.trace().frames, marker);
     assert_eq!(live, 1, "child chunk was notified more than once");
     assert_eq!(
@@ -3835,7 +4349,7 @@ async fn fix1_v1_child_journal_close_keeps_unflushed_row() {
         "close returned Ok after a stuck child journal append (journal={}, wire={live})",
         count_journal(&handle.session_path(), marker)
     );
-    acp::fail_next_journal_appends(&handle.session_path(), 0);
+    acp::fail_journal_appends_with_text(&handle.session_path(), marker.into(), 0);
     cell.close().await.expect("journal flush close");
     assert_eq!(
         receipt_rx.await.unwrap(),
@@ -3931,6 +4445,41 @@ async fn child_discard_checkpoint(
             .unwrap(),
         shell::SubagentWriteStatus::Discarded
     );
+}
+
+async fn settle_live_native_child(
+    rig: &mut AcpTestRig,
+    handle: &shell::SessionHandle,
+    source: &protocol::DisplaySource,
+    generation: u64,
+    agent_id: &str,
+    wire_id: &str,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let _ = rig.collect().await;
+            if rig.trace().frames.iter().any(|frame| {
+                frame["method"] == "session/update"
+                    && frame["params"]["update"]["sessionUpdate"] == "subagent_update"
+                    && frame["params"]["update"]["sessionId"] == wire_id
+                    && frame["params"]["update"]["state"]["state"] == "running"
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the actual client must receive the child's running update");
+    child_discard_checkpoint(handle, source, generation, agent_id).await;
+    pump_checkpoint(handle).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while rig.outbox_queued_bytes() != 0 {
+            let _ = rig.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the actual child setup must drain before pausing the writer");
 }
 
 async fn pump_checkpoint(handle: &shell::SessionHandle) {
@@ -4135,10 +4684,11 @@ async fn task3b_stateful_multi_update_keeps_terminal_snapshot_suffix_and_receipt
             source: Some(source),
             generation,
             agent_id: child.agent_id,
-            event: Box::new(shell::SessionEvent::ToolOutputDelta {
+            event: Box::new(shell::SessionEvent::ToolOutputBytes {
                 call_id: "task3b-terminal".into(),
                 name: "bash".into(),
-                text: "terminal-suffix".into(),
+                text: "terminal-suffix�".into(),
+                bytes: b"terminal-suffix\xff".to_vec(),
             }),
         })
         .unwrap();
@@ -4179,9 +4729,9 @@ async fn task3b_stateful_multi_update_keeps_terminal_snapshot_suffix_and_receipt
     assert_eq!(updates[1]["sessionUpdate"], "terminal_update");
     assert_eq!(updates[2]["sessionUpdate"], "tool_call_content_chunk");
     assert_eq!(updates[0]["terminalId"], updates[1]["terminalId"]);
-    assert_eq!(updates[0]["data"], "dGVybWluYWwtc3VmZml4");
-    assert_eq!(updates[1]["output"]["data"], "dGVybWluYWwtc3VmZml4");
-    assert_eq!(updates[2]["content"]["content"]["text"], "terminal-suffix");
+    assert_eq!(updates[0]["data"], "dGVybWluYWwtc3VmZml4/w==");
+    assert_eq!(updates[1]["output"]["data"], "dGVybWluYWwtc3VmZml4/w==");
+    assert_eq!(updates[2]["content"]["content"]["text"], "terminal-suffix�");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4211,10 +4761,11 @@ async fn task3b_child_translator_retains_terminal_bytes_in_shared_budget() {
                 source: Some(source.clone()),
                 generation,
                 agent_id: child.agent_id.clone(),
-                event: Box::new(shell::SessionEvent::ToolOutputDelta {
+                event: Box::new(shell::SessionEvent::ToolOutputBytes {
                     call_id: "budget-terminal".into(),
                     name: "bash".into(),
-                    text: "x".repeat(4096),
+                    text: "�".repeat(4096),
+                    bytes: vec![0xff; 4096],
                 }),
             })
             .unwrap();
@@ -4395,23 +4946,58 @@ async fn task3b_first_announcement_rejection_recovers_same_envelope() {
         .await
         .unwrap();
         rig.collect().await;
-        assert_eq!(count_wire(&rig.trace().frames, "FIRST_ANNOUNCEMENT"), 0);
+        // The failure pump may retry immediately, before close starts. If it
+        // already wrote the original announcement, it must be that exact
+        // rejected envelope and it may appear only once.
+        let before_close = rejected.lock().unwrap().clone();
+        assert_eq!(
+            before_close.len(),
+            1,
+            "the scripted first notification must be rejected"
+        );
+        let early = rig
+            .trace()
+            .frames
+            .iter()
+            .filter(|frame| frame["params"]["update"] == before_close[0])
+            .count();
+        assert!(
+            early <= 1,
+            "the exact rejected announcement cannot be duplicated before close"
+        );
         cell.close().await.unwrap();
         rig.collect().await;
         let expected = rejected.lock().unwrap();
-        assert_eq!(expected.len(), 1, "exactly the scripted first announcement was rejected");
+        assert_eq!(
+            expected.len(),
+            1,
+            "exactly the scripted first announcement was rejected"
+        );
         let expected = &expected[0];
-        assert_eq!(expected["sessionUpdate"], if native { "subagent_update" } else { "tool_call" });
-        assert!(expected[if native { "sessionId" } else { "toolCallId" }].as_str().is_some_and(|id| !id.is_empty()));
-        let recovered = rig.trace().frames.iter().filter(|frame| &frame["params"]["update"] == expected).count();
+        assert_eq!(
+            expected["sessionUpdate"],
+            if native {
+                "subagent_update"
+            } else {
+                "tool_call"
+            }
+        );
+        assert!(expected[if native { "sessionId" } else { "toolCallId" }]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        let recovered = rig
+            .trace()
+            .frames
+            .iter()
+            .filter(|frame| &frame["params"]["update"] == expected)
+            .count();
         assert_eq!(recovered, 1, "recover the exact accepted immutable announcement once, flavor={flavor:?} native={native}");
         let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
         let (rows, _hold) =
             chat::ProjectionJournal::snapshot_reserved(&handle.session_path(), &budget).unwrap();
         assert_eq!(
             rows.iter()
-                .filter(|r| r.payload["acpChild"] == 1
-                    && &r.payload["update"] == expected)
+                .filter(|r| r.payload["acpChild"] == 1 && &r.payload["update"] == expected)
                 .count(),
             recovered
         );
@@ -4652,28 +5238,61 @@ async fn task3b_nested_receipts_follow_exact_prefix_and_suffix() {
         if !failed {
             assert_eq!(count_wire(&rig.trace().frames, "NESTED_SUFFIX"), 1);
         }
-        assert_eq!(rig.content_bytes(), 0);
+        if failed {
+            // Physical transport failure independently wakes lifecycle receipt
+            // waiters. Join those actual cleanup futures before checking their
+            // separately dispatched stop workers and the shared budget.
+            rig.join_agent().await;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                rig.gateway().lifecycle().wait_receipt_tasks_for_test(),
+            )
+            .await
+            .expect("all receipt cleanup futures must finish");
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while control.stop_workers_for_test() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("all actual stop workers retire");
+        }
+        drop(tree);
+        drop(control);
+        drop(handle);
+        drop(cell);
+        assert_eq!(rig.content_bytes(), 0, "all real owners retired");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
     let limits = acp::ServerLimits {
-        content_resource_bytes: 1024 * 1024,
+        content_resource_bytes: 2 * 1024 * 1024,
         ..Default::default()
     };
-    let (mut rig, handle, root) = tokio::time::timeout(std::time::Duration::from_secs(5), native_holding_root(ProtocolFlavor::V2, limits)).await.expect("small-budget root startup must make progress");
-    let child = tokio::time::timeout(std::time::Duration::from_secs(5), handle
-        .subagent_control()
-        .unwrap()
-        .spawn(
+    let (mut rig, handle, root) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        native_holding_root(ProtocolFlavor::V2, limits),
+    )
+    .await
+    .expect("small-budget root startup must make progress");
+    let child = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handle.subagent_control().unwrap().spawn(
             "config allocation".into(),
             &tokio_util::sync::CancellationToken::new(),
-        ))
-        .await
-        .expect("small-budget child acceptance must make progress")
-        .unwrap();
-    let (source, generation, wire) = match tokio::time::timeout(std::time::Duration::from_secs(2), child_turn_source(&handle, &child.agent_id)).await {
+        ),
+    )
+    .await
+    .expect("small-budget child acceptance must make progress")
+    .unwrap();
+    let (source, generation, wire) = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        child_turn_source(&handle, &child.agent_id),
+    )
+    .await
+    {
         Ok(source) => source,
         Err(_) => {
             rig.collect().await;
@@ -4685,16 +5304,22 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
         }
     };
     pump_checkpoint(&handle).await;
-    let mut config = tokio::time::timeout(std::time::Duration::from_secs(5), handle.config_snapshot()).await.expect("config snapshot").unwrap();
+    let mut config =
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle.config_snapshot())
+            .await
+            .expect("config snapshot")
+            .unwrap();
     // LegacyModelState builds its temporary routes by cloning EndpointUpdate;
     // Debug intentionally redacts these bytes, so Debug cannot size this work.
-    config.route.endpoint.api_key = Some("x".repeat(2 * 1024 * 1024));
+    assert!(
+        rig.content_bytes() < 2 * 1024 * 1024,
+        "the real root and child fit the selected budget"
+    );
+    config.route.endpoint.api_key = Some("x".repeat(4 * 1024 * 1024));
     config.routes = vec![config.route.clone()];
     let (receipt, rx) = shell::SubagentWriteReceipt::channel();
-    let sent = handle
-        .frozen_event_sender_for_test()
-        .unwrap()
-        .send(shell::SessionEvent::SubagentTranscript {
+    let sent = handle.frozen_event_sender_for_test().unwrap().send(
+        shell::SessionEvent::SubagentTranscript {
             written: Some(receipt),
             source: Some(source),
             generation,
@@ -4702,10 +5327,20 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
             event: Box::new(shell::SessionEvent::ConfigCommitted {
                 config: Box::new(config),
             }),
-        });
-    assert!(matches!(sent, Err(shell::session::SessionSendError::Budget(_))), "private endpoint bytes must be rejected before source acceptance");
+        },
+    );
+    assert!(
+        matches!(sent, Err(shell::session::SessionSendError::Budget(_))),
+        "private endpoint bytes must be rejected before source acceptance"
+    );
     drop(sent);
-    assert!(tokio::time::timeout(std::time::Duration::from_secs(3), rx).await.expect("rejected source receipt releases").is_err(), "a rejected source creates no Written receipt");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+            .await
+            .expect("rejected source receipt releases")
+            .is_err(),
+        "a rejected source creates no Written receipt"
+    );
     pump_checkpoint(&handle).await;
     rig.collect().await;
     assert!(!rig
@@ -4714,9 +5349,19 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
         .iter()
         .any(|f| f["params"]["sessionId"] == wire
             && f["params"]["update"]["sessionUpdate"] == "config_option_update"));
-    rig.gateway().lifecycle().session(&root).unwrap().close().await.unwrap();
+    rig.gateway()
+        .lifecycle()
+        .session(&root)
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
     rig.collect().await;
-    assert_eq!(rig.content_bytes(), 0, "rejected private source and actual session owners retire");
+    assert_eq!(
+        rig.content_bytes(),
+        0,
+        "rejected private source and actual session owners retire"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4738,7 +5383,6 @@ async fn task3b_small_budget_persistent_append_stops_input_and_recovers_once() {
         .unwrap();
     let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
     child_discard_checkpoint(&handle, &source, generation, &child.agent_id).await;
-    let before = rig.content_bytes();
     let marker = format!("BOUNDED_APPEND:{}", "x".repeat(8192));
     acp::fail_journal_appends_with_text(&handle.session_path(), "BOUNDED_APPEND:".into(), 1000);
     let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
@@ -4781,9 +5425,16 @@ async fn task3b_small_budget_persistent_append_stops_input_and_recovers_once() {
     });
     assert_eq!(count_wire(&rig.trace().frames, &marker), 1);
     assert_eq!(count_journal(&handle.session_path(), &marker), 0);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !cell.holds_unwritten_text_for_test(&marker).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the exact failed journal source and its paid token remain held");
     assert!(
-        rig.content_bytes() > before + marker.len(),
-        "source, transaction, and prepared row remain charged"
+        rig.content_bytes() >= marker.len(),
+        "the actual retained source remains charged"
     );
     assert!(matches!(
         rx.try_recv(),
@@ -4830,7 +5481,10 @@ async fn task3b_small_budget_persistent_append_stops_input_and_recovers_once() {
     rig.collect().await;
     assert_eq!(count_wire(&rig.trace().frames, &marker), 1);
     assert_eq!(count_journal(&handle.session_path(), &marker), 1);
-    assert!(rig.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
+    assert!(
+        rig.content_bytes() > 0,
+        "the explicit frozen sender still owns paid source identity after close"
+    );
     drop(sender);
     assert_eq!(rig.content_bytes(), 0);
 }
@@ -4961,7 +5615,9 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
             .await
             .unwrap();
         }
-        cell.close().await.unwrap();
+        cell.close().await.unwrap_or_else(|error| {
+            panic!("close after physical writer settlement failed={failed}: {error:?}")
+        });
         assert_eq!(
             rx.await.unwrap(),
             if failed {
@@ -4975,51 +5631,1135 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
             count_wire(&rig.trace().frames, "CLOSE_DROP_BODY"),
             usize::from(!failed)
         );
-        assert!(rig.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
-    drop(sender);
-    assert_eq!(rig.content_bytes(), 0);
+        assert!(
+            rig.content_bytes() > 0,
+            "the explicit frozen sender still owns paid source identity after close"
+        );
+        drop(sender);
+        assert_eq!(rig.content_bytes(), 0);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
-    for (flavor, native) in [(ProtocolFlavor::V1, true), (ProtocolFlavor::V1, false), (ProtocolFlavor::V2, true)] {
-        let (mut rig, handle, root) = holding_root(flavor, native, acp::ServerLimits::default()).await;
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V2, true),
+    ] {
+        let (mut rig, handle, root) =
+            holding_root(flavor, native, acp::ServerLimits::default()).await;
         let control = handle.subagent_control().unwrap();
-        let child = control.spawn("PRESERVED_CHILD_TITLE".into(), &tokio_util::sync::CancellationToken::new()).await.unwrap();
+        let child = control
+            .spawn(
+                "PRESERVED_CHILD_TITLE".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
         let (_, _, wire) = child_turn_source(&handle, &child.agent_id).await;
         pump_checkpoint(&handle).await;
         rig.collect().await;
-        assert!(rig.trace().frames.iter().any(|f| f["params"]["update"]["title"].as_str().is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE"))));
+        assert!(rig
+            .trace()
+            .frames
+            .iter()
+            .any(|f| f["params"]["update"]["title"]
+                .as_str()
+                .is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE"))));
         let sender = handle.frozen_event_sender_for_test().unwrap();
-        sender.send(shell::SessionEvent::SubagentStatusChanged { patch: tools::SubagentStatusPatch {
-            agent_id: child.agent_id.clone(), submission_id: Some(child.submission_id.clone()),
-            status: tools::SubagentStatus::Completed, resident: true, reloadable: true,
-            message: Some("PARTIAL_TERMINAL_RESULT".into()), result_truncated: false, cancellable: false,
-        }}).unwrap();
+        sender
+            .send(shell::SessionEvent::SubagentStatusChanged {
+                patch: tools::SubagentStatusPatch {
+                    agent_id: child.agent_id.clone(),
+                    submission_id: Some(child.submission_id.clone()),
+                    status: tools::SubagentStatus::Completed,
+                    resident: true,
+                    reloadable: true,
+                    message: Some("PARTIAL_TERMINAL_RESULT".into()),
+                    result_truncated: false,
+                    cancellable: false,
+                },
+            })
+            .unwrap();
         pump_checkpoint(&handle).await;
         rig.collect().await;
-        let patches: Vec<_> = rig.trace().frames.iter().filter(|f| f.to_string().contains("PARTIAL_TERMINAL_RESULT")).cloned().collect();
+        let patches: Vec<_> = rig
+            .trace()
+            .frames
+            .iter()
+            .filter(|f| f.to_string().contains("PARTIAL_TERMINAL_RESULT"))
+            .cloned()
+            .collect();
         assert_eq!(patches.len(), 1);
         let update = &patches[0]["params"]["update"];
-        assert!(update.get("title").is_none(), "omitted title preserves the previous title: {update}");
-        assert_eq!(update[if native {"sessionId"}else{"toolCallId"}], wire);
-        if native { assert_eq!(update["state"]["state"], "idle"); }
-        else { assert_eq!(update["status"], "completed"); }
-        let snapshot = control.snapshots().await.unwrap().into_iter().find(|s| s.agent_id == child.agent_id).unwrap();
-        sender.send(shell::SessionEvent::SubagentUpdated { snapshot }).unwrap();
+        assert!(
+            update.get("title").is_none(),
+            "omitted title preserves the previous title: {update}"
+        );
+        assert_eq!(
+            update[if native { "sessionId" } else { "toolCallId" }],
+            wire
+        );
+        if native {
+            assert_eq!(update["state"]["state"], "idle");
+        } else {
+            assert_eq!(update["status"], "completed");
+        }
+        let snapshot = control
+            .snapshots()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.agent_id == child.agent_id)
+            .unwrap();
+        sender
+            .send(shell::SessionEvent::SubagentUpdated { snapshot })
+            .unwrap();
         pump_checkpoint(&handle).await;
         rig.collect().await;
         if native {
-            assert!(rig.trace().frames.iter().filter(|f| f["params"]["update"]["title"].as_str().is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE"))).count() >= 2);
+            assert!(
+                rig.trace()
+                    .frames
+                    .iter()
+                    .filter(|f| f["params"]["update"]["title"]
+                        .as_str()
+                        .is_some_and(|title| title.contains("PRESERVED_CHILD_TITLE")))
+                    .count()
+                    >= 2
+            );
         }
         rig.gateway().lifecycle().close(&root).await.unwrap();
-        assert!(rig.content_bytes() > 0, "the explicit frozen sender still owns paid source identity after close");
-    drop(sender);
-    // These real external readers retain the closed queue-preview allocation.
-    // Its final reader must disappear before asserting the entire ledger is free.
-    drop(control);
-    drop(handle);
-    assert_eq!(rig.content_bytes(), 0);
+        assert!(
+            rig.content_bytes() > 0,
+            "the explicit frozen sender still owns paid source identity after close"
+        );
+        drop(sender);
+        // These real external readers retain the closed queue-preview allocation.
+        // Its final reader must disappear before asserting the entire ledger is free.
+        drop(control);
+        drop(handle);
+        assert_eq!(rig.content_bytes(), 0);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_next_sample_waits_for_actual_outer_bash_output() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let first = Arc::new(tokio::sync::Notify::new());
+        let first_release = Arc::new(tokio::sync::Notify::new());
+        let second = Arc::new(tokio::sync::Notify::new());
+        let second_release = Arc::new(tokio::sync::Notify::new());
+        let writer = Arc::new(common::write_gate::FinalGate {
+            idle: false,
+            text: Some(if flavor == ProtocolFlavor::V1 {
+                "CHILD_BARRIER"
+            } else {
+                "Q0hJTERfQkFSUklFUgo="
+            }),
+            update: Some(if flavor == ProtocolFlavor::V1 {
+                "tool_call_update"
+            } else {
+                "terminal_output_chunk"
+            }),
+            blocked: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            waker: futures::task::AtomicWaker::new(),
+        });
+        let tool_call = sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "child-barrier-bash".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command":"printf 'CHILD_BARRIER\\n'"}).to_string(),
+                }],
+            ),
+        };
+        let done = sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("child done", vec![]),
+        };
+        let (mut rig, factory) = rig_scripts_with_gate(
+            flavor,
+            true,
+            vec![vec![
+                sampler::ScriptedResponse::Gated {
+                    started: first.clone(),
+                    release: first_release.clone(),
+                    events: vec![tool_call],
+                },
+                sampler::ScriptedResponse::Gated {
+                    started: second.clone(),
+                    release: second_release.clone(),
+                    events: vec![done],
+                },
+            ]],
+            Some(writer.clone()),
+        )
+        .await;
+        let root = rig.open_session().await;
+        let root_prompt = rig
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+            )
+            .await;
+        timeout(Duration::from_secs(10), factory.started.notified())
+            .await
+            .expect("root sample starts");
+        let handle = factory.handles.lock().unwrap()[0].clone();
+        let children = handle.subagent_control().unwrap();
+        let child = children
+            .spawn(
+                "child barrier".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), first.notified())
+            .await
+            .expect("child sample starts");
+        first_release.notify_one();
+        let permission = permission_frame(&mut rig).await;
+        rig.reply(
+            permission["id"].as_str().unwrap(),
+            json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+        )
+        .await;
+        timeout(Duration::from_secs(20), writer.entered.notified())
+            .await
+            .expect("child output reaches the physical writer");
+        assert!(
+            timeout(Duration::from_millis(300), second.notified())
+                .await
+                .is_err(),
+            "child sampled again before its outer output was written: {flavor:?}"
+        );
+        assert!(
+            rig.content_bytes() > 0,
+            "unwritten child output stays charged"
+        );
+        writer.blocked.store(false, Ordering::SeqCst);
+        writer.waker.wake();
+        timeout(Duration::from_secs(15), second.notified())
+            .await
+            .expect("written child output releases the next sample");
+        second_release.notify_one();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if children.snapshots().await.unwrap().iter().any(|row| {
+                    row.agent_id == child.agent_id && row.status == tools::SubagentStatus::Completed
+                }) {
+                    break;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("child completes after written output");
+        rig.collect().await;
+        if flavor == ProtocolFlavor::V1 {
+            let count = rig
+                .trace()
+                .frames
+                .iter()
+                .filter(|frame| {
+                    frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                        && frame["params"]["update"]["content"]
+                            .as_array()
+                            .is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item["content"]["text"] == "CHILD_BARRIER\n")
+                            })
+                })
+                .count();
+            assert_eq!(count, 1, "child output must be delivered once");
+        } else {
+            let bytes: Vec<u8> = rig
+                .trace()
+                .frames
+                .iter()
+                .filter_map(|frame| {
+                    let update = &frame["params"]["update"];
+                    (update["sessionUpdate"] == "terminal_output_chunk")
+                        .then(|| update["data"].as_str())
+                        .flatten()
+                })
+                .flat_map(|data| {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(bytes, b"CHILD_BARRIER\n");
+        }
+        factory.release.notify_one();
+        rig.wait_id(&root_prompt).await;
+        handle.shutdown_subagents().await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() {
+    use base64::Engine as _;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V2, true),
+        (ProtocolFlavor::V2, false),
+    ] {
+        for after_next_turn in [false, true] {
+            let first = Arc::new(tokio::sync::Notify::new());
+            let first_release = Arc::new(tokio::sync::Notify::new());
+            let next = Arc::new(tokio::sync::Notify::new());
+            let next_release = Arc::new(tokio::sync::Notify::new());
+            let bash = sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("", vec![protocol::ToolCall {
+                    id: "child-background".into(), name: "bash".into(),
+                    arguments: json!({
+                        "command":"while [ ! -f acp-release-child-bg ]; do sleep 0.02; done; printf 'CHILD-BG-%s\\n' 'WITNESS' > acp-child-bg-bytes.tmp; mv acp-child-bg-bytes.tmp acp-child-bg-bytes; cat acp-child-bg-bytes",
+                        "background":true, "timeout":30_000,
+                    }).to_string(),
+                }]),
+            };
+            let done = || sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("child done", vec![]),
+            };
+            let (mut rig, factory) = rig_scripts(
+                flavor,
+                native,
+                vec![vec![
+                    sampler::ScriptedResponse::Gated {
+                        started: first.clone(),
+                        release: first_release.clone(),
+                        events: vec![bash],
+                    },
+                    sampler::ScriptedResponse::Events(vec![done()]),
+                    sampler::ScriptedResponse::Gated {
+                        started: next.clone(),
+                        release: next_release.clone(),
+                        events: vec![done()],
+                    },
+                ]],
+            )
+            .await;
+            let root = rig.open_session().await;
+            let root_prompt = rig
+                .begin_call(
+                    "session/prompt",
+                    json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+                )
+                .await;
+            timeout(Duration::from_secs(10), factory.started.notified())
+                .await
+                .expect("root sample starts");
+            let handle = factory.handles.lock().unwrap()[0].clone();
+            let children = handle.subagent_control().unwrap();
+            let child = children
+                .spawn("child background".into(), &CancellationToken::new())
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(10), first.notified())
+                .await
+                .expect("child sample starts");
+            first_release.notify_one();
+            let permission = permission_frame(&mut rig).await;
+            rig.reply(
+                permission["id"].as_str().unwrap(),
+                json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+            )
+            .await;
+            timeout(Duration::from_secs(20), async {
+                loop {
+                    if children.snapshots().await.unwrap().iter().any(|row| {
+                        row.agent_id == child.agent_id
+                            && row.status == tools::SubagentStatus::Completed
+                    }) {
+                        break;
+                    }
+                    rig.collect().await;
+                }
+            })
+            .await
+            .expect("first child turn completes while background command is held");
+            let (original, _, wire) = child_turn_source(&handle, &child.agent_id).await;
+            rig.collect().await;
+            let original_call = rig
+                .trace()
+                .frames
+                .iter()
+                .find_map(|frame| {
+                    let update = &frame["params"]["update"];
+                    (update["name"] == "bash"
+                        && matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        ))
+                    .then(|| update["toolCallId"].as_str())
+                    .flatten()
+                })
+                .expect("background Bash call is visible")
+                .to_owned();
+            if after_next_turn {
+                children
+                    .send_message(
+                        &child.agent_id,
+                        "next child turn".into(),
+                        tools::SubagentDelivery::Queue,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(10), next.notified())
+                    .await
+                    .expect("next child turn starts");
+                next_release.notify_one();
+                timeout(Duration::from_secs(20), async {
+                    loop {
+                        if children.snapshots().await.unwrap().iter().any(|row| {
+                            row.agent_id == child.agent_id
+                                && row.status == tools::SubagentStatus::Completed
+                        }) {
+                            break;
+                        }
+                        rig.collect().await;
+                    }
+                })
+                .await
+                .expect("next child turn completes");
+                let (new_source, _, _) = child_turn_source(&handle, &child.agent_id).await;
+                assert_ne!(
+                    original.owner.turn_id, new_source.owner.turn_id,
+                    "the child really advanced to a new turn"
+                );
+            }
+            let start = rig.trace().frames.len();
+            std::fs::write(rig.cwd().join("acp-release-child-bg"), b"")
+                .expect("release child process");
+            timeout(Duration::from_secs(8), async {
+                while !rig.cwd().join("acp-child-bg-bytes").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the actual background process did not produce its witness file");
+            assert_eq!(
+                std::fs::read(rig.cwd().join("acp-child-bg-bytes")).unwrap(),
+                b"CHILD-BG-WITNESS\n"
+            );
+            timeout(Duration::from_secs(8), async {
+                loop {
+                    let found = rig.trace().frames[start..].iter().any(|frame| {
+                        let update = &frame["params"]["update"];
+                        if flavor == ProtocolFlavor::V2 {
+                            update["sessionUpdate"] == "terminal_output_chunk"
+                                && update["terminalId"] == format!("agent-owned:{original_call}")
+                                && update["data"].as_str().is_some_and(|data|
+                                    base64::engine::general_purpose::STANDARD.decode(data).ok().as_deref() == Some(b"CHILD-BG-WITNESS\n"))
+                        } else {
+                            update["sessionUpdate"] == "tool_call_update" && update["toolCallId"] == original_call
+                                && update["content"].as_array().is_some_and(|items| items.iter().any(|item|
+                                    item["content"]["text"] == "CHILD-BG-WITNESS\n"))
+                        }
+                    });
+                    if found { break; }
+                    rig.collect().await;
+                }
+            }).await.unwrap_or_else(|_| panic!("child background output missing: {flavor:?} native={native} next={after_next_turn}"));
+            let output: Vec<_> = rig.trace().frames[start..]
+                .iter()
+                .filter(|frame| {
+                    let update = &frame["params"]["update"];
+                    if flavor == ProtocolFlavor::V2 {
+                        update["sessionUpdate"] == "terminal_output_chunk"
+                            && update["terminalId"] == format!("agent-owned:{original_call}")
+                    } else {
+                        update["sessionUpdate"] == "tool_call_update"
+                            && update["toolCallId"] == original_call
+                            && update["content"].as_array().is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item["content"]["text"] == "CHILD-BG-WITNESS\n")
+                            })
+                    }
+                })
+                .collect();
+            assert_eq!(output.len(), 1, "background output must be delivered once");
+            if flavor == ProtocolFlavor::V1 {
+                let statuses: Vec<_> = rig
+                    .trace()
+                    .frames
+                    .iter()
+                    .filter_map(|frame| {
+                        let update = &frame["params"]["update"];
+                        (update["sessionUpdate"] == "tool_call_update"
+                            && update["toolCallId"] == original_call)
+                            .then(|| update["status"].as_str())
+                            .flatten()
+                    })
+                    .collect();
+                assert_eq!(
+                    statuses.last().copied(),
+                    Some("completed"),
+                    "late background output must not reopen a completed tool call"
+                );
+            }
+            assert_eq!(
+                output[0]["params"]["sessionId"],
+                if native || flavor == ProtocolFlavor::V2 {
+                    wire
+                } else {
+                    root.clone()
+                }
+            );
+            factory.release.notify_one();
+            rig.wait_id(&root_prompt).await;
+            handle.shutdown_subagents().await.unwrap();
+            rig.gateway()
+                .lifecycle()
+                .close(&root)
+                .await
+                .expect("close root");
+            drop((children, handle));
+            factory.handles.lock().unwrap().clear();
+            factory.catalogs.lock().unwrap().clear();
+            timeout(Duration::from_secs(5), async {
+                while rig.content_bytes() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("closed child background resources must be released");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_background_output_survives_compaction_in_its_turn() {
+    use base64::Engine as _;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V2, true),
+        (ProtocolFlavor::V2, false),
+    ] {
+        let seed_started = Arc::new(tokio::sync::Notify::new());
+        let seed_release = Arc::new(tokio::sync::Notify::new());
+        let bash_started = Arc::new(tokio::sync::Notify::new());
+        let bash_release = Arc::new(tokio::sync::Notify::new());
+        let after_compact = Arc::new(tokio::sync::Notify::new());
+        let after_release = Arc::new(tokio::sync::Notify::new());
+        let done = |text: &str| sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(text, vec![]),
+        };
+        let mut scripts = Vec::new();
+        for _ in 0..5 {
+            scripts.push(sampler::ScriptedResponse::Gated {
+                started: seed_started.clone(),
+                release: seed_release.clone(),
+                events: vec![done("seed reply")],
+            });
+        }
+        scripts.push(sampler::ScriptedResponse::Gated {
+        started: bash_started.clone(), release: bash_release.clone(),
+        events: vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("", vec![protocol::ToolCall {
+                id: "compact-bg".into(), name: "bash".into(),
+                arguments: json!({
+                    "command":"while [ ! -f acp-release-compact-bg ]; do sleep 0.02; done; printf 'COMPACT-BG-%s\\n' 'WITNESS' > acp-compact-bg-bytes.tmp; mv acp-compact-bg-bytes.tmp acp-compact-bg-bytes; cat acp-compact-bg-bytes",
+                    "background":true, "timeout":30_000,
+                }).to_string(),
+            }]),
+        }],
+    });
+        scripts.push(sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::Error {
+                request_id: String::new(),
+                error: sampler::SamplingError::ContextWindowExceeded,
+            },
+        ]));
+        scripts.push(sampler::ScriptedResponse::Events(vec![done(&format!(
+            "<summary>\n{}\n</summary>",
+            "s".repeat(500)
+        ))]));
+        scripts.push(sampler::ScriptedResponse::Gated {
+            started: after_compact.clone(),
+            release: after_release.clone(),
+            events: vec![
+                sampler::SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "AFTER-COMPACT-TEXT".into(),
+                },
+                done("AFTER-COMPACT-TEXT"),
+            ],
+        });
+        let (mut rig, factory) = rig_scripts(flavor, native, vec![scripts]).await;
+        let root = rig.open_session().await;
+        let root_prompt = rig
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+            )
+            .await;
+        timeout(Duration::from_secs(10), factory.started.notified())
+            .await
+            .expect("root sample starts");
+        let handle = factory.handles.lock().unwrap()[0].clone();
+        let children = handle.subagent_control().unwrap();
+        let child = children
+            .spawn("seed 0".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        for index in 0..5 {
+            if index > 0 {
+                children
+                    .send_message(
+                        &child.agent_id,
+                        format!("seed {index}"),
+                        tools::SubagentDelivery::Queue,
+                        &CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            timeout(Duration::from_secs(10), seed_started.notified())
+                .await
+                .expect("seed child turn starts");
+            seed_release.notify_one();
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    if children.snapshots().await.unwrap().iter().any(|row| {
+                        row.agent_id == child.agent_id
+                            && row.status == tools::SubagentStatus::Completed
+                    }) {
+                        break;
+                    }
+                    rig.collect().await;
+                }
+            })
+            .await
+            .expect("seed child turn completes");
+        }
+        children
+            .send_message(
+                &child.agent_id,
+                "launch background and compact".into(),
+                tools::SubagentDelivery::Queue,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(10), bash_started.notified())
+            .await
+            .expect("background child turn starts");
+        bash_release.notify_one();
+        let permission = permission_frame(&mut rig).await;
+        rig.reply(
+            permission["id"].as_str().unwrap(),
+            json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+        )
+        .await;
+        let (_, _, wire) = child_turn_source(&handle, &child.agent_id).await;
+        let call_id = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(id) = rig.trace().frames.iter().find_map(|frame| {
+                    let update = &frame["params"]["update"];
+                    (update["name"] == "bash"
+                        && matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        ))
+                    .then(|| update["toolCallId"].as_str().map(str::to_owned))
+                    .flatten()
+                }) {
+                    break id;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("background Bash call reaches client");
+        timeout(Duration::from_secs(30), after_compact.notified())
+            .await
+            .expect("real compaction commits and the child resamples");
+        let start = rig.trace().frames.len();
+        std::fs::write(rig.cwd().join("acp-release-compact-bg"), b"").unwrap();
+        timeout(Duration::from_secs(8), async {
+            while !rig.cwd().join("acp-compact-bg-bytes").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("real background process did not produce output");
+        assert_eq!(
+            std::fs::read(rig.cwd().join("acp-compact-bg-bytes")).unwrap(),
+            b"COMPACT-BG-WITNESS\n"
+        );
+        timeout(Duration::from_secs(8), async {
+            loop {
+                if rig.trace().frames[start..].iter().any(|frame| {
+                    let update = &frame["params"]["update"];
+                    let expected_session = if native || flavor == ProtocolFlavor::V2 {
+                        &wire
+                    } else {
+                        &root
+                    };
+                    if frame["params"]["sessionId"] != *expected_session {
+                        return false;
+                    }
+                    if flavor == ProtocolFlavor::V2 {
+                        update["sessionUpdate"] == "terminal_output_chunk"
+                            && update["terminalId"] == format!("agent-owned:{call_id}")
+                            && update["data"].as_str().is_some_and(|data| {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(data)
+                                    .ok()
+                                    .as_deref()
+                                    == Some(b"COMPACT-BG-WITNESS\n")
+                            })
+                    } else {
+                        update["sessionUpdate"] == "tool_call_update"
+                            && update["toolCallId"] == call_id
+                            && update["content"].as_array().is_some_and(|items| {
+                                items
+                                    .iter()
+                                    .any(|item| item["content"]["text"] == "COMPACT-BG-WITNESS\n")
+                            })
+                    }
+                }) {
+                    break;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("background output must survive same-turn compaction");
+        after_release.notify_one();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                if children.snapshots().await.unwrap().iter().any(|row| {
+                    row.agent_id == child.agent_id && row.status == tools::SubagentStatus::Completed
+                }) && rig
+                    .trace()
+                    .frames
+                    .iter()
+                    .any(|frame| frame.to_string().contains("AFTER-COMPACT-TEXT"))
+                {
+                    break;
+                }
+                rig.collect().await;
+            }
+        })
+        .await
+        .expect("ordinary child output and completion survive compaction");
+        factory.release.notify_one();
+        rig.wait_id(&root_prompt).await;
+        handle.shutdown_subagents().await.unwrap();
+        rig.gateway().lifecycle().close(&root).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_child_write_timeout_retains_later_accepted_events_for_close_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("CHILD-TIMEOUT-WITNESS"),
+        update: Some("session_message_chunk"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let (mut rig, handle, root) = holding_root_with_writer(
+        ProtocolFlavor::V2,
+        true,
+        acp::ServerLimits::default(),
+        Some(writer.clone()),
+    )
+    .await;
+    let control = handle.subagent_control().unwrap();
+    let child = control
+        .spawn(
+            "timeout child".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    let (receipt, mut written) = shell::SubagentWriteReceipt::channel();
+    sender
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::TextDelta {
+                text: "CHILD-TIMEOUT-WITNESS".into(),
+            }),
+        })
+        .expect("child event is admitted");
+    timeout(Duration::from_secs(5), writer.entered.notified())
+        .await
+        .expect("child frame reaches writer");
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: "ROOT-AFTER-CHILD-TIMEOUT".into(),
+        })
+        .expect("later root event is admitted");
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    timeout(Duration::from_secs(15), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writer pause must reach the real barrier timeout");
+    assert!(
+        matches!(
+            written.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "a stalled writer is not a physical receipt"
+    );
+    assert!(
+        rig.content_bytes() > 0,
+        "the admitted events remain paid while stalled"
+    );
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    timeout(Duration::from_secs(15), cell.close())
+        .await
+        .expect("close retry is bounded")
+        .expect("the restored writer must allow exact event recovery");
+    assert_eq!(
+        timeout(Duration::from_secs(3), written)
+            .await
+            .unwrap()
+            .unwrap(),
+        shell::SubagentWriteStatus::Written
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if count_wire(&rig.trace().frames, "CHILD-TIMEOUT-WITNESS") == 1
+                && count_wire(&rig.trace().frames, "ROOT-AFTER-CHILD-TIMEOUT") == 1
+            {
+                break;
+            }
+            rig.collect().await;
+        }
+    })
+    .await
+    .expect("both admitted events must be written once after recovery");
+    drop((sender, control, handle, cell));
+    timeout(Duration::from_secs(5), async {
+        while rig.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("recovered event owners must be released");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_root_write_timeout_drains_later_accepted_events_on_close_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("ROOT-FIRST-WITNESS"),
+        update: Some("agent_message"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let (mut rig, handle, root) = holding_root_with_writer(
+        ProtocolFlavor::V2,
+        true,
+        acp::ServerLimits::default(),
+        Some(writer.clone()),
+    )
+    .await;
+    let sender = handle.frozen_event_sender_for_test().unwrap();
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: "ROOT-FIRST-WITNESS".into(),
+        })
+        .unwrap();
+    timeout(Duration::from_secs(5), writer.entered.notified())
+        .await
+        .expect("root frame reaches writer");
+    for index in 0..64 {
+        sender
+            .send(shell::SessionEvent::TextDelta {
+                text: format!("ROOT-PREFIX-{index:02}"),
+            })
+            .unwrap();
+    }
+    sender
+        .send(shell::SessionEvent::TextDelta {
+            text: "ROOT-AFTER-WINDOW-WITNESS".into(),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    timeout(Duration::from_secs(15), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the written-window barrier must time out on the real paused writer");
+    assert!(
+        rig.content_bytes() > 0,
+        "accepted sources remain charged while the writer is stalled"
+    );
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    timeout(Duration::from_secs(15), cell.close())
+        .await
+        .expect("close retry is bounded")
+        .expect("the restored writer must allow recovery");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if count_wire(&rig.trace().frames, "ROOT-AFTER-WINDOW-WITNESS") == 1 {
+                break;
+            }
+            rig.collect().await;
+        }
+    })
+    .await
+    .expect("the later accepted root event must be written once after retry");
+    assert_eq!(count_wire(&rig.trace().frames, "ROOT-FIRST-WITNESS"), 1);
+    for index in 0..64 {
+        assert_eq!(
+            count_wire(&rig.trace().frames, &format!("ROOT-PREFIX-{index:02}")),
+            1,
+            "each prefix event must survive exactly once"
+        );
+    }
+    drop((sender, handle, cell));
+    timeout(Duration::from_secs(5), async {
+        while rig.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("root event owners must be released after close");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_written_root_barrier_progresses_while_later_child_write_is_blocked() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
+
+    let gate = |text, update| {
+        Arc::new(common::write_gate::FinalGate {
+            idle: false,
+            text: Some(text),
+            update: Some(update),
+            blocked: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            entered: Notify::new(),
+            waker: futures::task::AtomicWaker::new(),
+        })
+    };
+    let root_gate = gate("V1-ROOT-BARRIER", "tool_call_update");
+    let child_gate = gate("V1-CHILD-WITNESS", "session_message_chunk");
+    let root_started = Arc::new(Notify::new());
+    let root_release = Arc::new(Notify::new());
+    let root_next = Arc::new(Notify::new());
+    let root_next_release = Arc::new(Notify::new());
+    let child_started = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let root_call = sampler::SamplingEvent::Completed {
+        request_id: String::new(),
+        response: protocol::ConversationResponse::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "root-bash".into(),
+                name: "bash".into(),
+                arguments: json!({"command":"printf 'V1-ROOT-%s\\n' 'BARRIER'", "timeout":30_000})
+                    .to_string(),
+            }],
+        ),
+    };
+    let done = || sampler::SamplingEvent::Completed {
+        request_id: String::new(),
+        response: protocol::ConversationResponse::assistant("done", vec![]),
+    };
+    let scripts = Mutex::new(std::collections::VecDeque::from(vec![
+        vec![
+            sampler::ScriptedResponse::Gated {
+                started: root_started.clone(),
+                release: root_release.clone(),
+                events: vec![root_call],
+            },
+            sampler::ScriptedResponse::Gated {
+                started: root_next.clone(),
+                release: root_next_release.clone(),
+                events: vec![done()],
+            },
+        ],
+        vec![sampler::ScriptedResponse::Gated {
+            started: child_started.clone(),
+            release: child_release.clone(),
+            events: vec![
+                sampler::SamplingEvent::TextDelta {
+                    request_id: String::new(),
+                    text: "V1-CHILD-WITNESS".into(),
+                },
+                done(),
+            ],
+        }],
+    ]));
+    let home = tempfile::tempdir().unwrap();
+    let count = AtomicUsize::new(0);
+    let factory = Arc::new(Factory {
+        catalogs: Mutex::new(vec![]),
+        handles: Mutex::new(vec![]),
+        started: root_started.clone(),
+        release: root_release.clone(),
+        inner: acp::ShellSessionFactory::new(chat::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_subagents()
+        .with_route(test_route())
+        .with_sampler_factory(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            sampler::scripted_handle(scripts.lock().unwrap().pop_front().unwrap_or_default()).0
+        }),
+    });
+    let mut rig = AcpTestRig::start_with_write_gates(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory.clone(),
+        home,
+        "native",
+        Some(root_gate.clone()),
+        Some(child_gate.clone()),
+    )
+    .await;
+    rig.set_client_capabilities(json!({"subagents":{}}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let root = rig.open_session().await;
+    let prompt = rig
+        .begin_call(
+            "session/prompt",
+            json!({"sessionId":root,"prompt":[{"type":"text","text":"root"}]}),
+        )
+        .await;
+    timeout(Duration::from_secs(10), root_started.notified())
+        .await
+        .expect("root sample starts");
+    let handle = factory.handles.lock().unwrap()[0].clone();
+    let children = handle.subagent_control().unwrap();
+    let child = children
+        .spawn(
+            "later child".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), child_started.notified())
+        .await
+        .expect("child sample starts");
+    let _ = child_turn_source(&handle, &child.agent_id).await;
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    root_release.notify_one();
+    let permission = permission_frame(&mut rig).await;
+    rig.reply(
+        permission["id"].as_str().unwrap(),
+        json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+    )
+    .await;
+    timeout(Duration::from_secs(10), root_gate.entered.notified())
+        .await
+        .expect("root output reaches physical writer");
+    timeout(Duration::from_secs(10), async {
+        while cell.v1_barrier_entries_for_test() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("root output barrier reaches the active consumer");
+    child_release.notify_one();
+    timeout(Duration::from_secs(10), async {
+        while count_journal(&handle.session_path(), "V1-CHILD-WITNESS") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("later child frame is admitted while root output is blocked");
+    root_gate.blocked.store(false, Ordering::SeqCst);
+    root_gate.waker.wake();
+    timeout(Duration::from_secs(10), child_gate.entered.notified())
+        .await
+        .expect("later child frame reaches its own gate");
+    timeout(Duration::from_secs(5), root_next.notified())
+        .await
+        .expect(
+        "written root prefix must release the next root sample while later child output is blocked",
+    );
+    assert!(
+        child_gate.blocked.load(Ordering::SeqCst),
+        "child frame must still be physically blocked"
+    );
+    child_gate.blocked.store(false, Ordering::SeqCst);
+    child_gate.waker.wake();
+    root_next_release.notify_one();
+    let response = rig.wait_id(&prompt).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    timeout(Duration::from_secs(15), async {
+        loop {
+            if children.snapshots().await.unwrap().iter().any(|row| {
+                row.agent_id == child.agent_id && row.status == tools::SubagentStatus::Completed
+            }) {
+                break;
+            }
+            rig.collect().await;
+        }
+    })
+    .await
+    .expect("child completes");
+    rig.collect().await;
+    assert_eq!(count_wire(&rig.trace().frames, "V1-CHILD-WITNESS"), 1);
+    assert_eq!(count_wire(&rig.trace().frames, "V1-ROOT-BARRIER"), 1);
+    handle.shutdown_subagents().await.unwrap();
+    rig.gateway().lifecycle().close(&root).await.unwrap();
 }

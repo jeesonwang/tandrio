@@ -1,7 +1,10 @@
 pub mod client_content;
 mod content_workspace;
 pub mod conversation;
-pub use content_workspace::{with_content_workspace, with_content_workspace_sync, capture_content_workspace, ContentWorkspace};
+pub use content_workspace::{
+    capture_content_workspace, with_content_workspace, with_content_workspace_sync,
+    ContentWorkspace,
+};
 pub mod delivery;
 pub mod display;
 pub mod error;
@@ -48,4 +51,4 @@ pub use fork::{ForkChild, ForkInterrupted, ForkMetadata, ForkTree, FrozenHistory
 mod storage;
 pub use storage::item_heap_bytes;
 mod request_payload;
-pub use request_payload::{RequestPayload, RequestBuilder};
+pub use request_payload::{RequestBuilder, RequestPayload};

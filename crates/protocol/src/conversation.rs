@@ -62,7 +62,11 @@ pub struct SubagentNoticePayload {
 }
 impl From<SubagentNoticeDraft> for SubagentNoticePayload {
     fn from(draft: SubagentNoticeDraft) -> Self {
-        Self { draft, content: None, workspace: None }
+        Self {
+            draft,
+            content: None,
+            workspace: None,
+        }
     }
 }
 
@@ -449,7 +453,9 @@ impl ConversationRequest {
         tools: Vec<ToolSpec>,
     ) -> Self {
         for item in &mut items {
-            if let ConversationItem::Assistant(a) = item { a.display = None; }
+            if let ConversationItem::Assistant(a) = item {
+                a.display = None;
+            }
         }
         debug_assert!(
             !provider_scope.provider_id.trim().is_empty(),
@@ -1154,22 +1160,61 @@ mod tests {
     fn native_identity_metadata_roundtrips_but_all_provider_encoders_omit_it() {
         let mut item = ConversationItem::assistant("public body", vec![]);
         if let ConversationItem::Assistant(a) = &mut item {
-            a.display = Some(NativeAssistantDisplay { id: "private-native-display-sentinel".into(), source: crate::DisplaySource {
-                owner: crate::ExecutionOwner { session_id: "private-session-sentinel".into(), executor_id: Some("private-executor-sentinel".into()), turn_id: Some("private-turn-sentinel".into()) }, history_epoch: 19,
-            } });
+            a.display = Some(NativeAssistantDisplay {
+                id: "private-native-display-sentinel".into(),
+                source: crate::DisplaySource {
+                    owner: crate::ExecutionOwner {
+                        session_id: "private-session-sentinel".into(),
+                        executor_id: Some("private-executor-sentinel".into()),
+                        turn_id: Some("private-turn-sentinel".into()),
+                    },
+                    history_epoch: 19,
+                },
+            });
         }
         let encoded = serde_json::to_string(&item).unwrap();
         assert!(encoded.contains("private-native-display-sentinel"));
-        assert_eq!(serde_json::from_str::<ConversationItem>(&encoded).unwrap(), item);
-        let legacy: ConversationItem = serde_json::from_str(r#"{"type":"assistant","content":"legacy"}"#).unwrap();
-        assert!(matches!(legacy, ConversationItem::Assistant(AssistantItem { display: None, .. })));
-        for backend in [crate::ApiBackend::ChatCompletions, crate::ApiBackend::Messages, crate::ApiBackend::Responses] {
-            let mut request = ConversationRequest::new(ProviderScope::new(backend, "test", "model"), vec![ConversationItem::user("question"), item.clone()], vec![]);
-            assert!(!serde_json::to_string(&request).unwrap().contains("sentinel"), "sampler requests must not retain native presentation metadata");
+        assert_eq!(
+            serde_json::from_str::<ConversationItem>(&encoded).unwrap(),
+            item
+        );
+        let legacy: ConversationItem =
+            serde_json::from_str(r#"{"type":"assistant","content":"legacy"}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            ConversationItem::Assistant(AssistantItem { display: None, .. })
+        ));
+        for backend in [
+            crate::ApiBackend::ChatCompletions,
+            crate::ApiBackend::Messages,
+            crate::ApiBackend::Responses,
+        ] {
+            let mut request = ConversationRequest::new(
+                ProviderScope::new(backend, "test", "model"),
+                vec![ConversationItem::user("question"), item.clone()],
+                vec![],
+            );
+            assert!(
+                !serde_json::to_string(&request)
+                    .unwrap()
+                    .contains("sentinel"),
+                "sampler requests must not retain native presentation metadata"
+            );
             request.items[1] = item.clone(); // Independently verify each actual provider conversion too.
-            let body = match backend { crate::ApiBackend::ChatCompletions => chat_completions::encode_chat_completions(&request), crate::ApiBackend::Messages => messages::encode_messages(&request), crate::ApiBackend::Responses => responses::encode_responses(&request) }.unwrap().to_string();
+            let body = match backend {
+                crate::ApiBackend::ChatCompletions => {
+                    chat_completions::encode_chat_completions(&request)
+                }
+                crate::ApiBackend::Messages => messages::encode_messages(&request),
+                crate::ApiBackend::Responses => responses::encode_responses(&request),
+            }
+            .unwrap()
+            .to_string();
             assert!(body.contains("public body"));
-            assert!(!body.contains("sentinel") && !body.contains("history_epoch"), "{body}");
+            assert!(
+                !body.contains("sentinel") && !body.contains("history_epoch"),
+                "{body}"
+            );
         }
     }
 

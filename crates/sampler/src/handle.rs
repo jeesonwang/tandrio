@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use protocol::{ApiBackend, AuthScheme, ConversationRequest, RequestPayload, ProviderScope};
+use protocol::{ApiBackend, AuthScheme, ConversationRequest, ProviderScope, RequestPayload};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::access::{
@@ -356,7 +356,12 @@ impl SamplerHandle {
     }
 
     fn validate_request_owner(&self, request: &RequestPayload) -> Result<(), SamplingAccessError> {
-        if self.sink.budget().as_ref().is_some_and(|budget| !request.belongs_to(budget)) {
+        if self
+            .sink
+            .budget()
+            .as_ref()
+            .is_some_and(|budget| !request.belongs_to(budget))
+        {
             return Err(SamplingAccessError::ContentBudgetExceeded);
         }
         Ok(())
@@ -402,9 +407,15 @@ impl SamplerHandle {
         let token_estimate =
             token_estimate.unwrap_or_else(|| estimate_request_token_budget(&request));
         if self.access.is_none() {
-            return self.cmd_tx.send(SamplerCommand::Submit {
-                request_id, request, token_estimate, permit: None,
-            }).map_err(|_| SamplingAccessError::Unavailable);
+            return self
+                .cmd_tx
+                .send(SamplerCommand::Submit {
+                    request_id,
+                    request,
+                    token_estimate,
+                    permit: None,
+                })
+                .map_err(|_| SamplingAccessError::Unavailable);
         }
         let Some(permit) = permit else {
             return Err(SamplingAccessError::AuthRequired);
@@ -414,7 +425,6 @@ impl SamplerHandle {
 
     /// Queues a new sampling request for the sampler.
     pub fn submit(&self, request_id: String, request: ConversationRequest) {
-        let request = request.into();
         let token_estimate = estimate_request_token_budget(&request);
         self.submit_with_token_estimate(request_id, request, token_estimate);
     }
@@ -429,7 +439,10 @@ impl SamplerHandle {
     ) {
         let request = request.into();
         if self.validate_request_owner(&request).is_err() {
-            let _ = self.sink.send(SamplingEvent::Error { request_id, error: crate::SamplingError::BudgetExceeded { bytes: 0 } });
+            let _ = self.sink.send(SamplingEvent::Error {
+                request_id,
+                error: crate::SamplingError::BudgetExceeded { bytes: 0 },
+            });
             return;
         }
         if self.access.is_some() {
@@ -461,6 +474,27 @@ impl SamplerHandle {
     /// cannot wait for the ack, so that case fails before the command is sent.
     pub fn update_endpoint(&self, update: EndpointUpdate) -> Result<(), String> {
         self.update_endpoint_inner(update, None)
+    }
+
+    /// Switch a named route. Guarded authorization uses the route name;
+    /// unguarded replay state remains scoped to the actual endpoint.
+    pub fn update_endpoint_for_route(
+        &self,
+        update: EndpointUpdate,
+        provider: &str,
+    ) -> Result<(), String> {
+        if self.access.is_some() && !provider.is_empty() {
+            let scope = crate::derive_provider_scope(
+                update.api_backend,
+                Some(provider),
+                update.model.clone(),
+                &update.base_url,
+            )
+            .map_err(|err| err.to_string())?;
+            self.update_endpoint_scoped(update, scope)
+        } else {
+            self.update_endpoint(update)
+        }
     }
 
     /// Preserve the configured provider identity rather than deriving it from a URL.

@@ -108,16 +108,26 @@ impl Drop for ReturnToSlot {
 enum FactoryDelivery {
     Native,
     Reliable(Arc<protocol::ContentBudget>),
-    Prepared(Arc<protocol::ContentBudget>, std::sync::Weak<crate::EventProcessingAdmission>),
-    Completion(Arc<protocol::ContentBudget>, std::sync::Weak<crate::ChildCompletionAdmission>),
+    Prepared(
+        Arc<protocol::ContentBudget>,
+        std::sync::Weak<crate::EventProcessingAdmission>,
+    ),
+    Completion(
+        Arc<protocol::ContentBudget>,
+        std::sync::Weak<crate::ChildCompletionAdmission>,
+    ),
 }
 impl FactoryDelivery {
     fn from_policy(policy: crate::EventDeliveryPolicy) -> Self {
         match policy {
             crate::EventDeliveryPolicy::Native => Self::Native,
             crate::EventDeliveryPolicy::Reliable(budget) => Self::Reliable(budget),
-            crate::EventDeliveryPolicy::ReliablePrepared(budget, admission) => Self::Prepared(budget, Arc::downgrade(&admission)),
-            crate::EventDeliveryPolicy::ReliableCompletion(budget, admission) => Self::Completion(budget, Arc::downgrade(&admission)),
+            crate::EventDeliveryPolicy::ReliablePrepared(budget, admission) => {
+                Self::Prepared(budget, Arc::downgrade(&admission))
+            }
+            crate::EventDeliveryPolicy::ReliableCompletion(budget, admission) => {
+                Self::Completion(budget, Arc::downgrade(&admission))
+            }
         }
     }
     fn policy(&self) -> Result<crate::EventDeliveryPolicy, HostError> {
@@ -125,17 +135,23 @@ impl FactoryDelivery {
         Ok(match self {
             Self::Native => crate::EventDeliveryPolicy::Native,
             Self::Reliable(budget) => crate::EventDeliveryPolicy::Reliable(budget.clone()),
-            Self::Prepared(budget, admission) => crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.upgrade().ok_or_else(closed)?),
-            Self::Completion(budget, admission) => crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), admission.upgrade().ok_or_else(closed)?),
+            Self::Prepared(budget, admission) => crate::EventDeliveryPolicy::ReliablePrepared(
+                budget.clone(),
+                admission.upgrade().ok_or_else(closed)?,
+            ),
+            Self::Completion(budget, admission) => crate::EventDeliveryPolicy::ReliableCompletion(
+                budget.clone(),
+                admission.upgrade().ok_or_else(closed)?,
+            ),
         })
     }
 }
 
 #[derive(Clone)]
 pub struct ChildSessionFactory {
-    turn_admission:
-        Option<Arc<dyn Fn(&protocol::ProviderScope) -> Result<(), String> + Send + Sync>>,
+    turn_admission: Option<crate::session::ChildTurnAdmission>,
     resident_budget: Option<Arc<protocol::ContentBudget>>,
+    diagnostic_budget: Option<Arc<protocol::ContentBudget>>,
     permission: Arc<dyn PermissionHandle>,
     file_op_lock: FileOpLock,
     sessions_dir: PathBuf,
@@ -148,6 +164,14 @@ pub struct ChildSessionFactory {
 }
 
 impl ChildSessionFactory {
+    pub(crate) fn with_diagnostic_budget(
+        mut self,
+        budget: Option<Arc<protocol::ContentBudget>>,
+    ) -> Self {
+        self.diagnostic_budget = budget;
+        self
+    }
+
     pub fn with_resident_budget(mut self, budget: Option<Arc<protocol::ContentBudget>>) -> Self {
         self.resident_budget = budget;
         self
@@ -160,6 +184,7 @@ impl ChildSessionFactory {
     ) -> Self {
         Self {
             resident_budget: None,
+            diagnostic_budget: None,
             turn_admission: None,
             permission,
             file_op_lock,
@@ -426,12 +451,20 @@ impl ChildSessionFactory {
 
     async fn start_with_bootstrap(
         &self,
-        config: ChildSessionConfig,
+        mut config: ChildSessionConfig,
         session_path: PathBuf,
         reload: bool,
         agent_id: Option<String>,
         bootstrap_started: Option<Arc<AtomicBool>>,
     ) -> Result<SessionHandle, HostError> {
+        let remote = self.inherited.as_ref().is_some_and(|inherited| {
+            !matches!(inherited.workspace.namespace(), "native" | "local")
+        });
+        config.policy.policy = config
+            .policy
+            .policy
+            .clone()
+            .with_workspace_path_mode(remote);
         let resident = self
             .resident_budget
             .as_ref()
@@ -441,13 +474,17 @@ impl ChildSessionFactory {
         let endpoint = &config.route.endpoint;
         let provider_scope = sampler::derive_provider_scope(
             endpoint.api_backend,
-            (!config.route.route_name.is_empty()).then_some(config.route.route_name.as_str()),
+            None,
             config.route.model_id.clone(),
             &endpoint.base_url,
         )
         .map_err(|e| HostError::Resume(e.to_string()))?;
         if let Some(check) = &self.turn_admission {
-            check(&provider_scope).map_err(HostError::Resume)?;
+            let mut admission_scope = provider_scope.clone();
+            if !config.route.route_name.is_empty() {
+                admission_scope.provider_id = config.route.route_name.clone();
+            }
+            check(&admission_scope).map_err(HostError::Resume)?;
         }
         let parent_delivery = self.delivery.policy()?;
         let delivery = match (&parent_delivery, agent_id.as_deref()) {
@@ -470,14 +507,43 @@ impl ChildSessionFactory {
                 crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), completion)
             }
             (crate::EventDeliveryPolicy::ReliableCompletion(budget, parent), Some(agent_id)) => {
-                let native = session_path.file_stem().and_then(|name| name.to_str())
+                let native = session_path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
                     .ok_or_else(|| HostError::Resume("invalid child native identity".into()))?;
-                let child = crate::ChildCompletionAdmission::nested(parent.clone(), agent_id, native)
-                    .map_err(|error| HostError::Resume(error.to_string()))?;
+                let child =
+                    crate::ChildCompletionAdmission::nested(parent.clone(), agent_id, native)
+                        .map_err(|error| HostError::Resume(error.to_string()))?;
                 crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), child)
             }
             _ => parent_delivery.clone(),
         };
+        let actual_budget = self
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.budget.as_ref())
+            .or_else(|| delivery.budget());
+        if self
+            .diagnostic_budget
+            .as_ref()
+            .zip(actual_budget)
+            .is_some_and(|(diagnostic, actual)| !Arc::ptr_eq(diagnostic, actual))
+        {
+            return Err(HostError::Resume(
+                "child diagnostic content budget mismatch".into(),
+            ));
+        }
+        let diagnostic_budget = self.diagnostic_budget.as_ref().or(actual_budget);
+        let diagnostic_id = agent_id.as_deref().unwrap_or_else(|| {
+            session_path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+        });
+        let stop_funding = super::manager::StopFunding::prepare(diagnostic_id, diagnostic_budget)
+            .map_err(|_| {
+            HostError::Resume("child diagnostic content budget exhausted".into())
+        })?;
         let permission = match agent_id {
             Some(agent_id) => Arc::new(ChildPermissionHandle::new(
                 Arc::clone(&self.permission),
@@ -492,6 +558,29 @@ impl ChildSessionFactory {
                 inherited.backends.discovery_files.as_ref(),
             )
         });
+        if explicit_discovery {
+            let inherited = self.inherited.as_ref().expect("explicit discovery");
+            let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
+                HostError::Resume("remote discovery requires an authorized workspace".into())
+            })?;
+            if !config.cwd.is_absolute()
+                || !workspace.roots().iter().any(|root| {
+                    protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
+                })
+            {
+                return Err(HostError::Resume(
+                    "child cwd is outside authorized workspace".into(),
+                ));
+            }
+            config.discovery_roots.cwd = config.cwd.clone();
+            config.discovery_roots.git_root = crate::discovery_backend::workspace_git_root(
+                Arc::clone(&inherited.backends.discovery_files),
+                workspace,
+                &config.cwd,
+                CancellationToken::new(),
+            )
+            .await;
+        }
         let skill_config = config.skills.clone();
         let skill_roots = config.discovery_roots.clone();
         let authorized_skills = if explicit_discovery {
@@ -558,13 +647,16 @@ impl ChildSessionFactory {
         let handle = finish_child_session(
             config,
             loaded,
-            sampler,
-            permission,
-            provider_scope,
+            crate::host::ChildSessionRuntime {
+                sampler,
+                permission,
+                provider_scope,
+            },
             self.changes.clone(),
             delivery,
             self.inherited.clone(),
-        );
+        )
+        .with_stop_funding(stop_funding);
         *handle
             .hub()
             .turn_admission

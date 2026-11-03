@@ -179,5 +179,16 @@ class DriverTests(unittest.IsolatedAsyncioTestCase):
             ).to_json()
 
 
+class ShutdownReportTests(unittest.TestCase):
+    def test_shutdown_fields_do_not_confuse_stdio_with_unconfirmed_resources(self):
+        from acp_interop import _shutdown_counts
+
+        self.assertEqual(_shutdown_counts("acp_shutdown live_owned_resources=0 stdio_unconfirmed=-,-,-"), (0, 0))
+        self.assertEqual(_shutdown_counts("acp_shutdown live_owned_resources=2 unconfirmed=owner-a owner-b stdio_unconfirmed=-,-,-"), (2, 2))
+        self.assertEqual(_shutdown_counts("acp_shutdown live_owned_resources=1 stdio_unconfirmed=stdio:stdin,-,-"), (1, 0))
+        self.assertIsNone(_shutdown_counts("acp_shutdown live_owned_resources=0 stdio_unconfirmed=stdio:stdin,-,-"))
+        self.assertIsNone(_shutdown_counts("acp_shutdown live_owned_resources=broken stdio_unconfirmed=-,-,-"))
+
+
 if __name__ == "__main__":
     unittest.main()

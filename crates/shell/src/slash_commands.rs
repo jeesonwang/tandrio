@@ -271,22 +271,52 @@ pub struct AvailableCommand {
 }
 impl AvailableCommand {
     pub fn from_fields((name, description, hint): (&str, &str, Option<&str>)) -> Self {
-        Self { name: name.to_owned(), description: description.to_owned(), hint: hint.map(str::to_owned) }
+        Self {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            hint: hint.map(str::to_owned),
+        }
     }
     pub fn allocation_bytes(&self) -> usize {
-        self.name.capacity().saturating_add(self.description.capacity()).saturating_add(self.hint.as_ref().map_or(0, String::capacity))
+        self.name
+            .capacity()
+            .saturating_add(self.description.capacity())
+            .saturating_add(self.hint.as_ref().map_or(0, String::capacity))
     }
 }
 /// Borrow the exact next catalog without first cloning the skills or fields.
-pub fn command_fields<'a>(skills: impl Iterator<Item = &'a crate::SkillInfo> + 'a, change: Option<(&'a str, bool)>) -> impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)> {
-    BUILTIN_COMMANDS.iter().copied().chain(skills.filter(move |skill| {
-        let enabled = change.filter(|(name, _)| *name == skill.name).map_or(skill.enabled, |(_, enabled)| enabled);
-        enabled && skill.user_invocable && !BUILTIN_SLASH_NAMES.contains(&skill.name.as_str())
-    }).map(|skill| (skill.name.as_str(), skill.description.as_str(), Some(skill.argument_hint.as_deref().unwrap_or("[args]")))))
+pub fn command_fields<'a>(
+    skills: impl Iterator<Item = &'a crate::SkillInfo> + 'a,
+    change: Option<(&'a str, bool)>,
+) -> impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)> {
+    BUILTIN_COMMANDS.iter().copied().chain(
+        skills
+            .filter(move |skill| {
+                let enabled = change
+                    .filter(|(name, _)| *name == skill.name)
+                    .map_or(skill.enabled, |(_, enabled)| enabled);
+                enabled
+                    && skill.user_invocable
+                    && !BUILTIN_SLASH_NAMES.contains(&skill.name.as_str())
+            })
+            .map(|skill| {
+                (
+                    skill.name.as_str(),
+                    skill.description.as_str(),
+                    Some(skill.argument_hint.as_deref().unwrap_or("[args]")),
+                )
+            }),
+    )
 }
-pub fn command_catalog_bytes<'a>(fields: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)>) -> usize {
-    fields.fold(0usize, |n, (name, description, hint)| n.saturating_add(std::mem::size_of::<AvailableCommand>())
-        .saturating_add(name.len()).saturating_add(description.len()).saturating_add(hint.map_or(0, str::len)))
+pub fn command_catalog_bytes<'a>(
+    fields: impl Iterator<Item = (&'a str, &'a str, Option<&'a str>)>,
+) -> usize {
+    fields.fold(0usize, |n, (name, description, hint)| {
+        n.saturating_add(std::mem::size_of::<AvailableCommand>())
+            .saturating_add(name.len())
+            .saturating_add(description.len())
+            .saturating_add(hint.map_or(0, str::len))
+    })
 }
 
 pub const BUILTIN_COMMANDS: &[(&str, &str, Option<&str>)] = &[

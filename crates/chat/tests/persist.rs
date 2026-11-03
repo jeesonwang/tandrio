@@ -66,9 +66,11 @@ async fn load_refreshes_environment_context_after_system() {
     let path = dir.path().join("s.jsonl");
     let old =
         format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>macos</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}");
-    ChatStateHandle::spawn_with_environment(path.clone(), "old-sys".into(), Some(old))
-        .await
-        .unwrap();
+    let previous =
+        ChatStateHandle::spawn_with_environment(path.clone(), "old-sys".into(), Some(old))
+            .await
+            .unwrap();
+    previous.shutdown_history().await.unwrap();
     let new_env =
         format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n<os>linux</os>\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}");
     let chat =

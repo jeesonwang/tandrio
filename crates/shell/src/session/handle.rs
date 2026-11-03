@@ -1,7 +1,7 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chat::rewind::CheckpointTaint;
 use chat::ChatStateHandle;
@@ -24,6 +24,11 @@ use super::{
     TurnOutcome,
 };
 use crate::subagents::ChildSessionConfig;
+
+pub type ClientPromptReceipts = (
+    oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>,
+    oneshot::Receiver<TurnOutcome>,
+);
 
 const SHUTDOWN_IDLE: u8 = 0;
 const SHUTDOWN_STOPPING: u8 = 1;
@@ -95,6 +100,7 @@ impl Drop for ResidentHold {
 
 pub struct SessionHandle {
     residency: Mutex<ResidentHold>,
+    stop_funding: OnceLock<crate::subagents::manager::StopFunding>,
     cmd_tx: mpsc::UnboundedSender<SessionCommand>,
     event_rx: Mutex<Option<SessionEventReceiver>>,
     session_id: String,
@@ -122,6 +128,7 @@ pub struct SessionHandle {
     budget: Option<Arc<protocol::ContentBudget>>,
     discovery_files: Option<Arc<dyn tools::FileBackend>>,
     workspace: Option<protocol::WorkspaceIdentity>,
+    authorized_workspace: Option<protocol::WorkspaceIdentity>,
     /// Keeps a no-ledger subscription pending. A dropped sender would make
     /// `recv` ready forever and spin the session loop.
     changes_keepalive: Mutex<Vec<mpsc::UnboundedSender<tools::SessionChangesSnapshot>>>,
@@ -148,6 +155,7 @@ impl SessionHandle {
     ) -> Self {
         Self {
             residency: Mutex::new(ResidentHold(None)),
+            stop_funding: OnceLock::new(),
             cmd_tx,
             event_rx: Mutex::new(Some(event_rx)),
             session_id,
@@ -175,7 +183,48 @@ impl SessionHandle {
             budget: None,
             discovery_files: None,
             workspace: None,
+            authorized_workspace: None,
         }
+    }
+
+    pub(crate) fn with_stop_funding(self, funding: crate::subagents::manager::StopFunding) -> Self {
+        assert!(
+            self.stop_funding.set(funding).is_ok(),
+            "one original child diagnostic owner"
+        );
+        self
+    }
+    pub(crate) fn bind_stop_funding(
+        &mut self,
+        id: &str,
+        budget: &Arc<protocol::ContentBudget>,
+        sender: Option<&watch::Sender<crate::subagents::manager::StopReceipt>>,
+    ) -> Result<(), protocol::BudgetExceeded> {
+        if self.stop_funding.get().is_none() {
+            let funding = crate::subagents::manager::StopFunding::prepare(id, Some(budget))?;
+            let _ = self.stop_funding.set(funding);
+        }
+        self.stop_funding
+            .get_mut()
+            .expect("original child stop owner")
+            .ensure_budget(budget, sender)
+    }
+    pub(crate) fn bind_native_stop_funding(&mut self, id: &str) {
+        if self.stop_funding.get().is_none() {
+            let funding = crate::subagents::manager::StopFunding::prepare(id, None)
+                .unwrap_or_else(|_| unreachable!("native None has no content limit"));
+            let _ = self.stop_funding.set(funding);
+        }
+    }
+    pub(crate) fn stop_funding(&self) -> &crate::subagents::manager::StopFunding {
+        self.stop_funding.get_or_init(|| {
+            assert!(
+                self.budget.is_none(),
+                "connected child factory admits diagnostics before bootstrap"
+            );
+            crate::subagents::manager::StopFunding::prepare(&self.session_id, None)
+                .unwrap_or_else(|_| unreachable!("native None has no content limit"))
+        })
     }
 
     pub(crate) fn with_workspace(mut self, workspace: protocol::WorkspaceIdentity) -> Self {
@@ -185,6 +234,14 @@ impl SessionHandle {
 
     pub(crate) fn with_budget(mut self, budget: Arc<protocol::ContentBudget>) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    pub(crate) fn with_authorized_workspace(
+        mut self,
+        workspace: protocol::WorkspaceIdentity,
+    ) -> Self {
+        self.authorized_workspace = Some(workspace);
         self
     }
 
@@ -226,7 +283,7 @@ impl SessionHandle {
     }
 
     pub fn turn_gate_id(&self) -> usize {
-        Arc::as_ptr(&self.turn_gate) as *const () as usize
+        Arc::as_ptr(&self.turn_gate) as usize
     }
 
     pub fn files_addr(&self) -> Option<usize> {
@@ -271,6 +328,7 @@ impl SessionHandle {
         })?;
         Some(crate::SessionInheritance {
             workspace,
+            authorized_workspace: self.authorized_workspace.clone(),
             backends,
             budget: self.budget.clone(),
             discovery: self.extensions.discovery_source(),
@@ -446,6 +504,13 @@ impl SessionHandle {
             .and_then(|bridge| bridge.subagent_control())
     }
 
+    pub async fn shutdown_subagents_owned(&self) -> tools::OwnedSubagentResult<()> {
+        match self.subagent_control() {
+            Some(control) => control.shutdown_owned().await,
+            None => Ok(()),
+        }
+    }
+
     pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
         match self.subagent_control() {
             Some(control) => control.shutdown().await,
@@ -527,13 +592,7 @@ impl SessionHandle {
         prompt_id: String,
         text: String,
         submission: ClientSubmission,
-    ) -> Result<
-        (
-            oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>,
-            oneshot::Receiver<TurnOutcome>,
-        ),
-        String,
-    > {
+    ) -> Result<ClientPromptReceipts, String> {
         self.prompt_client_with_images(prompt_id, text, Vec::new(), submission)
     }
 
@@ -543,13 +602,7 @@ impl SessionHandle {
         text: String,
         image_spans: Vec<ImageSpan>,
         submission: ClientSubmission,
-    ) -> Result<
-        (
-            oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>,
-            oneshot::Receiver<TurnOutcome>,
-        ),
-        String,
-    > {
+    ) -> Result<ClientPromptReceipts, String> {
         let (accepted_tx, accepted) = oneshot::channel();
         let (done_tx, completion) = oneshot::channel();
         if let Err(error) = self.cmd_tx.send(SessionCommand::Prompt {
@@ -649,7 +702,11 @@ impl SessionHandle {
 
     /// Internal submit boundary for callers that must fund ID-specific cleanup
     /// before a child actor can accept the command.
-    pub(crate) fn submit_prompt_with_id(&self, prompt_id: String, text: String) -> Result<SubmittedPrompt, String> {
+    pub(crate) fn submit_prompt_with_id(
+        &self,
+        prompt_id: String,
+        text: String,
+    ) -> Result<SubmittedPrompt, String> {
         let (accept_tx, accepted) = oneshot::channel();
         let (done_tx, completion) = oneshot::channel();
         self.cmd_tx
@@ -670,6 +727,7 @@ impl SessionHandle {
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
+        self.hub.cancel_immediate_turn();
         match self.shutdown_gate.phase.compare_exchange(
             SHUTDOWN_IDLE,
             SHUTDOWN_STOPPING,
@@ -762,7 +820,24 @@ impl SessionHandle {
     }
 
     pub fn send(&self, cmd: SessionCommand) {
+        if matches!(
+            &cmd,
+            SessionCommand::Cancel { .. }
+                | SessionCommand::Shutdown
+                | SessionCommand::ConfirmShutdown { .. }
+        ) {
+            self.hub.cancel_immediate_turn();
+        }
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub(crate) fn cancel_immediate_turn(&self) {
+        self.hub.cancel_immediate_turn();
+    }
+
+    #[doc(hidden)]
+    pub fn immediate_turn_cancelled_for_test(&self) -> bool {
+        self.hub.immediate_turn_cancelled()
     }
 
     pub fn queue_remove(&self, prompt_id: String) {
@@ -851,6 +926,21 @@ impl SessionHandle {
             return chat.rewind_history().await.map_err(|err| err.to_string());
         }
         self.items().await
+    }
+
+    /// Resolve a persisted native execution ID in the requested history generation.
+    pub async fn prompt_index_for_turn(
+        &self,
+        prompt_id: &str,
+        epoch: u64,
+    ) -> Result<Option<u64>, String> {
+        match &self.chat {
+            Some(chat) => chat
+                .prompt_index_for_turn(prompt_id, epoch)
+                .await
+                .map_err(|error| error.to_string()),
+            None => Ok(None),
+        }
     }
 
     /// The committed history generation used to invalidate display replay after rewind.
@@ -954,12 +1044,60 @@ impl SessionHandle {
         Ok(())
     }
 
-    pub fn prepare_native_assistant(&self, text: &str, budget: &Arc<protocol::ContentBudget>) -> chat::ChatResult<chat::NativeAppendRequest> {
-        self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)?.prepare_native_assistant(text, budget)
+    pub(crate) async fn shutdown_history_owned(&self) -> tools::OwnedSubagentResult<()> {
+        if let Some(chat) = &self.chat {
+            let funding = self.stop_funding();
+            let prepared = funding.source().map_err(tools::OwnedSubagentError::Quota)?;
+            let fallback = funding.source().map_err(tools::OwnedSubagentError::Quota)?;
+            let bytes = tools::diagnostic_oneshot_metadata_bytes::<
+                Result<tools::PreparedDiagnostic, tools::Diagnostic>,
+            >();
+            if let Some(space) = funding.workspace() {
+                let extra = space
+                    .prepare_capacity(0, bytes)
+                    .map_err(tools::OwnedSubagentError::Quota)?;
+                space.supply(extra);
+            }
+            let (reply, receipt) = tools::diagnostic_channel(None, funding.workspace())
+                .map_err(tools::OwnedSubagentError::Quota)?;
+            chat.shutdown_history_owned(prepared, fallback, reply, receipt)
+                .await
+                .map_err(tools::OwnedSubagentError::Persistence)?;
+        }
+        if self.shutdown_gate.phase.load(Ordering::SeqCst) == SHUTDOWN_STOPPED
+            && self
+                .shutdown_gate
+                .wait
+                .borrow()
+                .as_ref()
+                .is_some_and(Result::is_ok)
+        {
+            self.residency.lock().expect("residency").0.take();
+        }
+        Ok(())
     }
 
-    pub fn prepare_native_assistant_display(&self, text: &str, display: &protocol::NativeAssistantDisplay, budget: &Arc<protocol::ContentBudget>) -> chat::ChatResult<chat::NativeAppendRequest> {
-        self.chat.as_ref().ok_or(chat::ChatError::ActorClosed)?.prepare_native_assistant_display(text, display, budget)
+    pub fn prepare_native_assistant(
+        &self,
+        text: &str,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> chat::ChatResult<chat::NativeAppendRequest> {
+        self.chat
+            .as_ref()
+            .ok_or(chat::ChatError::ActorClosed)?
+            .prepare_native_assistant(text, budget)
+    }
+
+    pub fn prepare_native_assistant_display(
+        &self,
+        text: &str,
+        display: &protocol::NativeAssistantDisplay,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> chat::ChatResult<chat::NativeAppendRequest> {
+        self.chat
+            .as_ref()
+            .ok_or(chat::ChatError::ActorClosed)?
+            .prepare_native_assistant_display(text, display, budget)
     }
 
     pub async fn push_item(&self, item: ConversationItem) -> Result<(), String> {
@@ -1165,13 +1303,7 @@ impl SessionHandle {
         args: String,
         original_input: String,
         submission: ClientSubmission,
-    ) -> Result<
-        (
-            oneshot::Receiver<Result<chat::PromptAccepted, chat::PromptInsertError>>,
-            oneshot::Receiver<TurnOutcome>,
-        ),
-        String,
-    > {
+    ) -> Result<ClientPromptReceipts, String> {
         let (accepted_tx, accepted) = oneshot::channel();
         let (done_tx, done) = oneshot::channel();
         if let Err(error) = self.cmd_tx.send(SessionCommand::SkillClient {

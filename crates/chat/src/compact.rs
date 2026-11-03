@@ -622,8 +622,8 @@ pub(crate) fn rewind_positions(
             }));
             out.extend(archive_tail);
             // No temporary third tail buffer: push directly into the fixed output.
-            for index in start..live.len() {
-                if !skip_rewind_history_item(&live[index]) {
+            for (index, item) in live.iter().enumerate().skip(start) {
+                if !skip_rewind_history_item(item) {
                     out.push(HistoryPosition {
                         live: true,
                         index,

@@ -613,7 +613,7 @@ async fn user_deny_ends_turn_without_second_sample() {
     .await;
     let _ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "write").await;
-    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert_eq!(outcome, TurnOutcome::PermissionDenied);
     assert!(!cwd.join("tmp/x").exists());
     assert_eq!(
         probe.submits.load(Ordering::SeqCst),
@@ -851,7 +851,7 @@ async fn accept_edits_skips_write_but_asks_bash() {
     .await;
     let _ev = h.subscribe().unwrap();
     let outcome = prompt_and_wait(&h, "p1", "write then bash").await;
-    assert_eq!(outcome, TurnOutcome::Cancelled);
+    assert_eq!(outcome, TurnOutcome::PermissionDenied);
     assert!(cwd.join("tmp/x").exists(), "write_file should execute");
     assert_eq!(
         perm.seen.lock().expect("seen").as_slice(),
@@ -4478,12 +4478,29 @@ async fn queue_send_now_other_row_while_held_starts_that_row() {
     assert_eq!(running.as_deref(), Some("B"));
     assert!(queued.iter().any(|row| row.prompt_id == "A"));
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    h.send(SessionCommand::Cancel { drop_queue: false, quiet_drop: false, respond_to: cancel_tx });
-    timeout(Duration::from_secs(2), cancel_rx).await.unwrap().unwrap();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    timeout(Duration::from_secs(2), cancel_rx)
+        .await
+        .unwrap()
+        .unwrap();
     drop(h.config_snapshot().await.unwrap());
     assert!(h.running_turn().is_none());
-    assert_eq!(probe.submits.load(Ordering::SeqCst), 2, "SendNow bypasses A's edit hold only for B; A must not auto-start afterward");
-    assert_eq!(h.queued_previews().iter().map(String::as_str).collect::<Vec<_>>(), vec!["first-queued"]);
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        2,
+        "SendNow bypasses A's edit hold only for B; A must not auto-start afterward"
+    );
+    assert_eq!(
+        h.queued_previews()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["first-queued"]
+    );
     h.shutdown().await.unwrap();
 }
 
@@ -4696,8 +4713,10 @@ async fn background_bash_deltas_keep_name_bash_after_task_id() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_later = false;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(SessionEvent::ToolOutputDelta { name, text, .. })) =
-            timeout(Duration::from_millis(50), ev.recv()).await
+        if let Ok(Some(
+            SessionEvent::ToolOutputDelta { name, text, .. }
+            | SessionEvent::ToolOutputBytes { name, text, .. },
+        )) = timeout(Duration::from_millis(50), ev.recv()).await
         {
             if text.contains("later-chunk") {
                 assert_eq!(name, "bash");

@@ -111,15 +111,24 @@ impl GrantKey {
 }
 
 pub fn grant_for(cwd: &Path, name: &str, args: &serde_json::Value) -> Option<PermissionGrant> {
+    grant_for_mode(cwd, name, args, false)
+}
+
+fn grant_for_mode(
+    cwd: &Path,
+    name: &str,
+    args: &serde_json::Value,
+    remote: bool,
+) -> Option<PermissionGrant> {
     match name {
         "write_file" => args
             .get("path")
             .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, name, raw)),
+            .map(|raw| path_grant(cwd, name, raw, remote)),
         "search_replace" => args
             .get("file_path")
             .and_then(|value| value.as_str())
-            .map(|raw| path_grant(cwd, "search_replace", raw)),
+            .map(|raw| path_grant(cwd, "search_replace", raw, remote)),
         "bash" => args
             .get("command")
             .and_then(|value| value.as_str())
@@ -135,6 +144,16 @@ pub fn grant_for_registered(
     tool: &RegisteredTool,
     args: &serde_json::Value,
 ) -> Option<PermissionGrant> {
+    grant_for_registered_mode(cwd, tool, args, false)
+}
+
+/// Preserve remote logical paths in permission grants and remembered decisions.
+pub fn grant_for_registered_mode(
+    cwd: &Path,
+    tool: &RegisteredTool,
+    args: &serde_json::Value,
+    remote: bool,
+) -> Option<PermissionGrant> {
     match &tool.origin {
         ToolOrigin::Mcp {
             server,
@@ -145,16 +164,22 @@ pub fn grant_for_registered(
             tool: raw.clone(),
             config_fingerprint: config_fingerprint.clone(),
         }),
-        ToolOrigin::Builtin | ToolOrigin::SkillLoader => grant_for(cwd, tool.tool.id(), args),
+        ToolOrigin::Builtin | ToolOrigin::SkillLoader => {
+            grant_for_mode(cwd, tool.tool.id(), args, remote)
+        }
     }
 }
 
-fn path_grant(cwd: &Path, tool: &str, raw: &str) -> PermissionGrant {
+fn path_grant(cwd: &Path, tool: &str, raw: &str, remote: bool) -> PermissionGrant {
+    let path = resolve_path(cwd, raw);
+    let path = if remote {
+        crate::paths::normalize_lexically(&path)
+    } else {
+        normalize_path(path)
+    };
     PermissionGrant::Path {
         tool: tool.to_string(),
-        path: normalize_path(resolve_path(cwd, raw))
-            .to_string_lossy()
-            .into_owned(),
+        path: path.to_string_lossy().into_owned(),
     }
 }
 
@@ -326,6 +351,17 @@ pub trait PermissionHandle: Send + Sync {
         None
     }
     fn remember_decision(&self, _scope: &ApprovalScope, _decision: PermissionDecision) {}
+    /// A newly created child must publish its ownership before tool preflight.
+    async fn wait_child_publication(&self) -> bool {
+        true
+    }
+    /// A newly created child can ask only after its manager publishes ownership.
+    fn hold_child_permissions(&self) {}
+    fn release_child_permissions(&self) {}
+    #[doc(hidden)]
+    fn child_permission_waiters_for_test(&self) -> usize {
+        0
+    }
     fn bind_turn(&self, _owner: &ExecutionOwner, _generation: u64, _cancel: &CancellationToken) {}
     fn clear_turn(&self, _owner: &ExecutionOwner, _generation: u64) {}
 }

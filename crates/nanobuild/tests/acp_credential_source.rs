@@ -168,7 +168,7 @@ async fn sample(handle: &SamplerHandle, permit: &SamplingPermit, id: &str) {
         .submit_with_permit(
             id.into(),
             ConversationRequest::new(
-                permit.scope().clone(),
+                permit.replay_scope().clone(),
                 vec![ConversationItem::user("hi")],
                 vec![],
             ),

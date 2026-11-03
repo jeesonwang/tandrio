@@ -11,6 +11,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub const CONFIGURED_CREDENTIALS: &str = "configured_credentials";
+type DiscoveryAdmission = (
+    Option<Arc<dyn Fn(usize) -> bool + Send + Sync>>,
+    Arc<Mutex<Vec<protocol::ContentReservation>>>,
+);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
     #[error("authentication required")]
@@ -124,6 +128,7 @@ pub struct ConnectionAuth {
     authority: SamplingAuthority,
     state: Mutex<ConnectionState>,
     budget: Mutex<Option<Arc<protocol::ContentBudget>>>,
+    interactions: Mutex<Option<std::sync::Weak<crate::gateway::InteractionAuthority>>>,
 }
 impl fmt::Debug for ConnectionAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -144,10 +149,17 @@ impl ConnectionAuth {
             authority: SamplingAuthority::new(),
             state: Mutex::new(ConnectionState::default()),
             budget: Mutex::new(None),
+            interactions: Mutex::new(None),
         })
     }
     pub fn bind_content_budget(&self, budget: Arc<protocol::ContentBudget>) {
         *self.budget.lock().expect("content budget") = Some(budget);
+    }
+    pub(crate) fn bind_interaction_authority(
+        &self,
+        authority: std::sync::Weak<crate::gateway::InteractionAuthority>,
+    ) {
+        *self.interactions.lock().expect("interaction authority") = Some(authority);
     }
     pub fn target(&self) -> &str {
         &self.target
@@ -209,6 +221,20 @@ impl ConnectionAuth {
         }
         crate::providers::valid_id(provider)?;
         let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        self.grant_provider(&mut state, provider)
+    }
+    /// Commit a terminal handoff only if the connection has not been revoked
+    /// or otherwise changed since that handoff began to be claimed.
+    pub(crate) fn login_handoff_if_current(
+        &self,
+        provider: &str,
+        generation: u64,
+    ) -> Result<(), AuthError> {
+        crate::providers::valid_id(provider)?;
+        let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
+        if state.generation != generation || !state.logged.is_empty() || provider != self.target {
+            return Err(AuthError::AuthRequired);
+        }
         self.grant_provider(&mut state, provider)
     }
     /// Model switches may extend an existing connection login grant. They must
@@ -404,6 +430,18 @@ impl ConnectionAuth {
     }
     /// Revokes only this connection. Existing permits retain their immutable snapshot.
     pub fn logout(&self) -> Result<(), AuthError> {
+        let authority = self
+            .interactions
+            .lock()
+            .map_err(|_| AuthError::Unavailable)?
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        match authority {
+            Some(authority) => authority.revoke(|| self.logout_inner()),
+            None => self.logout_inner(),
+        }
+    }
+    fn logout_inner(&self) -> Result<(), AuthError> {
         let mut state = self.state.lock().map_err(|_| AuthError::Unavailable)?;
         state.logged.clear();
         state.credentials.clear();
@@ -555,12 +593,7 @@ impl ConnectionAuth {
             .map(Some)
             .map_err(|_| AuthError::Unavailable)
     }
-    fn discovery_admit(
-        &self,
-    ) -> (
-        Option<Arc<dyn Fn(usize) -> bool + Send + Sync>>,
-        Arc<Mutex<Vec<protocol::ContentReservation>>>,
-    ) {
+    fn discovery_admit(&self) -> DiscoveryAdmission {
         let holds = Arc::new(Mutex::new(Vec::new()));
         let Some(budget) = self.budget.lock().expect("content budget").clone() else {
             return (None, holds);
@@ -611,7 +644,7 @@ impl SamplingAccess for ConnectionAuth {
             .sampler_config(scope)
             .map_err(|_| SamplingAccessError::ScopeMismatch)?;
         remember(&mut state, &scope.provider_id, credentials);
-        self.authority.issue(state.generation, config)
+        self.authority.issue_for_endpoint(state.generation, config)
     }
     fn is_current(&self, permit: &SamplingPermit) -> bool {
         let Ok(mut state) = self.state.lock() else {

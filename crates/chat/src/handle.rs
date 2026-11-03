@@ -211,6 +211,56 @@ impl ChatStateHandle {
         Ok(())
     }
 
+    /// Internal connected close. Both source nodes and the original channel
+    /// are admitted before the writer operation; the fallback survives unwind.
+    pub async fn shutdown_history_owned(
+        &self,
+        prepared: tools::PreparedDiagnostic,
+        fallback: tools::PreparedDiagnostic,
+        reply: tools::DiagnosticSender<Result<tools::PreparedDiagnostic, tools::Diagnostic>>,
+        receipt: tools::DiagnosticReceiver<Result<tools::PreparedDiagnostic, tools::Diagnostic>>,
+    ) -> Result<(), tools::Diagnostic> {
+        let _close = match &self.supervisor {
+            Some(supervisor) => Some(supervisor.close_gate.lock().await),
+            None => None,
+        };
+        let mut fallback = Some(fallback);
+        let (prepared, lost_receipt) = match self
+            .cmd_tx
+            .send(ChatCommand::CloseWriterOwned { prepared, reply })
+        {
+            Ok(()) => match receipt.await {
+                Ok(result) => (result?, false),
+                Err(_) => (
+                    fallback
+                        .take()
+                        .expect("unwind source remains outside the writer"),
+                    true,
+                ),
+            },
+            Err(error) => match error.0 {
+                ChatCommand::CloseWriterOwned { prepared, .. } => (prepared, false),
+                _ => unreachable!("the original failed command is returned"),
+            },
+        };
+        if let Some(supervisor) = &self.supervisor {
+            let supervisor = Arc::clone(supervisor);
+            let result = tokio::task::spawn_blocking(move || supervisor.join_raw()).await;
+            let message = match result {
+                Ok(Ok(())) => None,
+                Ok(Err(message)) => Some(message),
+                Err(_) => Some("history writer join failed"),
+            };
+            if let Some(message) = message {
+                return Err(prepared.static_error(message));
+            }
+        }
+        if lost_receipt {
+            return Err(prepared.static_error("history writer lost its close receipt"));
+        }
+        Ok(())
+    }
+
     pub async fn spawn(path: PathBuf, initial_system: String) -> ChatResult<Self> {
         Self::spawn_with_environment(path, initial_system, None).await
     }
@@ -458,45 +508,38 @@ impl ChatStateHandle {
         // Reuse the handle's actual ledger slot in every descriptor and temp
         // writer. Late binding updates this same owner, not a startup snapshot.
         let io_funding = match &persistence {
-            actor::ChatPersistence::File { writer, .. } => writer.history_budget()
-                .map(Some).ok_or_else(|| ChatError::PersistenceFailed("file writer missing its owned IO lane".into()))?,
+            actor::ChatPersistence::File { writer, .. } => {
+                writer.history_budget().map(Some).ok_or_else(|| {
+                    ChatError::PersistenceFailed("file writer missing its owned IO lane".into())
+                })?
+            }
             actor::ChatPersistence::Injected(_) => None,
         };
-        let budget_slot = io_funding.as_ref().map(|funding| Arc::clone(&funding.budget))
+        let budget_slot = io_funding
+            .as_ref()
+            .map(|funding| Arc::clone(&funding.budget))
             .unwrap_or_else(|| Arc::new(Mutex::new(budget.clone())));
         // Initial DTO and sidecar decode allocations precede this admission;
         // decoder preflight remains a separate explicitly tracked boundary.
         let items = crate::history_items::HistoryItems::adopt(items, budget.as_ref())?;
-        let rewind = persistent_path.as_deref().map(persist::load_rewind_history).unwrap_or_default();
+        let rewind = persistent_path
+            .as_deref()
+            .map(persist::load_rewind_history)
+            .unwrap_or_default();
         let rewind_history = crate::history_items::HistoryItems::adopt(rewind, budget.as_ref())?;
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let state = actor::WriterInitialState {
+            items,
+            rewind_history,
+            ledger,
+            next_prompt_index,
+            history_epoch,
+            notices,
+        };
         let supervisor = match lease {
-            Some(lease) => Some(
-                actor::spawn_supervised(
-                    lease,
-                    persistence,
-                    items,
-                    rewind_history,
-                    ledger,
-                    next_prompt_index,
-                    history_epoch,
-                    notices,
-                    cmd_rx,
-                )
-                .await?,
-            ),
+            Some(lease) => Some(actor::spawn_supervised(lease, persistence, state, cmd_rx).await?),
             None => {
-                tokio::spawn(actor::run(
-                    None,
-                    persistence,
-                    items,
-                    rewind_history,
-                    ledger,
-                    next_prompt_index,
-                    history_epoch,
-                    notices,
-                    cmd_rx,
-                ));
+                tokio::spawn(actor::run(None, persistence, state, cmd_rx));
                 None
             }
         };
@@ -524,7 +567,9 @@ impl ChatStateHandle {
     }
 
     fn bind_native_budget(&self, budget: &Arc<protocol::ContentBudget>) -> ChatResult<()> {
-        if let Some(funding) = &self.io_funding { return funding.bind(budget); }
+        if let Some(funding) = &self.io_funding {
+            return funding.bind(budget);
+        }
         let mut current = self.budget.lock().expect("history budget");
         if let Some(current) = current.as_ref() {
             if !Arc::ptr_eq(current, budget) {
@@ -536,14 +581,27 @@ impl ChatStateHandle {
         Ok(())
     }
 
-    pub fn prepare_native_assistant(&self, text: &str, budget: &Arc<protocol::ContentBudget>) -> ChatResult<crate::NativeAppendRequest> {
-        if self.persistent_path.is_none() { return Err(ChatError::AtomicBatchUnsupported); }
+    pub fn prepare_native_assistant(
+        &self,
+        text: &str,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> ChatResult<crate::NativeAppendRequest> {
+        if self.persistent_path.is_none() {
+            return Err(ChatError::AtomicBatchUnsupported);
+        }
         self.bind_native_budget(budget)?;
         crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget, None)
     }
 
-    pub fn prepare_native_assistant_display(&self, text: &str, display: &protocol::NativeAssistantDisplay, budget: &Arc<protocol::ContentBudget>) -> ChatResult<crate::NativeAppendRequest> {
-        if self.persistent_path.is_none() { return Err(ChatError::AtomicBatchUnsupported); }
+    pub fn prepare_native_assistant_display(
+        &self,
+        text: &str,
+        display: &protocol::NativeAssistantDisplay,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> ChatResult<crate::NativeAppendRequest> {
+        if self.persistent_path.is_none() {
+            return Err(ChatError::AtomicBatchUnsupported);
+        }
         self.bind_native_budget(budget)?;
         crate::NativeAppendRequest::prepare(self.cmd_tx.clone(), text, budget, Some(display))
     }
@@ -563,17 +621,39 @@ impl ChatStateHandle {
         prepared: PreparedContent,
         meta: ClientMessageMeta,
     ) -> Result<PromptAccepted, PromptInsertError> {
+        let budget = prepared.content_budget().or_else(|| {
+            self.budget
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        });
+        let allocation_hold = match budget {
+            Some(budget) => match budget.try_reserve(0, std::mem::size_of::<UserItem>()) {
+                Ok(hold) => Some(hold),
+                Err(_) => return Err(crate::client_content::reject_uncommitted(prepared)),
+            },
+            None => None,
+        };
         let (reply, rx) = oneshot::channel();
         if let Err(error) = self.cmd_tx.send(ChatCommand::AppendClientUser {
-            item,
+            item: Box::new(item),
+            allocation_hold,
             prepared,
             meta,
             reply,
         }) {
             let tokio::sync::mpsc::error::SendError(command) = error;
-            let ChatCommand::AppendClientUser { prepared, .. } = command else {
+            let ChatCommand::AppendClientUser {
+                item,
+                allocation_hold,
+                prepared,
+                ..
+            } = command
+            else {
                 return Err(PromptInsertError::CommitUnknown);
             };
+            drop(item);
+            drop(allocation_hold);
             return Err(crate::client_content::reject_uncommitted(prepared));
         }
         match rx.await {
@@ -632,6 +712,23 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Resolve an execution ID only against the requested history generation.
+    pub async fn prompt_index_for_turn(
+        &self,
+        prompt_id: &str,
+        epoch: u64,
+    ) -> ChatResult<Option<u64>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PromptIndexForTurn {
+                prompt_id: prompt_id.to_string(),
+                epoch,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     /// Keep the turn on screen and in replay, but drop it from the next model
     /// context and from estimates.
     pub async fn exclude_turn_from_model_context(&self, prompt_id: &str) -> ChatResult<()> {
@@ -639,6 +736,64 @@ impl ChatStateHandle {
         self.cmd_tx
             .send(ChatCommand::ExcludeTurn {
                 prompt_id: prompt_id.to_string(),
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    /// Atomically consume pending questions and return the committed new epoch.
+    pub async fn consume_waiting_questions(&self) -> ChatResult<Option<u64>> {
+        self.consume_waiting_questions_guarded(None, None, None)
+            .await
+    }
+
+    /// Check an idempotent precondition before and immediately after the
+    /// pre-commit pause. A rejected condition leaves history and writer usable.
+    pub async fn consume_waiting_questions_if<F>(&self, precondition: F) -> ChatResult<Option<u64>>
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        let check: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+            std::sync::Arc::new(precondition);
+        self.consume_waiting_questions_guarded(Some(check.clone()), Some(check), None)
+            .await
+    }
+
+    /// Claim the caller's turn authority after the last precondition check and
+    /// before the atomic rewrite. The caller must retain and use that exact
+    /// claim if the rewrite commits, and discard it if this operation fails.
+    pub async fn consume_waiting_questions_with_admission<F, G, H>(
+        &self,
+        precondition: F,
+        admit: G,
+        commit: H,
+    ) -> ChatResult<Option<u64>>
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+        G: Fn() -> bool + Send + Sync + 'static,
+        H: Fn(&std::path::Path, &std::path::Path) -> ChatResult<()> + Send + Sync + 'static,
+    {
+        self.consume_waiting_questions_guarded(
+            Some(std::sync::Arc::new(precondition)),
+            Some(std::sync::Arc::new(admit)),
+            Some(std::sync::Arc::new(commit)),
+        )
+        .await
+    }
+
+    async fn consume_waiting_questions_guarded(
+        &self,
+        precondition: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+        admit: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+        commit: Option<crate::commands::WaitingCommit>,
+    ) -> ChatResult<Option<u64>> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ConsumeWaitingQuestions {
+                precondition,
+                admit,
+                commit,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;
@@ -685,7 +840,13 @@ impl ChatStateHandle {
         provider_scope: ProviderScope,
         extension_context: String,
     ) -> ChatResult<ChatRequest> {
-        self.build_request_with_extension_context_budget(tools, provider_scope, extension_context, None).await
+        self.build_request_with_extension_context_budget(
+            tools,
+            provider_scope,
+            extension_context,
+            None,
+        )
+        .await
     }
 
     /// Bind a late reliable caller before the actor's first independent request
@@ -754,7 +915,10 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
-    pub async fn replace_items(&self, items: impl Into<crate::HistoryReplacement>) -> ChatResult<()> {
+    pub async fn replace_items(
+        &self,
+        items: impl Into<crate::HistoryReplacement>,
+    ) -> ChatResult<()> {
         self.replace_items_inner(items, false).await
     }
 
@@ -808,8 +972,11 @@ impl ChatStateHandle {
         notice: protocol::SubagentNoticePayload,
     ) -> ChatResult<SubagentNoticeReceipt> {
         if let Some(content) = &notice.content {
-            if let Some(funding) = &self.io_funding { funding.bind_from(content.budget(), notice.workspace.as_ref())?; }
-            else { self.bind_native_budget(content.budget())?; }
+            if let Some(funding) = &self.io_funding {
+                funding.bind_from(content.budget(), notice.workspace.as_ref())?;
+            } else {
+                self.bind_native_budget(content.budget())?;
+            }
         }
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -851,12 +1018,22 @@ impl ChatStateHandle {
         usage: TokenUsage,
         extension_context: &str,
     ) -> ChatResult<()> {
-        self.commit_sample_display(anchor, response_items, usage, extension_context, None).await.map(|_| ())
+        self.commit_sample_display(anchor, response_items, usage, extension_context, None)
+            .await
+            .map(|_| ())
     }
 
-    pub async fn commit_sample_display(&self, anchor: RequestAnchor, response_items: Vec<ConversationItem>, usage: TokenUsage,
-        extension_context: &str, display_content: Option<protocol::ContentReservation>) -> ChatResult<u64> {
-        if let Some(content) = &display_content { self.bind_native_budget(content.budget())?; }
+    pub async fn commit_sample_display(
+        &self,
+        anchor: RequestAnchor,
+        response_items: Vec<ConversationItem>,
+        usage: TokenUsage,
+        extension_context: &str,
+        display_content: Option<protocol::ContentReservation>,
+    ) -> ChatResult<u64> {
+        if let Some(content) = &display_content {
+            self.bind_native_budget(content.budget())?;
+        }
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::CommitSample {

@@ -30,20 +30,22 @@ fn main() {
     if let Ok(path) = std::env::current_exe() {
         tools::interaction::set_pattern_worker(path);
     }
-    std::process::exit(runtime_main());
+    let cli = Cli::parse();
+    if cli.acp_login {
+        if let Some(message) = nanobuild::login_conflict(&cli) {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+        std::process::exit(nanobuild::run_public_login(&cli));
+    }
+    std::process::exit(runtime_main(cli));
 }
 
 fn terminal_main(args: &[std::ffi::OsString]) -> i32 {
-    match nanobuild::normalize_terminal_args(args) {
-        Ok(request) => nanobuild::run_masked_login(&request),
-        Err(error) => {
-            eprintln!("{error}");
-            2
-        }
-    }
+    nanobuild::run_terminal_login(args)
 }
 
 #[tokio::main]
-async fn runtime_main() -> i32 {
-    nanobuild::run(Cli::parse(), EnvSnapshot::from_env(), dirs::home_dir()).await
+async fn runtime_main(cli: Cli) -> i32 {
+    nanobuild::run(cli, EnvSnapshot::from_env(), dirs::home_dir()).await
 }

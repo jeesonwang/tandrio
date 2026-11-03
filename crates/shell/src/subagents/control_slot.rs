@@ -46,9 +46,24 @@ impl SubagentControlSlot {
 
 #[async_trait]
 impl SubagentControl for SubagentControlSlot {
-    async fn association(&self, parent: &std::path::Path, agent_id: &str, minimal: bool,
-        budget: Arc<protocol::ContentBudget>) -> Result<tools::SubagentAssociations, SubagentError> {
-        self.bound()?.association(parent, agent_id, minimal, budget).await
+    fn stop_workers_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |control| control.stop_workers_for_test())
+    }
+
+    async fn association(
+        &self,
+        parent: &std::path::Path,
+        agent_id: &str,
+        minimal: bool,
+        budget: Arc<protocol::ContentBudget>,
+    ) -> Result<tools::SubagentAssociations, SubagentError> {
+        self.bound()?
+            .association(parent, agent_id, minimal, budget)
+            .await
     }
     async fn associations(
         &self,
@@ -106,6 +121,41 @@ impl SubagentControl for SubagentControlSlot {
 
     async fn shutdown(&self) -> Result<(), SubagentError> {
         self.bound()?.shutdown().await
+    }
+
+    async fn send_message_owned(
+        &self,
+        id: &str,
+        message: String,
+        delivery: SubagentDelivery,
+        cancel: &CancellationToken,
+    ) -> tools::OwnedSubagentResult<String> {
+        self.bound()
+            .map_err(tools::OwnedSubagentError::from_native)?
+            .send_message_owned(id, message, delivery, cancel)
+            .await
+    }
+    async fn spawn_owned(
+        &self,
+        message: String,
+        cancel: &CancellationToken,
+    ) -> tools::OwnedSubagentResult<SubagentSpawnResult> {
+        self.bound()
+            .map_err(tools::OwnedSubagentError::from_native)?
+            .spawn_owned(message, cancel)
+            .await
+    }
+    async fn close_all_owned(&self) -> tools::OwnedSubagentResult<()> {
+        self.bound()
+            .map_err(tools::OwnedSubagentError::from_native)?
+            .close_all_owned()
+            .await
+    }
+    async fn shutdown_owned(&self) -> tools::OwnedSubagentResult<()> {
+        self.bound()
+            .map_err(tools::OwnedSubagentError::from_native)?
+            .shutdown_owned()
+            .await
     }
 
     async fn snapshots(&self) -> Result<Vec<SubagentSnapshot>, SubagentError> {

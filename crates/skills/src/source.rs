@@ -6,17 +6,45 @@ use std::pin::Pin;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSourceError {
     pub message: String,
+    kind: SkillSourceErrorKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillSourceErrorKind {
+    Other,
+    NotFound,
+    Cancelled,
 }
 
 impl SkillSourceError {
+    /// A general error. Text alone does not prove a missing path.
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            kind: SkillSourceErrorKind::Other,
+        }
+    }
+
+    pub fn not_found() -> Self {
+        Self {
+            message: "not found".into(),
+            kind: SkillSourceErrorKind::NotFound,
         }
     }
 
     pub fn cancelled() -> Self {
-        Self::new("cancelled")
+        Self {
+            message: "cancelled".into(),
+            kind: SkillSourceErrorKind::Cancelled,
+        }
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        self.kind == SkillSourceErrorKind::NotFound
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.kind == SkillSourceErrorKind::Cancelled
     }
 }
 

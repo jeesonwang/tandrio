@@ -2,7 +2,10 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use protocol::{ConversationItem, ConversationRequest, RequestPayload, FittedImage, ImageRef, MAX_RAW_IMAGE_BYTES};
+use protocol::{
+    ConversationItem, ConversationRequest, FittedImage, ImageRef, RequestPayload,
+    MAX_RAW_IMAGE_BYTES,
+};
 
 const MAX_IMAGE_PARTS: usize = 20;
 const MAX_FITTED_REQUEST_BYTES: usize = 16 * 1024 * 1024;
@@ -15,7 +18,9 @@ fn prepare_images(request: &ConversationRequest) -> Result<RequestPayload, Strin
 }
 
 pub(crate) fn prepare_images_owned(request: &RequestPayload) -> Result<RequestPayload, String> {
-    if !request_has_images(request) { return Ok(request.clone()); }
+    if !request_has_images(request) {
+        return Ok(request.clone());
+    }
     let mut prepared: Option<protocol::RequestBuilder> = None;
     let root = request.image_root.as_deref();
     let mut parts = 0usize;
@@ -27,25 +32,36 @@ pub(crate) fn prepare_images_owned(request: &RequestPayload) -> Result<RequestPa
             _ => continue,
         };
         for (image_index, image) in images.iter().enumerate() {
-            if parts >= MAX_IMAGE_PARTS { return Err(IMAGE_REQUEST_TOO_LARGE.to_string()); }
+            if parts >= MAX_IMAGE_PARTS {
+                return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+            }
             // The independent DTO copy is prepaid before image decoding starts.
             // Pure remote references and no-image requests share their actual data.
             let remote = matches!(image, ImageRef::Url {url} if url.starts_with("https:") || url.starts_with("http:"));
             if !remote && prepared.is_none() {
-                prepared=Some(request.try_to_builder().map_err(|_| "content budget exceeded".to_string())?);
+                prepared = Some(
+                    request
+                        .try_to_builder()
+                        .map_err(|_| "content budget exceeded".to_string())?,
+                );
             }
             let loaded = load_image(image, root)?;
             if let LoadedImage::Fitted(fitted) = loaded {
-                let next_bytes=fitted_bytes.saturating_add(fitted.bytes.len());
-                if next_bytes > MAX_FITTED_REQUEST_BYTES {return Err(IMAGE_REQUEST_TOO_LARGE.to_string());}
-                prepared.as_mut().expect("local image builder").set_fitted_image(item_index,image_index,&fitted)
+                let next_bytes = fitted_bytes.saturating_add(fitted.bytes.len());
+                if next_bytes > MAX_FITTED_REQUEST_BYTES {
+                    return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
+                }
+                prepared
+                    .as_mut()
+                    .expect("local image builder")
+                    .set_fitted_image(item_index, image_index, &fitted)
                     .map_err(|_| "content budget exceeded".to_string())?;
-                fitted_bytes=next_bytes;
+                fitted_bytes = next_bytes;
             }
-            parts+=1;
+            parts += 1;
         }
     }
-    Ok(prepared.map_or_else(||request.clone(),protocol::RequestBuilder::freeze))
+    Ok(prepared.map_or_else(|| request.clone(), protocol::RequestBuilder::freeze))
 }
 
 pub(crate) fn request_has_images(request: &ConversationRequest) -> bool {
@@ -97,7 +113,6 @@ fn load_path(root: Option<&Path>, path: &str) -> Result<LoadedImage, String> {
     let fitted = protocol::fit_image(&bytes).map_err(str::to_string)?;
     Ok(LoadedImage::Fitted(fitted))
 }
-
 
 fn read_image_bytes(root: Option<&Path>, path: &Path) -> std::io::Result<Vec<u8>> {
     let mut file = open_image(root, path)?;
@@ -289,7 +304,7 @@ mod tests {
     use base64::Engine as _;
     use std::time::Duration;
 
-        use protocol::{
+    use protocol::{
         ApiBackend, AuthScheme, ConversationItem, ConversationRequest, ImageRef, ProviderScope,
     };
     use tokio::time::timeout;

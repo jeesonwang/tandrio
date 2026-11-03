@@ -33,11 +33,16 @@ pub fn run_public_login(cli: &Cli) -> i32 {
 }
 
 pub fn normalize_terminal_args(args: &[OsString]) -> Result<LoginRequest, String> {
+    parse_terminal_args(args).map(|(request, _)| request)
+}
+
+fn parse_terminal_args(args: &[OsString]) -> Result<(LoginRequest, Option<String>), String> {
     use clap::Parser;
     let rejected = || "terminal login rejected a conflicting or unknown argument".to_string();
     let mut values = std::collections::BTreeMap::<String, OsString>::new();
     let mut flags = std::collections::BTreeSet::<String>::new();
     let mut worker = 0;
+    let mut handoff: Option<String> = None;
     let mut index = 1;
     while index < args.len() {
         let arg = args[index].to_str().ok_or_else(rejected)?;
@@ -53,6 +58,24 @@ pub fn normalize_terminal_args(args: &[OsString]) -> Result<LoginRequest, String
             "--yolo" | "--always-approve" => "--bypass",
             other => other,
         };
+        if name == "--_acp-terminal-handoff" {
+            let token = match inline {
+                Some(value) => value.to_string(),
+                None => {
+                    index += 1;
+                    args.get(index)
+                        .and_then(|value| value.to_str())
+                        .ok_or_else(rejected)?
+                        .to_string()
+                }
+            };
+            if handoff.as_ref().is_some_and(|existing| existing != &token) {
+                return Err(rejected());
+            }
+            handoff = Some(token);
+            index += 1;
+            continue;
+        }
         if matches!(name, "--acp" | "--bypass" | "--accept-edits") {
             if inline.is_some() {
                 return Err(rejected());
@@ -130,10 +153,33 @@ pub fn normalize_terminal_args(args: &[OsString]) -> Result<LoginRequest, String
     } else {
         cli.config.ok_or_else(rejected)?
     };
-    Ok(LoginRequest { provider, config })
+    Ok((LoginRequest { provider, config }, handoff))
+}
+
+pub fn run_terminal_login(args: &[OsString]) -> i32 {
+    match parse_terminal_args(args) {
+        Ok((request, handoff)) => run_masked_login_with_handoff(&request, handoff.as_deref()),
+        Err(error) => {
+            eprintln!("{error}");
+            2
+        }
+    }
 }
 
 pub fn run_masked_login(request: &LoginRequest) -> i32 {
+    run_masked_login_with_handoff(request, None)
+}
+
+fn run_masked_login_with_handoff(request: &LoginRequest, handoff: Option<&str>) -> i32 {
+    #[cfg(unix)]
+    if let Some(token) = handoff {
+        if crate::acp_terminal_handoff::validate_pending(&request.config, &request.provider, token)
+            .is_err()
+        {
+            eprintln!("terminal login handoff is unavailable");
+            return 2;
+        }
+    }
     let tty = match OpenOptions::new().read(true).write(true).open("/dev/tty") {
         Ok(tty) => tty,
         Err(_) => {
@@ -141,7 +187,7 @@ pub fn run_masked_login(request: &LoginRequest) -> i32 {
             return 2;
         }
     };
-    match read_and_maybe_save(request, tty) {
+    match read_and_maybe_save(request, tty, handoff) {
         Ok(true) => 0,
         Ok(false) => 2,
         Err(error) => {
@@ -151,7 +197,11 @@ pub fn run_masked_login(request: &LoginRequest) -> i32 {
     }
 }
 
-fn read_and_maybe_save(request: &LoginRequest, mut tty: std::fs::File) -> Result<bool, String> {
+fn read_and_maybe_save(
+    request: &LoginRequest,
+    mut tty: std::fs::File,
+    handoff: Option<&str>,
+) -> Result<bool, String> {
     let _echo = EchoGuard::disable(tty.try_clone().map_err(|err| err.to_string())?)?;
     write!(tty, "API key for {}: ", request.provider).map_err(|err| err.to_string())?;
     tty.flush().map_err(|err| err.to_string())?;
@@ -175,7 +225,15 @@ fn read_and_maybe_save(request: &LoginRequest, mut tty: std::fs::File) -> Result
     if confirm.trim() != "save" {
         return Ok(false);
     }
-    save_provider_key(&request.config, &request.provider, &key)
+    let saved = save_provider_key(&request.config, &request.provider, &key)?;
+    #[cfg(unix)]
+    if saved {
+        if let Some(token) = handoff {
+            crate::acp_terminal_handoff::complete(&request.config, &request.provider, token)
+                .map_err(|_| "terminal login handoff is unavailable".to_string())?;
+        }
+    }
+    Ok(saved)
 }
 
 pub fn save_provider_key(path: &Path, provider: &str, key: &str) -> Result<bool, String> {
@@ -369,7 +427,7 @@ impl EchoGuard {
                 RESTORE_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
                 libc::signal(libc::SIGINT, restore_echo_and_exit as usize);
             }
-            return Ok(Self { fd, original });
+            Ok(Self { fd, original })
         }
         #[cfg(not(unix))]
         {

@@ -78,7 +78,13 @@ fn terminal_worker_rejects_conflicts_and_dedupes_the_same_provider() {
         "alpha".into(),
     ])
     .unwrap();
-    assert_eq!(ok.provider, "alpha");
+    assert_eq!(
+        ok,
+        nanobuild::LoginRequest {
+            provider: "alpha".into(),
+            config: "c.toml".into()
+        }
+    );
     for args in [
         vec![
             "nanobuild",
@@ -361,6 +367,103 @@ fn published_terminal_args(state: &Path, version: u8, args: &[String]) -> Vec<St
         .collect()
 }
 
+fn test_pty_pair() -> (std::fs::File, std::fs::File) {
+    use std::os::unix::io::FromRawFd;
+
+    // Set CLOEXEC atomically: other tests launch workers on concurrent threads.
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let master_fd = unsafe { libc::posix_openpt(flags) };
+    assert!(
+        master_fd >= 0,
+        "posix_openpt: {}",
+        std::io::Error::last_os_error()
+    );
+    let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+    assert_eq!(
+        unsafe { libc::grantpt(master_fd) },
+        0,
+        "grantpt: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(
+        unsafe { libc::unlockpt(master_fd) },
+        0,
+        "unlockpt: {}",
+        std::io::Error::last_os_error()
+    );
+    unsafe extern "C" {
+        fn ptsname_r(fd: libc::c_int, name: *mut libc::c_char, len: libc::size_t) -> libc::c_int;
+    }
+    let mut name = [0 as libc::c_char; 1024];
+    let result = unsafe { ptsname_r(master_fd, name.as_mut_ptr(), name.len()) };
+    assert_eq!(result, 0, "ptsname_r returned {result}");
+    let slave_fd = unsafe { libc::open(name.as_ptr(), flags) };
+    assert!(
+        slave_fd >= 0,
+        "open PTY slave: {}",
+        std::io::Error::last_os_error()
+    );
+    let slave = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+    (master, slave)
+}
+
+struct TestChild(std::process::Child);
+
+impl std::ops::Deref for TestChild {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TestChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[test]
+fn pty_worker_guard_reaps_on_panic() {
+    let child = TestChild(Command::new("/bin/sleep").arg("60").spawn().unwrap());
+    let pid = child.id() as libc::pid_t;
+    let panic = std::panic::catch_unwind(|| {
+        let _child = child;
+        panic!("injected test fixture failure");
+    });
+    assert!(panic.is_err());
+    let mut status = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+#[test]
+fn pty_fixture_descriptors_are_close_on_exec() {
+    use std::os::unix::io::AsRawFd;
+    let (master, slave) = test_pty_pair();
+    for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert!(
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0,
+            "PTY descriptor {fd} leaked across exec"
+        );
+    }
+}
+
 fn pty_login(args: &[String], input: &[u8]) -> (std::process::ExitStatus, bool) {
     pty_login_synced(args, input, None)
 }
@@ -369,26 +472,12 @@ fn pty_login_synced(
     input: &[u8],
     barrier: Option<&std::sync::Barrier>,
 ) -> (std::process::ExitStatus, bool) {
-    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::io::AsRawFd;
     use std::os::unix::process::CommandExt;
-    let mut master = 0;
-    let mut slave = 0;
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        },
-        0
-    );
-    let slave_file = unsafe { std::fs::File::from_raw_fd(slave) };
+    let (mut master, slave_file) = test_pty_pair();
     let stdout = slave_file.try_clone().unwrap();
     let stderr = slave_file.try_clone().unwrap();
-    let mut child = unsafe {
+    let child = unsafe {
         Command::new(env!("CARGO_BIN_EXE_nanobuild"))
             .args(args)
             .stdin(std::process::Stdio::from(slave_file))
@@ -406,10 +495,8 @@ fn pty_login_synced(
             .spawn()
             .unwrap()
     };
-    unsafe {
-        libc::fcntl(master, libc::F_SETFL, libc::O_NONBLOCK);
-    }
-    let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+    let mut child = TestChild(child);
+    set_nonblocking(&master);
     wait_for_prompt(&master, &mut child);
     if let Some(barrier) = barrier {
         barrier.wait();
@@ -436,6 +523,7 @@ fn pty_login_synced(
     let transcript = String::from_utf8_lossy(&transcript);
     for secret in [
         "FIRST_KEY",
+        "PTY_RECONNECT_SECRET",
         "新_KEY",
         "PROCESS_KEY_0",
         "PROCESS_KEY_1",
@@ -444,8 +532,9 @@ fn pty_login_synced(
     ] {
         assert!(!transcript.contains(secret), "PTY leaked a credential");
     }
-    drop(master);
+    // Keep the PTY master alive until the worker finishes persisting the key.
     let status = wait_child(&mut child);
+    drop(master);
     (status, echo)
 }
 
@@ -462,12 +551,31 @@ fn wait_until_echo_restored(fd: i32) -> bool {
     term.c_lflag & libc::ECHO != 0
 }
 
+fn set_nonblocking(master: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    let fd = master.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    assert!(
+        flags >= 0,
+        "PTY get flags: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_eq!(
+        unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0,
+        "PTY set nonblocking: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
 fn wait_for_prompt(master: &std::fs::File, child: &mut std::process::Child) {
     use std::os::unix::io::AsRawFd;
     let _ = master;
     let fd = master.as_raw_fd();
     let start = std::time::Instant::now();
     let mut seen = Vec::new();
+    let mut empty_reads = 0usize;
+    let mut read_errors = std::collections::BTreeMap::<i32, usize>::new();
     let mut buf = [0u8; 256];
     while start.elapsed() < std::time::Duration::from_secs(3) {
         if let Some(status) = child.try_wait().unwrap() {
@@ -482,11 +590,16 @@ fn wait_for_prompt(master: &std::fs::File, child: &mut std::process::Child) {
             if seen.windows(7).any(|window| window == b"API key") {
                 return;
             }
+        } else if n == 0 {
+            empty_reads += 1;
+        } else {
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            *read_errors.entry(code).or_default() += 1;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!(
-        "terminal prompt was not ready: {}",
+        "terminal prompt was not ready: {} (empty reads: {empty_reads}, read errors: {read_errors:?})",
         String::from_utf8_lossy(&seen)
     );
 }
@@ -520,6 +633,65 @@ fn save_preserves_inline_provider_metadata_and_other_credentials() {
     );
     assert_eq!(doc["providers"][1]["api_key"].as_str(), Some("KEEP"));
     assert!(text.contains("# inline providers"));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn public_pty_login_does_not_start_an_async_worker_pool() {
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (master, slave) = test_pty_pair();
+    let stdout = slave.try_clone().unwrap();
+    let stderr = slave.try_clone().unwrap();
+    let child = unsafe {
+        Command::new(env!("CARGO_BIN_EXE_nanobuild"))
+            .env("TOKIO_WORKER_THREADS", "4")
+            .args(["--acp-login", "--provider", "alpha", "--config"])
+            .arg(dir.path().join("config.toml"))
+            .stdin(std::process::Stdio::from(slave))
+            .stdout(std::process::Stdio::from(stdout))
+            .stderr(std::process::Stdio::from(stderr))
+            .pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .spawn()
+            .unwrap()
+    };
+    let mut child = TestChild(child);
+    set_nonblocking(&master);
+    wait_for_prompt(&master, &mut child);
+    #[cfg(target_os = "macos")]
+    let threads = {
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info);
+        let read = unsafe {
+            libc::proc_pidinfo(
+                child.id() as i32,
+                4,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size as i32,
+            )
+        };
+        assert_eq!(read, size as i32);
+        info.pti_threadnum as usize
+    };
+    #[cfg(target_os = "linux")]
+    let threads = std::fs::read_dir(format!("/proc/{}/task", child.id()))
+        .unwrap()
+        .count();
+    child.kill().unwrap();
+    let _ = child.wait().unwrap();
+    assert_eq!(
+        threads, 1,
+        "synchronous terminal login must not start Tokio workers"
+    );
 }
 
 #[test]
@@ -607,4 +779,308 @@ fn terminal_worker_validates_every_supported_startup_flag_and_rejects_conflicts(
         bad.extend(extra.into_iter().map(std::ffi::OsString::from));
         assert!(normalize_terminal_args(&bad).is_err());
     }
+}
+
+/// Probe the actual restarted stdio process without sending agent-style login.
+fn terminal_login_reconnect_probe(
+    state: &Path,
+    version: u8,
+    logout: bool,
+) -> Vec<serde_json::Value> {
+    terminal_login_reconnect_from(state, version, logout, false)
+}
+
+fn terminal_login_reconnect_from(
+    state: &Path,
+    version: u8,
+    logout: bool,
+    other_launcher: bool,
+) -> Vec<serde_json::Value> {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    let mut command = if other_launcher {
+        let mut wrapper = Command::new("/bin/sh");
+        wrapper.args([
+            "-c",
+            "\"$@\"; status=$?; exit \"$status\"",
+            "acp-other-launcher",
+            env!("CARGO_BIN_EXE_nanobuild"),
+        ]);
+        wrapper
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_nanobuild"))
+    };
+    let mut child = command
+        .env_clear()
+        .env("HOME", state)
+        .args(production_args(state))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut call = |id: u32, method: &str, params: serde_json::Value| {
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "ACP stdout closed");
+            let frame: serde_json::Value =
+                serde_json::from_str(&line).expect("ACP stdout must be JSON");
+            if frame["id"] == id {
+                return frame;
+            }
+        }
+    };
+    let init = if version == 1 {
+        serde_json::json!({"protocolVersion":1,"clientInfo":{"name":"pty-reconnect","version":"1"},"clientCapabilities":{"auth":{"terminal":true}}})
+    } else {
+        serde_json::json!({"protocolVersion":2,"info":{"name":"pty-reconnect","version":"1"},"capabilities":{"auth":{"terminal":{}}}})
+    };
+    let mut replies = vec![call(1, "initialize", init)];
+    replies.push(call(2, "session/list", serde_json::json!({})));
+    replies.push(call(
+        3,
+        "session/new",
+        serde_json::json!({"cwd":state,"mcpServers":[]}),
+    ));
+    if logout {
+        replies.push(call(
+            4,
+            if version == 1 {
+                "logout"
+            } else {
+                "auth/logout"
+            },
+            serde_json::json!({}),
+        ));
+        replies.push(call(5, "session/list", serde_json::json!({})));
+        replies.push(call(
+            6,
+            "session/new",
+            serde_json::json!({"cwd":state,"mcpServers":[]}),
+        ));
+    }
+    drop(call);
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "ACP process did not close cleanly");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("PTY_RECONNECT_SECRET"));
+    replies
+}
+
+fn terminal_login_grants_only_after_save_and_reconnect(version: u8) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".nanobuild/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let original = "provider=\"alpha\"\n[[providers]]\nid=\"alpha\"\nbase_url=\"http://127.0.0.1:9/v1\"\nmodels=[{id=\"m\"}]\n";
+    std::fs::write(&path, original).unwrap();
+    let before = terminal_login_reconnect_probe(dir.path(), version, false);
+    assert_eq!(before[1]["error"]["code"], -32000, "{:?}", before[1]);
+    assert_eq!(before[2]["error"]["code"], -32000, "{:?}", before[2]);
+    let mut cancelled = production_args(dir.path());
+    cancelled.extend(published_terminal_args(dir.path(), version, &cancelled));
+    let (status, echo) = pty_login(&cancelled, b"PTY_RECONNECT_SECRET\nno\n");
+    assert!(!status.success() && echo);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let after_cancel = terminal_login_reconnect_probe(dir.path(), version, false);
+    assert_eq!(
+        after_cancel[1]["error"]["code"], -32000,
+        "{:?}",
+        after_cancel[1]
+    );
+    assert_eq!(
+        after_cancel[2]["error"]["code"], -32000,
+        "{:?}",
+        after_cancel[2]
+    );
+    let mut accepted = production_args(dir.path());
+    accepted.extend(published_terminal_args(dir.path(), version, &accepted));
+    let (status, echo) = pty_login(&accepted, b"PTY_RECONNECT_SECRET\nsave\n");
+    assert!(status.success() && echo);
+    let wrong_launcher = terminal_login_reconnect_from(dir.path(), version, false, true);
+    assert_eq!(
+        wrong_launcher[1]["error"]["code"], -32000,
+        "a different launcher must not claim login: {:?}",
+        wrong_launcher[1]
+    );
+    assert_eq!(
+        wrong_launcher[2]["error"]["code"], -32000,
+        "a different launcher must not create a session: {:?}",
+        wrong_launcher[2]
+    );
+    let connected = terminal_login_reconnect_probe(dir.path(), version, true);
+    assert!(
+        connected[1].get("result").is_some(),
+        "terminal login must authorize list after reconnect: {:?}",
+        connected[1]
+    );
+    assert!(
+        connected[2].get("result").is_some(),
+        "terminal login must authorize new after reconnect: {:?}",
+        connected[2]
+    );
+    assert!(
+        connected[3].get("result").is_some(),
+        "logout failed: {:?}",
+        connected[3]
+    );
+    assert_eq!(
+        connected[4]["error"]["code"], -32000,
+        "logout must revoke list: {:?}",
+        connected[4]
+    );
+    assert_eq!(
+        connected[5]["error"]["code"], -32000,
+        "logout must revoke new: {:?}",
+        connected[5]
+    );
+    let after_logout = terminal_login_reconnect_probe(dir.path(), version, false);
+    assert_eq!(
+        after_logout[1]["error"]["code"], -32000,
+        "the handoff must not be reusable: {:?}",
+        after_logout[1]
+    );
+    assert_eq!(
+        after_logout[2]["error"]["code"], -32000,
+        "the handoff must not be reusable: {:?}",
+        after_logout[2]
+    );
+}
+
+fn terminal_login_live_connection(version: u8, check_sibling: bool) {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".nanobuild/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "provider=\"alpha\"\n[[providers]]\nid=\"alpha\"\nbase_url=\"http://127.0.0.1:9/v1\"\nmodels=[{id=\"m\"}]\n").unwrap();
+    let base_args = production_args(dir.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nanobuild"))
+        .env_clear()
+        .env("HOME", dir.path())
+        .args(&base_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut call = |id: u32, method: &str, params: serde_json::Value| {
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "ACP stdout closed");
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if frame["id"] == id {
+                return frame;
+            }
+        }
+    };
+    let params = if version == 1 {
+        serde_json::json!({"protocolVersion":1,"clientCapabilities":{"auth":{"terminal":true}}})
+    } else {
+        serde_json::json!({"protocolVersion":2,"info":{"name":"live-pty","version":"1"},"capabilities":{"auth":{"terminal":{}}}})
+    };
+    let init = call(1, "initialize", params);
+    let terminal = init["result"]["authMethods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|method| method["type"] == "terminal")
+        .unwrap();
+    let mut login_args = base_args;
+    login_args.extend(
+        terminal["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string()),
+    );
+    let before = call(2, "session/list", serde_json::json!({}));
+    let (status, echo) = pty_login(&login_args, b"PTY_RECONNECT_SECRET\nsave\n");
+    assert!(status.success() && echo);
+    let sibling = check_sibling.then(|| terminal_login_reconnect_probe(dir.path(), version, false));
+    let after = call(3, "session/list", serde_json::json!({}));
+    let new_session = call(
+        4,
+        "session/new",
+        serde_json::json!({"cwd":dir.path(),"mcpServers":[]}),
+    );
+    let logout = call(
+        5,
+        if version == 1 {
+            "logout"
+        } else {
+            "auth/logout"
+        },
+        serde_json::json!({}),
+    );
+    let after_logout = call(6, "session/list", serde_json::json!({}));
+    drop(call);
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("PTY_RECONNECT_SECRET"));
+    assert_eq!(before["error"]["code"], -32000);
+    if let Some(sibling) = sibling {
+        assert_eq!(
+            sibling[1]["error"]["code"], -32000,
+            "another live connection must not claim this login: {:?}",
+            sibling[1]
+        );
+        assert_eq!(
+            sibling[2]["error"]["code"], -32000,
+            "another live connection must remain unauthorized: {:?}",
+            sibling[2]
+        );
+    }
+    assert!(
+        after.get("result").is_some(),
+        "terminal login must authorize the issuing connection: {after:?}"
+    );
+    assert!(
+        new_session.get("result").is_some(),
+        "the issuing connection must create a session after login: {new_session:?}"
+    );
+    assert!(logout.get("result").is_some());
+    assert_eq!(after_logout["error"]["code"], -32000);
+}
+
+#[test]
+fn terminal_login_authorizes_the_live_v1_and_v2_connection() {
+    for version in [1, 2] {
+        terminal_login_live_connection(version, false);
+    }
+}
+
+#[test]
+fn terminal_login_cannot_be_claimed_by_another_live_v1_or_v2_connection() {
+    for version in [1, 2] {
+        terminal_login_live_connection(version, true);
+    }
+}
+
+#[test]
+fn terminal_login_reconnect_v1_is_scoped_and_one_use() {
+    terminal_login_grants_only_after_save_and_reconnect(1);
+}
+
+#[test]
+fn terminal_login_reconnect_v2_is_scoped_and_one_use() {
+    terminal_login_grants_only_after_save_and_reconnect(2);
 }

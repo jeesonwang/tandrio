@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -101,11 +102,55 @@ pub struct BackendError {
     pub owner: Option<ExecutionOwner>,
     /// Set only when this backend observed cancel before it issued the write.
     proved_unstarted: bool,
+    /// The message originated outside the process and must not enter tool or UI output.
+    untrusted_detail: bool,
+    /// This exact unknown operation was already registered by the backend.
+    quarantine_recorded: bool,
 }
 
 impl BackendError {
     pub fn kind(&self) -> BackendErrorKind {
         self.kind
+    }
+
+    /// Mark free-form error details from an untrusted backend response.
+    pub fn with_untrusted_detail(mut self) -> Self {
+        self.untrusted_detail = true;
+        self
+    }
+
+    /// Record that the backend has already registered this unknown operation.
+    pub fn with_quarantine_recorded(mut self) -> Self {
+        self.quarantine_recorded = true;
+        self
+    }
+
+    pub fn quarantine_recorded(&self) -> bool {
+        self.quarantine_recorded
+    }
+
+    /// Safe text for model-visible results and permission previews. The full
+    /// structured error and write ownership remain available to internal callers.
+    pub fn user_message(&self) -> String {
+        if !self.untrusted_detail {
+            return self.to_string();
+        }
+        match self.kind {
+            BackendErrorKind::NotFound => "resource not found".into(),
+            BackendErrorKind::Denied => "operation denied".into(),
+            BackendErrorKind::Unsupported => "operation unsupported".into(),
+            BackendErrorKind::Conflict => "operation conflict".into(),
+            BackendErrorKind::CommitUnknown => format!(
+                "commit unknown for operation {} owned by {}: write outcome is unconfirmed",
+                self.operation_id.as_deref().unwrap_or(""),
+                self.owner
+                    .as_ref()
+                    .map(|owner| owner.session_id.as_str())
+                    .unwrap_or(""),
+            ),
+            BackendErrorKind::Cancelled => "cancelled".into(),
+            BackendErrorKind::Io => "file request failed".into(),
+        }
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -136,6 +181,8 @@ impl BackendError {
             operation_id: None,
             owner: None,
             proved_unstarted: true,
+            untrusted_detail: false,
+            quarantine_recorded: false,
         }
     }
 
@@ -159,6 +206,8 @@ impl BackendError {
             operation_id: Some(operation_id.into()),
             owner: Some(owner),
             proved_unstarted: false,
+            untrusted_detail: false,
+            quarantine_recorded: false,
         }
     }
 
@@ -169,6 +218,8 @@ impl BackendError {
             operation_id: None,
             owner: None,
             proved_unstarted: false,
+            untrusted_detail: false,
+            quarantine_recorded: false,
         }
     }
 }
@@ -234,8 +285,44 @@ pub trait FileBackend: Send + Sync {
         op: &BackendOperationContext,
     ) -> BackendResult<Vec<DirectoryEntry>>;
 
+    /// Probe a supplemental same-workspace source for image bytes. A non-image
+    /// is never returned as a replacement for editor text.
+    async fn read_image(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<Option<Vec<u8>>> {
+        let bytes = self.read_binary(path, op).await?;
+        Ok(is_image_signature(&bytes).then_some(bytes))
+    }
+
+    /// Original text authority before any supplemental binary wrapper.
+    fn standalone_source_reader(&self) -> Option<Arc<dyn FileBackend>> {
+        self.standalone_reader()
+    }
+
+    /// Same-workspace source used only to supplement binary images.
+    fn standalone_image_source(&self) -> Option<Arc<dyn FileBackend>> {
+        None
+    }
+
+    /// Optional authority for a standalone read. An edit continues to use this
+    /// backend for its complete read, preview, commit, and change record.
+    fn standalone_reader(&self) -> Option<Arc<dyn FileBackend>> {
+        None
+    }
+
     /// Partial client caps fell back to a full disk write. Editor buffers do not.
     fn disk_edit(&self) -> bool {
         false
     }
+}
+
+/// Supported image formats are identified by bytes, never by a filename suffix.
+pub fn is_image_signature(input: &[u8]) -> bool {
+    input.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
+        || input.starts_with(&[0xff, 0xd8, 0xff])
+        || input.starts_with(b"GIF87a")
+        || input.starts_with(b"GIF89a")
+        || (input.len() >= 12 && input.starts_with(b"RIFF") && &input[8..12] == b"WEBP")
 }

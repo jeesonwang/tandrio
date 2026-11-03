@@ -64,7 +64,11 @@ async fn native_storage_removing_one_equal_occurrence_releases_only_that_actual_
         "empty replacement drops slot allocations while the real writer still retains its actual scratch"
     );
     chat.shutdown_history().await.unwrap();
-    assert_eq!(budget.snapshot().bytes, 0, "actual close releases the last writer scratch");
+    assert_eq!(
+        budget.snapshot().bytes,
+        0,
+        "actual close releases the last writer scratch"
+    );
 }
 
 #[tokio::test]

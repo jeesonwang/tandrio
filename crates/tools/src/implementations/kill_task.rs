@@ -62,6 +62,16 @@ impl Tool for KillTaskTool {
                 ToolDisplayStatus::AlreadyExited,
                 String::new(),
             ),
+            KillOutcome::Unconfirmed => with_kill_display(
+                ToolRunResult::new(
+                    false,
+                    "task termination or cleanup is unconfirmed",
+                    format!("kill_task {id}"),
+                ),
+                id,
+                ToolDisplayStatus::Failed { exit_code: None },
+                "task termination or cleanup is unconfirmed".into(),
+            ),
             KillOutcome::NotFound => {
                 let message = self.tasks.not_found_message(id, true);
                 with_kill_display(

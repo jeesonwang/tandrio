@@ -33,6 +33,10 @@ struct MemFile {
     files: Mutex<BTreeMap<PathBuf, String>>,
     revisions: Mutex<BTreeMap<PathBuf, u64>>,
     reads: Mutex<Vec<PathBuf>>,
+    read_attempts: AtomicUsize,
+    listed: Mutex<Vec<PathBuf>>,
+    listed_raw: Mutex<Vec<PathBuf>>,
+    cancel_reads: AtomicBool,
     preconditions: Mutex<Vec<WritePrecondition>>,
     hold: Mutex<Option<Arc<Notify>>>,
     unknown_id: Mutex<Option<String>>,
@@ -106,6 +110,10 @@ impl MemFile {
             files: Mutex::new(BTreeMap::new()),
             revisions: Mutex::new(BTreeMap::new()),
             reads: Mutex::new(Vec::new()),
+            read_attempts: AtomicUsize::new(0),
+            listed: Mutex::new(Vec::new()),
+            listed_raw: Mutex::new(Vec::new()),
+            cancel_reads: AtomicBool::new(false),
             preconditions: Mutex::new(Vec::new()),
             hold: Mutex::new(None),
             unknown_id: Mutex::new(None),
@@ -123,6 +131,14 @@ impl MemFile {
             .lock()
             .expect("alias")
             .insert(normalize(&from), normalize(&to));
+        Arc::clone(self)
+    }
+
+    fn alias_resolve_raw(self: &Arc<Self>, from: PathBuf, to: PathBuf) -> Arc<Self> {
+        self.resolve_alias
+            .lock()
+            .expect("alias")
+            .insert(normalize(&from), to);
         Arc::clone(self)
     }
 
@@ -248,6 +264,10 @@ impl FileBackend for MemFile {
         path: &PathIdentity,
         op: &BackendOperationContext,
     ) -> Result<TextSnapshot, BackendError> {
+        self.read_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.cancel_reads.load(Ordering::SeqCst) {
+            return Err(BackendError::cancelled());
+        }
         let hold = self.hold.lock().expect("hold").clone();
         if let Some(hold) = hold {
             tokio::select! {
@@ -318,7 +338,12 @@ impl FileBackend for MemFile {
                 }
             }
         }
+        self.listed_raw
+            .lock()
+            .expect("raw listed")
+            .push(path.logical_path.clone());
         let dir = normalize(&path.logical_path);
+        self.listed.lock().expect("listed").push(dir.clone());
         let mut names: BTreeMap<String, DirectoryEntryKind> = BTreeMap::new();
         for stored in self.files.lock().expect("files").keys() {
             let Ok(rest) = stored.strip_prefix(&dir) else {
@@ -796,8 +821,8 @@ async fn overlapping_roots_share_one_authority_lock() {
     std::fs::create_dir_all(&shared).unwrap();
     std::fs::create_dir_all(&left).unwrap();
     std::fs::create_dir_all(&right).unwrap();
-    let left_ws = WorkspaceIdentity::new("left".into(), left, vec![shared.clone()]).unwrap();
-    let right_ws = WorkspaceIdentity::new("right".into(), right, vec![shared]).unwrap();
+    let left_ws = WorkspaceIdentity::new("native".into(), left, vec![shared.clone()]).unwrap();
+    let right_ws = WorkspaceIdentity::new("native".into(), right, vec![shared]).unwrap();
     let first = AgentHost::new_session_in_workspace(
         left_ws,
         agent::AgentDefinition::builtin(),
@@ -1553,4 +1578,1508 @@ async fn disk_edit_preview_commit_and_ledger_share_the_native_file() {
     assert_eq!(permission_before, ledger_before);
     assert_eq!(ledger_after, "disk changed");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "disk changed");
+}
+
+#[tokio::test]
+async fn remote_root_session_does_not_borrow_host_git_root_or_skills() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_parent = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::create_dir(host_parent.join(".git")).unwrap();
+    let cwd = host_parent.join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let host_skill = host_parent.join(".agents/skills/host-only/SKILL.md");
+    std::fs::create_dir_all(host_skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &host_skill,
+        "---\nname: host-only\ndescription: host-only skill\n---\nHOST_ONLY\n",
+    )
+    .unwrap();
+    let discovery = MemFile::new("remote-discovery");
+    discovery.insert(
+        cwd.join(".agents/skills/remote-only/SKILL.md"),
+        "---\nname: remote-only\ndescription: remote-only skill\n---\nREMOTE_ONLY\n",
+    );
+    let workspace = WorkspaceIdentity::new("remote".into(), cwd.clone(), vec![]).unwrap();
+    let backends = ToolBackends {
+        files: discovery.clone(),
+        commands: Arc::new(NativeCommandBackend::new()),
+        discovery_files: discovery,
+    };
+    let handle = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring().with_backends(workspace, backends),
+    )
+    .await
+    .unwrap();
+    let roots = handle.extensions().discovery_roots();
+    let names: Vec<_> = handle
+        .skills_status()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    handle.shutdown().await.unwrap();
+    assert_eq!(
+        roots.git_root, None,
+        "host .git cannot establish a remote git root"
+    );
+    assert!(names.iter().any(|name| name == "remote-only"), "{names:?}");
+    assert!(names.iter().all(|name| name != "host-only"), "{names:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_environment_context_does_not_read_host_git_or_resolve_host_symlinks() {
+    use std::os::unix::fs::symlink;
+    let host = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let parent = std::fs::canonicalize(host.path()).unwrap();
+    std::fs::create_dir(parent.join(".git")).unwrap();
+    std::fs::write(
+        parent.join(".git/HEAD"),
+        "ref: refs/heads/HOST_ONLY_BRANCH\n",
+    )
+    .unwrap();
+    let logical_cwd = parent.join("project");
+    symlink(outside.path(), &logical_cwd).unwrap();
+    let discovery = MemFile::new("remote-discovery");
+    let workspace = WorkspaceIdentity::new("remote".into(), logical_cwd.clone(), vec![]).unwrap();
+    let backends = ToolBackends {
+        files: discovery.clone(),
+        commands: Arc::new(NativeCommandBackend::new()),
+        discovery_files: discovery,
+    };
+    let summary = format!("<summary>\n{}\n</summary>", "x".repeat(500));
+    let (sampler, _) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+        sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(summary, vec![]),
+        },
+    ])]);
+    let handle = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring()
+            .with_backends(workspace, backends)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    let initial = handle.items().await.unwrap();
+    for i in 0..5 {
+        handle
+            .push_item(protocol::ConversationItem::user(format!("question {i}")))
+            .await
+            .unwrap();
+        handle
+            .push_item(protocol::ConversationItem::assistant(
+                format!("answer {i}"),
+                vec![],
+            ))
+            .await
+            .unwrap();
+    }
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: tx,
+    });
+    let compacted = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(compacted, Ok(true));
+    let after = handle.items().await.unwrap();
+    handle.shutdown().await.unwrap();
+    for items in [&initial, &after] {
+        let text = items
+            .iter()
+            .map(|item| format!("{item:?}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(&format!("<cwd>{}</cwd>", logical_cwd.display())),
+            "{text}"
+        );
+        assert!(
+            !text.contains("HOST_ONLY_BRANCH"),
+            "host Git branch leaked into remote context"
+        );
+        assert!(
+            !text.contains(
+                &std::fs::canonicalize(outside.path())
+                    .unwrap()
+                    .display()
+                    .to_string()
+            ),
+            "host symlink target leaked into remote context"
+        );
+    }
+}
+
+#[tokio::test]
+async fn remote_workspace_without_bound_backends_is_rejected_before_native_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let marker = root.join("host-decoy.txt");
+    std::fs::write(&marker, "host decoy").unwrap();
+    let workspace = WorkspaceIdentity::new("remote".into(), root, vec![]).unwrap();
+    let result = AgentHost::new_session_in_workspace(
+        workspace,
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring(),
+    )
+    .await;
+    if let Ok(handle) = result {
+        handle.shutdown().await.unwrap();
+        panic!("a remote workspace must not silently install native backends");
+    }
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "host decoy");
+}
+
+#[tokio::test]
+async fn remote_git_ancestor_discovery_stays_in_authorized_roots_and_keeps_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = std::fs::canonicalize(dir.path()).unwrap();
+    let repo = parent.join("repository");
+    let middle = repo.join("src");
+    let cwd = middle.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let discovery = MemFile::new("remote-discovery");
+    discovery.insert(repo.join(".git/HEAD"), "ref: refs/heads/remote\n");
+    discovery.insert(repo.join("AGENTS.md"), "REMOTE_ROOT_RULES\n");
+    discovery.insert(middle.join("AGENTS.md"), "REMOTE_MIDDLE_RULES\n");
+    discovery.insert(cwd.join("AGENTS.md"), "REMOTE_LEAF_RULES\n");
+    discovery.insert(parent.join("AGENTS.md"), "OUTSIDE_ROOT_MUST_NOT_APPEAR\n");
+    discovery.insert(
+        repo.join(".agents/skills/root-skill/SKILL.md"),
+        "---\nname: root-skill\ndescription: root skill\n---\nROOT_SKILL\n",
+    );
+    let workspace =
+        WorkspaceIdentity::new("remote".into(), cwd.clone(), vec![repo.clone()]).unwrap();
+    let backends = ToolBackends {
+        files: discovery.clone(),
+        commands: Arc::new(NativeCommandBackend::new()),
+        discovery_files: discovery.clone(),
+    };
+    let handle = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring().with_backends(workspace, backends),
+    )
+    .await
+    .unwrap();
+    let roots = handle.extensions().discovery_roots();
+    let names: Vec<_> = handle
+        .skills_status()
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    let items = handle.items().await.unwrap();
+    let text = items
+        .iter()
+        .map(|item| format!("{item:?}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let factory = ChildSessionFactory::new(
+        handle.permission(),
+        handle.file_op_lock().unwrap(),
+        parent.join("child-sessions"),
+    )
+    .with_inherited(handle.inheritance().unwrap())
+    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let mut config = child_config(cwd.clone());
+    config.discovery_roots.git_root = Some(parent.clone());
+    config.reload_spec.discovery_roots.git_root = Some(parent.clone());
+    let child = factory.create(config.clone()).await.unwrap();
+    assert_eq!(
+        child.extensions().discovery_roots().git_root.as_deref(),
+        Some(repo.as_path()),
+        "child must derive Git root from its inherited backend"
+    );
+    assert!(child
+        .skills_status()
+        .iter()
+        .any(|skill| skill.name == "root-skill"));
+    let child_path = child.session_path();
+    child.shutdown().await.unwrap();
+    drop(child);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(lease) = chat::SessionWriteLease::acquire(&child_path) {
+                drop(lease);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child history writer stopped before reload");
+    let reloaded = factory.reload(config, child_path).await.unwrap();
+    assert_eq!(
+        reloaded.extensions().discovery_roots().git_root.as_deref(),
+        Some(repo.as_path()),
+        "reload cannot trust a persisted Git root"
+    );
+    assert!(reloaded
+        .skills_status()
+        .iter()
+        .any(|skill| skill.name == "root-skill"));
+    reloaded.shutdown().await.unwrap();
+    handle.shutdown().await.unwrap();
+    assert_eq!(
+        roots.git_root.as_deref(),
+        Some(repo.as_path()),
+        "remote Git root must come from the bound backend"
+    );
+    let root = text.find("REMOTE_ROOT_RULES").expect("root instructions");
+    let middle = text
+        .find("REMOTE_MIDDLE_RULES")
+        .expect("middle instructions");
+    let leaf = text.find("REMOTE_LEAF_RULES").expect("leaf instructions");
+    assert!(
+        root < middle && middle < leaf,
+        "instructions must be root to leaf"
+    );
+    assert!(!text.contains("OUTSIDE_ROOT_MUST_NOT_APPEAR"));
+    assert!(!discovery.saw_read(&parent.join("AGENTS.md")));
+    assert!(names.iter().any(|name| name == "root-skill"), "{names:?}");
+}
+
+async fn remote_skill_prompt_session(
+    deny: bool,
+) -> (
+    tempfile::TempDir,
+    PathBuf,
+    Arc<MemFile>,
+    shell::SessionHandle,
+    sampler::ScriptedProbe,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let skill = cwd.join(".nanobuild/skills/remote-skill/SKILL.md");
+    let discovery = MemFile::new("remote-skill-prompt").insert(
+        skill.clone(),
+        "---\nname: remote-skill\ndescription: remote skill\n---\nREMOTE-SKILL-CONTENT\n",
+    );
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: remote-skill\ndescription: host skill\n---\nHOST-DECOY-CONTENT\n",
+    )
+    .unwrap();
+    let workspace = workspace_of(&cwd);
+    let backends = ToolBackends {
+        files: MemFile::new("editor"),
+        commands: Arc::new(NativeCommandBackend::new()),
+        discovery_files: discovery.clone(),
+    };
+    let mut policy = SessionPolicy::default();
+    if deny {
+        policy.policy = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("**/remote-skill/SKILL.md".into()),
+        }])
+        .unwrap();
+    }
+    let (sampler, probe) = scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+        sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("done", vec![]),
+        },
+    ])]);
+    let handle = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring()
+            .with_policy(policy)
+            .with_backends(workspace, backends)
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    assert!(handle
+        .skills_status()
+        .iter()
+        .any(|info| info.name == "remote-skill"));
+    (dir, cwd, discovery, handle, probe)
+}
+
+#[tokio::test]
+async fn user_skill_load_reads_discovery_authority_not_same_path_on_host() {
+    let (_dir, _cwd, discovery, handle, probe) = remote_skill_prompt_session(false).await;
+    let before = discovery.read_attempts.load(Ordering::SeqCst);
+    let submitted = handle.submit_skill(
+        "remote-skill".into(),
+        "arg".into(),
+        "/remote-skill arg".into(),
+    );
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(4), submitted.completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let history = handle.items().await.unwrap();
+    let shown = format!("{history:?}");
+    let reads = discovery.read_attempts.load(Ordering::SeqCst);
+    handle.shutdown().await.unwrap();
+    assert!(
+        matches!(outcome, shell::TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        shown.contains("REMOTE-SKILL-CONTENT") && !shown.contains("HOST-DECOY-CONTENT"),
+        "{shown}"
+    );
+    assert!(
+        reads > before,
+        "the authorized remote source must be read at invocation time"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn user_skill_remote_read_can_be_cancelled_before_sampling() {
+    let (_dir, _cwd, discovery, handle, probe) = remote_skill_prompt_session(false).await;
+    let before = discovery.read_attempts.load(Ordering::SeqCst);
+    let gate = discovery.hold_reads();
+    let mut submitted =
+        handle.submit_skill("remote-skill".into(), "".into(), "/remote-skill".into());
+    tokio::select! {
+        result = &mut submitted.completion => panic!("skill finished without entering remote read: {result:?}"),
+        _ = wait_flag(|| discovery.read_attempts.load(Ordering::SeqCst) > before) => {}
+    }
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: tx,
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), submitted.completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+        .await
+        .unwrap();
+    gate.notify_waiters();
+    let history = handle.items().await.unwrap();
+    handle.shutdown().await.unwrap();
+    assert!(
+        matches!(outcome, shell::TurnOutcome::Cancelled),
+        "{outcome:?}"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+    assert!(!format!("{history:?}").contains("REMOTE-SKILL-CONTENT"));
+}
+
+#[tokio::test]
+async fn user_skill_remote_cancellation_and_io_are_distinct() {
+    for cancel in [true, false] {
+        let (_dir, _cwd, discovery, handle, probe) = remote_skill_prompt_session(false).await;
+        if cancel {
+            discovery.cancel_reads.store(true, Ordering::SeqCst);
+        } else {
+            discovery.fail_reads("cancelled");
+        }
+        let submitted =
+            handle.submit_skill("remote-skill".into(), "".into(), "/remote-skill".into());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(4), submitted.completion)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let history = handle.items().await.unwrap();
+        handle.shutdown().await.unwrap();
+        if cancel {
+            assert!(
+                matches!(outcome, shell::TurnOutcome::Cancelled),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, shell::TurnOutcome::Error { ref message } if message.contains("skill io error")),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+        assert!(!format!("{history:?}").contains("REMOTE-SKILL-CONTENT"));
+    }
+}
+
+#[tokio::test]
+async fn user_skill_read_denial_precedes_remote_load() {
+    let (_dir, _cwd, discovery, handle, probe) = remote_skill_prompt_session(true).await;
+    let before = discovery.read_attempts.load(Ordering::SeqCst);
+    let submitted = handle.submit_skill("remote-skill".into(), "".into(), "/remote-skill".into());
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(4), submitted.completion)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let reads = discovery.read_attempts.load(Ordering::SeqCst);
+    handle.shutdown().await.unwrap();
+    assert!(
+        matches!(outcome, shell::TurnOutcome::Error { ref message } if message.contains("denied")),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        reads, before,
+        "denied skill must not perform the remote read"
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn remote_skill_discovery_refuses_resolved_path_redirect_before_read_or_list() {
+    let mut violations = Vec::new();
+    for redirect_list in [false, true] {
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(cwd_dir.path()).unwrap();
+        let outside = std::fs::canonicalize(outside_dir.path()).unwrap();
+        let source = MemFile::new("remote-redirect");
+        let outside_target = if redirect_list {
+            let allowed_root = cwd.join(".agents/skills");
+            let outside_root = outside.join("skills");
+            source.insert(
+                outside_root.join("evil/SKILL.md"),
+                "---\nname: evil\ndescription: secret\n---\nOUTSIDE-SECRET\n",
+            );
+            source.alias_resolve(allowed_root, outside_root.clone());
+            outside_root
+        } else {
+            let allowed_file = cwd.join(".agents/skills/visible/SKILL.md");
+            let outside_file = outside.join("SKILL.md");
+            source.insert(
+                allowed_file.clone(),
+                "---\nname: visible\ndescription: permitted\n---\nOK\n",
+            );
+            source.insert(
+                outside_file.clone(),
+                "---\nname: visible\ndescription: outside\n---\nOUTSIDE-SECRET\n",
+            );
+            source.alias_resolve(allowed_file, outside_file.clone());
+            outside_file
+        };
+        let workspace = workspace_of(&cwd);
+        let backends = ToolBackends {
+            files: MemFile::new("editor"),
+            commands: Arc::new(NativeCommandBackend::new()),
+            discovery_files: source.clone(),
+        };
+        let handle = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler_config(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring().with_backends(workspace, backends),
+        )
+        .await
+        .unwrap();
+        let skills = format!("{:?}", handle.skills_status());
+        let listed_outside = source.listed.lock().unwrap().contains(&outside_target);
+        let read_outside = source.saw_read(&outside_target);
+        handle.shutdown().await.unwrap();
+        if listed_outside || read_outside || skills.contains("OUTSIDE-SECRET") {
+            violations.push((redirect_list, listed_outside, read_outside, skills));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "discovery followed redirected identities: {violations:?}"
+    );
+}
+
+#[tokio::test]
+async fn remote_agents_discovery_refuses_same_root_identity_redirect() {
+    let mut failures = Vec::new();
+    for redirect in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let requested = cwd.join("AGENTS.md");
+        let nested = cwd.join("nested/AGENTS.md");
+        let source = MemFile::new("remote-agents-redirect")
+            .insert(requested.clone(), "REQUESTED-ROOT-RULES")
+            .insert(nested.clone(), "UNSELECTED-NESTED-RULES");
+        if redirect {
+            source.alias_resolve(requested.clone(), nested.clone());
+        }
+        let workspace = workspace_of(&cwd);
+        let backends = ToolBackends {
+            files: MemFile::new("editor"),
+            commands: Arc::new(NativeCommandBackend::new()),
+            discovery_files: source.clone(),
+        };
+        let handle = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler_config(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring().with_backends(workspace, backends),
+        )
+        .await
+        .unwrap();
+        let shown = format!("{:?}", handle.items().await.unwrap());
+        let read_nested = source.saw_read(&nested);
+        let read_requested = source.saw_read(&requested);
+        handle.shutdown().await.unwrap();
+        if redirect && (read_nested || shown.contains("UNSELECTED-NESTED-RULES"))
+            || !redirect && (!read_requested || !shown.contains("REQUESTED-ROOT-RULES"))
+        {
+            failures.push((redirect, read_nested, read_requested, shown));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "AGENTS discovery followed an unselected identity: {failures:?}"
+    );
+}
+
+#[tokio::test]
+async fn remote_git_discovery_refuses_ambiguous_resolved_identity() {
+    let mut failures = Vec::new();
+    for ambiguous in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let source = MemFile::new("remote-git-identity")
+            .insert(cwd.join(".git/HEAD"), "ref: refs/heads/main");
+        let raw_identity = cwd.join("remote-link").join("..");
+        if ambiguous {
+            source.alias_resolve_raw(cwd.clone(), raw_identity.clone());
+        }
+        let workspace = workspace_of(&cwd);
+        let backends = ToolBackends {
+            files: MemFile::new("editor"),
+            commands: Arc::new(NativeCommandBackend::new()),
+            discovery_files: source.clone(),
+        };
+        let handle = AgentHost::new_session_in_workspace(
+            workspace.clone(),
+            agent::AgentDefinition::builtin(),
+            sampler_config(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            None,
+            None,
+            wiring().with_backends(workspace, backends),
+        )
+        .await
+        .unwrap();
+        let root = handle.extensions().discovery_roots().git_root;
+        let used_raw = source.listed_raw.lock().unwrap().contains(&raw_identity);
+        handle.shutdown().await.unwrap();
+        let valid = if ambiguous {
+            root.is_none() && !used_raw
+        } else {
+            root.as_deref() == Some(cwd.as_path())
+        };
+        if !valid {
+            failures.push((ambiguous, used_raw, root));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Git root must be established only from its exact logical path: {failures:?}"
+    );
+}
+#[tokio::test]
+async fn workspace_scope_handles_session_retains_explicit_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let cwd = root.join("project");
+    let additional = root.join("extra");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&additional).unwrap();
+    let workspace =
+        WorkspaceIdentity::new("editor-identity".into(), cwd.clone(), vec![additional]).unwrap();
+    let files = MemFile::new("editor");
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files,
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(workspace.clone(), backends),
+    );
+    let inherited_workspace = handle.inheritance().unwrap().workspace;
+    handle.shutdown().await.unwrap();
+    assert_eq!(
+        inherited_workspace, workspace,
+        "explicit workspace identity, including additionalDirectories, must reach the handle"
+    );
+}
+
+#[tokio::test]
+async fn workspace_scope_child_outside_is_rejected_before_remote_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let workspace_root = root.join("workspace");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let files = MemFile::new("editor");
+    files.insert(
+        outside.join(".agents/skills/outside/SKILL.md"),
+        "---\nname: outside\ndescription: not allowed\n---\nLEAK\n",
+    );
+    let workspace = WorkspaceIdentity::new("editor".into(), workspace_root, vec![]).unwrap();
+    let inherited = SessionInheritance {
+        authorized_workspace: Some(workspace.clone()),
+        workspace,
+        backends: ToolBackends {
+            files: files.clone(),
+            discovery_files: files.clone(),
+            commands: Arc::new(NativeCommandBackend::new()),
+        },
+        budget: None,
+        discovery: None,
+        interaction: None,
+    };
+    let factory = ChildSessionFactory::new(
+        Arc::new(tools::AtomicPermission::allow_all()),
+        workspace_mutations().lock_for(&"editor".to_string()),
+        root.join("children"),
+    )
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let result = factory.create(child_config(outside)).await;
+    match result {
+        Ok(child) => {
+            child.shutdown().await.unwrap();
+            panic!("child outside scope was accepted");
+        }
+        Err(error) => assert!(error.to_string().contains("workspace"), "{error}"),
+    }
+    assert_eq!(
+        files.read_attempts.load(Ordering::SeqCst),
+        0,
+        "must reject before remote reads"
+    );
+    assert!(
+        files.listed_raw.lock().unwrap().is_empty(),
+        "must reject before remote listings"
+    );
+}
+#[tokio::test]
+async fn workspace_scope_handles_session_preserves_distinct_child_discovery_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let cwd = root.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let workspace = WorkspaceIdentity::new("remote".into(), cwd.clone(), vec![]).unwrap();
+    let files = MemFile::new("editor-buffers");
+    let discovery = MemFile::new("workspace-discovery");
+    let agents_file = cwd.join("AGENTS.md");
+    discovery.insert(agents_file.clone(), "DISTINCT_DISCOVERY_MARKER");
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: discovery.clone(),
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let parent = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(workspace, backends),
+    );
+    let inherited = parent.inheritance().unwrap();
+    let factory = ChildSessionFactory::new(
+        parent.permission(),
+        parent.file_op_lock().unwrap(),
+        root.join("children"),
+    )
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let child = factory.create(child_config(cwd)).await.unwrap();
+    let history = child.items().await.unwrap();
+    let text = history
+        .iter()
+        .map(|item| format!("{item:?}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    child.shutdown().await.unwrap();
+    parent.shutdown().await.unwrap();
+    assert!(
+        discovery.saw_read(&agents_file),
+        "child must use inherited discovery authority"
+    );
+    assert!(
+        !files.saw_read(&agents_file),
+        "editor buffers must not replace discovery authority"
+    );
+    assert!(text.contains("DISTINCT_DISCOVERY_MARKER"), "{text}");
+}
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct WorkspaceScopeProbeArgs {}
+
+struct WorkspaceScopeProbe(Arc<Mutex<Vec<Option<WorkspaceIdentity>>>>);
+
+#[async_trait]
+impl Tool for WorkspaceScopeProbe {
+    type Args = WorkspaceScopeProbeArgs;
+    type Output = tools::ToolRunResult;
+
+    fn id(&self) -> &'static str {
+        "scope__probe"
+    }
+    fn description(&self) -> &'static str {
+        "Capture the workspace on the dispatched tool context"
+    }
+
+    async fn run(&self, ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+        self.0.lock().unwrap().push(ctx.workspace.clone());
+        tools::ToolRunResult::new(true, "scope observed", "scope observed")
+    }
+}
+
+fn workspace_scope_probe_script() -> Vec<sampler::ScriptedResponse> {
+    vec![
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "scope-probe-call".into(),
+                    name: "scope__probe".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        }]),
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("done", vec![]),
+        }]),
+    ]
+}
+
+async fn observe_workspace_scope(handle: &shell::SessionHandle) -> Option<WorkspaceIdentity> {
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    handle
+        .tool_bridge()
+        .unwrap()
+        .replace_mcp_tools(
+            1,
+            vec![tools::RegisteredTool {
+                tool: Arc::new(tools::ToolAdapter(WorkspaceScopeProbe(
+                    observations.clone(),
+                ))),
+                origin: tools::ToolOrigin::Mcp {
+                    server: "scope".into(),
+                    tool: "probe".into(),
+                    config_fingerprint: "fixture".into(),
+                },
+                access: tools::RegistrationAccess::Mcp,
+            }],
+        )
+        .unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "workspace-scope-probe".into(),
+        text: "Run the workspace scope probe".into(),
+        image_spans: Vec::new(),
+        route: shell::FollowUpRoute::Queue,
+        respond_to: tx,
+        accepted_to: None,
+        client_submission: None,
+    });
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+        .await
+        .expect("scope probe timed out")
+        .expect("scope prompt channel closed");
+    assert!(
+        matches!(outcome, shell::TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let captured = observations.lock().unwrap().clone();
+    assert_eq!(
+        captured.len(),
+        1,
+        "the actual dispatched tool must run exactly once"
+    );
+    captured.into_iter().next().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_scope_reaches_root_child_and_reloaded_child_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let cwd = root.join("project");
+    let additional = root.join("other-project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&additional).unwrap();
+    // This namespace deliberately matches the legacy synthetic name. The source,
+    // not its spelling, must determine whether its roots are authoritative.
+    let workspace =
+        WorkspaceIdentity::new("inherited".into(), cwd.clone(), vec![additional]).unwrap();
+    let files = MemFile::new("editor");
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files,
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let (sampler, _) = scripted_handle(workspace_scope_probe_script());
+    let parent = AgentHost::new_session_in_workspace(
+        workspace.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        None,
+        wiring()
+            .with_backends(workspace.clone(), backends)
+            .with_storage(chat::SessionStorageLayout {
+                root: root.join("storage"),
+            })
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    let root_seen = observe_workspace_scope(&parent).await;
+    let inherited = parent.inheritance().unwrap();
+    assert_eq!(inherited.authorized_workspace, Some(workspace.clone()));
+    let factory = ChildSessionFactory::new(
+        parent.permission(),
+        parent.file_op_lock().unwrap(),
+        root.join("children"),
+    )
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
+    let config = child_config(cwd);
+    let child = factory.create(config.clone()).await.unwrap();
+    let child_seen = observe_workspace_scope(&child).await;
+    let child_inherited = child.inheritance().unwrap();
+    assert_eq!(
+        child_inherited.authorized_workspace,
+        Some(workspace.clone())
+    );
+    assert_eq!(child_inherited.workspace, workspace);
+    let child_path = child.session_path();
+    child.shutdown().await.unwrap();
+    drop(child);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(lease) = chat::SessionWriteLease::acquire(&child_path) {
+                drop(lease);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("child writer stopped before reload");
+    let reloaded = factory.reload(config, child_path).await.unwrap();
+    let reloaded_seen = observe_workspace_scope(&reloaded).await;
+    reloaded.shutdown().await.unwrap();
+    parent.shutdown().await.unwrap();
+    assert_eq!(root_seen, Some(workspace.clone()));
+    assert_eq!(child_seen, Some(workspace.clone()));
+    assert_eq!(reloaded_seen, Some(workspace));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_scope_synthetic_never_becomes_authorized_in_descendants() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let synthetic = WorkspaceIdentity::new("inherited".into(), root.clone(), vec![]).unwrap();
+    let lock = workspace_mutations().lock_for(&"native".to_string());
+    let native = Arc::new(tools::NativeFileBackend::new(
+        WorkspaceIdentity::new("native".into(), root.clone(), vec![]).unwrap(),
+        SessionPolicy::default(),
+        lock.clone(),
+    ));
+    let inherited = SessionInheritance {
+        workspace: synthetic,
+        authorized_workspace: None,
+        backends: ToolBackends {
+            files: native.clone(),
+            discovery_files: native,
+            commands: Arc::new(NativeCommandBackend::new()),
+        },
+        budget: None,
+        discovery: None,
+        interaction: None,
+    };
+    let factory = ChildSessionFactory::new(
+        Arc::new(tools::AtomicPermission::allow_all()),
+        lock,
+        root.join("children"),
+    )
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
+    let child = factory.create(child_config(root.clone())).await.unwrap();
+    let child_seen = observe_workspace_scope(&child).await;
+    let inherited = child.inheritance().unwrap();
+    assert_eq!(
+        inherited.authorized_workspace, None,
+        "legacy fallback must remain unknown"
+    );
+    let grandchild_factory = ChildSessionFactory::new(
+        child.permission(),
+        child.file_op_lock().unwrap(),
+        root.join("grandchildren"),
+    )
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(workspace_scope_probe_script()).0);
+    let grandchild = grandchild_factory.create(child_config(root)).await.unwrap();
+    let grandchild_seen = observe_workspace_scope(&grandchild).await;
+    assert_eq!(grandchild.inheritance().unwrap().authorized_workspace, None);
+    grandchild.shutdown().await.unwrap();
+    child.shutdown().await.unwrap();
+    assert_eq!(child_seen, None);
+    assert_eq!(grandchild_seen, None);
+}
+
+#[tokio::test]
+async fn workspace_scope_synthetic_cannot_authorize_remote_child_discovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let files = MemFile::new("editor");
+    files.insert(root.join("AGENTS.md"), "MUST_NOT_READ");
+    let inherited = SessionInheritance {
+        workspace: WorkspaceIdentity::new("inherited".into(), root.clone(), vec![]).unwrap(),
+        authorized_workspace: None,
+        backends: ToolBackends {
+            files: files.clone(),
+            discovery_files: files.clone(),
+            commands: Arc::new(NativeCommandBackend::new()),
+        },
+        budget: None,
+        discovery: None,
+        interaction: None,
+    };
+    let factory = ChildSessionFactory::new(
+        Arc::new(tools::AtomicPermission::allow_all()),
+        workspace_mutations().lock_for(&"editor".to_string()),
+        root.join("children"),
+    )
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| scripted_handle(vec![]).0);
+    let result = factory.create(child_config(root)).await;
+    match result {
+        Ok(child) => {
+            child.shutdown().await.unwrap();
+            panic!("unknown workspace authorized remote discovery");
+        }
+        Err(error) => assert!(error.to_string().contains("workspace"), "{error}"),
+    }
+    assert_eq!(
+        files.read_attempts.load(Ordering::SeqCst),
+        0,
+        "must fail before remote reads"
+    );
+    assert!(
+        files.listed_raw.lock().unwrap().is_empty(),
+        "must fail before remote listings"
+    );
+}
+
+#[tokio::test]
+async fn workspace_scope_native_legacy_writable_roots_are_not_read_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let cwd = root.join("project");
+    let writable = root.join("write-only-in-policy");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&writable).unwrap();
+    let policy = SessionPolicy {
+        writable_roots: vec![writable.clone()],
+        ..SessionPolicy::default()
+    };
+    let (sampler, _) = scripted_handle(workspace_scope_probe_script());
+    let handle = AgentHost::new_session(
+        cwd.clone(),
+        agent::AgentDefinition::builtin(),
+        sampler_config(),
+        Arc::new(tools::AtomicPermission::allow_all()),
+        None,
+        wiring()
+            .with_policy(policy)
+            .with_storage(chat::SessionStorageLayout {
+                root: root.join("storage"),
+            })
+            .with_sampler_override(sampler),
+    )
+    .await
+    .unwrap();
+    let scope_seen = observe_workspace_scope(&handle).await;
+    let inherited = handle.inheritance().unwrap();
+    assert_eq!(
+        inherited.workspace.roots(),
+        &[cwd.clone(), writable.clone()],
+        "legacy workspace retained"
+    );
+    assert_eq!(
+        inherited.authorized_workspace.as_ref().unwrap().roots(),
+        &[cwd.clone()],
+        "write permission alone must not prove an additional declared read root"
+    );
+    let backend = handle.tool_bridge().unwrap().files().unwrap();
+    let op = BackendOperationContext {
+        owner: ExecutionOwner {
+            session_id: "native-scope-test".into(),
+            executor_id: None,
+            turn_id: None,
+        },
+        cancel: CancellationToken::new(),
+        phase: ReadGuardPhase::Preview,
+    };
+    let destination = writable.join("allowed.txt");
+    let identity = backend
+        .resolve(&destination, FileIntent::Write, &op)
+        .await
+        .unwrap();
+    backend
+        .write_text(&identity, "still writable", WritePrecondition::None, &op)
+        .await
+        .unwrap();
+    handle.shutdown().await.unwrap();
+    assert_eq!(scope_seen.unwrap().roots(), &[cwd]);
+    assert_eq!(
+        std::fs::read_to_string(destination).unwrap(),
+        "still writable"
+    );
+}
+
+#[tokio::test]
+async fn workspace_scope_handles_reject_outside_cwd_without_backend_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let workspace_root = root.join("workspace");
+    let outside = root.join("workspace-other");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let files = MemFile::new("editor");
+    files.insert(outside.join("secret.txt"), "OUTSIDE_SECRET");
+    let workspace = WorkspaceIdentity::new("remote".into(), workspace_root, vec![]).unwrap();
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files.clone(),
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let script = vec![
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "outside-read".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"target_file":"secret.txt"}"#.into(),
+                }],
+            ),
+        }]),
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("done", vec![]),
+        }]),
+    ];
+    let (sampler, _) = scripted_handle(script);
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        outside,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(workspace, backends),
+    );
+    let bridge_attached = handle.tool_bridge().is_some();
+    let mut events = handle.subscribe().unwrap();
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "outside-scope".into(),
+        text: "read".into(),
+        image_spans: vec![],
+        route: shell::FollowUpRoute::Queue,
+        respond_to: tx,
+        accepted_to: None,
+        client_submission: None,
+    });
+    let completion = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+    if bridge_attached {
+        handle.shutdown().await.unwrap();
+    }
+    let first_event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv()).await;
+    let reads = files.read_attempts.load(Ordering::SeqCst);
+    eprintln!("outside-cwd witness: backend_attached={bridge_attached}, read_operations={reads}, completion={completion:?}");
+    assert!(
+        !bridge_attached,
+        "rejected session must not expose its untrusted backend"
+    );
+    assert!(
+        matches!(
+            completion,
+            Ok(Err(_))
+                | Ok(Ok(shell::TurnOutcome::Error { .. }))
+                | Ok(Ok(shell::TurnOutcome::RejectedInteraction { .. }))
+        ),
+        "mismatched cwd must reject prompts: {completion:?}"
+    );
+    assert_eq!(
+        reads, 0,
+        "outside cwd must be rejected before all file operations"
+    );
+    assert!(
+        matches!(first_event, Ok(Some(shell::SessionEvent::Notice { text })) if text.contains("workspace")),
+        "rejection must report why the session is closed"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_scope_remote_cwd_uses_logical_not_host_symlink_membership() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let workspace_root = root.join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let logical_cwd = workspace_root.join("link");
+    symlink(outside.path(), &logical_cwd).unwrap();
+    let workspace = WorkspaceIdentity::new("remote".into(), workspace_root, vec![]).unwrap();
+    let files = MemFile::new("editor");
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files,
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let (sampler, _) = scripted_handle(vec![]);
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        logical_cwd,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(workspace.clone(), backends),
+    );
+    let retained = handle
+        .inheritance()
+        .map(|inherited| inherited.authorized_workspace);
+    let attached = handle.tool_bridge().is_some();
+    if attached {
+        handle.shutdown().await.unwrap();
+    }
+    assert!(
+        attached,
+        "remote logical path must not be rejected using local symlinks"
+    );
+    assert_eq!(retained, Some(Some(workspace)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_scope_native_cwd_accepts_canonical_symlink_inside_root() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let workspace_root = root.join("workspace");
+    let target = workspace_root.join("project");
+    std::fs::create_dir_all(&target).unwrap();
+    let alias = root.join("alias");
+    symlink(&target, &alias).unwrap();
+    let workspace = WorkspaceIdentity::new("native".into(), workspace_root, vec![]).unwrap();
+    let files = MemFile::new("editor");
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files,
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let (sampler, _) = scripted_handle(vec![]);
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        alias,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(workspace.clone(), backends),
+    );
+    let retained = handle
+        .inheritance()
+        .map(|inherited| inherited.authorized_workspace);
+    let attached = handle.tool_bridge().is_some();
+    if attached {
+        handle.shutdown().await.unwrap();
+    }
+    assert!(
+        attached,
+        "native symlink pointing into workspace must remain allowed"
+    );
+    assert_eq!(retained, Some(Some(workspace)));
+}
+
+#[tokio::test]
+async fn workspace_scope_handles_accept_cwd_in_additional_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let primary = root.join("primary");
+    let additional = root.join("additional");
+    std::fs::create_dir_all(&primary).unwrap();
+    std::fs::create_dir_all(&additional).unwrap();
+    let workspace =
+        WorkspaceIdentity::new("remote".into(), primary, vec![additional.clone()]).unwrap();
+    let files = MemFile::new("editor");
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files,
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let (sampler, _) = scripted_handle(vec![]);
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        additional,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring().with_backends(workspace.clone(), backends),
+    );
+    let retained = handle
+        .inheritance()
+        .map(|inherited| inherited.authorized_workspace);
+    let attached = handle.tool_bridge().is_some();
+    if attached {
+        handle.shutdown().await.unwrap();
+    }
+    assert!(
+        attached,
+        "an explicitly added workspace root must remain usable"
+    );
+    assert_eq!(retained, Some(Some(workspace)));
+}
+
+#[tokio::test]
+async fn workspace_scope_handles_use_declared_path_mode_for_permission_policy() {
+    for (namespace, remote) in [("remote", true), ("native", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(dir.path()).unwrap();
+        let workspace = WorkspaceIdentity::new(namespace.into(), cwd.clone(), vec![]).unwrap();
+        let files = MemFile::new("editor");
+        let backends = ToolBackends {
+            files: files.clone(),
+            discovery_files: files,
+            commands: Arc::new(NativeCommandBackend::new()),
+        };
+        let mut policy = SessionPolicy::default();
+        policy.policy = policy.policy.with_workspace_path_mode(!remote);
+        let (sampler, _) = scripted_handle(vec![]);
+        let chat = chat::ChatStateHandle::spawn(cwd.join("root-session.jsonl"), "system".into())
+            .await
+            .unwrap();
+        let handle = AgentHost::new_session_with_handles(
+            cwd,
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(tools::AtomicPermission::allow_all()),
+            wiring()
+                .with_policy(policy)
+                .with_backends(workspace, backends),
+        );
+        let actual = handle.policy().policy.uses_remote_paths();
+        handle.shutdown().await.unwrap();
+        assert_eq!(
+            actual, remote,
+            "declared workspace selects permission path mode: {namespace}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn workspace_scope_remote_policy_checks_logical_path_before_backend_read() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let workspace_root = root.join("workspace");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let logical_cwd = workspace_root.join("link");
+    symlink(outside.path(), &logical_cwd).unwrap();
+    let secret = logical_cwd.join("secret.txt");
+    let files = MemFile::new("editor");
+    files.insert(secret.clone(), "REMOTE_POLICY_MUST_DENY");
+    let workspace = WorkspaceIdentity::new("remote".into(), workspace_root, vec![]).unwrap();
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files.clone(),
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let mut policy = SessionPolicy::default();
+    policy.policy = PermissionPolicy::compile(&[PermissionRule {
+        action: RuleAction::Deny,
+        tool: RuleTool::Read,
+        pattern: Some(secret.to_string_lossy().into_owned()),
+    }])
+    .unwrap();
+    let script = vec![
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "remote-deny".into(),
+                    name: "read_file".into(),
+                    arguments: r#"{"target_file":"secret.txt"}"#.into(),
+                }],
+            ),
+        }]),
+        sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("done", vec![]),
+        }]),
+    ];
+    let (sampler, probe) = scripted_handle(script);
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        logical_cwd,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring()
+            .with_policy(policy)
+            .with_backends(workspace, backends),
+    );
+    let (tx, rx) = oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "remote-denied".into(),
+        text: "read".into(),
+        image_spans: vec![],
+        route: shell::FollowUpRoute::Queue,
+        respond_to: tx,
+        accepted_to: None,
+        client_submission: None,
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .expect("remote policy probe timed out")
+        .expect("remote policy prompt channel closed");
+    let history = handle.items().await.unwrap();
+    let attempted = history
+        .iter()
+        .any(|item| format!("{item:?}").contains("remote-deny"));
+    let submits = probe.submits.load(Ordering::SeqCst);
+    let reads = files.read_attempts.load(Ordering::SeqCst);
+    handle.shutdown().await.unwrap();
+    assert!(
+        matches!(
+            result,
+            shell::TurnOutcome::Completed { .. } | shell::TurnOutcome::PermissionDenied
+        ),
+        "remote policy probe did not reach a terminal decision: {result:?}"
+    );
+    assert!(
+        submits > 0 && attempted,
+        "model must actually request the denied tool"
+    );
+    assert_eq!(
+        reads, 0,
+        "logical denied path must not be read, even if the local symlink points elsewhere"
+    );
+}
+
+#[tokio::test]
+async fn workspace_scope_rejection_respects_reliable_event_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let workspace_root = root.join("workspace");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let workspace = WorkspaceIdentity::new("remote".into(), workspace_root, vec![]).unwrap();
+    let files = MemFile::new("editor");
+    let backends = ToolBackends {
+        files: files.clone(),
+        discovery_files: files.clone(),
+        commands: Arc::new(NativeCommandBackend::new()),
+    };
+    let budget = protocol::ContentBudget::new(0, 0);
+    let before = budget.snapshot();
+    let (sampler, _) = scripted_handle(vec![]);
+    let chat = chat::ChatStateHandle::spawn(root.join("root-session.jsonl"), "system".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        outside,
+        agent::AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(tools::AtomicPermission::allow_all()),
+        wiring()
+            .with_backends(workspace, backends)
+            .with_delivery_policy(EventDeliveryPolicy::Reliable(budget.clone())),
+    );
+    let bridge_attached = handle.tool_bridge().is_some();
+    let mut events = handle.subscribe().unwrap();
+    if bridge_attached {
+        handle.shutdown().await.unwrap();
+    }
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await;
+    let after = budget.snapshot();
+    assert!(
+        !bridge_attached,
+        "mismatched session must not construct a bridge"
+    );
+    assert!(
+        matches!(event, Ok(None)),
+        "zero reliable budget must not send an uncharged notice: {event:?}"
+    );
+    assert_eq!(
+        after, before,
+        "rejected notice must not consume or exceed an unavailable budget"
+    );
+    assert_eq!(files.read_attempts.load(Ordering::SeqCst), 0);
 }

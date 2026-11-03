@@ -18,7 +18,7 @@ pub fn image_dir_for(session_path: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    session_path.with_file_name(format!("{}.images", file_name))
+    session_path.with_file_name(format!("{file_name}.images"))
 }
 
 /// Newly created images that no durable user row references yet.

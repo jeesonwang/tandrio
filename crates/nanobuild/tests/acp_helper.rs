@@ -589,3 +589,390 @@ fn cleanup_does_not_open_replaced_pid() {
         "recorded cleanup should remove the job directory"
     );
 }
+
+#[tokio::test]
+async fn helper_starts_reaps_and_reports_typed_exit_without_client_terminal() {
+    let bin = env!("CARGO_BIN_EXE_nanobuild-acp-helper");
+    let work = tempfile::tempdir().unwrap();
+    let cwd = fs::canonicalize(work.path()).unwrap();
+    let root = short_root("owned-exec");
+    let (runtime, helper) = connect(helper_config(bin, &root, "test-only"), "ws-owned").await;
+    let prepared = helper.prepare(
+        spec("printf executed >> starts.txt; printf stdout-marker; printf stderr-marker >&2; exit 7", &cwd, SandboxRequirement::NotRequired),
+        ShellStateSnapshot { cwd: cwd.clone(), exports: String::new() },
+    ).await.unwrap();
+    let client = runtime.connected_client("helper").unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = client
+        .call(
+            "nanobuild_helper_start",
+            serde_json::json!({"job":prepared.job}),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !started.is_error.unwrap_or(false),
+        "helper must accept an owned start"
+    );
+    let duplicate = client
+        .call(
+            "nanobuild_helper_start",
+            serde_json::json!({"job":prepared.job}),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !duplicate.is_error.unwrap_or(false),
+        "repeat start must be idempotent"
+    );
+    let mut wrong = prepared.job.clone();
+    wrong.namespace = "wrong-namespace".into();
+    let rejected = client
+        .call(
+            "nanobuild_helper_start",
+            serde_json::json!({"job":wrong}),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        rejected.is_error.unwrap_or(false),
+        "another namespace cannot start this job"
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client
+                .call(
+                    "nanobuild_helper_status",
+                    serde_json::json!({"job":prepared.job}),
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !response.is_error.unwrap_or(false),
+                "helper status must be available"
+            );
+            let text = response
+                .content
+                .iter()
+                .find_map(|item| match item {
+                    rmcp::model::ContentBlock::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(text).unwrap();
+            if value["state"] == "exited" {
+                break value;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the helper's real child must be reaped");
+    assert_eq!(exit["exit"]["code"], 7);
+    assert_eq!(
+        fs::read(cwd.join("starts.txt")).unwrap(),
+        b"executed",
+        "duplicate start ran the command twice"
+    );
+    assert!(exit["exit"]["signal"].is_null());
+    assert_eq!(exit["exit"]["timed_out"], false);
+    let output = helper
+        .output(
+            &prepared.job,
+            OutputCursor {
+                stdout: 0,
+                stderr: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, b"stdout-marker");
+    assert_eq!(output.stderr, b"stderr-marker");
+    assert!(output.eof);
+    helper.release(&prepared.job).await.unwrap();
+    assert!(!job_dir(&root, &prepared.job.token).exists());
+    runtime.shutdown().await.unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn helper_owned_job_kill_and_timeout_wait_for_real_exit() {
+    let bin = env!("CARGO_BIN_EXE_nanobuild-acp-helper");
+    let work = tempfile::tempdir().unwrap();
+    let cwd = fs::canonicalize(work.path()).unwrap();
+    let root = short_root("owned-stop");
+    let (runtime, helper) = connect(helper_config(bin, &root, "test-only"), "ws-owned").await;
+    let client = runtime.connected_client("helper").unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for timed_out in [false, true] {
+        let mut command = spec(
+            "printf ready > ready.txt; while :; do sleep 1; done",
+            &cwd,
+            SandboxRequirement::NotRequired,
+        );
+        command.deadline = if timed_out {
+            Duration::from_millis(800)
+        } else {
+            Duration::MAX
+        };
+        let prepared = helper
+            .prepare(
+                command,
+                ShellStateSnapshot {
+                    cwd: cwd.clone(),
+                    exports: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let started = client
+            .call(
+                "nanobuild_helper_start",
+                serde_json::json!({"job":prepared.job}),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(!started.is_error.unwrap_or(false));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !cwd.join("ready.txt").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("real command started");
+        if !timed_out {
+            helper.kill(&prepared.job).await.unwrap();
+        }
+        let exit = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let response = client
+                    .call(
+                        "nanobuild_helper_status",
+                        serde_json::json!({"job":prepared.job}),
+                        cancel.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!response.is_error.unwrap_or(false));
+                let text = response
+                    .content
+                    .iter()
+                    .find_map(|item| match item {
+                        rmcp::model::ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_str(text).unwrap();
+                if value["state"] == "exited" {
+                    break value;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("real stopped job was reaped");
+        assert_eq!(exit["exit"]["timed_out"], timed_out);
+        assert!(
+            exit["exit"]["signal"].is_number(),
+            "actual process signal required: {exit}"
+        );
+        helper.release(&prepared.job).await.unwrap();
+        assert!(!job_dir(&root, &prepared.job.token).exists());
+        fs::remove_file(cwd.join("ready.txt")).unwrap();
+    }
+    runtime.shutdown().await.unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn helper_rejects_untrusted_execution_roots_before_prepare() {
+    let bin = env!("CARGO_BIN_EXE_nanobuild-acp-helper");
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let cwd = fs::canonicalize(allowed.path()).unwrap();
+    let other = fs::canonicalize(outside.path()).unwrap();
+    let root = short_root("owned-roots");
+    let mut config = helper_config(bin, &root, "test-only");
+    config.args = vec!["--workspace-root".into(), cwd.display().to_string()];
+    let (runtime, helper) = connect(config, "ws-owned").await;
+    let snapshot = ShellStateSnapshot {
+        cwd: cwd.clone(),
+        exports: String::new(),
+    };
+    let good = helper
+        .prepare(
+            spec("true", &cwd, SandboxRequirement::NotRequired),
+            snapshot.clone(),
+        )
+        .await
+        .unwrap();
+    helper.release(&good.job).await.unwrap();
+    for (command_cwd, shell_cwd) in [(&other, &cwd), (&cwd, &other)] {
+        let before = job_count(&root);
+        let result = helper
+            .prepare(
+                spec(
+                    "touch MUST_NOT_RUN",
+                    command_cwd,
+                    SandboxRequirement::NotRequired,
+                ),
+                ShellStateSnapshot {
+                    cwd: shell_cwd.clone(),
+                    exports: String::new(),
+                },
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "untrusted cwd must be rejected before creating a job"
+        );
+        assert_eq!(job_count(&root), before);
+    }
+    let alias = cwd.join("outside-link");
+    std::os::unix::fs::symlink(&other, &alias).unwrap();
+    let result = helper
+        .prepare(
+            spec(
+                "touch MUST_NOT_RUN",
+                &alias,
+                SandboxRequirement::NotRequired,
+            ),
+            snapshot,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "a symlink cannot escape the helper's trusted roots"
+    );
+    assert!(!other.join("MUST_NOT_RUN").exists());
+    runtime.shutdown().await.unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn helper_revalidates_cwd_after_prepare_before_start() {
+    let bin = env!("CARGO_BIN_EXE_nanobuild-acp-helper");
+    let allowed = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let cwd = fs::canonicalize(allowed.path()).unwrap();
+    let other = fs::canonicalize(outside.path()).unwrap();
+    let sub = cwd.join("safe");
+    fs::create_dir(&sub).unwrap();
+    let root = short_root("owned-swap");
+    let mut config = helper_config(bin, &root, "test-only");
+    config.args = vec!["--workspace-root".into(), cwd.display().to_string()];
+    let (runtime, helper) = connect(config, "ws-owned").await;
+    let prepared = helper
+        .prepare(
+            spec("touch MUST_NOT_RUN", &sub, SandboxRequirement::NotRequired),
+            ShellStateSnapshot {
+                cwd: cwd.clone(),
+                exports: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    fs::rename(&sub, cwd.join("formerly-safe")).unwrap();
+    std::os::unix::fs::symlink(&other, &sub).unwrap();
+    let client = runtime.connected_client("helper").unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = client
+        .call(
+            "nanobuild_helper_start",
+            serde_json::json!({"job":prepared.job}),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!started.is_error.unwrap_or(false));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = client
+                .call(
+                    "nanobuild_helper_status",
+                    serde_json::json!({"job":prepared.job}),
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+            if status.is_error.unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("invalid cwd must fail after the owned runner stops");
+    assert!(!other.join("MUST_NOT_RUN").exists());
+    helper.release(&prepared.job).await.unwrap();
+    assert!(!job_dir(&root, &prepared.job.token).exists());
+    runtime.shutdown().await.unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn helper_rejects_replaced_trusted_root_after_prepare() {
+    let bin = env!("CARGO_BIN_EXE_nanobuild-acp-helper");
+    let parent = tempfile::tempdir().unwrap();
+    let allowed = parent.path().join("allowed");
+    let old = parent.path().join("old-allowed");
+    fs::create_dir_all(allowed.join("work")).unwrap();
+    let allowed = fs::canonicalize(allowed).unwrap();
+    let work = allowed.join("work");
+    let root = short_root("root-swap");
+    let mut config = helper_config(bin, &root, "test-only");
+    config.args = vec!["--workspace-root".into(), allowed.display().to_string()];
+    let (runtime, helper) = connect(config, "ws-owned").await;
+    let prepared = helper
+        .prepare(
+            spec("touch MUST_NOT_RUN", &work, SandboxRequirement::NotRequired),
+            ShellStateSnapshot {
+                cwd: work.clone(),
+                exports: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    fs::rename(&allowed, &old).unwrap();
+    fs::create_dir_all(allowed.join("work")).unwrap();
+    let client = runtime.connected_client("helper").unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = client
+        .call(
+            "nanobuild_helper_start",
+            serde_json::json!({"job":prepared.job}),
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(!started.is_error.unwrap_or(false));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = client
+                .call(
+                    "nanobuild_helper_status",
+                    serde_json::json!({"job":prepared.job}),
+                    cancel.clone(),
+                )
+                .await
+                .unwrap();
+            if status.is_error.unwrap_or(false) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("replaced trusted root must fail after the owned runner stops");
+    assert!(!work.join("MUST_NOT_RUN").exists());
+    assert!(!old.join("work/MUST_NOT_RUN").exists());
+    helper.release(&prepared.job).await.unwrap();
+    assert!(!job_dir(&root, &prepared.job.token).exists());
+    runtime.shutdown().await.unwrap();
+    let _ = fs::remove_dir_all(&root);
+}

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 use agent_client_protocol::{ByteStreams, ConnectTo, Error};
@@ -16,7 +16,7 @@ use serde_json::Value;
 use shell::{EventDeliveryPolicy, ToolBackends};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tools::{NativeFileBackend, SessionPolicy};
+use tools::{interaction::InteractionHandle, NativeFileBackend, SessionPolicy};
 
 use crate::agent::build_router;
 use crate::error::{AcpResult, ProtocolError};
@@ -83,13 +83,16 @@ pub(crate) struct GatewayInner {
     pub workspace: WorkspaceProfile,
     pub shutdown: CancellationToken,
     shell_helper: Mutex<Option<Arc<dyn crate::client_terminal::TerminalHelper>>>,
+    workspace_mcp: Mutex<Option<mcp::McpWorkspaceBinding>>,
     shared_helper_root: Mutex<Option<PathBuf>>,
+    secure_entry_url: Mutex<Option<crate::SecureEntryUrl>>,
     phase: Mutex<Phase>,
     pub generation: AtomicU64,
     pub catalog: Arc<crate::factory::CatalogAccess>,
     pub auth: Mutex<Option<Arc<crate::ConnectionAuth>>>,
     pub terminal_login_ready: AtomicBool,
     pub terminal_login_config: Mutex<Option<PathBuf>>,
+    pub terminal_login_handoff: Mutex<Option<Arc<dyn crate::TerminalAuthHandoff>>>,
     pub pending_reverse: Arc<AtomicUsize>,
     pub cancels: AtomicUsize,
     pub capabilities: Arc<Mutex<Value>>,
@@ -98,13 +101,49 @@ pub(crate) struct GatewayInner {
     pub peer_rx: Mutex<Option<mpsc::UnboundedReceiver<PeerCmd>>>,
     pub peer: ClientPeer,
     pub transport_stop: CancellationToken,
-    interactions: Mutex<Vec<BoundInteraction>>,
+    interactions: Arc<InteractionAuthority>,
     hosted: Mutex<Vec<ConnectionId>>,
+    stdio_receipt: Mutex<Option<crate::stdio::Receipt>>,
 }
 
 struct BoundInteraction {
     connection: ConnectionId,
-    handle: Arc<dyn tools::interaction::InteractionHandle>,
+    handle: Weak<crate::interaction::AcpInteraction>,
+}
+
+pub(crate) struct InteractionAuthority {
+    state: Mutex<InteractionAuthorityState>,
+}
+pub(crate) struct InteractionAuthorityState {
+    pub(crate) revocation: CancellationToken,
+    interactions: Vec<BoundInteraction>,
+}
+impl InteractionAuthority {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InteractionAuthorityState {
+                revocation: CancellationToken::new(),
+                interactions: Vec::new(),
+            }),
+        }
+    }
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, InteractionAuthorityState> {
+        self.state.lock().expect("interaction authority")
+    }
+    pub(crate) fn revoke<T, E>(&self, operation: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let mut state = self.lock();
+        let result = operation()?;
+        state.revocation.cancel();
+        state.revocation = CancellationToken::new();
+        state.interactions.retain(|item| {
+            let Some(interaction) = item.handle.upgrade() else {
+                return false;
+            };
+            interaction.clear_urls();
+            true
+        });
+        Ok(result)
+    }
 }
 
 #[derive(Clone)]
@@ -129,6 +168,8 @@ impl Gateway {
         )));
         let content = ContentBudget::new(usize::MAX / 4, options.limits.content_resource_bytes);
         outbox.control().bind_content_budget(Arc::clone(&content));
+        let interactions = Arc::new(InteractionAuthority::new());
+        let session_lifecycle = Arc::new(Mutex::new(None));
         let peer = ClientPeer {
             tx: peer_tx.clone(),
             resources: Arc::clone(&resources),
@@ -139,6 +180,8 @@ impl Gateway {
             outbox: outbox.clone(),
             connection: connection_id,
             content: Arc::clone(&content),
+            interactions: Arc::clone(&interactions),
+            session_lifecycle: Arc::clone(&session_lifecycle),
         };
         let mcp_registry = crate::AcpMcpRegistry::new(connection_id, Arc::new(peer.clone()));
         let notify_peer = peer.clone();
@@ -164,6 +207,7 @@ impl Gateway {
             links,
             options.workspace.namespace.clone(),
         );
+        *session_lifecycle.lock().expect("session lifecycle link") = Some(lifecycle.link());
         let inner = Arc::new(GatewayInner {
             connection_id,
             limits: options.limits,
@@ -176,13 +220,16 @@ impl Gateway {
             workspace: options.workspace,
             shutdown: options.shutdown.clone(),
             shell_helper: Mutex::new(None),
+            workspace_mcp: Mutex::new(None),
             shared_helper_root: Mutex::new(None),
+            secure_entry_url: Mutex::new(None),
             phase: Mutex::new(Phase::New),
             generation: AtomicU64::new(0),
             catalog: Arc::new(crate::factory::CatalogAccess::default()),
             auth: Mutex::new(None),
             terminal_login_ready: AtomicBool::new(false),
             terminal_login_config: Mutex::new(None),
+            terminal_login_handoff: Mutex::new(None),
             pending_reverse,
             cancels: AtomicUsize::new(0),
             capabilities,
@@ -191,8 +238,9 @@ impl Gateway {
             peer_rx: Mutex::new(Some(peer_rx)),
             peer,
             transport_stop,
-            interactions: Mutex::new(Vec::new()),
+            interactions,
             hosted: Mutex::new(Vec::new()),
+            stdio_receipt: Mutex::new(None),
         });
         let watch = Arc::clone(&inner);
         let shutdown = options.shutdown.clone();
@@ -249,6 +297,17 @@ impl Gateway {
 
     /// Use the Task 13 helper for client terminals. The client receives the
     /// helper program and opaque args, not an agent-local path.
+    /// Bind the explicitly configured private workspace service for this connection.
+    pub fn set_workspace_mcp(&self, binding: mcp::McpWorkspaceBinding) -> AcpResult<()> {
+        if binding.namespace != self.inner.workspace.namespace || binding.transport().is_none() {
+            return Err(ProtocolError::invalid_params(
+                "workspace service binding does not match the profile",
+            ));
+        }
+        *self.inner.workspace_mcp.lock().expect("workspace service") = Some(binding);
+        Ok(())
+    }
+
     pub fn set_shell_helper(&self, helper: Arc<dyn crate::client_terminal::TerminalHelper>) {
         *self.inner.shell_helper.lock().expect("helper") = Some(helper);
     }
@@ -256,6 +315,12 @@ impl Gateway {
     /// Explicitly shared helper root. A path inside the workspace is ignored.
     pub fn set_shared_helper_root(&self, root: PathBuf) {
         *self.inner.shared_helper_root.lock().expect("root") = Some(root);
+    }
+
+    /// Install an explicitly trusted deployment entry before creating sessions.
+    /// Client capabilities and metadata cannot set this value.
+    pub fn set_secure_entry_url(&self, url: Option<crate::SecureEntryUrl>) {
+        *self.inner.secure_entry_url.lock().expect("secure entry") = url;
     }
 
     pub fn connection_id(&self) -> ConnectionId {
@@ -277,6 +342,7 @@ impl Gateway {
             Arc::clone(&self.inner.catalog),
         )?);
         auth.bind_content_budget(Arc::clone(&self.inner.content));
+        auth.bind_interaction_authority(Arc::downgrade(&self.inner.interactions));
         *self.inner.auth.lock().expect("connection auth") = Some(Arc::clone(&auth));
         Ok(auth)
     }
@@ -292,6 +358,14 @@ impl Gateway {
             .terminal_login_config
             .lock()
             .expect("terminal login config") = Some(path);
+    }
+
+    pub fn set_terminal_login_handoff(&self, handoff: Arc<dyn crate::TerminalAuthHandoff>) {
+        *self
+            .inner
+            .terminal_login_handoff
+            .lock()
+            .expect("terminal login handoff") = Some(handoff);
     }
 
     pub fn set_terminal_login_ready(&self, ready: bool) {
@@ -350,17 +424,19 @@ impl Gateway {
         {
             return false;
         }
-        let interactions = self.inner.interactions.lock().expect("interactions");
-        let Some(owner) = interactions
-            .iter()
-            .find(|item| item.handle.has_consented_url(elicitation_id))
-        else {
-            return false;
-        };
-        if owner.connection != caller {
-            return false;
-        }
-        owner.handle.complete_url(elicitation_id)
+        let mut authority = self.inner.interactions.lock();
+        let mut owner = None;
+        authority.interactions.retain(|item| {
+            let Some(handle) = item.handle.upgrade() else {
+                return false;
+            };
+            if item.connection == caller && handle.has_consented_url(elicitation_id) {
+                owner = Some(handle);
+            }
+            true
+        });
+        drop(authority);
+        owner.is_some_and(|handle| handle.complete_url(elicitation_id))
     }
 
     pub fn session_count(&self) -> usize {
@@ -400,8 +476,27 @@ impl Gateway {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        self.serve_streams_with_stdio_progress(incoming, outgoing, None)
+            .await
+    }
+
+    async fn serve_streams_with_stdio_progress<R, W>(
+        &self,
+        incoming: R,
+        outgoing: W,
+        progress: Option<crate::stdio::Receipt>,
+    ) -> AcpResult<()>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut outgoing = GatedWrite::new(outgoing, self.inner.control.clone())
+            .with_output_idle(self.inner.limits.output_idle);
+        if let Some(progress) = progress {
+            outgoing = outgoing.with_stdio_progress(progress);
+        }
         let streams = ByteStreams::new(
-            GatedWrite::new(outgoing, self.inner.control.clone()),
+            outgoing,
             LimitedRead::new(
                 StopRead {
                     inner: incoming,
@@ -422,11 +517,87 @@ impl Gateway {
         result
     }
 
+    /// The same actual owners remain observable if their serving future drops.
+    pub fn stdio_cleanup_status(&self) -> Option<crate::StdioCleanupStatus> {
+        self.inner
+            .stdio_receipt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(crate::stdio::Receipt::status)
+    }
+
+    pub fn stdio_cleanup_deadline(&self) -> Option<std::time::Instant> {
+        self.inner
+            .stdio_receipt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(crate::stdio::Receipt::recorded_deadline)
+    }
+
+    pub async fn shutdown_stdio(&self) -> crate::StdioCleanupStatus {
+        let receipt = {
+            let receipt = self
+                .inner
+                .stdio_receipt
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.inner.transport_stop.cancel();
+            self.inner.shutdown.cancel();
+            receipt.clone()
+        };
+        if let Some(receipt) = receipt {
+            crate::stdio::shutdown(&receipt).await
+        } else {
+            crate::StdioCleanupStatus {
+                retirement_thread_joined: true,
+                ..Default::default()
+            }
+        }
+    }
+
     pub async fn serve_stdio(&self) -> AcpResult<()> {
-        // Same adapter as the SDK stdio transport. AllowStdIo would read on a worker.
-        let incoming = blocking::Unblock::new(std::io::stdin());
-        let outgoing = blocking::Unblock::new(std::io::stdout());
-        self.serve_streams(incoming, outgoing).await
+        let (incoming, outgoing, receipt) = {
+            let mut previous = self
+                .inner
+                .stdio_receipt
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if self.inner.shutdown.is_cancelled() || self.inner.transport_stop.is_cancelled() {
+                return Err(ProtocolError::invalid_request(
+                    "stdio connection is already shut down",
+                ));
+            }
+            if previous
+                .as_ref()
+                .is_some_and(|receipt| receipt.status().pending_directions != 0)
+            {
+                return Err(ProtocolError::invalid_request("stdio IO is still active"));
+            }
+            let opened = crate::stdio::open(
+                &self.inner.content,
+                self.inner.limits,
+                self.inner.shutdown.clone(),
+            )?;
+            *previous = Some(opened.2.clone());
+            opened
+        };
+        let result = self
+            .serve_streams_with_stdio_progress(incoming, outgoing, Some(receipt.clone()))
+            .await;
+        receipt.deadline();
+        // Session cleanup must begin before waiting for the IO receipt. This
+        // same original deadline also bounds the CLI's remaining cleanup.
+        self.inner.shutdown.cancel();
+        let status = self.shutdown_stdio().await;
+        if !status.confirmed() {
+            return Err(ProtocolError::internal("stdio cleanup unconfirmed"));
+        }
+        if status.io_failed && result.is_ok() {
+            return Err(ProtocolError::internal("stdio IO failed"));
+        }
+        result
     }
 }
 
@@ -435,6 +606,27 @@ pub async fn run_stdio(
     options: AcpServerOptions,
 ) -> AcpResult<()> {
     Gateway::new(factory, options).serve_stdio().await
+}
+
+pub(crate) enum DirectSessionBinding {
+    Live(Arc<SessionPermit>),
+    Closed,
+    Unmanaged,
+}
+
+/// Only `BeforeSend` proves the peer command was never accepted into the
+/// outbound queue. Once accepted, any error may follow a remote side effect.
+pub(crate) enum PeerDispatchError {
+    BeforeSend(ProtocolError),
+    PossiblySent(ProtocolError),
+}
+
+impl PeerDispatchError {
+    fn into_protocol(self) -> ProtocolError {
+        match self {
+            Self::BeforeSend(error) | Self::PossiblySent(error) => error,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -448,15 +640,49 @@ pub struct ClientPeer {
     outbox: OrderedOutbox,
     connection: ConnectionId,
     content: Arc<ContentBudget>,
+    pub(crate) interactions: Arc<InteractionAuthority>,
+    session_lifecycle: Arc<Mutex<Option<crate::session_lifecycle::ServiceLink>>>,
 }
 
 impl ClientPeer {
+    pub(crate) fn direct_session_binding(&self, id: &str) -> DirectSessionBinding {
+        let link = self
+            .session_lifecycle
+            .lock()
+            .expect("session lifecycle link")
+            .clone();
+        let Some(link) = link else {
+            return DirectSessionBinding::Unmanaged;
+        };
+        let Some(lifecycle) = link.upgrade() else {
+            return DirectSessionBinding::Closed;
+        };
+        if let Some(cell) = lifecycle.session(id) {
+            return match cell.client_permit() {
+                Some(permit) => DirectSessionBinding::Live(permit),
+                None => DirectSessionBinding::Closed,
+            };
+        }
+        if lifecycle.has_origin(id) {
+            DirectSessionBinding::Closed
+        } else {
+            DirectSessionBinding::Unmanaged
+        }
+    }
+
+    pub(crate) fn permissions_per_session(&self) -> usize {
+        self.permissions_per_session
+    }
+
     pub(crate) fn ticket_written(&self, ticket: WriteTicket) -> bool {
         self.outbox.control().ticket_flush(ticket).is_some()
     }
 
     pub(crate) async fn barrier(&self, tickets: &[WriteTicket]) -> AcpResult<()> {
         self.outbox.barrier(tickets).await
+    }
+    pub(crate) async fn wait_transport_termination(&self) {
+        self.outbox.control().wait_termination().await;
     }
     /// Register the reverse-request resource before the connection task sends it.
     pub async fn request(
@@ -466,6 +692,40 @@ impl ClientPeer {
         owner: ResourceOwner,
         cancel: CancellationToken,
     ) -> AcpResult<Value> {
+        self.request_inner(method, params, owner, cancel, true)
+            .await
+            .map_err(PeerDispatchError::into_protocol)
+    }
+
+    /// The caller has already registered an owner for the entire write task.
+    /// Do not add a separate cancel-only lease: session cleanup must retain the
+    /// original reply receiver until the registered task has actually settled.
+    pub(crate) async fn request_for_owned_write(
+        &self,
+        params: Value,
+        owner: ResourceOwner,
+        cancel: CancellationToken,
+    ) -> Result<Value, PeerDispatchError> {
+        self.request_inner(ClientMethod::WriteTextFile, params, owner, cancel, false)
+            .await
+    }
+
+    pub(crate) fn register_write_task(
+        &self,
+        owner: ResourceOwner,
+        resource: Box<dyn crate::resources::OwnedResource>,
+    ) -> AcpResult<crate::resources::ResourceLease> {
+        self.resources.register(owner, resource)
+    }
+
+    async fn request_inner(
+        &self,
+        method: ClientMethod,
+        params: Value,
+        owner: ResourceOwner,
+        cancel: CancellationToken,
+        register_rpc: bool,
+    ) -> Result<Value, PeerDispatchError> {
         let session_limited = matches!(
             method,
             ClientMethod::RequestPermission | ClientMethod::CreateElicitation
@@ -479,11 +739,15 @@ impl ClientPeer {
             if session_limited {
                 let count = sessions.get(&session_id).copied().unwrap_or(0);
                 if count >= self.permissions_per_session {
-                    return Err(ProtocolError::internal("session permission limit"));
+                    return Err(PeerDispatchError::BeforeSend(ProtocolError::internal(
+                        "session permission limit",
+                    )));
                 }
             }
             if self.pending.load(Ordering::SeqCst) >= self.limit {
-                return Err(ProtocolError::internal("reverse rpc limit"));
+                return Err(PeerDispatchError::BeforeSend(ProtocolError::internal(
+                    "reverse rpc limit",
+                )));
             }
             if session_limited {
                 *sessions.entry(session_id.clone()).or_insert(0) += 1;
@@ -495,9 +759,15 @@ impl ClientPeer {
                     .then(|| (Arc::clone(&self.session_permissions), session_id)),
             }
         };
-        let lease = self
-            .resources
-            .register(owner, Box::new(CancelResource::new(cancel.clone())))?;
+        let lease = if register_rpc {
+            Some(
+                self.resources
+                    .register(owner, Box::new(CancelResource::new(cancel.clone())))
+                    .map_err(PeerDispatchError::BeforeSend)?,
+            )
+        } else {
+            None
+        };
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(PeerCmd::Request(PeerRequest {
@@ -506,12 +776,14 @@ impl ClientPeer {
                 cancel,
                 reply,
             }))
-            .map_err(|_| ProtocolError::internal("peer loop closed"))?;
-        let result = rx
-            .await
-            .map_err(|_| ProtocolError::internal("peer loop dropped the reply"))?;
+            .map_err(|_| {
+                PeerDispatchError::BeforeSend(ProtocolError::internal("peer loop closed"))
+            })?;
+        let result = rx.await.map_err(|_| {
+            PeerDispatchError::PossiblySent(ProtocolError::internal("peer loop dropped the reply"))
+        })?;
         drop(lease);
-        result
+        result.map_err(PeerDispatchError::PossiblySent)
     }
 
     pub fn connection_id(&self) -> ConnectionId {
@@ -521,10 +793,24 @@ impl ClientPeer {
     pub fn notify(&self, method: &str, params: Value) -> AcpResult<WriteTicket> {
         let workspace = protocol::capture_content_workspace(&self.content);
         let content = if let Some(workspace) = &workspace {
-            Some(workspace.take(0, chat::projection_value_bound(&(method, &params), self.content.snapshot().max_bytes).saturating_mul(2)
-                .saturating_add(std::mem::size_of::<PeerCmd>()))
-                .map_err(|_| ProtocolError::internal("notification handoff content budget exhausted"))?)
-        } else { None };
+            Some(
+                workspace
+                    .take(
+                        0,
+                        chat::projection_value_bound(
+                            &(method, &params),
+                            self.content.snapshot().max_bytes,
+                        )
+                        .saturating_mul(2)
+                        .saturating_add(std::mem::size_of::<PeerCmd>()),
+                    )
+                    .map_err(|_| {
+                        ProtocolError::internal("notification handoff content budget exhausted")
+                    })?,
+            )
+        } else {
+            None
+        };
         let ticket = self
             .outbox
             .enqueue(OutboundAction::notification(method, params.clone()))?;
@@ -546,9 +832,11 @@ impl ClientPeer {
     }
 }
 
+type PendingSessionCount = (Arc<Mutex<HashMap<String, usize>>>, String);
+
 struct PendingCount {
     pending: Arc<AtomicUsize>,
-    session: Option<(Arc<Mutex<HashMap<String, usize>>>, String)>,
+    session: Option<PendingSessionCount>,
 }
 
 impl Drop for PendingCount {
@@ -715,16 +1003,21 @@ impl GatewayInner {
             self.peer.clone(),
             self.connection_id,
             self.capabilities.lock().expect("capabilities").clone(),
+            self.secure_entry_url.lock().expect("secure entry").clone(),
             self.shutdown.clone(),
             Arc::clone(&self.content),
         ));
-        self.interactions
-            .lock()
-            .expect("interactions")
-            .push(BoundInteraction {
+        permit.attach_interaction(Arc::downgrade(&interaction));
+        {
+            let mut authority = self.interactions.lock();
+            authority
+                .interactions
+                .retain(|item| item.handle.strong_count() != 0);
+            authority.interactions.push(BoundInteraction {
                 connection: self.connection_id,
-                handle: interaction.clone(),
+                handle: Arc::downgrade(&interaction),
             });
+        }
         let permission = Arc::new(crate::permission::AcpPermission::new(
             Arc::clone(&permit),
             self.peer.clone(),
@@ -753,14 +1046,32 @@ impl GatewayInner {
             delivery: EventDeliveryPolicy::ReliablePrepared(Arc::clone(&self.content), {
                 let limit = self.content.snapshot().max_bytes;
                 let cwd_bytes = terminal_cwd.as_os_str().len();
-                shell::EventProcessingAdmission::new_with_presentation(self.content.clone(), move |event, retained, presentation| {
-                    crate::processing::estimate(event, retained, presentation, flavor, native, cwd_bytes, limit)
-                }).map_err(|_| ProtocolError::internal("source processing admission budget exhausted"))?
+                shell::EventProcessingAdmission::new_with_presentation(
+                    self.content.clone(),
+                    move |event, retained, presentation| {
+                        crate::processing::estimate(
+                            event,
+                            retained,
+                            presentation,
+                            flavor,
+                            native,
+                            cwd_bytes,
+                            limit,
+                        )
+                    },
+                )
+                .map_err(|_| {
+                    ProtocolError::internal("source processing admission budget exhausted")
+                })?
             }),
             content_budget: Arc::clone(&self.content),
             cancel: self.shutdown.child_token(),
             fs_caps,
-            workspace_mcp: None,
+            workspace_mcp: self
+                .workspace_mcp
+                .lock()
+                .expect("workspace service")
+                .clone(),
             policy,
         })
     }
@@ -809,14 +1120,20 @@ impl GatewayInner {
             .with_timeout(self.limits.short_rpc)
             .with_peer(self.peer.clone(), "")
             .with_permit(permit);
+        let caps = if shares_local_filesystem(&self.workspace.namespace) {
+            caps
+        } else {
+            caps.remote_workspace()
+        };
+        let caps = match self.shell_helper.lock().expect("helper").clone() {
+            Some(helper) => caps.with_helper(helper),
+            None => caps,
+        };
         if v2 {
             return caps.v2();
         }
-        if !terminal {
+        if !terminal || caps.has_helper() {
             return caps;
-        }
-        if let Some(helper) = self.shell_helper.lock().expect("helper").clone() {
-            return caps.with_helper(helper);
         }
         if let Some(root) = self.shared_helper_root.lock().expect("root").clone() {
             if root.is_absolute() && !root.starts_with(cwd) && !cwd.starts_with(&root) {
@@ -961,10 +1278,18 @@ impl crate::AcpMcpPeer for ClientPeer {
     }
 }
 
+pub(crate) fn peer_notify_storage_bytes() -> usize {
+    std::mem::size_of::<PeerCmd>()
+}
+
 #[cfg(test)]
 mod receipt_tests {
     use super::*;
     use futures::FutureExt;
+    use std::future::Future;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::compat::TokioAsyncReadCompatExt;
 
     struct PendingRead;
     impl AsyncRead for PendingRead {
@@ -995,6 +1320,467 @@ mod receipt_tests {
                 Poll::Pending
             }
         }
+    }
+
+    struct StalledWrite {
+        attempted: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl Drop for StalledWrite {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncWrite for StalledWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.attempted.store(true, Ordering::SeqCst);
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    struct FlushStallWrite {
+        attempted: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+        received: bool,
+    }
+
+    impl Drop for FlushStallWrite {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncWrite for FlushStallWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.received = true;
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.received {
+                self.attempted.store(true, Ordering::SeqCst);
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    async fn assert_stalled_physical_output_is_terminated<W>(
+        output: W,
+        attempted: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    ) where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let home = tempfile::tempdir().unwrap();
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let limits = ServerLimits {
+            output_idle: Duration::from_millis(75),
+            ..ServerLimits::default()
+        };
+        let gateway = Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            AcpServerOptions {
+                limits,
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "output-idle".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: CancellationToken::new(),
+            },
+        );
+        let request = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"idle-test","version":"1"},"capabilities":{}}}
+"#;
+        let (client, agent) = tokio::io::duplex(4096);
+        let (_client_read, mut client_write) = tokio::io::split(client);
+        let (agent_read, _agent_write) = tokio::io::split(agent);
+        let agent_gateway = gateway.clone();
+        let mut serve = tokio::spawn(async move {
+            agent_gateway
+                .serve_streams(agent_read.compat(), output)
+                .await
+        });
+        client_write.write_all(request).await.unwrap();
+        client_write.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !attempted.load(Ordering::SeqCst) {
+                assert!(
+                    !serve.is_finished(),
+                    "connection ended before the physical write"
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the SDK attempted a physical response write");
+        assert!(gateway.control().termination().is_none());
+        let result = tokio::time::timeout(Duration::from_millis(500), &mut serve)
+            .await
+            .expect("a stalled physical output must terminate at the configured idle limit")
+            .expect("gateway task must not panic");
+        assert!(
+            result.is_err(),
+            "output stall must be reported as a transport error"
+        );
+        assert_eq!(
+            gateway.control().termination(),
+            Some(agent_client_protocol::TransportTermination::Failed)
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "physical output owner must be released"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_physical_output_uses_configured_idle_limit() {
+        let attempted = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let output = StalledWrite {
+            attempted: attempted.clone(),
+            dropped: dropped.clone(),
+        };
+        assert_stalled_physical_output_is_terminated(output, attempted, dropped).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_physical_flush_uses_configured_idle_limit() {
+        let attempted = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let output = FlushStallWrite {
+            attempted: attempted.clone(),
+            dropped: dropped.clone(),
+            received: false,
+        };
+        assert_stalled_physical_output_is_terminated(output, attempted, dropped).await;
+    }
+
+    struct PacedWrite {
+        ready: Pin<Box<tokio::time::Sleep>>,
+        bytes: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for PacedWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if self.ready.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            let count = bytes.len().min(1);
+            self.bytes.fetch_add(count, Ordering::SeqCst);
+            self.ready
+                .as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_millis(40));
+            Poll::Ready(Ok(count))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_idle_limit_resets_when_bytes_make_progress() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let writer = PacedWrite {
+            ready: Box::pin(tokio::time::sleep(Duration::from_millis(40))),
+            bytes: count.clone(),
+        };
+        let budget = ContentBudget::new(0, std::mem::size_of::<tokio::time::Sleep>());
+        let control = SdkTransportControl::new(1024);
+        control.bind_content_budget(budget.clone());
+        let mut output =
+            GatedWrite::new(writer, control).with_output_idle(Duration::from_millis(75));
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            futures::io::AsyncWriteExt::write_all(&mut output, b"abcd"),
+        )
+        .await
+        .expect("slow output must finish")
+        .expect("progress must reset the idle deadline");
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert!(start.elapsed() > Duration::from_millis(75));
+        futures::io::AsyncWriteExt::flush(&mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            budget.snapshot().bytes,
+            0,
+            "successful flush must refund the timer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_idle_rejects_writer_that_becomes_ready_after_deadline() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let writer = PacedWrite {
+            ready: Box::pin(tokio::time::sleep(Duration::from_millis(100))),
+            bytes: count.clone(),
+        };
+        let mut output = GatedWrite::new(writer, SdkTransportControl::new(1024))
+            .with_output_idle(Duration::from_millis(75));
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut output, b"x"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(120)).await;
+        assert!(
+            matches!(futures::poll!(write.as_mut()), Poll::Ready(Err(error))
+            if error.kind() == std::io::ErrorKind::TimedOut)
+        );
+        drop(write);
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn output_idle_ready_writes_need_no_timer_credit() {
+        let timer_bytes = std::mem::size_of::<tokio::time::Sleep>();
+        let budget = ContentBudget::new(0, timer_bytes);
+        let control = SdkTransportControl::new(1024);
+        control.bind_content_budget(budget.clone());
+        let mut output = GatedWrite::new(futures::io::Cursor::new(Vec::new()), control)
+            .with_output_idle(Duration::from_secs(30));
+        futures::io::AsyncWriteExt::write_all(&mut output, b"first")
+            .await
+            .unwrap();
+        futures::io::AsyncWriteExt::flush(&mut output)
+            .await
+            .unwrap();
+        let state = budget.snapshot();
+        assert_eq!(state.bytes, 0, "ready IO has no outstanding idle timer");
+        let pressure = budget
+            .try_reserve(0, state.max_bytes - state.bytes)
+            .unwrap();
+        let second = futures::io::AsyncWriteExt::write_all(&mut output, b"second").await;
+        let bytes = output.inner_mut_for_test().get_ref().clone();
+        drop(output);
+        drop(pressure);
+        assert!(
+            second.is_ok(),
+            "a ready write must not require an idle timer: {second:?}"
+        );
+        assert_eq!(bytes, b"firstsecond");
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn output_idle_timer_requires_and_retains_budget() {
+        let timer_bytes = std::mem::size_of::<tokio::time::Sleep>();
+        let budget = ContentBudget::new(0, timer_bytes);
+        let control = SdkTransportControl::new(1024);
+        control.bind_content_budget(budget.clone());
+        let mut output = GatedWrite::new(
+            StalledWrite {
+                attempted: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(AtomicBool::new(false)),
+            },
+            control,
+        )
+        .with_output_idle(Duration::from_secs(30));
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut output, b"x"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+        assert_eq!(budget.snapshot().bytes, timer_bytes);
+        drop(output);
+        assert_eq!(budget.snapshot().bytes, 0);
+
+        let exhausted = ContentBudget::new(0, 0);
+        let control = SdkTransportControl::new(1024);
+        control.bind_content_budget(exhausted.clone());
+        let attempted = Arc::new(AtomicBool::new(false));
+        let mut output = GatedWrite::new(
+            StalledWrite {
+                attempted: attempted.clone(),
+                dropped: Arc::new(AtomicBool::new(false)),
+            },
+            control,
+        )
+        .with_output_idle(Duration::from_secs(30));
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut output, b"x"));
+        assert!(
+            matches!(futures::poll!(write.as_mut()), Poll::Ready(Err(error))
+            if error.kind() == std::io::ErrorKind::OutOfMemory)
+        );
+        drop(write);
+        assert!(
+            attempted.load(Ordering::SeqCst),
+            "a timer is needed only after the writer reports Pending"
+        );
+        drop(output);
+        assert_eq!(exhausted.snapshot().bytes, 0);
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let control = SdkTransportControl::new(1024);
+        control.bind_content_budget(exhausted.clone());
+        let mut output = GatedWrite::new(
+            FlushStallWrite {
+                attempted: attempted.clone(),
+                dropped: Arc::new(AtomicBool::new(false)),
+                received: true,
+            },
+            control,
+        )
+        .with_output_idle(Duration::from_secs(30));
+        let mut flush = Box::pin(futures::io::AsyncWriteExt::flush(&mut output));
+        assert!(
+            matches!(futures::poll!(flush.as_mut()), Poll::Ready(Err(error))
+            if error.kind() == std::io::ErrorKind::OutOfMemory)
+        );
+        drop(flush);
+        assert!(
+            attempted.load(Ordering::SeqCst),
+            "a timer is needed only after flush reports Pending"
+        );
+        drop(output);
+        assert_eq!(exhausted.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn stdio_prepaid_output_timer_is_exclusive_and_reusable() {
+        let budget = ContentBudget::new(0, crate::stdio::Receipt::bytes());
+        let credit = budget
+            .try_reserve(0, crate::stdio::Receipt::bytes())
+            .unwrap();
+        let receipt = crate::stdio::Receipt::new(credit, ServerLimits::default(), 0);
+        let make_writer = |attempted: Arc<AtomicBool>| {
+            let control = SdkTransportControl::new(1024);
+            control.bind_content_budget(budget.clone());
+            GatedWrite::new(
+                StalledWrite {
+                    attempted,
+                    dropped: Arc::new(AtomicBool::new(false)),
+                },
+                control,
+            )
+            .with_output_idle(Duration::from_secs(30))
+            .with_stdio_progress(receipt.clone())
+        };
+        let mut first = make_writer(Arc::new(AtomicBool::new(false)));
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut first, b"x"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+        assert_eq!(budget.snapshot().bytes, crate::stdio::Receipt::bytes());
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let mut second = make_writer(attempted.clone());
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut second, b"x"));
+        assert!(matches!(
+            futures::poll!(write.as_mut()),
+            Poll::Ready(Err(_))
+        ));
+        drop(write);
+        assert!(!attempted.load(Ordering::SeqCst));
+        drop(second);
+        drop(first);
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let mut third = make_writer(attempted.clone());
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut third, b"x"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+        assert!(attempted.load(Ordering::SeqCst));
+        drop(third);
+        drop(receipt);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn written_barrier_observes_stdio_worker_progress() {
+        let budget = ContentBudget::new(0, crate::stdio::Receipt::bytes());
+        let credit = budget
+            .try_reserve(0, crate::stdio::Receipt::bytes())
+            .unwrap();
+        let receipt = crate::stdio::Receipt::new(credit, ServerLimits::default(), 0);
+        let control = SdkTransportControl::new(1024);
+        let hook = control.hook();
+        hook.admit(agent_client_protocol::AdmitKind::Notification, 1)
+            .unwrap();
+        let ticket = control.notification_ticket().unwrap();
+        let mut output = GatedWrite::new(
+            StalledWrite {
+                attempted: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(AtomicBool::new(false)),
+            },
+            control.clone(),
+        )
+        .with_output_idle(Duration::from_secs(30))
+        .with_stdio_progress(receipt.clone());
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut output, b"x"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        let mut barrier = Box::pin(control.written(ticket));
+        assert!(futures::poll!(barrier.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(9)).await;
+        // The real stdio worker calls this after a successful blocking write.
+        receipt.note_output_progress();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let still_waiting = futures::poll!(barrier.as_mut()).is_pending();
+        drop(barrier);
+        drop(write);
+        drop(output);
+        drop(receipt);
+        assert!(
+            still_waiting,
+            "physical stdio progress must reset the write barrier"
+        );
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn physical_progress_timer_remains_pollable_after_virtual_clock_jump() {
+        let budget = ContentBudget::new(0, crate::stdio::Receipt::bytes());
+        let credit = budget
+            .try_reserve(0, crate::stdio::Receipt::bytes())
+            .unwrap();
+        let receipt = crate::stdio::Receipt::new(credit, ServerLimits::default(), 0);
+        let mut output = GatedWrite::new(
+            StalledWrite {
+                attempted: Arc::new(AtomicBool::new(false)),
+                dropped: Arc::new(AtomicBool::new(false)),
+            },
+            SdkTransportControl::new(1024),
+        )
+        .with_output_idle(Duration::from_secs(30))
+        .with_stdio_progress(receipt.clone());
+        let mut write = Box::pin(futures::io::AsyncWriteExt::write_all(&mut output, b"x"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+        drop(output);
+        drop(receipt);
+        assert_eq!(budget.snapshot().bytes, 0);
     }
 
     #[tokio::test]
@@ -1041,5 +1827,3 @@ mod receipt_tests {
         );
     }
 }
-
-pub(crate) fn peer_notify_storage_bytes() -> usize { std::mem::size_of::<PeerCmd>() }

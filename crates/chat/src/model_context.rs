@@ -39,6 +39,16 @@ impl ModelContextBoundary {
         self.prompts.get(prompt_id).copied()
     }
 
+    pub(crate) fn associated_prompt_index_at_epoch(
+        &self,
+        prompt_id: &str,
+        epoch: u64,
+    ) -> Option<u64> {
+        (self.history_epoch == epoch)
+            .then(|| self.associated_prompt_index(prompt_id))
+            .flatten()
+    }
+
     pub fn exclude(&mut self, prompt_id: &str, items: &[ConversationItem], history_epoch: u64) {
         if self.history_epoch != history_epoch {
             self.rebind(items, history_epoch);

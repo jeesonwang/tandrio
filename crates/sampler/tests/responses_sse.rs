@@ -970,8 +970,12 @@ fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
                             assert_eq!(body["messages"][1]["tool_call_id"], call_id);
                         }
                         ApiBackend::Messages => {
-                            assert_eq!(body["messages"][0]["content"][0]["id"], call_id);
-                            assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], call_id);
+                            // Messages requires [a-zA-Z0-9_-] ids; the stored
+                            // Responses id above must remain unchanged while the
+                            // call and result share the same valid wire id.
+                            let wire_id = call_id.replace('|', "_");
+                            assert_eq!(body["messages"][0]["content"][0]["id"], wire_id);
+                            assert_eq!(body["messages"][1]["content"][0]["tool_use_id"], wire_id);
                         }
                     }
                 }

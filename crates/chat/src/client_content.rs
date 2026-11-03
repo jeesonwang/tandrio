@@ -66,6 +66,12 @@ impl PreparedContent {
         self.reservation = Some(reservation);
         self
     }
+    pub(crate) fn content_budget(&self) -> Option<std::sync::Arc<protocol::ContentBudget>> {
+        self.reservation
+            .as_ref()
+            .map(|hold| std::sync::Arc::clone(hold.budget()))
+    }
+
     pub fn with_images(mut self, images: Option<crate::images::StagedImages>) -> Self {
         self.images = images;
         self

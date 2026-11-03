@@ -3,7 +3,7 @@
 //! Read and write caps are independent. A sent write stays registered until the
 //! client returns a receipt; cancel and timeout do not drop that call.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,6 +82,128 @@ impl FsCaps {
     }
 }
 
+#[derive(Clone)]
+enum ClientAdmissionIdentity {
+    Path(PathBuf),
+    LocalFile { device: u64, inode: u64 },
+}
+
+impl ClientAdmissionIdentity {
+    fn is_quarantined(&self, authority: &tools::BackendAuthorityId) -> bool {
+        match self {
+            Self::Path(path) => workspace_mutations().is_quarantined(authority, path),
+            Self::LocalFile { device, inode } => {
+                workspace_mutations().is_local_file_quarantined(authority, *device, *inode)
+            }
+        }
+    }
+
+    fn try_begin(
+        &self,
+        authority: &tools::BackendAuthorityId,
+        operation_id: &str,
+        owner: &tools::ExecutionOwner,
+    ) -> Option<tools::TrackedWorkspaceWrite> {
+        match self {
+            Self::Path(path) => {
+                workspace_mutations().try_begin_tracked_write(authority, path, operation_id, owner)
+            }
+            Self::LocalFile { device, inode } => workspace_mutations()
+                .try_begin_tracked_local_file(authority, *device, *inode, operation_id, owner),
+        }
+    }
+
+    fn note_unconfirmed(
+        &self,
+        authority: &tools::BackendAuthorityId,
+        operation_id: &str,
+        owner: &tools::ExecutionOwner,
+    ) {
+        match self {
+            Self::Path(path) => {
+                workspace_mutations().note_unconfirmed(authority, path, operation_id, owner)
+            }
+            Self::LocalFile { device, inode } => workspace_mutations().note_unconfirmed_local_file(
+                authority,
+                *device,
+                *inode,
+                operation_id,
+                owner,
+            ),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn local_file_identity(path: &Path) -> BackendResult<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(BackendError::denied(
+            "client file identity could not be verified",
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn local_file_identity(_path: &Path) -> BackendResult<Option<(u64, u64)>> {
+    Ok(None)
+}
+
+// The task result and its cleanup status share one gate. A caller can take its
+// result without removing the independent evidence required by session close.
+struct ClientWriteCompletion {
+    result: Option<BackendResult<WriteReceipt>>,
+    confirmed: bool,
+}
+
+// Owns the actual task rather than treating a sent cancellation as completion.
+// A timed-out cleanup keeps the handle and the original reverse-RPC receiver.
+struct ClientWriteTaskResource {
+    launch: Option<oneshot::Receiver<tokio::task::JoinHandle<()>>>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    completion: Arc<Mutex<ClientWriteCompletion>>,
+    stop_before_send: CancellationToken,
+    finished: Option<bool>,
+}
+
+#[async_trait]
+impl crate::resources::OwnedResource for ClientWriteTaskResource {
+    async fn cleanup(&mut self) -> Result<(), crate::resources::ResourceCleanupError> {
+        self.stop_before_send.cancel();
+        if let Some(launch) = self.launch.as_mut() {
+            let handle = launch.await;
+            self.launch = None;
+            match handle {
+                Ok(handle) => self.handle = Some(handle),
+                Err(_) => self.finished = Some(false),
+            }
+        }
+        if self.finished.is_none() {
+            // Borrow the handle across await: if the registry deadline fires,
+            // dropping this cleanup future must not detach the actual task.
+            let joined = self.handle.as_mut().expect("write task handle").await;
+            self.handle = None;
+            self.finished = Some(
+                joined.is_ok()
+                    && self
+                        .completion
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .confirmed,
+            );
+        }
+        if self.finished == Some(true) {
+            Ok(())
+        } else {
+            Err(crate::resources::ResourceCleanupError::unconfirmed(
+                "client write outcome is unconfirmed",
+            ))
+        }
+    }
+}
+
 /// Editor buffer reached through `fs/read_text_file` and `fs/write_text_file`.
 pub struct ClientFileBackend {
     peer: ClientPeer,
@@ -89,6 +211,8 @@ pub struct ClientFileBackend {
     workspace: tools::WorkspaceIdentity,
     caps: FsCaps,
     lock: tools::FileOpLock,
+    remote_verifier: Option<Arc<dyn FileBackend>>,
+    direct_session_closed: bool,
 }
 
 impl ClientFileBackend {
@@ -96,8 +220,23 @@ impl ClientFileBackend {
         peer: ClientPeer,
         session_id: String,
         workspace: tools::WorkspaceIdentity,
-        caps: FsCaps,
+        mut caps: FsCaps,
     ) -> Self {
+        // Publicly constructed backends for a real live session must carry
+        // the same generation-specific permit as the session's tool backend.
+        let mut direct_session_closed = false;
+        if caps.permit.is_none() {
+            if let Some(id) = bound_session(&session_id).or_else(|| bound_session(&caps.session_id))
+            {
+                match peer.direct_session_binding(&id) {
+                    crate::gateway::DirectSessionBinding::Live(permit) => {
+                        caps = caps.with_permit(permit)
+                    }
+                    crate::gateway::DirectSessionBinding::Closed => direct_session_closed = true,
+                    crate::gateway::DirectSessionBinding::Unmanaged => {}
+                }
+            }
+        }
         let lock = workspace_mutations().lock_for(&CLIENT_AUTHORITY.to_string());
         Self {
             peer,
@@ -105,22 +244,88 @@ impl ClientFileBackend {
             workspace,
             caps,
             lock,
+            remote_verifier: None,
+            direct_session_closed,
         }
     }
 
-    fn session_id(&self) -> Option<String> {
+    fn with_remote_verifier(mut self, verifier: Option<Arc<dyn FileBackend>>) -> Self {
+        self.remote_verifier = verifier;
+        self
+    }
+
+    fn remote(&self) -> bool {
+        !matches!(self.workspace.namespace(), "native" | "local")
+    }
+
+    async fn verify_remote(
+        &self,
+        path: &PathIdentity,
+        intent: FileIntent,
+        op: &BackendOperationContext,
+    ) -> BackendResult<()> {
+        if !self.remote() {
+            return Ok(());
+        }
+        let verifier = self
+            .remote_verifier
+            .as_ref()
+            .ok_or_else(|| BackendError::denied("remote workspace path verifier is unavailable"))?;
+        if intent == FileIntent::Write {
+            let writable = verifier
+                .resolve(&path.logical_path, FileIntent::Write, op)
+                .await?;
+            if writable.logical_path != path.logical_path {
+                return Err(BackendError::denied(
+                    "remote workspace write identity mismatch",
+                ));
+            }
+        }
+        let current = verifier
+            .resolve(&path.logical_path, FileIntent::Read, op)
+            .await?;
+        if current.logical_path != path.logical_path || current.verified != path.verified {
+            return Err(BackendError::conflict(
+                "remote workspace path identity changed",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn session_id(&self, op: &BackendOperationContext) -> BackendResult<String> {
+        if self.direct_session_closed {
+            return Err(BackendError::denied("client session is closed"));
+        }
         if let Some(permit) = &self.caps.permit {
-            if let Some(id) = bound_session(&permit.id()) {
-                return Some(id);
+            if let Some(root) = bound_session(&permit.id()) {
+                let owner = &op.owner;
+                if owner.executor_id.as_deref() == Some(owner.session_id.as_str())
+                    && !owner.session_id.is_empty()
+                    && owner.session_id != root
+                {
+                    let projection = permit
+                        .subagents
+                        .lock()
+                        .expect("subagents")
+                        .clone()
+                        .ok_or_else(|| BackendError::denied("child session is not bound"))?;
+                    return projection
+                        .execution_session(owner)
+                        .await
+                        .map_err(|_| BackendError::denied("child session is not available"));
+                }
+                return Ok(root);
             }
         }
         if let Some(slot) = &self.caps.session_slot {
             let id = slot.lock().expect("session").clone();
             if let Some(id) = bound_session(&id) {
-                return Some(id);
+                return Ok(id);
             }
         }
-        bound_session(&self.session_id).or_else(|| bound_session(&self.caps.session_id))
+        bound_session(&self.session_id)
+            .or_else(|| bound_session(&self.caps.session_id))
+            .ok_or_else(|| BackendError::denied("client session id is not bound"))
     }
 
     fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
@@ -133,7 +338,16 @@ impl ClientFileBackend {
     }
 
     fn authorize(&self, path: &Path) -> BackendResult<()> {
-        if path_within_roots(path, self.workspace.roots()) {
+        let allowed = if self.remote() {
+            let path = protocol::workspace::normalize_lexically(path);
+            self.workspace
+                .roots()
+                .iter()
+                .any(|root| path.starts_with(root))
+        } else {
+            path_within_roots(path, self.workspace.roots())
+        };
+        if allowed {
             Ok(())
         } else {
             Err(BackendError::denied("path is outside workspace roots"))
@@ -141,7 +355,14 @@ impl ClientFileBackend {
     }
 
     fn owner(&self, session_id: &str) -> ResourceOwner {
-        ResourceOwner::new(self.peer.connection_id(), session_id)
+        let root = self
+            .caps
+            .permit
+            .as_ref()
+            .map(|permit| permit.id())
+            .filter(|id| bound_session(id).is_some())
+            .unwrap_or_else(|| session_id.to_string());
+        ResourceOwner::new(self.peer.connection_id(), root)
     }
 }
 
@@ -154,7 +375,7 @@ impl FileBackend for ClientFileBackend {
     async fn resolve(
         &self,
         path: &Path,
-        _intent: FileIntent,
+        intent: FileIntent,
         op: &BackendOperationContext,
     ) -> BackendResult<PathIdentity> {
         if op.cancel.is_cancelled() {
@@ -167,11 +388,36 @@ impl FileBackend for ClientFileBackend {
             .ok_or_else(|| BackendError::denied("workspace has no roots"))?;
         let logical = logical_workspace_path(root, path);
         self.authorize(&logical)?;
+        let verified = if self.remote() {
+            let verifier = self.remote_verifier.as_ref().ok_or_else(|| {
+                BackendError::denied("remote workspace path verifier is unavailable")
+            })?;
+            if intent == FileIntent::Write {
+                let writable = verifier.resolve(&logical, FileIntent::Write, op).await?;
+                if writable.logical_path != logical {
+                    return Err(BackendError::denied(
+                        "remote workspace write identity mismatch",
+                    ));
+                }
+            }
+            // The service may pin different read and write roots. Use its read
+            // proof as the common identity, and independently require write
+            // authority before each write.
+            let proof = verifier.resolve(&logical, FileIntent::Read, op).await?;
+            if proof.logical_path != logical {
+                return Err(BackendError::denied(
+                    "remote workspace path identity mismatch",
+                ));
+            }
+            proof.verified
+        } else {
+            logical.display().to_string()
+        };
         Ok(PathIdentity {
             authority: self.authority(),
             namespace: self.workspace.namespace().to_string(),
-            logical_path: logical.clone(),
-            verified: logical.display().to_string(),
+            logical_path: logical,
+            verified,
         })
     }
 
@@ -185,11 +431,14 @@ impl FileBackend for ClientFileBackend {
         }
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path)?;
+        self.verify_remote(path, FileIntent::Read, op).await?;
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
         }
-        let Some(session_id) = self.session_id() else {
-            return Err(BackendError::denied("client session id is not bound"));
+        let session_id = tokio::select! {
+            biased;
+            _ = op.cancel.cancelled() => return Err(BackendError::cancelled_before_start()),
+            result = self.session_id(op) => result?,
         };
         let params = serde_json::to_value(v1::ReadTextFileRequest::new(
             session_id.clone(),
@@ -243,19 +492,63 @@ impl FileBackend for ClientFileBackend {
             return Err(BackendError::unsupported("client write method is omitted"));
         }
         self.ensure_identity(path)?;
+        // Only accept identities produced by resolve: alternate lexical
+        // spellings would otherwise acquire a different lock and ticket.
+        if protocol::workspace::normalize_lexically(&path.logical_path).as_os_str()
+            != path.logical_path.as_os_str()
+        {
+            return Err(BackendError::denied(
+                "client path identity is not normalized",
+            ));
+        }
         if matches!(precondition, WritePrecondition::AtomicRevision(_)) {
             return Err(BackendError::unsupported(
                 "client text file has no atomic compare-and-swap",
             ));
         }
         self.authorize(&path.logical_path)?;
+        self.verify_remote(path, FileIntent::Write, op).await?;
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
         }
-        let Some(session_id) = self.session_id() else {
-            return Err(BackendError::denied("client session id is not bound"));
+        let session_id = tokio::select! {
+            biased;
+            _ = op.cancel.cancelled() => return Err(BackendError::cancelled_before_start()),
+            result = self.session_id(op) => result?,
         };
-        if workspace_mutations().is_quarantined(&self.authority(), &path.logical_path) {
+        // For a shared local filesystem retain both identities: the logical
+        // editor path and its currently verified physical path. A symlink may
+        // be retargeted while the editor request is outstanding, so replacing
+        // the logical key with the physical one would permit a same-path retry.
+        // Remote identities must never be derived from this machine's paths.
+        let physical_identity = if self.remote() {
+            None
+        } else {
+            Some(
+                tools::canonicalize_nearest_existing(&path.logical_path).map_err(|_| {
+                    BackendError::denied("client path identity could not be verified")
+                })?,
+            )
+        };
+        let local_identity = if self.remote() {
+            None
+        } else {
+            local_file_identity(&path.logical_path)?
+        };
+        let mut admission_keys = vec![ClientAdmissionIdentity::Path(path.logical_path.clone())];
+        if let Some(physical) = &physical_identity {
+            if physical.as_os_str() != path.logical_path.as_os_str() {
+                admission_keys.push(ClientAdmissionIdentity::Path(physical.clone()));
+            }
+        }
+        if let Some((device, inode)) = local_identity {
+            admission_keys.push(ClientAdmissionIdentity::LocalFile { device, inode });
+        }
+        let authority = self.authority();
+        if admission_keys
+            .iter()
+            .any(|identity| identity.is_quarantined(&authority))
+        {
             return Err(BackendError::conflict(
                 "path is quarantined after an unconfirmed write",
             ));
@@ -268,6 +561,21 @@ impl FileBackend for ClientFileBackend {
         };
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
+        }
+        // Admission follows lock acquisition: another queued writer may have
+        // become unknown while this call was waiting for its path lock.
+        // Unlike the task-reentrant lock, the ticket also distinguishes two
+        // independent writes polled by the same Tokio task.
+        let operation_id = next_write_id();
+        let mut tracked = Vec::with_capacity(admission_keys.len());
+        for identity in &admission_keys {
+            tracked.push(
+                identity
+                    .try_begin(&authority, &operation_id, &op.owner)
+                    .ok_or_else(|| {
+                        BackendError::conflict("path has an active or unconfirmed write")
+                    })?,
+            );
         }
         if let WritePrecondition::CheckRevision(expected) = &precondition {
             let current = match self.read_text(path, op).await {
@@ -289,7 +597,19 @@ impl FileBackend for ClientFileBackend {
                 return Err(BackendError::cancelled_before_start());
             }
         }
-        let operation_id = next_write_id();
+        self.verify_remote(path, FileIntent::Write, op).await?;
+        if let Some(expected) = &physical_identity {
+            let current = tools::canonicalize_nearest_existing(&path.logical_path)
+                .map_err(|_| BackendError::denied("client path identity could not be verified"))?;
+            if &current != expected || local_file_identity(&path.logical_path)? != local_identity {
+                return Err(BackendError::conflict(
+                    "client path identity changed before writing",
+                ));
+            }
+        }
+        if op.cancel.is_cancelled() {
+            return Err(BackendError::cancelled_before_start());
+        }
         let params = serde_json::to_value(v1::WriteTextFileRequest::new(
             session_id.clone(),
             path.logical_path.clone(),
@@ -299,56 +619,176 @@ impl FileBackend for ClientFileBackend {
         let peer = self.peer.clone();
         let owner = self.owner(&session_id);
         let rpc_cancel = CancellationToken::new();
-        let authority = self.authority();
-        let logical = path.logical_path.clone();
+        let stop_before_send = CancellationToken::new();
+        // Dropping the caller before this task starts must not initiate a new
+        // side effect. Once sent, the task still owns the reply independently.
+        let caller_dropped = CancellationToken::new();
+        let _caller_lifetime = caller_dropped.clone().drop_guard();
+        let caller_cancel = op.cancel.clone();
         let exec = op.owner.clone();
         let after_text = text.to_string();
         let sent_id = operation_id.clone();
+        let completion = Arc::new(Mutex::new(ClientWriteCompletion {
+            result: None,
+            confirmed: false,
+        }));
+        let worker_completion = Arc::clone(&completion);
         let (tx, rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let _guard = guard;
-            let result = peer
-                .request(ClientMethod::WriteTextFile, params, owner, rpc_cancel)
-                .await;
-            let mapped = match result {
-                Ok(_) => {
-                    let receipt = receipt_for(&sent_id, &after_text);
-                    workspace_mutations().clear_receipt(&authority, &logical, &receipt);
-                    Ok(receipt)
-                }
-                Err(error) => {
-                    let mapped = map_write_error(error, &exec, &sent_id);
-                    // A late internal error must not clear a timeout quarantine.
-                    // Only an explicit rejection proves the write did not happen.
-                    if mapped.kind() != BackendErrorKind::CommitUnknown {
-                        workspace_mutations().clear_rejected(&authority, &logical, &sent_id);
+        let (handle_tx, handle_rx) = oneshot::channel();
+        let resource = ClientWriteTaskResource {
+            launch: Some(handle_rx),
+            handle: None,
+            completion: Arc::clone(&completion),
+            stop_before_send: stop_before_send.clone(),
+            finished: None,
+        };
+        // The permit gate orders task registration against session close.
+        // Registration precedes spawning, and cleanup waits for the launch
+        // handshake if it races the spawn on another runtime worker.
+        let launch = move || -> BackendResult<()> {
+            let lease = peer
+                .register_write_task(owner.clone(), Box::new(resource))
+                .map_err(|_| BackendError::io("could not register client write owner"))?;
+            let fallback_authority = authority.clone();
+            let fallback_keys = admission_keys.clone();
+            let fallback_id = sent_id.clone();
+            let fallback_exec = exec.clone();
+            let handle = tokio::spawn(async move {
+                let _lease = lease;
+                let _guard = guard;
+                let mut tracked = tracked;
+                let mut admission_lost = false;
+                let result = if stop_before_send.is_cancelled()
+                    || caller_cancel.is_cancelled()
+                    || caller_dropped.is_cancelled()
+                {
+                    None
+                } else {
+                    for admission in &mut tracked {
+                        if !admission.mark_sent() {
+                            admission_lost = true;
+                            break;
+                        }
                     }
-                    Err(mapped)
+                    if admission_lost {
+                        None
+                    } else {
+                        let response = peer
+                            .request_for_owned_write(params, owner, rpc_cancel)
+                            .await;
+                        Some(match response {
+                            Ok(_) => Ok(receipt_for(&sent_id, &after_text)),
+                            Err(crate::gateway::PeerDispatchError::BeforeSend(error)) => {
+                                Err(BackendError::io(protocol_detail(&error))
+                                    .with_untrusted_detail())
+                            }
+                            Err(crate::gateway::PeerDispatchError::PossiblySent(error)) => {
+                                Err(map_write_error(error, &exec, &sent_id))
+                            }
+                        })
+                    }
+                };
+                let mut completion = worker_completion
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let (mapped, confirmed) = match result {
+                    None if admission_lost => {
+                        // Conservatively keep all identities protected if ownership
+                        // was lost while marking the admissions.
+                        for identity in &admission_keys {
+                            identity.note_unconfirmed(&authority, &sent_id, &exec);
+                        }
+                        drop(tracked);
+                        (
+                            Err(BackendError::commit_unknown(
+                                &sent_id,
+                                exec.clone(),
+                                "client write admission was lost",
+                            )
+                            .with_quarantine_recorded()),
+                            false,
+                        )
+                    }
+                    None => {
+                        // Nothing side-effecting was polled: both admissions
+                        // are still preflight and their drop releases them.
+                        drop(tracked);
+                        (Err(BackendError::cancelled_before_start()), true)
+                    }
+                    Some(Err(error)) if error.kind() == BackendErrorKind::CommitUnknown => {
+                        drop(tracked);
+                        (Err(error.with_quarantine_recorded()), false)
+                    }
+                    Some(mapped) => {
+                        let mut settled = true;
+                        for admission in tracked {
+                            settled = admission.confirm() && settled;
+                        }
+                        if settled {
+                            (mapped, true)
+                        } else {
+                            for identity in &admission_keys {
+                                identity.note_unconfirmed(&authority, &sent_id, &exec);
+                            }
+                            (
+                                Err(BackendError::commit_unknown(
+                                    &sent_id,
+                                    exec.clone(),
+                                    "client write receipt could not settle its admission",
+                                )
+                                .with_quarantine_recorded()),
+                                false,
+                            )
+                        }
+                    }
+                };
+                completion.result = Some(mapped);
+                completion.confirmed = confirmed;
+                drop(completion);
+                let _ = tx.send(());
+            });
+            if let Err(handle) = handle_tx.send(handle) {
+                // The owner vanished during launch. Stop the unowned local
+                // task, but never infer that an already-issued RPC stopped.
+                handle.abort();
+                for identity in &fallback_keys {
+                    identity.note_unconfirmed(&fallback_authority, &fallback_id, &fallback_exec);
                 }
-            };
-            let _ = tx.send(mapped);
-        });
-        let unknown = || {
-            workspace_mutations().note_unconfirmed(
-                &self.authority(),
-                &path.logical_path,
-                &operation_id,
-                &op.owner,
-            );
-            BackendError::commit_unknown(
-                operation_id.clone(),
+                return Err(BackendError::commit_unknown(
+                    fallback_id,
+                    fallback_exec,
+                    "client write task owner disappeared",
+                )
+                .with_quarantine_recorded());
+            }
+            Ok(())
+        };
+        if let Some(permit) = &self.caps.permit {
+            permit
+                .while_live(launch)
+                .unwrap_or_else(|| Err(BackendError::cancelled_before_start()))?;
+        } else {
+            launch()?;
+        }
+        tokio::select! {
+            biased;
+            _ = rx => {},
+            _ = op.cancel.cancelled() => {},
+            _ = tokio::time::sleep(self.caps.timeout) => {},
+        }
+        let completed = completion
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .result
+            .take();
+        match completed {
+            Some(result) => result,
+            None => Err(BackendError::commit_unknown(
+                operation_id,
                 op.owner.clone(),
                 "client write result is unknown",
             )
-        };
-        tokio::select! {
-            biased;
-            result = rx => match result {
-                Ok(result) => result,
-                Err(_) => Err(unknown()),
-            },
-            _ = op.cancel.cancelled() => Err(unknown()),
-            _ = tokio::time::sleep(self.caps.timeout) => Err(unknown()),
+            .with_quarantine_recorded()),
         }
     }
 
@@ -375,9 +815,8 @@ impl FileBackend for ClientFileBackend {
     }
 }
 
-/// Pick one file authority. Both caps use the client. A single cap prefers a
-/// same-origin MCP backend that can read and write; otherwise the shared path
-/// is one native disk edit. v2 never uses client fs callbacks.
+/// Pick an edit authority. A standalone read may use the editor separately;
+/// every phase of one edit still uses this backend. v2 never uses client fs.
 pub fn select_file_backend(
     caps: FsCaps,
     workspace: &tools::WorkspaceIdentity,
@@ -387,7 +826,7 @@ pub fn select_file_backend(
         if let Some(backend) = matching_mcp(&caps, workspace, mcp) {
             return Ok(backend);
         }
-        return Ok(native_backend(workspace, false));
+        return Ok(fallback_backend(workspace, false));
     }
     if caps.read && caps.write {
         let Some(peer) = caps.peer.clone() else {
@@ -396,23 +835,304 @@ pub fn select_file_backend(
         if !caps.has_session() {
             return Err(ProtocolError::invalid_params("no consistent file source"));
         }
-        return Ok(Arc::new(ClientFileBackend::new(
-            peer,
-            caps.session_id.clone(),
-            workspace.clone(),
-            caps,
-        )));
+        let remote = !matches!(workspace.namespace(), "native" | "local");
+        let verification = matching_mcp(&caps, workspace, mcp);
+        let editor: Arc<dyn FileBackend> = Arc::new(
+            ClientFileBackend::new(
+                peer,
+                caps.session_id.clone(),
+                workspace.clone(),
+                caps.clone(),
+            )
+            .with_remote_verifier(if remote { verification.clone() } else { None }),
+        );
+        let image_source =
+            verification.or_else(|| (!remote).then(|| native_backend(workspace, false)));
+        return Ok(match image_source {
+            Some(image) => with_standalone_reader_and_images(Arc::clone(&editor), editor, image),
+            None => editor,
+        });
     }
     if caps.read || caps.write {
-        if let Some(backend) = matching_mcp(&caps, workspace, mcp) {
-            return Ok(backend);
+        let remote = !matches!(workspace.namespace(), "native" | "local");
+        let verification = matching_mcp(&caps, workspace, mcp);
+        let edit = verification
+            .clone()
+            .unwrap_or_else(|| fallback_backend(workspace, true));
+        if caps.read && !caps.write && caps.has_session() {
+            if let Some(peer) = caps.peer.clone() {
+                let reader = Arc::new(
+                    ClientFileBackend::new(peer, caps.session_id.clone(), workspace.clone(), caps)
+                        .with_remote_verifier(if remote { verification } else { None }),
+                );
+                return Ok(with_standalone_reader(edit, reader));
+            }
         }
-        return Ok(native_backend(workspace, true));
+        return Ok(edit);
     }
     if let Some(backend) = matching_mcp(&caps, workspace, mcp) {
         return Ok(backend);
     }
-    Ok(native_backend(workspace, false))
+    Ok(fallback_backend(workspace, false))
+}
+
+fn fallback_backend(workspace: &tools::WorkspaceIdentity, disk_edit: bool) -> Arc<dyn FileBackend> {
+    if matches!(workspace.namespace(), "native" | "local") {
+        native_backend(workspace, disk_edit)
+    } else {
+        Arc::new(UnavailableWorkspaceBackend)
+    }
+}
+
+struct UnavailableWorkspaceBackend;
+
+#[async_trait]
+impl FileBackend for UnavailableWorkspaceBackend {
+    fn authority(&self) -> tools::BackendAuthorityId {
+        "workspace-unavailable".into()
+    }
+    async fn resolve(
+        &self,
+        _path: &Path,
+        _intent: FileIntent,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        Err(BackendError::unsupported(
+            "no authorized workspace file source",
+        ))
+    }
+    async fn read_text(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<TextSnapshot> {
+        Err(BackendError::unsupported(
+            "no authorized workspace file source",
+        ))
+    }
+    async fn write_text(
+        &self,
+        _path: &PathIdentity,
+        _text: &str,
+        _precondition: WritePrecondition,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<WriteReceipt> {
+        Err(BackendError::unsupported(
+            "no authorized workspace file source",
+        ))
+    }
+    async fn read_binary(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<Vec<u8>> {
+        Err(BackendError::unsupported(
+            "no authorized workspace file source",
+        ))
+    }
+    async fn list_dir(
+        &self,
+        _path: &PathIdentity,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<Vec<DirectoryEntry>> {
+        Err(BackendError::unsupported(
+            "no authorized workspace file source",
+        ))
+    }
+}
+
+/// Preserve a distinct standalone reader when replacing the edit backend with
+/// a policy-bound native instance. No operation changes authority mid-edit.
+pub fn with_standalone_reader(
+    edit: Arc<dyn FileBackend>,
+    reader: Arc<dyn FileBackend>,
+) -> Arc<dyn FileBackend> {
+    let image_source = Arc::clone(&edit);
+    with_standalone_reader_and_images(edit, reader, image_source)
+}
+
+/// The image source must be the same workspace, independently authorized.
+pub fn with_standalone_reader_and_images(
+    edit: Arc<dyn FileBackend>,
+    reader: Arc<dyn FileBackend>,
+    image_source: Arc<dyn FileBackend>,
+) -> Arc<dyn FileBackend> {
+    let standalone = Arc::new(StandaloneImageReader {
+        text: Arc::clone(&reader),
+        images: Arc::clone(&image_source),
+    });
+    Arc::new(SplitReadBackend {
+        edit,
+        reader,
+        image_source: Some(image_source),
+        standalone,
+    })
+}
+
+struct SplitReadBackend {
+    edit: Arc<dyn FileBackend>,
+    reader: Arc<dyn FileBackend>,
+    image_source: Option<Arc<dyn FileBackend>>,
+    standalone: Arc<dyn FileBackend>,
+}
+
+struct StandaloneImageReader {
+    text: Arc<dyn FileBackend>,
+    images: Arc<dyn FileBackend>,
+}
+
+#[async_trait]
+impl FileBackend for StandaloneImageReader {
+    fn authority(&self) -> tools::BackendAuthorityId {
+        self.text.authority()
+    }
+
+    async fn resolve(
+        &self,
+        path: &Path,
+        intent: FileIntent,
+        op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        self.text.resolve(path, intent, op).await
+    }
+    async fn read_text(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<TextSnapshot> {
+        self.text.read_text(path, op).await
+    }
+    async fn write_text(
+        &self,
+        _path: &PathIdentity,
+        _text: &str,
+        _precondition: WritePrecondition,
+        _op: &BackendOperationContext,
+    ) -> BackendResult<WriteReceipt> {
+        Err(BackendError::unsupported("standalone reader cannot write"))
+    }
+    async fn read_binary(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<Vec<u8>> {
+        if path.authority != self.text.authority() {
+            return Err(BackendError::denied(
+                "path identity is not from the text reader",
+            ));
+        }
+        let identity = match self
+            .images
+            .resolve(&path.logical_path, FileIntent::Read, op)
+            .await
+        {
+            Ok(identity) => identity,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    BackendErrorKind::Unsupported
+                        | BackendErrorKind::NotFound
+                        | BackendErrorKind::Io
+                ) =>
+            {
+                return Err(BackendError::unsupported("no supplemental image"));
+            }
+            Err(error) => return Err(error),
+        };
+        if identity.namespace != path.namespace || identity.logical_path != path.logical_path {
+            return Err(BackendError::denied(
+                "supplemental image identity does not match",
+            ));
+        }
+        match self.images.read_image(&identity, op).await {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(BackendError::unsupported("not an image")),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    BackendErrorKind::Unsupported
+                        | BackendErrorKind::NotFound
+                        | BackendErrorKind::Io
+                ) =>
+            {
+                Err(BackendError::unsupported("no supplemental image"))
+            }
+            Err(error) => Err(error),
+        }
+    }
+    async fn list_dir(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<Vec<DirectoryEntry>> {
+        self.text.list_dir(path, op).await
+    }
+}
+
+#[async_trait]
+impl FileBackend for SplitReadBackend {
+    fn authority(&self) -> tools::BackendAuthorityId {
+        self.edit.authority()
+    }
+
+    fn standalone_reader(&self) -> Option<Arc<dyn FileBackend>> {
+        Some(Arc::clone(&self.standalone))
+    }
+
+    fn standalone_source_reader(&self) -> Option<Arc<dyn FileBackend>> {
+        Some(Arc::clone(&self.reader))
+    }
+
+    fn standalone_image_source(&self) -> Option<Arc<dyn FileBackend>> {
+        self.image_source.clone()
+    }
+
+    fn disk_edit(&self) -> bool {
+        self.edit.disk_edit()
+    }
+
+    async fn resolve(
+        &self,
+        path: &Path,
+        intent: FileIntent,
+        op: &BackendOperationContext,
+    ) -> BackendResult<PathIdentity> {
+        self.edit.resolve(path, intent, op).await
+    }
+
+    async fn read_text(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<TextSnapshot> {
+        self.edit.read_text(path, op).await
+    }
+
+    async fn write_text(
+        &self,
+        path: &PathIdentity,
+        text: &str,
+        precondition: WritePrecondition,
+        op: &BackendOperationContext,
+    ) -> BackendResult<WriteReceipt> {
+        self.edit.write_text(path, text, precondition, op).await
+    }
+
+    async fn read_binary(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<Vec<u8>> {
+        self.edit.read_binary(path, op).await
+    }
+
+    async fn list_dir(
+        &self,
+        path: &PathIdentity,
+        op: &BackendOperationContext,
+    ) -> BackendResult<Vec<DirectoryEntry>> {
+        self.edit.list_dir(path, op).await
+    }
 }
 
 fn matching_mcp(
@@ -488,7 +1208,7 @@ fn map_read_error(error: ProtocolError) -> BackendError {
     if error.code == ProtocolError::REQUEST_CANCELLED {
         BackendError::cancelled_before_start()
     } else {
-        BackendError::io(protocol_detail(&error))
+        BackendError::io(protocol_detail(&error)).with_untrusted_detail()
     }
 }
 
@@ -501,13 +1221,14 @@ fn map_write_error(
     operation_id: &str,
 ) -> BackendError {
     let detail = protocol_detail(&error);
-    if error.code == ProtocolError::INVALID_PARAMS {
+    let mapped = if error.code == ProtocolError::INVALID_PARAMS {
         BackendError::io(detail)
     } else if error.code == ProtocolError::RESOURCE_NOT_FOUND {
         BackendError::not_found(detail)
     } else {
         BackendError::commit_unknown(operation_id, owner.clone(), detail)
-    }
+    };
+    mapped.with_untrusted_detail()
 }
 
 fn protocol_detail(error: &ProtocolError) -> String {

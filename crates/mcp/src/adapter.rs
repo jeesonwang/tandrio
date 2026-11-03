@@ -14,16 +14,18 @@ use crate::config::{McpError, McpServerRole};
 use crate::output::{render_result_with_images, PreparedImageBlock};
 use crate::resources::{McpResourceAccess, McpResourceContent};
 
+pub type ResourcePermit = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
 pub struct ResourceToolConfig {
     pub access: Arc<dyn McpResourceAccess>,
     pub role_of: Arc<dyn Fn(&str) -> McpServerRole + Send + Sync>,
-    pub permit: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+    pub permit: ResourcePermit,
 }
 
 pub struct ReadMcpResourceTool {
     access: Arc<dyn McpResourceAccess>,
     role_of: Arc<dyn Fn(&str) -> McpServerRole + Send + Sync>,
-    permit: Arc<dyn Fn(&str, &str) -> bool + Send + Sync>,
+    permit: ResourcePermit,
 }
 
 pub fn read_mcp_resource_tool(config: ResourceToolConfig) -> tools::RegisteredTool {
@@ -225,10 +227,9 @@ fn decode_raw_base64(payload: &str) -> Option<Vec<u8>> {
     Some(output)
 }
 
-#[allow(clippy::manual_is_multiple_of)] // rustc 1.85 has no `is_multiple_of`
 fn standard_decoded_len(payload: &str) -> Option<usize> {
     let bytes = payload.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if bytes.len() & 3 != 0 {
         return None;
     }
     let padding = if bytes.ends_with(b"==") {

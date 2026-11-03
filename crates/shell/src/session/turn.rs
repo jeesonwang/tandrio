@@ -4,16 +4,16 @@ use std::sync::{Arc, Mutex};
 use chat::{rewind::CheckpointTaint, ChatError, CONTINUATION_PREFIX};
 use protocol::{
     repair_assistant_tool_arguments, validate_provider_state_limits, ApiBackend, ConversationItem,
-    ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase,
-    ReasoningRequest, SkillInvocationDisplay, StopReason, ThinkingLevel, UsageCompleteness,
-    UserItem,
+    ConversationResponse, ImageRef, InvocationOutcome, InvocationPhase, ReasoningRequest,
+    SkillInvocationDisplay, StopReason, ThinkingLevel, UsageCompleteness, UserItem,
 };
 use sampler::{
     estimate_request_token_budget, SamplerHandle, SamplingError, SamplingEvent, SamplingPermit,
     TurnSampling,
 };
 use skills::{
-    load_prepared, prepare_skill_call, InvocationSource, LoadedSkill, PreparedSkillCall, SkillError,
+    load_prepared, load_prepared_from, prepare_skill_call, InvocationSource, LoadedSkill,
+    PreparedSkillCall, SkillError,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
@@ -118,9 +118,13 @@ async fn persist_sample_response(
     mut response: ConversationResponse,
 ) -> Result<(), ChatError> {
     chat::validate_jsonl_items(&response.items)?;
-    let display_content = ctx.events.prepare_native_assistants(&mut response.items).map_err(ChatError::PersistenceFailed)?;
+    let display_content = ctx
+        .events
+        .prepare_native_assistants(&mut response.items)
+        .map_err(ChatError::PersistenceFailed)?;
     let extension = crate::skill_extension_context(&ctx.extensions.skills());
-    let next = ctx.chat
+    let next = ctx
+        .chat
         .commit_sample_display(
             anchor,
             response.items,
@@ -129,7 +133,9 @@ async fn persist_sample_response(
             display_content,
         )
         .await?;
-    ctx.events.native_history_position(next).map_err(ChatError::PersistenceFailed)
+    ctx.events
+        .native_history_position(next)
+        .map_err(ChatError::PersistenceFailed)
 }
 
 enum HardCompactAction {
@@ -138,16 +144,24 @@ enum HardCompactAction {
     FallThrough,
 }
 
+struct HardCompactWindow {
+    window: u64,
+    has_compaction_continuation: bool,
+}
+
 async fn try_hard_compact(
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     exec: &TurnExecution,
     turn: &mut CompactTurnState,
-    window: u64,
-    has_compaction_continuation: bool,
+    limits: HardCompactWindow,
     images_omitted_emitted: &AtomicBool,
     permit: Option<&SamplingPermit>,
 ) -> HardCompactAction {
+    let HardCompactWindow {
+        window,
+        has_compaction_continuation,
+    } = limits;
     match super::compact::compact_chat(
         ctx,
         cancel,
@@ -334,6 +348,7 @@ fn skill_error_outcome(err: SkillError) -> (InvocationOutcome, String) {
     let message = err.to_string();
     let outcome = match err {
         SkillError::InvocationDenied(_) | SkillError::Disabled(_) => InvocationOutcome::Denied,
+        SkillError::Cancelled => InvocationOutcome::Cancelled,
         _ => InvocationOutcome::Failed,
     };
     (outcome, message)
@@ -345,6 +360,14 @@ async fn authorize_skill_read(
     prepared: &PreparedSkillCall,
     cancel: &CancellationToken,
 ) -> Result<(), TurnOutcome> {
+    let published = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        published = ctx.permission.wait_child_publication() => published,
+    };
+    if !published {
+        return Err(TurnOutcome::Cancelled);
+    }
     let accesses = vec![ToolAccess::Read(Some(prepared.path.clone()))];
     let evaluated = ctx.policy.policy.evaluate_all(&accesses, &ctx.cwd);
     match evaluated.verdict {
@@ -452,6 +475,7 @@ async fn load_user_skill(
     let prepared = match prepare_skill_call(catalog, name, args, InvocationSource::User) {
         Ok(prepared) => prepared,
         Err(err) => {
+            let cancelled = matches!(&err, SkillError::Cancelled);
             let (outcome, message) = skill_error_outcome(err);
             emit_skill_update(
                 ctx,
@@ -461,7 +485,11 @@ async fn load_user_skill(
                 None,
                 Some(message.clone()),
             );
-            return Err(TurnOutcome::Error { message });
+            return Err(if cancelled {
+                TurnOutcome::Cancelled
+            } else {
+                TurnOutcome::Error { message }
+            });
         }
     };
     authorize_skill_read(ctx, prompt_id, &prepared, cancel).await?;
@@ -476,7 +504,19 @@ async fn load_user_skill(
         );
         return Err(TurnOutcome::Cancelled);
     }
-    let loaded = tokio::task::spawn_blocking(move || load_prepared(&prepared)).await;
+    let loaded = if let Some(source) = ctx.extensions.discovery_source() {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                emit_skill_update(ctx, prompt_id, None, Some(InvocationOutcome::Cancelled), None,
+                    Some("cancelled".into()));
+                return Err(TurnOutcome::Cancelled);
+            }
+            result = load_prepared_from(&prepared, source.as_ref()) => Ok(result),
+        }
+    } else {
+        tokio::task::spawn_blocking(move || load_prepared(&prepared)).await
+    };
     if cancel.is_cancelled() {
         emit_skill_update(
             ctx,
@@ -491,6 +531,7 @@ async fn load_user_skill(
     let loaded = match loaded {
         Ok(Ok(loaded)) => loaded,
         Ok(Err(err)) => {
+            let cancelled = matches!(&err, SkillError::Cancelled);
             let (outcome, message) = skill_error_outcome(err);
             emit_skill_update(
                 ctx,
@@ -500,7 +541,11 @@ async fn load_user_skill(
                 None,
                 Some(message.clone()),
             );
-            return Err(TurnOutcome::Error { message });
+            return Err(if cancelled {
+                TurnOutcome::Cancelled
+            } else {
+                TurnOutcome::Error { message }
+            });
         }
         Err(err) => {
             let message = format!("skill load failed: {err}");
@@ -749,12 +794,21 @@ pub(crate) async fn process_conversation_turn(
         };
         let sample_anchor = chat_request.anchor.clone();
         let mut req = match chat_request.request.into_builder() {
-                Ok(req) => req, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
-            };
-        if req.append_user_attachments(prompt_index, &attached.blocks).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
+            Ok(req) => req,
+            Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+        };
+        if req
+            .append_user_attachments(prompt_index, &attached.blocks)
+            .is_err()
+        {
+            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+        }
         let (token_estimate, images_omitted) =
             match budget_filtered_request(&mut req, ctx.accepts_images) {
-                Ok(estimate) => estimate, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+                Ok(estimate) => estimate,
+                Err(_) => {
+                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                }
             };
         let estimated_input_tokens = super::compact::compact_decision_tokens(
             ctx.accepts_images,
@@ -844,13 +898,26 @@ pub(crate) async fn process_conversation_turn(
         if images_omitted && !images_omitted_emitted.swap(true, Ordering::Relaxed) {
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
-        if stamp_reasoning(&mut req, &ctx).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
-        if let Some(permit) = sampling.as_ref() {
-            if req.set_route(permit.scope()).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
+        if stamp_reasoning(&mut req, &ctx).is_err() {
+            return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
         }
-        if let Err(error)=ctx.sampler.submit_for_turn(request_id.clone(),req.freeze(),Some(token_estimate),sampling.as_ref()) {
-            if error==sampler::SamplingAccessError::ContentBudgetExceeded {fail_content_budget(&ctx,&cancel);}
-            return TurnOutcome::Error {message:error.to_string()};
+        if let Some(permit) = sampling.as_ref() {
+            if req.set_route(permit.replay_scope()).is_err() {
+                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            }
+        }
+        if let Err(error) = ctx.sampler.submit_for_turn(
+            request_id.clone(),
+            req.freeze(),
+            Some(token_estimate),
+            sampling.as_ref(),
+        ) {
+            if error == sampler::SamplingAccessError::ContentBudgetExceeded {
+                fail_content_budget(&ctx, &cancel);
+            }
+            return TurnOutcome::Error {
+                message: error.to_string(),
+            };
         }
         let mut response = match drain_sample(
             ctx.sampler.clone(),
@@ -896,8 +963,10 @@ pub(crate) async fn process_conversation_turn(
                         &cancel,
                         &exec,
                         &mut turn,
-                        window,
-                        has_compaction_continuation,
+                        HardCompactWindow {
+                            window,
+                            has_compaction_continuation,
+                        },
                         &images_omitted_emitted,
                         sampling.as_ref(),
                     )
@@ -951,8 +1020,10 @@ pub(crate) async fn process_conversation_turn(
                     &cancel,
                     &exec,
                     &mut turn,
-                    window,
-                    has_compaction_continuation,
+                    HardCompactWindow {
+                        window,
+                        has_compaction_continuation,
+                    },
                     &images_omitted_emitted,
                     sampling.as_ref(),
                 )
@@ -994,13 +1065,24 @@ pub(crate) async fn process_conversation_turn(
                 Err(error) => return persistence_outcome(&ctx.events, error),
             };
             let mut req = match chat_request.request.into_builder() {
-                Ok(req) => req, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
+                Ok(req) => req,
+                Err(_) => {
+                    return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                }
             };
-            if req.append_user_attachments(prompt_index, &attached.blocks).is_err() { return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded); }
+            if req
+                .append_user_attachments(prompt_index, &attached.blocks)
+                .is_err()
+            {
+                return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded);
+            }
             let (token_estimate, _images_omitted) =
                 match budget_filtered_request(&mut req, ctx.accepts_images) {
-                Ok(estimate) => estimate, Err(_) => return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded),
-            };
+                    Ok(estimate) => estimate,
+                    Err(_) => {
+                        return persistence_outcome(&ctx.events, ChatError::ContentBudgetExceeded)
+                    }
+                };
             let ledger_effective = chat_request
                 .ledger
                 .effective_input_tokens(token_estimate.input_tokens());
@@ -1021,8 +1103,10 @@ pub(crate) async fn process_conversation_turn(
                     &cancel,
                     &exec,
                     &mut turn,
-                    window,
-                    has_compaction_continuation,
+                    HardCompactWindow {
+                        window,
+                        has_compaction_continuation,
+                    },
                     &images_omitted_emitted,
                     sampling.as_ref(),
                 )
@@ -1049,6 +1133,36 @@ pub(crate) async fn process_conversation_turn(
         let is_true_noop = is_true_noop_step(&tool_calls);
         identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
 
+        // A background Bash process can emit while any tool batch runs (for
+        // example get_task_output). Prepay before the batch and publish only
+        // after it completes, so the next sample waits for its accepted output
+        // prefix and the corresponding physical-write budget release.
+        let output_barrier = if ctx.events.has_processing() && !tool_calls.is_empty() {
+            let budget = ctx.events.budget();
+            let (receipt, received) =
+                match super::events::OutputBarrierReceipt::channel(budget.as_ref()) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        fail_content_budget(&ctx, &cancel);
+                        return TurnOutcome::Error {
+                            message: "content budget exceeded".into(),
+                        };
+                    }
+                };
+            let event = SessionEvent::OutputBarrier { receipt };
+            match ctx.events.prepare_event(event) {
+                Ok(prepared) => Some((prepared, received)),
+                Err(_) => {
+                    fail_content_budget(&ctx, &cancel);
+                    return TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
         let batch = if stop_reason == Some(StopReason::MaxTokens) {
             fail_truncated_tool_calls(tool_calls, &ctx, &exec.tools, &cancel).await
         } else {
@@ -1056,6 +1170,20 @@ pub(crate) async fn process_conversation_turn(
         };
         match batch {
             ToolBatch::Continue => {
+                if let Some((prepared, received)) = output_barrier {
+                    if prepared.send().is_err() {
+                        return TurnOutcome::Error {
+                            message: "output delivery was not confirmed".into(),
+                        };
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return TurnOutcome::Cancelled,
+                        result = received.wait() => if result.is_err() {
+                            return TurnOutcome::Error { message: "output delivery was not confirmed".into() };
+                        },
+                    }
+                }
                 let next_turn = tool_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
                     if next_turn > limit {
@@ -1276,7 +1404,13 @@ fn flush_text(
 ) -> Option<SampleOut> {
     let held = pending_text.take()?;
     if !*opened_text && events.is_reliable() {
-        if let Ok(super::events::DisplayAllocation { id, source, reservation, sender }) = events.display_id(protocol::DisplayKind::Assistant) {
+        if let Ok(super::events::DisplayAllocation {
+            id,
+            source,
+            reservation,
+            sender,
+        }) = events.display_id(protocol::DisplayKind::Assistant)
+        {
             if let Some(out) = deliver_session(
                 &sender,
                 sampler,
@@ -1295,7 +1429,9 @@ fn flush_text(
         if events.budget_failed() {
             sampler.cancel(request_id);
             cancel.cancel();
-            return Some(SampleOut::Outcome(TurnOutcome::Error { message: "content budget exceeded".into() }));
+            return Some(SampleOut::Outcome(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            }));
         }
         *opened_text = true;
     }
@@ -1499,14 +1635,15 @@ impl Drop for FinishGuard {
 }
 
 pub(crate) fn spawn_turn_supervisor(
-    prompt_id: String,
     key: TurnKey,
     start_input: TurnStart,
     cancel: CancellationToken,
     finished_tx: mpsc::UnboundedSender<TurnFinished>,
     ctx: TurnCtx,
     start: oneshot::Receiver<()>,
+    admitted_sampling: Option<TurnSampling>,
 ) -> (JoinHandle<()>, AbortHandle) {
+    let prompt_id = key.prompt_id.clone();
     let mut ctx = ctx;
     if ctx.events.is_reliable() {
         ctx.events = ctx.events.scoped_turn(&prompt_id, key.generation);
@@ -1583,7 +1720,10 @@ pub(crate) fn spawn_turn_supervisor(
             tools: snapshot.tools,
             extension_context: snapshot.extension_context,
         };
-        let sampling = match ctx.sampler.begin_execution() {
+        let sampling = match admitted_sampling
+            .map(Ok)
+            .unwrap_or_else(|| ctx.sampler.begin_execution())
+        {
             Ok(TurnSampling::Native) => None,
             Ok(TurnSampling::Guarded(permit)) => Some(permit),
             Err(_) => {
@@ -1698,39 +1838,97 @@ mod tests {
     async fn native_identity_pending_sampler_accepts_actual_fallback_but_not_arbitrary_assistant() {
         for native in [true, false] {
             let dir = tempfile::tempdir().unwrap();
-            let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into()).await.unwrap();
+            let chat = ChatStateHandle::spawn(dir.path().join("session.jsonl"), "sys".into())
+                .await
+                .unwrap();
             let started = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
             let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
-                started: started.clone(), release: release.clone(),
-                events: vec![SamplingEvent::Completed { request_id: String::new(), response: ConversationResponse::assistant("ordinary provider", vec![]) }],
+                started: started.clone(),
+                release: release.clone(),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("ordinary provider", vec![]),
+                }],
             }]);
-            let handle = AgentHost::new_session_with_handles(dir.path().to_path_buf(), AgentDefinition::builtin(), sampler,
-                chat.clone(), Arc::new(AtomicPermission::deny_by_default()), test_wiring());
+            let handle = AgentHost::new_session_with_handles(
+                dir.path().to_path_buf(),
+                AgentDefinition::builtin(),
+                sampler,
+                chat.clone(),
+                Arc::new(AtomicPermission::deny_by_default()),
+                test_wiring(),
+            );
             let _events = handle.subscribe().unwrap();
             let (tx, rx) = oneshot::channel();
-            handle.send(SessionCommand::Prompt { accepted_to: None, client_submission: None,
-                prompt_id: "identity-interleaved".into(), text: "hi".into(), route: FollowUpRoute::Queue,
-                respond_to: tx, image_spans: Vec::new() });
-            timeout(Duration::from_secs(3), started.notified()).await.unwrap();
+            handle.send(SessionCommand::Prompt {
+                accepted_to: None,
+                client_submission: None,
+                prompt_id: "identity-interleaved".into(),
+                text: "hi".into(),
+                route: FollowUpRoute::Queue,
+                respond_to: tx,
+                image_spans: Vec::new(),
+            });
+            timeout(Duration::from_secs(3), started.notified())
+                .await
+                .unwrap();
             let budget = protocol::ContentBudget::new(256, 1024 * 1024);
-            let mut request = if native { Some(chat.prepare_native_assistant("actual fallback", &budget).unwrap()) } else { None };
-            if let Some(request) = &mut request { request.resume().await.unwrap(); }
-            else {
+            let mut request = if native {
+                Some(
+                    chat.prepare_native_assistant("actual fallback", &budget)
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            if let Some(request) = &mut request {
+                request.resume().await.unwrap();
+            } else {
                 let mut forged = ConversationItem::assistant("arbitrary assistant", vec![]);
-                if let ConversationItem::Assistant(a) = &mut forged { a.display = Some(protocol::NativeAssistantDisplay { id: "forged-display".into(), source: protocol::DisplaySource {
-                    owner: protocol::ExecutionOwner { session_id: "session".into(), executor_id: Some("session".into()), turn_id: Some("identity-interleaved".into()) }, history_epoch: 0,
-                } }); }
+                if let ConversationItem::Assistant(a) = &mut forged {
+                    a.display = Some(protocol::NativeAssistantDisplay {
+                        id: "forged-display".into(),
+                        source: protocol::DisplaySource {
+                            owner: protocol::ExecutionOwner {
+                                session_id: "session".into(),
+                                executor_id: Some("session".into()),
+                                turn_id: Some("identity-interleaved".into()),
+                            },
+                            history_epoch: 0,
+                        },
+                    });
+                }
                 chat.push_item(forged).await.unwrap();
             }
             release.notify_one();
             let outcome = timeout(Duration::from_secs(3), rx).await.unwrap().unwrap();
             if native {
-                assert_eq!(outcome, TurnOutcome::Completed { final_text: "ordinary provider".into() }, "an actual original native fallback must coexist with the pending sample");
+                assert_eq!(
+                    outcome,
+                    TurnOutcome::Completed {
+                        final_text: "ordinary provider".into()
+                    },
+                    "an actual original native fallback must coexist with the pending sample"
+                );
                 let items = chat.items().await.unwrap();
-                let bodies: Vec<_> = items.iter().filter_map(|item| if let ConversationItem::Assistant(a) = item { Some(a.content.as_str()) } else { None }).collect();
+                let bodies: Vec<_> = items
+                    .iter()
+                    .filter_map(|item| {
+                        if let ConversationItem::Assistant(a) = item {
+                            Some(a.content.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
                 assert_eq!(bodies, ["actual fallback", "ordinary provider"]);
-            } else { assert!(matches!(outcome, TurnOutcome::Error { .. }), "arbitrary Assistant must still invalidate the request anchor"); }
+            } else {
+                assert!(
+                    matches!(outcome, TurnOutcome::Error { .. }),
+                    "arbitrary Assistant must still invalidate the request anchor"
+                );
+            }
         }
     }
 
@@ -1843,6 +2041,9 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds, vec!["system", "user", "reasoning", "assistant"]);
+        // Close the actor and join its actual history writer before reloading.
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
         // Reloading JSONL preserves the scope and opaque bytes.
         let reloaded = ChatStateHandle::load(dir.path().join("s.jsonl"), "sys".into())
             .await
@@ -1941,6 +2142,8 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| matches!(item, ConversationItem::BackendToolCall(_))));
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
         let reloaded = ChatStateHandle::load(dir.path().join("s.jsonl"), "sys".into())
             .await
             .unwrap();

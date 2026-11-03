@@ -138,6 +138,9 @@ pub async fn kill_task(
     let outcome = match outcome {
         tools::KillOutcome::Killed => "killed",
         tools::KillOutcome::AlreadyExited => "alreadyExited",
+        tools::KillOutcome::Unconfirmed => {
+            return Err(Error::internal_error().data("task termination or cleanup is unconfirmed"));
+        }
         tools::KillOutcome::NotFound => "notFound",
     };
     Ok(KillResponse {

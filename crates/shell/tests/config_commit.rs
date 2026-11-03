@@ -870,7 +870,8 @@ async fn config_notification_is_funded_before_the_permission_side_effect() {
     let path = dir.path().join("session.jsonl");
     let budget = protocol::ContentBudget::new(4096, 2 * 1024 * 1024);
     let processing = shell::EventProcessingAdmission::new(budget.clone(), |event, _| {
-        shell::EventProcessingEstimate { workspace_items: 0,
+        shell::EventProcessingEstimate {
+            workspace_items: 0,
             workspace_bytes: if matches!(event, SessionEvent::ConfigCommitted { .. }) {
                 1024
             } else {

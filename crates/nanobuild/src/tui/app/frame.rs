@@ -388,9 +388,9 @@ impl TuiView {
         });
         let paint_rail = rail_lines.is_some() && screen.rail.width > 0 && screen.rail.height > 0;
         let rail_area = screen.rail;
-        let todo_lines = if rail_frame.as_ref().is_some_and(|frame| frame.todo_rows > 0) {
-            Vec::new()
-        } else if screen.todo_list.height == 0 {
+        let todo_lines = if rail_frame.as_ref().is_some_and(|frame| frame.todo_rows > 0)
+            || screen.todo_list.height == 0
+        {
             Vec::new()
         } else if self.todo_hidden {
             render_todo_summary(&self.todos, screen.todo_list.width as usize, palette)
@@ -1212,8 +1212,7 @@ fn is_grouped_number(text: &str) -> bool {
     if text.is_empty() || text.starts_with(',') || text.ends_with(',') {
         return false;
     }
-    let mut index = 0usize;
-    for ch in text.chars().rev() {
+    for (index, ch) in text.chars().rev().enumerate() {
         if index % 4 == 3 {
             if ch != ',' {
                 return false;
@@ -1221,7 +1220,6 @@ fn is_grouped_number(text: &str) -> bool {
         } else if !ch.is_ascii_digit() {
             return false;
         }
-        index += 1;
     }
     true
 }

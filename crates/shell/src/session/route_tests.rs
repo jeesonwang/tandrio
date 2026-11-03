@@ -826,6 +826,7 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
         .await
         .unwrap();
     let catalogued_path = catalogued.path();
+    catalogued.shutdown_history().await.unwrap();
     drop(catalogued);
     let resumed_catalog = AgentHost::new_session_with_max_turns(
         cwd.clone(),
@@ -855,6 +856,7 @@ async fn session_route_resume_and_rewind_publish_live_slot() {
         .await
         .unwrap();
     let beta_path = recorded_beta.path();
+    recorded_beta.shutdown_history().await.unwrap();
     drop(recorded_beta);
     let resumed_beta = AgentHost::new_session_with_max_turns(
         cwd,

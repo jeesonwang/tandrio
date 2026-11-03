@@ -77,12 +77,16 @@ pub async fn run_headless(
     }
 
     let outcome = outcome.expect("loop exits only with outcome");
-    let code = match outcome {
+    let mut code = match outcome {
         TurnOutcome::Completed { final_text } => {
             let _ = writeln!(stdout, "{final_text}");
             0
         }
         TurnOutcome::Empty => 0,
+        TurnOutcome::PermissionDenied => {
+            let _ = writeln!(stderr, "permission denied");
+            1
+        }
         TurnOutcome::Cancelled => {
             let _ = writeln!(stderr, "cancelled");
             1
@@ -136,10 +140,16 @@ pub async fn run_headless(
     if let Err(err) = handle.shutdown_subagents().await {
         let target = crate::session_ui::subagent_failure_target(&err);
         let _ = writeln!(stderr, "subagent cleanup failed: {target}");
-        if code == 0 {
-            return 1;
-        }
-        return code;
+        code = 1;
+    }
+    drop(events);
+    if let Err(err) = handle.shutdown().await {
+        let _ = writeln!(stderr, "session cleanup failed: {err}");
+        return 1;
+    }
+    if let Err(err) = handle.shutdown_history().await {
+        let _ = writeln!(stderr, "history cleanup failed: {err}");
+        return 1;
     }
     code
 }
@@ -172,14 +182,14 @@ fn write_headless_event(
                 write_line(stderr, prompt_text)?;
             }
         }
-        SessionEvent::ToolOutputDelta { text, .. } => {
+        SessionEvent::ToolOutputDelta { text, .. } | SessionEvent::ToolOutputBytes { text, .. } => {
             write!(stderr, "{text}")?;
             stderr.flush()?;
         }
         SessionEvent::Error { message } => {
             writeln!(stderr, "{message}")?;
         }
-        SessionEvent::CommandsChanged { .. } => {},
+        SessionEvent::CommandsChanged { .. } => {}
         SessionEvent::Notice { text } => {
             writeln!(stderr, "{text}")?;
         }
@@ -238,6 +248,21 @@ pub fn merge_stdin_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_prints_text_from_byte_output() {
+        let mut out = Vec::new();
+        let mut generation = 0;
+        let mut images_omitted = false;
+        let event = SessionEvent::ToolOutputBytes {
+            call_id: "call".into(),
+            name: "bash".into(),
+            text: "hello�".into(),
+            bytes: vec![b'h', b'e', b'l', b'l', b'o', 0xff],
+        };
+        write_headless_event(&mut out, &event, &mut generation, &mut images_omitted).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "hello�");
+    }
 
     #[test]
     fn todo_write_headless_prints_prompt_and_failure_body() {

@@ -42,6 +42,28 @@ use crate::subagents::{
 
 const EXTENSION_BUSY: &str = "busy";
 
+struct ClientSkillRequest {
+    prompt_id: String,
+    name: String,
+    args: String,
+    original_input: String,
+    image_spans: Vec<ImageSpan>,
+    client_submission: ClientSubmission,
+    accepted_to: oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>,
+    respond_to: oneshot::Sender<TurnOutcome>,
+}
+
+struct PromptRequest {
+    prompt_id: String,
+    text: String,
+    image_spans: Vec<ImageSpan>,
+    route: FollowUpRoute,
+    respond_to: oneshot::Sender<TurnOutcome>,
+    accepted_to: Option<oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>>,
+    client_submission: Option<ClientSubmission>,
+    start_if_idle: bool,
+}
+
 struct QueuedPrompt {
     prompt_id: String,
     request: TurnRequest,
@@ -235,121 +257,283 @@ impl SessionActor {
     /// can leave the queue once, then its worker closes admission and retires.
     /// A deferred local echo adds one replacement by its `-run` row. Each live
     /// lease has one resolution. Repeated external edits/leases prepare anew.
-    fn prepare_queue_change(&self, extra: Option<(&str, &TurnRequest, bool, bool)>, new_lease: bool) -> Result<Option<super::events::PreparedQueueFunding>, ()> {
-        if self.turn_ctx.events.is_closed() { return Err(()); }
-        let Some(budget) = self.turn_ctx.events.queue_budget() else { return Ok(None); };
+    fn prepare_queue_change(
+        &self,
+        extra: Option<(&str, &TurnRequest, bool, bool)>,
+        new_lease: bool,
+    ) -> Result<Option<super::events::PreparedQueueFunding>, ()> {
+        if self.turn_ctx.events.is_closed() {
+            return Err(());
+        }
+        let Some(budget) = self.turn_ctx.events.queue_budget() else {
+            return Ok(None);
+        };
         let mut bytes = std::mem::size_of::<SessionEvent>();
         let mut longest_id = self.running.as_ref().map_or("", |r| r.prompt_id.as_str());
-        let mut future = self.running.as_ref().map_or(0, |r| 1 + usize::from(r.admission_open));
+        let mut future = self
+            .running
+            .as_ref()
+            .map_or(0, |r| 1 + usize::from(r.admission_open));
         for row in &self.queued {
             bytes = bytes.saturating_add(queue_row_bytes(&row.prompt_id, &row.request));
-            if row.prompt_id.len() > longest_id.len() { longest_id = &row.prompt_id; }
-            future += 1 + usize::from(!row.local_only || row.release_to_turn) * 2 + usize::from(row.release_to_turn);
+            if row.prompt_id.len() > longest_id.len() {
+                longest_id = &row.prompt_id;
+            }
+            future += 1
+                + usize::from(!row.local_only || row.release_to_turn) * 2
+                + usize::from(row.release_to_turn);
         }
         if let Some((id, request, local, deferred)) = extra {
             bytes = bytes.saturating_add(queue_row_bytes(id, request));
-            if id.len() > longest_id.len() { longest_id = id; }
+            if id.len() > longest_id.len() {
+                longest_id = id;
+            }
             future += 1 + usize::from(!local || deferred) * 2 + usize::from(deferred);
         }
         // A deferred echo's future id is exactly the current id plus "-run".
-        let deferred_rows = self.queued.iter().filter(|r| r.release_to_turn).count() + usize::from(extra.is_some_and(|e| e.3));
+        let deferred_rows = self.queued.iter().filter(|r| r.release_to_turn).count()
+            + usize::from(extra.is_some_and(|e| e.3));
         let suffix = usize::from(deferred_rows != 0) * "-run".len();
         let max_id_bytes = longest_id.len().saturating_add(suffix);
-        bytes = bytes.saturating_add(max_id_bytes.saturating_mul(2)).saturating_add(deferred_rows * "-run".len());
-        let sample_hold = budget.try_reserve(0, bytes.saturating_add(if deferred_rows == 0 { 0 } else { max_id_bytes })).map_err(|_| ())?;
+        bytes = bytes
+            .saturating_add(max_id_bytes.saturating_mul(2))
+            .saturating_add(deferred_rows * "-run".len());
+        let sample_hold = budget
+            .try_reserve(
+                0,
+                bytes.saturating_add(if deferred_rows == 0 { 0 } else { max_id_bytes }),
+            )
+            .map_err(|_| ())?;
         let mut queued = Vec::with_capacity(self.queued.len() + usize::from(extra.is_some()));
         for row in &self.queued {
             let mut view = queued_prompt_view(row);
-            if row.release_to_turn { view.prompt_id = deferred_queue_id(&row.prompt_id); }
+            if row.release_to_turn {
+                view.prompt_id = deferred_queue_id(&row.prompt_id);
+            }
             queued.push(view);
         }
         if let Some((id, request, _, deferred)) = extra {
             let mut view = queue_request_view(id, request, false, false);
-            if deferred { view.prompt_id = deferred_queue_id(id); }
+            if deferred {
+                view.prompt_id = deferred_queue_id(id);
+            }
             queued.push(view);
         }
         let mut id = String::with_capacity(max_id_bytes);
         id.push_str(longest_id);
-        if suffix != 0 { id.push_str("-run"); }
-        let sample = SessionEvent::PromptQueueState { running_prompt_id: Some(id.clone()), running_key: Some(TurnKey { prompt_id: id, generation: u64::MAX }), queued };
+        if suffix != 0 {
+            id.push_str("-run");
+        }
+        let sample = SessionEvent::PromptQueueState {
+            running_prompt_id: Some(id.clone()),
+            running_key: Some(TurnKey {
+                prompt_id: id,
+                generation: u64::MAX,
+            }),
+            queued,
+        };
         // One immediate snapshot and a prospective row's PromptQueued notice,
         // plus exactly the remaining lifecycle edges.
-        let slots = 1 + future + self.active_leases.len() + usize::from(new_lease) + usize::from(extra.is_some());
+        let slots = 1
+            + future
+            + self.active_leases.len()
+            + usize::from(new_lease)
+            + usize::from(extra.is_some());
         let payload = super::events::event_payload_bytes(&sample);
-        let SessionEvent::PromptQueueState { queued, .. } = &sample else { unreachable!() };
+        let SessionEvent::PromptQueueState { queued, .. } = &sample else {
+            unreachable!()
+        };
         let mirror_bytes = max_id_bytes.saturating_mul(2);
-        let preview_bytes = std::mem::size_of::<super::QueuePreviews>() + 2 * std::mem::size_of::<usize>()
-            + queued.iter().map(|row| std::mem::size_of::<String>() + row.preview.len()).sum::<usize>();
-        let owners = payload.saturating_add(mirror_bytes).saturating_add(preview_bytes);
-        let prepared = self.turn_ctx.events.prepare_queue_funding(self.queue_funding.as_ref(), &sample, slots, owners);
+        let preview_bytes = std::mem::size_of::<super::QueuePreviews>()
+            + 2 * std::mem::size_of::<usize>()
+            + queued
+                .iter()
+                .map(|row| std::mem::size_of::<String>() + row.preview.len())
+                .sum::<usize>();
+        let owners = payload
+            .saturating_add(mirror_bytes)
+            .saturating_add(preview_bytes);
+        let prepared = self.turn_ctx.events.prepare_queue_funding(
+            self.queue_funding.as_ref(),
+            &sample,
+            slots,
+            owners,
+        );
         drop((sample, sample_hold));
         prepared
     }
 
     fn commit_queue_change(&mut self, prepared: Option<super::events::PreparedQueueFunding>) {
-        if let Some(prepared) = prepared { prepared.commit(&mut self.queue_funding); }
+        if let Some(prepared) = prepared {
+            prepared.commit(&mut self.queue_funding);
+        }
     }
 
     fn queue_unchanged(&self) -> bool {
-        let Some((SessionEvent::PromptQueueState { running_prompt_id, running_key, queued }, _)) = &self.last_queue_state else { return false; };
+        let Some((
+            SessionEvent::PromptQueueState {
+                running_prompt_id,
+                running_key,
+                queued,
+            },
+            _,
+        )) = &self.last_queue_state
+        else {
+            return false;
+        };
         running_prompt_id.as_deref() == self.running.as_ref().map(|r| r.prompt_id.as_str())
-            && running_key.as_ref() == self.running.as_ref().filter(|r| r.admission_open).map(|r| &r.key)
+            && running_key.as_ref()
+                == self
+                    .running
+                    .as_ref()
+                    .filter(|r| r.admission_open)
+                    .map(|r| &r.key)
             && queued.len() == self.queued.len()
             && queued.iter().zip(&self.queued).all(|(view, row)| {
                 let (text, images) = queue_request_parts(&row.request);
-                view.prompt_id == row.prompt_id && view.text == text && view.image_spans == images
-                    && view.inject == row.inject_target.is_some() && view.leased == row.lease_id.is_some()
-                    && view.kind == if matches!(row.request, TurnRequest::Prompt { .. }) { QueuedKind::Prompt } else { QueuedKind::Skill }
+                view.prompt_id == row.prompt_id
+                    && view.text == text
+                    && view.image_spans == images
+                    && view.inject == row.inject_target.is_some()
+                    && view.leased == row.lease_id.is_some()
+                    && view.kind
+                        == if matches!(row.request, TurnRequest::Prompt { .. }) {
+                            QueuedKind::Prompt
+                        } else {
+                            QueuedKind::Skill
+                        }
             })
     }
 
     fn publish_queue_state(&mut self) {
         if self.turn_ctx.events.queue_budget().is_some() && self.queue_unchanged() {
-            if self.running.is_none() && self.queued.is_empty() && self.active_leases.is_empty() { self.queue_funding = None; }
+            if self.running.is_none() && self.queued.is_empty() && self.active_leases.is_empty() {
+                self.queue_funding = None;
+            }
             return;
         }
         let bytes = std::mem::size_of::<SessionEvent>()
-            + self.running.as_ref().map_or(0, |r| r.prompt_id.len() + if r.admission_open { r.key.prompt_id.len() } else { 0 })
-            + self.queued.iter().map(|r| queue_row_bytes(&r.prompt_id, &r.request)).sum::<usize>();
+            + self.running.as_ref().map_or(0, |r| {
+                r.prompt_id.len()
+                    + if r.admission_open {
+                        r.key.prompt_id.len()
+                    } else {
+                        0
+                    }
+            })
+            + self
+                .queued
+                .iter()
+                .map(|r| queue_row_bytes(&r.prompt_id, &r.request))
+                .sum::<usize>();
         // Empty initial state has no accepted obligation yet. It still follows
         // ordinary admission; accepted lifecycle paths never replenish here.
         if self.queue_funding.is_none() && self.turn_ctx.events.queue_budget().is_some() {
             match self.prepare_queue_change(None, false) {
                 Ok(prepared) => self.commit_queue_change(prepared),
-                Err(()) => { self.fail_queue_budget(); return; }
+                Err(()) => {
+                    self.fail_queue_budget();
+                    return;
+                }
             }
         }
-        let mirror_bytes = self.running.as_ref().map_or(0, |r| r.prompt_id.len() + if r.admission_open { r.key.prompt_id.len() } else { 0 });
-        let preview_bytes = std::mem::size_of::<super::QueuePreviews>() + 2 * std::mem::size_of::<usize>()
-            + self.queued.iter().map(|r| std::mem::size_of::<String>() + preview_line(queue_request_parts(&r.request).0, 80).len()).sum::<usize>();
-        let source_and_cache = self.queue_funding.as_ref().map(|f| {
-            let source = f.workspace.take(1, bytes)?;
-            let cache = f.workspace.take(0, bytes)?;
-            let mirror = f.workspace.take(0, mirror_bytes)?;
-            let previews = f.workspace.take(0, preview_bytes)?;
-            Ok::<_, protocol::BudgetExceeded>((source, cache, mirror, previews))
-        }).transpose();
-        let owners = match source_and_cache { Ok(owners) => owners, Err(_) => { self.fail_queue_budget(); return; } };
-        let running_key = self.running.as_ref().filter(|run| run.admission_open).map(|run| run.key.clone());
+        let mirror_bytes = self.running.as_ref().map_or(0, |r| {
+            r.prompt_id.len()
+                + if r.admission_open {
+                    r.key.prompt_id.len()
+                } else {
+                    0
+                }
+        });
+        let preview_bytes = std::mem::size_of::<super::QueuePreviews>()
+            + 2 * std::mem::size_of::<usize>()
+            + self
+                .queued
+                .iter()
+                .map(|r| {
+                    std::mem::size_of::<String>()
+                        + preview_line(queue_request_parts(&r.request).0, 80).len()
+                })
+                .sum::<usize>();
+        let source_and_cache = self
+            .queue_funding
+            .as_ref()
+            .map(|f| {
+                let source = f.workspace.take(1, bytes)?;
+                let cache = f.workspace.take(0, bytes)?;
+                let mirror = f.workspace.take(0, mirror_bytes)?;
+                let previews = f.workspace.take(0, preview_bytes)?;
+                Ok::<_, protocol::BudgetExceeded>((source, cache, mirror, previews))
+            })
+            .transpose();
+        let owners = match source_and_cache {
+            Ok(owners) => owners,
+            Err(_) => {
+                self.fail_queue_budget();
+                return;
+            }
+        };
+        let running_key = self
+            .running
+            .as_ref()
+            .filter(|run| run.admission_open)
+            .map(|run| run.key.clone());
         let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
         let queued: Vec<_> = self.queued.iter().map(queued_prompt_view).collect();
         let parent_input_pending = queued.iter().any(|row| !row.leased);
-        let event = SessionEvent::PromptQueueState { running_prompt_id, running_key, queued };
-        let (source_cache, mirror, preview_hold) = if let Some((source, cache, mirror, previews)) = owners {
-            (Some((source, cache)), Some(mirror), Some(previews))
-        } else { (None, None, None) };
-        let SessionEvent::PromptQueueState { running_prompt_id, running_key, queued } = &event else { unreachable!() };
+        let event = SessionEvent::PromptQueueState {
+            running_prompt_id,
+            running_key,
+            queued,
+        };
+        let (source_cache, mirror, preview_hold) =
+            if let Some((source, cache, mirror, previews)) = owners {
+                (Some((source, cache)), Some(mirror), Some(previews))
+            } else {
+                (None, None, None)
+            };
+        let SessionEvent::PromptQueueState {
+            running_prompt_id,
+            running_key,
+            queued,
+        } = &event
+        else {
+            unreachable!()
+        };
         self.hub.parent_input.set_pending(parent_input_pending);
-        self.hub.admission.set_queue(running_prompt_id.clone(), running_key.clone(), parent_input_pending, !self.queued.is_empty(), mirror);
+        self.hub.admission.set_queue(
+            running_prompt_id.clone(),
+            running_key.clone(),
+            parent_input_pending,
+            !self.queued.is_empty(),
+            mirror,
+        );
         let previews = queued.iter().map(|row| row.preview.clone()).collect();
-        *self.hub.queue_preview.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(super::QueuePreviews { rows: previews, _funding: preview_hold });
+        *self
+            .hub
+            .queue_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(super::QueuePreviews {
+            rows: previews,
+            _funding: preview_hold,
+        });
         let result = if let Some((source, cache)) = source_cache {
             let cached = event.clone();
-            let result = self.turn_ctx.events.send_queue_prepaid(event, source, self.queue_funding.as_mut().expect("paid queue"));
-            if result.is_ok() { self.last_queue_state = Some((cached, cache)); }
+            let result = self.turn_ctx.events.send_queue_prepaid(
+                event,
+                source,
+                self.queue_funding.as_mut().expect("paid queue"),
+            );
+            if result.is_ok() {
+                self.last_queue_state = Some((cached, cache));
+            }
             result
-        } else { self.turn_ctx.events.send(event) };
-        if matches!(result, Err(SessionSendError::Budget(_))) { self.fail_queue_budget(); }
+        } else {
+            self.turn_ctx.events.send(event)
+        };
+        if matches!(result, Err(SessionSendError::Budget(_))) {
+            self.fail_queue_budget();
+        }
         if self.running.is_none() && self.queued.is_empty() && self.active_leases.is_empty() {
             self.queue_funding = None;
         }
@@ -405,7 +589,9 @@ impl SessionActor {
     }
 
     fn has_active_lease_for_key(&self, key: &TurnKey) -> bool {
-        self.active_leases.values().any(|lease| &lease.target == key)
+        self.active_leases
+            .values()
+            .any(|lease| &lease.target == key)
             || self.queued.iter().any(|prompt| {
                 prompt.lease_id.is_some() && prompt.inject_target.as_ref() == Some(key)
             })
@@ -517,17 +703,17 @@ impl SessionActor {
         self.publish_queue_state();
     }
 
-    async fn handle_skill_client(
-        &mut self,
-        prompt_id: String,
-        name: String,
-        args: String,
-        original_input: String,
-        image_spans: Vec<ImageSpan>,
-        client_submission: ClientSubmission,
-        accepted_to: oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>,
-        respond_to: oneshot::Sender<TurnOutcome>,
-    ) {
+    async fn handle_skill_client(&mut self, request: ClientSkillRequest) {
+        let ClientSkillRequest {
+            prompt_id,
+            name,
+            args,
+            original_input,
+            image_spans,
+            client_submission,
+            accepted_to,
+            respond_to,
+        } = request;
         if self.cancel_episode.is_some() {
             client_submission.reclaim();
             let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
@@ -554,7 +740,14 @@ impl SessionActor {
             });
             return;
         }
-        let cancel = CancellationToken::new();
+        let immediate = self.waiting_user.then(|| {
+            self.hub
+                .register_immediate_turn_cancel(client_submission.turn_cancel())
+        });
+        let cancel = immediate
+            .as_ref()
+            .map(|owner| owner.token.clone())
+            .unwrap_or_default();
         let loaded = super::turn::load_user_skill_for_client(
             &prompt_id,
             &name,
@@ -573,16 +766,24 @@ impl SessionActor {
                 return;
             }
         };
-        let request = TurnRequest::Skill { name, args, original_input, image_spans };
-        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
-            Ok(prepared) => prepared,
-            Err(()) => {
-                client_submission.reclaim();
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
-                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
-                return;
-            }
+        let request = TurnRequest::Skill {
+            name,
+            args,
+            original_input,
+            image_spans,
         };
+        let queue_prepared =
+            match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    client_submission.reclaim();
+                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = respond_to.send(TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    });
+                    return;
+                }
+            };
         let completion = match self.turn_ctx.events.prepare_completion(&prompt_id) {
             Ok(prepared) => prepared,
             Err(()) => {
@@ -632,14 +833,17 @@ impl SessionActor {
                     return;
                 }
                 self.commit_queue_change(queue_prepared);
-                if self.start_turn_input(
-                    prompt_id,
-                    TurnStart {
-                        request,
-                        persisted_prompt_index: Some(index),
-                    },
-                    respond_to,
-                ) {
+                let start = TurnStart {
+                    request,
+                    persisted_prompt_index: Some(index),
+                };
+                let started = if self.waiting_user {
+                    self.start_waiting_answer(prompt_id, start, respond_to, true, immediate)
+                        .await
+                } else {
+                    self.start_turn_input(prompt_id, start, respond_to)
+                };
+                if started {
                     self.publish_queue_state();
                 }
             }
@@ -651,17 +855,17 @@ impl SessionActor {
         }
     }
 
-    async fn handle_prompt(
-        &mut self,
-        prompt_id: String,
-        text: String,
-        image_spans: Vec<ImageSpan>,
-        route: FollowUpRoute,
-        respond_to: oneshot::Sender<TurnOutcome>,
-        accepted_to: Option<oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>>,
-        client_submission: Option<ClientSubmission>,
-        start_if_idle: bool,
-    ) {
+    async fn handle_prompt(&mut self, request: PromptRequest) {
+        let PromptRequest {
+            prompt_id,
+            text,
+            image_spans,
+            route,
+            respond_to,
+            accepted_to,
+            client_submission,
+            start_if_idle,
+        } = request;
         if self.cancel_episode.is_some() {
             if let Some(submission) = client_submission {
                 submission.reclaim();
@@ -735,14 +939,19 @@ impl SessionActor {
             self.insert_client_and_start(queued, false).await;
             return;
         }
-        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
-            Ok(prepared) => prepared,
-            Err(()) => {
-                if let Some(accepted) = accepted_to { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
-                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
-                return;
-            }
-        };
+        let queue_prepared =
+            match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    if let Some(accepted) = accepted_to {
+                        let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                    }
+                    let _ = respond_to.send(TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    });
+                    return;
+                }
+            };
         let completion = {
             match self.turn_ctx.events.prepare_completion(&prompt_id) {
                 Ok(prepared) => Some(prepared),
@@ -757,17 +966,28 @@ impl SessionActor {
                 }
             }
         };
-        if accepted_to.is_some() && !strict_steer {
-            let _ = accepted_to.expect("checked reply").send(Err(chat::PromptInsertError::NotInserted));
-            let _ = respond_to.send(TurnOutcome::Error { message: "prompt was not inserted".into() });
-            return;
+        if !strict_steer {
+            if let Some(accepted_to) = accepted_to {
+                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = respond_to.send(TurnOutcome::Error {
+                    message: "prompt was not inserted".into(),
+                });
+                return;
+            }
         }
         if let Some(accepted_to) = accepted_to {
             if strict_steer {
-                if accepted_to.send(Ok(chat::PromptAccepted {
-                    message_id: prompt_id.clone(), prompt_id: prompt_id.clone(), history_epoch: 0,
-                })).is_err() {
-                    let _ = respond_to.send(TurnOutcome::Error { message: "prompt was not inserted".into() });
+                if accepted_to
+                    .send(Ok(chat::PromptAccepted {
+                        message_id: prompt_id.clone(),
+                        prompt_id: prompt_id.clone(),
+                        history_epoch: 0,
+                    }))
+                    .is_err()
+                {
+                    let _ = respond_to.send(TurnOutcome::Error {
+                        message: "prompt was not inserted".into(),
+                    });
                     return;
                 }
             } else {
@@ -786,10 +1006,22 @@ impl SessionActor {
             self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
-        if self.start_turn(prompt_id, request, respond_to) {
-            if self.waiting_user {
-                let _ = self.consume_waiting_question().await;
-            }
+        let started = if self.waiting_user {
+            self.start_waiting_answer(
+                prompt_id,
+                TurnStart {
+                    request,
+                    persisted_prompt_index: None,
+                },
+                respond_to,
+                false,
+                None,
+            )
+            .await
+        } else {
+            self.start_turn(prompt_id, request, respond_to)
+        };
+        if started {
             self.publish_queue_state();
         }
     }
@@ -850,16 +1082,16 @@ impl SessionActor {
             });
             return;
         };
-        self.handle_skill_client(
+        self.handle_skill_client(ClientSkillRequest {
             prompt_id,
             name,
             args,
             original_input,
             image_spans,
-            submission,
+            client_submission: submission,
             accepted_to,
             respond_to,
-        )
+        })
         .await;
     }
 
@@ -869,8 +1101,14 @@ impl SessionActor {
             self.start_next_queued();
             return;
         };
+        let immediate = (self.waiting_user && !queued.local_only).then(|| {
+            self.hub
+                .register_immediate_turn_cancel(submission.turn_cancel())
+        });
         if self.turn_ctx.sampling_blocked && self.running.is_none() {
-            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
+            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                self.local_hold = None;
+            }
             submission.reclaim();
             if let Some(accepted_to) = queued.accepted_to.take() {
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
@@ -881,7 +1119,9 @@ impl SessionActor {
             return;
         }
         if !turn_request_spans_ok(&queued.request) {
-            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
+            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                self.local_hold = None;
+            }
             submission.reclaim();
             if let Some(accepted_to) = queued.accepted_to.take() {
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
@@ -892,7 +1132,9 @@ impl SessionActor {
             return;
         }
         let TurnRequest::Prompt { text, image_spans } = &queued.request else {
-            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
+            if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                self.local_hold = None;
+            }
             submission.reclaim();
             if let Some(accepted_to) = queued.accepted_to.take() {
                 let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
@@ -902,20 +1144,40 @@ impl SessionActor {
             });
             return;
         };
-        let queue_prepared = match if already_queued { Ok(None) } else { self.prepare_queue_change(Some((&queued.prompt_id, &queued.request, queued.local_only, queued.release_to_turn)), false) } {
+        let queue_prepared = match if already_queued {
+            Ok(None)
+        } else {
+            self.prepare_queue_change(
+                Some((
+                    &queued.prompt_id,
+                    &queued.request,
+                    queued.local_only,
+                    queued.release_to_turn,
+                )),
+                false,
+            )
+        } {
             Ok(prepared) => prepared,
             Err(()) => {
-                if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
+                if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                    self.local_hold = None;
+                }
                 submission.reclaim();
-                if let Some(accepted) = queued.accepted_to.take() { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
-                let _ = queued.respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                if let Some(accepted) = queued.accepted_to.take() {
+                    let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                let _ = queued.respond_to.send(TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                });
                 return;
             }
         };
         let completion = match self.turn_ctx.events.prepare_completion(&queued.prompt_id) {
             Ok(prepared) => prepared,
             Err(()) => {
-                if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
+                if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                    self.local_hold = None;
+                }
                 submission.reclaim();
                 if let Some(accepted) = queued.accepted_to.take() {
                     let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
@@ -934,7 +1196,9 @@ impl SessionActor {
             {
                 Ok(prepared) => Some(prepared),
                 Err(()) => {
-                    if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) { self.local_hold = None; }
+                    if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                        self.local_hold = None;
+                    }
                     submission.reclaim();
                     if let Some(accepted) = queued.accepted_to.take() {
                         let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
@@ -992,9 +1256,6 @@ impl SessionActor {
                     }
                 }
                 self.commit_queue_change(queue_prepared);
-                if self.waiting_user && !queued.local_only {
-                    let _ = self.consume_waiting_question().await;
-                }
                 if queued.local_only {
                     let echo = match &queued.request {
                         TurnRequest::Prompt { text, .. } => text.clone(),
@@ -1002,11 +1263,17 @@ impl SessionActor {
                     };
                     let prompt_id = queued.prompt_id.clone();
                     let generation = self.allocate_turn_generation();
-                    if !self.turn_ctx.events.set_turn_generation(&prompt_id, generation) {
+                    if !self
+                        .turn_ctx
+                        .events
+                        .set_turn_generation(&prompt_id, generation)
+                    {
                         if self.local_hold.as_deref() == Some(prompt_id.as_str()) {
                             self.local_hold = None;
                         }
-                        let outcome = TurnOutcome::Error { message: "completion source unavailable".into() };
+                        let outcome = TurnOutcome::Error {
+                            message: "completion source unavailable".into(),
+                        };
                         self.complete_before_start(&prompt_id, &outcome);
                         let _ = queued.respond_to.send(outcome);
                         return;
@@ -1051,14 +1318,23 @@ impl SessionActor {
                     self.publish_queue_state();
                     return;
                 }
-                if self.start_turn_input(
-                    queued.prompt_id,
-                    TurnStart {
-                        request: queued.request,
-                        persisted_prompt_index: Some(index),
-                    },
-                    queued.respond_to,
-                ) {
+                let start = TurnStart {
+                    request: queued.request,
+                    persisted_prompt_index: Some(index),
+                };
+                let started = if self.waiting_user {
+                    self.start_waiting_answer(
+                        queued.prompt_id,
+                        start,
+                        queued.respond_to,
+                        true,
+                        immediate,
+                    )
+                    .await
+                } else {
+                    self.start_turn_input(queued.prompt_id, start, queued.respond_to)
+                };
+                if started {
                     self.publish_queue_state();
                 }
             }
@@ -1079,8 +1355,14 @@ impl SessionActor {
         if !self.admit_steer_target(&expected_target) {
             return;
         }
-        let Some(index) = self.queued.iter().position(|row| row.prompt_id == prompt_id && row.lease_id.is_none() && row.inject_target.is_none()) else { return; };
-        let Ok(prepared) = self.prepare_queue_change(None, false) else { return; };
+        let Some(index) = self.queued.iter().position(|row| {
+            row.prompt_id == prompt_id && row.lease_id.is_none() && row.inject_target.is_none()
+        }) else {
+            return;
+        };
+        let Ok(prepared) = self.prepare_queue_change(None, false) else {
+            return;
+        };
         self.commit_queue_change(prepared);
         self.queued[index].inject_target = Some(expected_target);
         self.publish_queue_state();
@@ -1093,7 +1375,9 @@ impl SessionActor {
         allow: bool,
         close_if_empty: bool,
     ) {
-        if respond_to.is_closed() { return; }
+        if respond_to.is_closed() {
+            return;
+        }
         if !allow || !self.admit_steer_target(&target) {
             if close_if_empty {
                 self.close_injection(&target);
@@ -1101,20 +1385,37 @@ impl SessionActor {
             let _ = respond_to.send(None);
             return;
         }
-        let matches_row = |row: &&QueuedPrompt| row.client_submission.is_none()
-            && row.inject_target.as_ref() == Some(&target) && row.lease_id.is_none()
-            && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str());
+        let matches_row = |row: &&QueuedPrompt| {
+            row.client_submission.is_none()
+                && row.inject_target.as_ref() == Some(&target)
+                && row.lease_id.is_none()
+                && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str())
+        };
         let count = self.queued.iter().filter(matches_row).count();
-        let payload_bytes = std::mem::size_of::<SteerLease>() + target.prompt_id.len()
-            + self.queued.iter().filter(matches_row).map(|row| {
-                queue_row_bytes(&row.prompt_id, &row.request) - std::mem::size_of::<QueuedPromptView>()
-                    - preview_line(queue_request_parts(&row.request).0, 80).len() + std::mem::size_of::<SteerPayload>()
-            }).sum::<usize>();
+        let payload_bytes = std::mem::size_of::<SteerLease>()
+            + target.prompt_id.len()
+            + self
+                .queued
+                .iter()
+                .filter(matches_row)
+                .map(|row| {
+                    queue_row_bytes(&row.prompt_id, &row.request)
+                        - std::mem::size_of::<QueuedPromptView>()
+                        - preview_line(queue_request_parts(&row.request).0, 80).len()
+                        + std::mem::size_of::<SteerPayload>()
+                })
+                .sum::<usize>();
         let budget = self.turn_ctx.events.queue_budget();
-        let funding = match budget.as_ref().map(|b| b.try_reserve(0, payload_bytes)).transpose() {
+        let funding = match budget
+            .as_ref()
+            .map(|b| b.try_reserve(0, payload_bytes))
+            .transpose()
+        {
             Ok(hold) => hold,
             Err(_) => {
-                if count == 0 && close_if_empty { self.close_injection(&target); }
+                if count == 0 && close_if_empty {
+                    self.close_injection(&target);
+                }
                 let _ = respond_to.send(None);
                 return;
             }
@@ -1122,28 +1423,74 @@ impl SessionActor {
         let lease_id = self.next_lease_id;
         if count == 0 {
             self.next_lease_id = self.next_lease_id.saturating_add(1);
-            if close_if_empty { self.close_injection(&target); }
-            let _ = respond_to.send(Some(SteerLease { lease_id, target, items: Vec::new(), _funding: funding, return_lease: None }));
+            if close_if_empty {
+                self.close_injection(&target);
+            }
+            let _ = respond_to.send(Some(SteerLease {
+                lease_id,
+                target,
+                items: Vec::new(),
+                _funding: funding,
+                return_lease: None,
+            }));
             return;
         }
         let queue_prepared = match self.prepare_queue_change(None, true) {
             Ok(prepared) => prepared,
-            Err(()) => { let _ = respond_to.send(None); return; }
+            Err(()) => {
+                let _ = respond_to.send(None);
+                return;
+            }
         };
         // The successful resolution event is prepared before granting the
         // lease, alongside the cancel/drain queue-state obligations.
-        let map_funding = match budget.as_ref().map(|b| b.try_reserve(0, std::mem::size_of::<ActiveSteerLease>() + target.prompt_id.len() + count * std::mem::size_of::<super::events::PreparedSessionEvent>())).transpose() {
-            Ok(hold) => hold, Err(_) => { let _ = respond_to.send(None); return; }
+        let map_funding = match budget
+            .as_ref()
+            .map(|b| {
+                b.try_reserve(
+                    0,
+                    std::mem::size_of::<ActiveSteerLease>()
+                        + target.prompt_id.len()
+                        + count * std::mem::size_of::<super::events::PreparedSessionEvent>(),
+                )
+            })
+            .transpose()
+        {
+            Ok(hold) => hold,
+            Err(_) => {
+                let _ = respond_to.send(None);
+                return;
+            }
         };
         let mut prepared = Vec::with_capacity(if budget.is_some() { count } else { 0 });
         if let Some(budget) = &budget {
             for row in self.queued.iter().filter(matches_row) {
-                let source = match budget.try_reserve(1, std::mem::size_of::<SessionEvent>() + row.prompt_id.len() + queue_request_parts(&row.request).0.len()) {
-                    Ok(source) => source, Err(_) => { let _ = respond_to.send(None); return; }
+                let source = match budget.try_reserve(
+                    1,
+                    std::mem::size_of::<SessionEvent>()
+                        + row.prompt_id.len()
+                        + queue_request_parts(&row.request).0.len(),
+                ) {
+                    Ok(source) => source,
+                    Err(_) => {
+                        let _ = respond_to.send(None);
+                        return;
+                    }
                 };
-                let event = SessionEvent::PromptSteered { prompt_id: row.prompt_id.clone(), text: queued_text(row) };
-                match self.turn_ctx.events.prepare_event_reserved(event, Some(source)) {
-                    Ok(event) => prepared.push(event), Err(_) => { let _ = respond_to.send(None); return; }
+                let event = SessionEvent::PromptSteered {
+                    prompt_id: row.prompt_id.clone(),
+                    text: queued_text(row),
+                };
+                match self
+                    .turn_ctx
+                    .events
+                    .prepare_event_reserved(event, Some(source))
+                {
+                    Ok(event) => prepared.push(event),
+                    Err(_) => {
+                        let _ = respond_to.send(None);
+                        return;
+                    }
                 }
             }
         }
@@ -1151,20 +1498,38 @@ impl SessionActor {
         self.next_lease_id = self.next_lease_id.saturating_add(1);
         let mut items = Vec::with_capacity(count);
         for row in &mut self.queued {
-            if row.client_submission.is_none() && row.inject_target.as_ref() == Some(&target)
-                && row.lease_id.is_none() && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str()) {
+            if row.client_submission.is_none()
+                && row.inject_target.as_ref() == Some(&target)
+                && row.lease_id.is_none()
+                && self.queue_edit_hold.as_deref() != Some(row.prompt_id.as_str())
+            {
                 row.lease_id = Some(lease_id);
-                items.push(SteerPayload { prompt_id: row.prompt_id.clone(), text: queued_text(row), image_spans: queued_image_spans(row) });
+                items.push(SteerPayload {
+                    prompt_id: row.prompt_id.clone(),
+                    text: queued_text(row),
+                    image_spans: queued_image_spans(row),
+                });
             }
         }
-        self.active_leases.insert(lease_id, ActiveSteerLease { target: target.clone(), prepared, _funding: map_funding });
+        self.active_leases.insert(
+            lease_id,
+            ActiveSteerLease {
+                target: target.clone(),
+                prepared,
+                _funding: map_funding,
+            },
+        );
         self.publish_queue_state();
         let _ = respond_to.send(Some(SteerLease {
             lease_id,
             target,
             items,
             _funding: funding,
-            return_lease: Some(super::commands::SteerLeaseReturn { sender: self.cmd_tx.downgrade(), lease_id, armed: true }),
+            return_lease: Some(super::commands::SteerLeaseReturn {
+                sender: self.cmd_tx.downgrade(),
+                lease_id,
+                armed: true,
+            }),
         }));
     }
 
@@ -1199,14 +1564,23 @@ impl SessionActor {
                 if self.queue_edit_hold.as_deref() == Some(row.prompt_id.as_str()) {
                     self.queue_edit_hold = None;
                 }
-                let result = if self.turn_ctx.events.queue_budget().is_some() {
-                    match lease.prepared.iter().position(|event| event.steered_prompt_id() == Some(row.prompt_id.as_str())) {
-                        Some(index) => lease.prepared.remove(index).send(),
-                        None => Err(SessionSendError::Budget(SessionEvent::PromptSteered { prompt_id: String::new(), text: String::new() })),
-                    }
-                } else {
-                    self.turn_ctx.events.send(SessionEvent::PromptSteered { prompt_id: row.prompt_id.clone(), text: queued_text(&row) })
-                };
+                let result =
+                    if self.turn_ctx.events.queue_budget().is_some() {
+                        match lease.prepared.iter().position(|event| {
+                            event.steered_prompt_id() == Some(row.prompt_id.as_str())
+                        }) {
+                            Some(index) => lease.prepared.remove(index).send(),
+                            None => Err(SessionSendError::Budget(SessionEvent::PromptSteered {
+                                prompt_id: String::new(),
+                                text: String::new(),
+                            })),
+                        }
+                    } else {
+                        self.turn_ctx.events.send(SessionEvent::PromptSteered {
+                            prompt_id: row.prompt_id.clone(),
+                            text: queued_text(&row),
+                        })
+                    };
                 self.turn_ctx.events.finish_before_start(&row.prompt_id);
                 if matches!(result, Err(SessionSendError::Budget(_))) {
                     self.turn_ctx.events.note_budget_failure();
@@ -1333,12 +1707,22 @@ impl SessionActor {
     }
 
     fn complete_before_start(&self, prompt_id: &str, outcome: &TurnOutcome) {
+        self.complete_before_start_with_idle(prompt_id, outcome, false);
+    }
+
+    fn complete_before_start_with_idle(
+        &self,
+        prompt_id: &str,
+        outcome: &TurnOutcome,
+        report_idle: bool,
+    ) {
         if self
             .turn_ctx
             .events
             .send(SessionEvent::PromptCompletedBeforeStart {
                 prompt_id: prompt_id.to_owned(),
                 outcome: outcome.clone(),
+                report_idle,
             })
             .is_err()
         {
@@ -1542,6 +1926,199 @@ impl SessionActor {
         )
     }
 
+    /// Prepare all fallible start resources before consuming a persisted
+    /// question. Neither the future source nor PromptStarted is published
+    /// until the actor-owned history rewrite has committed.
+    async fn start_waiting_answer(
+        &mut self,
+        prompt_id: String,
+        start_input: TurnStart,
+        respond_to: oneshot::Sender<TurnOutcome>,
+        report_idle: bool,
+        immediate: Option<super::ImmediateTurnOwner>,
+    ) -> bool {
+        let immediate = immediate.unwrap_or_else(|| self.hub.register_immediate_turn_cancel(None));
+        if immediate.token.is_cancelled() {
+            self.complete_before_start_with_idle(&prompt_id, &TurnOutcome::Cancelled, report_idle);
+            let _ = respond_to.send(TurnOutcome::Cancelled);
+            return false;
+        }
+        let request = &start_input.request;
+        self.turn_ctx.events.clear_budget_failure();
+        let error = if self
+            .unavailable_providers()
+            .contains(&self.turn_ctx.route_name)
+        {
+            Some("provider is disabled")
+        } else if self.turn_ctx.sampling_blocked {
+            Some("model switch failed")
+        } else if !turn_request_spans_ok(request) {
+            Some("image attachment state invalid")
+        } else if !self.turn_ctx.events.can_set_turn_generation(&prompt_id) {
+            Some("completion source unavailable")
+        } else {
+            None
+        };
+        if let Some(message) = error {
+            let outcome = TurnOutcome::Error {
+                message: message.into(),
+            };
+            self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+            let _ = respond_to.send(outcome);
+            if self.turn_ctx.sampling_blocked {
+                self.fail_blocked_queue();
+            }
+            return false;
+        }
+        let generation = self.allocate_turn_generation();
+        let (text, skill_name) = match request {
+            TurnRequest::Prompt { text, .. } => (text.clone(), None),
+            TurnRequest::Skill {
+                name,
+                original_input,
+                ..
+            } => (original_input.clone(), Some(name.clone())),
+        };
+        let event = SessionEvent::PromptStarted {
+            prompt_id: prompt_id.clone(),
+            text,
+            skill_name,
+        };
+        let mut prepared = match self
+            .turn_ctx
+            .events
+            .prepare_turn_start(&prompt_id, generation, event)
+        {
+            Ok(prepared) => prepared,
+            Err(_) => {
+                self.turn_ctx.events.note_budget_failure();
+                let outcome = TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                };
+                self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                let _ = respond_to.send(outcome);
+                return false;
+            }
+        };
+        if !prepared.can_bind_start(&prompt_id, generation) {
+            let outcome = TurnOutcome::Error {
+                message: "completion source unavailable".into(),
+            };
+            self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+            let _ = respond_to.send(outcome);
+            return false;
+        }
+        let mirror_hold = match self
+            .queue_funding
+            .as_ref()
+            .map(|funding| funding.workspace.take(0, prompt_id.len()))
+            .transpose()
+        {
+            Ok(hold) => hold,
+            Err(_) => {
+                let outcome = TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                };
+                self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                let _ = respond_to.send(outcome);
+                return false;
+            }
+        };
+        let check = self
+            .hub
+            .turn_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(check) = check.as_ref() {
+            let mut scope = self.turn_ctx.provider_scope.clone();
+            if !self.turn_ctx.route_name.is_empty() {
+                scope.provider_id = self.turn_ctx.route_name.clone();
+            }
+            if let Err(message) = check(&scope) {
+                let outcome = TurnOutcome::Error { message };
+                self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                let _ = respond_to.send(outcome.clone());
+                self.fail_queue(outcome);
+                self.publish_queue_state();
+                return false;
+            }
+        }
+        let sampling = match self
+            .consume_waiting_question_checked(immediate.shared())
+            .await
+        {
+            Ok(sampling) => sampling,
+            Err(error) => {
+                let outcome = if immediate.token.is_cancelled() {
+                    TurnOutcome::Cancelled
+                } else {
+                    TurnOutcome::Error {
+                        message: waiting_question_error(&error).into(),
+                    }
+                };
+                self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                let _ = respond_to.send(outcome);
+                return false;
+            }
+        };
+        // The admission callback claimed this exact per-turn sampling authority
+        // before the history commit. Later revocation affects the next turn,
+        // not this already admitted one.
+        if self.turn_ctx.events.is_reliable() {
+            if !self
+                .turn_ctx
+                .events
+                .set_turn_generation(&prompt_id, generation)
+            {
+                let outcome = TurnOutcome::Error {
+                    message: "completion source unavailable".into(),
+                };
+                self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                let _ = respond_to.send(outcome);
+                return false;
+            }
+            if !prepared.bind_committed_start(&prompt_id, generation) {
+                self.turn_ctx
+                    .events
+                    .abandon_unpublished_start(&prompt_id, generation);
+                let _ = respond_to.send(TurnOutcome::Error {
+                    message: "completion source unavailable".into(),
+                });
+                return false;
+            }
+        }
+        if prepared.send().is_err() {
+            self.turn_ctx
+                .events
+                .abandon_unpublished_start(&prompt_id, generation);
+            let _ = respond_to.send(TurnOutcome::Error {
+                message: "session event delivery unavailable".into(),
+            });
+            return false;
+        }
+        self.hub
+            .admission
+            .note_prompt_started(&prompt_id, mirror_hold);
+        if let Some(hook) = self
+            .hub
+            .prompt_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            hook(&prompt_id);
+        }
+        self.spawn_started_turn(
+            prompt_id,
+            start_input,
+            respond_to,
+            generation,
+            Some(sampling),
+            Some(immediate),
+        )
+    }
+
     fn start_turn_input(
         &mut self,
         prompt_id: String,
@@ -1580,9 +2157,14 @@ impl SessionActor {
         }
         let generation = self.allocate_turn_generation();
         if self.turn_ctx.events.is_reliable()
-            && !self.turn_ctx.events.set_turn_generation(&prompt_id, generation)
+            && !self
+                .turn_ctx
+                .events
+                .set_turn_generation(&prompt_id, generation)
         {
-            let outcome = TurnOutcome::Error { message: "completion source unavailable".into() };
+            let outcome = TurnOutcome::Error {
+                message: "completion source unavailable".into(),
+            };
             self.complete_before_start(&prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
@@ -1615,16 +2197,25 @@ impl SessionActor {
             let _ = respond_to.send(outcome);
             return false;
         }
-        let mirror_hold = match self.queue_funding.as_ref().map(|funding| funding.workspace.take(0, prompt_id.len())).transpose() {
+        let mirror_hold = match self
+            .queue_funding
+            .as_ref()
+            .map(|funding| funding.workspace.take(0, prompt_id.len()))
+            .transpose()
+        {
             Ok(hold) => hold,
             Err(_) => {
-                let outcome = TurnOutcome::Error { message: "content budget exceeded".into() };
+                let outcome = TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                };
                 let _ = self.turn_ctx.events.send_turn_ended(&prompt_id, &outcome);
                 let _ = respond_to.send(outcome);
                 return false;
             }
         };
-        self.hub.admission.note_prompt_started(&prompt_id, mirror_hold);
+        self.hub
+            .admission
+            .note_prompt_started(&prompt_id, mirror_hold);
         if let Some(hook) = self
             .hub
             .prompt_started
@@ -1641,7 +2232,11 @@ impl SessionActor {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some(check) = check {
-            if let Err(message) = check(&self.turn_ctx.provider_scope) {
+            let mut admission_scope = self.turn_ctx.provider_scope.clone();
+            if !self.turn_ctx.route_name.is_empty() {
+                admission_scope.provider_id = self.turn_ctx.route_name.clone();
+            }
+            if let Err(message) = check(&admission_scope) {
                 let outcome = TurnOutcome::Error { message };
                 self.emit_stopped(&prompt_id, &outcome);
                 let _ = self
@@ -1654,26 +2249,42 @@ impl SessionActor {
                 return false;
             }
         }
+        self.spawn_started_turn(prompt_id, start_input, respond_to, generation, None, None)
+    }
+
+    fn spawn_started_turn(
+        &mut self,
+        prompt_id: String,
+        start_input: TurnStart,
+        respond_to: oneshot::Sender<TurnOutcome>,
+        generation: u64,
+        sampling: Option<sampler::TurnSampling>,
+        immediate: Option<super::ImmediateTurnOwner>,
+    ) -> bool {
         let key = TurnKey {
             prompt_id: prompt_id.clone(),
             generation,
         };
-        let cancel = CancellationToken::new();
+        let cancel = immediate
+            .as_ref()
+            .map(|owner| owner.token.clone())
+            .unwrap_or_default();
         let (start_tx, start_rx) = oneshot::channel();
         let (supervisor_join, worker_abort) = spawn_turn_supervisor(
-            prompt_id.clone(),
             key.clone(),
             start_input,
             cancel.clone(),
             self.finished_tx.clone(),
             self.turn_ctx.clone(),
             start_rx,
+            sampling,
         );
         self.running = Some(RunningTurn {
             prompt_id,
             key,
             prompt_reply: Some(respond_to),
             cancel,
+            _immediate_cancel: immediate,
             supervisor_join,
             worker_abort,
             cancel_acks: Vec::new(),
@@ -1689,9 +2300,13 @@ impl SessionActor {
 
     fn start_released_queue(&mut self, start: bool) {
         let selected = self.release_selected.take();
-        if !start { return; }
+        if !start {
+            return;
+        }
         if let Some(selected) = selected {
-            if self.move_queued_to_front(&selected) { self.start_next_queued(); }
+            if self.move_queued_to_front(&selected) {
+                self.start_next_queued();
+            }
         } else {
             self.maybe_start_next();
         }
@@ -1724,7 +2339,14 @@ impl SessionActor {
             self.publish_queue_state();
             return;
         }
-        self.released_turns.insert(prompt_id);
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|run| run.prompt_id == prompt_id)
+            || self.committing_prompt.as_deref() == Some(prompt_id.as_str())
+        {
+            self.released_turns.insert(prompt_id);
+        }
     }
 
     async fn refresh_live_epoch(&self) {
@@ -1822,13 +2444,16 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
         start_if_idle: bool,
     ) {
-        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
-            Ok(prepared) => prepared,
-            Err(()) => {
-                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
-                return;
-            }
-        };
+        let queue_prepared =
+            match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    let _ = respond_to.send(TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    });
+                    return;
+                }
+            };
         let completion = match self.turn_ctx.events.prepare_completion(&prompt_id) {
             Ok(prepared) => prepared,
             Err(()) => {
@@ -1849,13 +2474,30 @@ impl SessionActor {
 
     fn publish_queued_notice(&mut self, prompt_id: &str, request: &TurnRequest) -> bool {
         let text = queue_request_parts(request).0;
-        let bytes = std::mem::size_of::<SessionEvent>() + prompt_id.len() + preview_line(text, 80).len();
-        let source = match self.queue_funding.as_ref().map(|funding| funding.workspace.take(1, bytes)).transpose() {
-            Ok(source) => source, Err(_) => return false,
+        let bytes =
+            std::mem::size_of::<SessionEvent>() + prompt_id.len() + preview_line(text, 80).len();
+        let source = match self
+            .queue_funding
+            .as_ref()
+            .map(|funding| funding.workspace.take(1, bytes))
+            .transpose()
+        {
+            Ok(source) => source,
+            Err(_) => return false,
         };
-        let event = SessionEvent::PromptQueued { prompt_id: prompt_id.to_owned(), preview: first_line_truncated(text, 80) };
+        let event = SessionEvent::PromptQueued {
+            prompt_id: prompt_id.to_owned(),
+            preview: first_line_truncated(text, 80),
+        };
         if let Some(source) = source {
-            self.turn_ctx.events.send_queue_prepaid(event, source, self.queue_funding.as_mut().expect("queue admission")).is_ok()
+            self.turn_ctx
+                .events
+                .send_queue_prepaid(
+                    event,
+                    source,
+                    self.queue_funding.as_mut().expect("queue admission"),
+                )
+                .is_ok()
         } else {
             let _ = self.turn_ctx.events.send(event);
             true
@@ -1876,7 +2518,9 @@ impl SessionActor {
             return false;
         }
         if !self.publish_queued_notice(&prompt_id, &request) {
-            let outcome = TurnOutcome::Error { message: "content budget exceeded".into() };
+            let outcome = TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            };
             self.complete_before_start(&prompt_id, &outcome);
             let _ = respond_to.send(outcome);
             return false;
@@ -1904,20 +2548,40 @@ impl SessionActor {
     }
 
     fn enqueue_queued(&mut self, mut prompt: QueuedPrompt) {
-        let prepared = match self.prepare_queue_change(Some((&prompt.prompt_id, &prompt.request, prompt.local_only, prompt.release_to_turn)), false) {
+        let prepared = match self.prepare_queue_change(
+            Some((
+                &prompt.prompt_id,
+                &prompt.request,
+                prompt.local_only,
+                prompt.release_to_turn,
+            )),
+            false,
+        ) {
             Ok(prepared) => prepared,
             Err(()) => {
-                if let Some(submission) = prompt.client_submission.take() { submission.reclaim(); }
-                if let Some(accepted) = prompt.accepted_to.take() { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
-                let _ = prompt.respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+                if let Some(submission) = prompt.client_submission.take() {
+                    submission.reclaim();
+                }
+                if let Some(accepted) = prompt.accepted_to.take() {
+                    let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                }
+                let _ = prompt.respond_to.send(TurnOutcome::Error {
+                    message: "content budget exceeded".into(),
+                });
                 return;
             }
         };
         self.commit_queue_change(prepared);
         if !self.publish_queued_notice(&prompt.prompt_id, &prompt.request) {
-            if let Some(submission) = prompt.client_submission.take() { submission.reclaim(); }
-            if let Some(accepted) = prompt.accepted_to.take() { let _ = accepted.send(Err(chat::PromptInsertError::NotInserted)); }
-            let _ = prompt.respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
+            if let Some(submission) = prompt.client_submission.take() {
+                submission.reclaim();
+            }
+            if let Some(accepted) = prompt.accepted_to.take() {
+                let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+            }
+            let _ = prompt.respond_to.send(TurnOutcome::Error {
+                message: "content budget exceeded".into(),
+            });
             return;
         }
         if prompt.inject_target.is_some() {
@@ -1995,7 +2659,9 @@ impl SessionActor {
         if target < 0 || target >= self.queued.len() as i32 {
             return;
         }
-        let Ok(prepared) = self.prepare_queue_change(None, false) else { return; };
+        let Ok(prepared) = self.prepare_queue_change(None, false) else {
+            return;
+        };
         self.commit_queue_change(prepared);
         self.queued.swap(idx, target as usize);
         self.publish_queue_state();
@@ -2031,7 +2697,9 @@ impl SessionActor {
         {
             return;
         }
-        let Ok(prepared) = self.prepare_queue_change(None, false) else { return; };
+        let Ok(prepared) = self.prepare_queue_change(None, false) else {
+            return;
+        };
         self.commit_queue_change(prepared);
         if self.running.is_some() {
             self.close_admission();
@@ -2096,11 +2764,16 @@ impl SessionActor {
             return;
         }
         let candidate = TurnRequest::Prompt { text, image_spans };
-        let prepared = match self.prepare_queue_change(Some((&prompt_id, &candidate, false, false)), false) {
-            Ok(prepared) => prepared,
-            Err(()) => { return; }
+        let prepared =
+            match self.prepare_queue_change(Some((&prompt_id, &candidate, false, false)), false) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    return;
+                }
+            };
+        let TurnRequest::Prompt { text, image_spans } = candidate else {
+            unreachable!()
         };
-        let TurnRequest::Prompt { text, image_spans } = candidate else { unreachable!() };
         self.commit_queue_change(prepared);
         let Some(row) = self
             .queued
@@ -2426,7 +3099,10 @@ impl SessionActor {
             }
         }
         self.turn_ctx.bridge.kill_foreground_bash();
-        let defer_abort = self.active_leases.values().any(|lease| lease.target == run.key);
+        let defer_abort = self
+            .active_leases
+            .values()
+            .any(|lease| lease.target == run.key);
         if !defer_abort {
             run.worker_abort.abort();
             run.supervisor_join.abort();
@@ -2524,13 +3200,22 @@ impl SessionActor {
         }
         // Borrow the callback's announcement key through the native request.
         // This independent copy is prepaid before allocation.
-        let agent_owner = notice.workspace.as_ref().map(|space| space.take(0, notice.draft.agent_id.len())).transpose();
+        let agent_owner = notice
+            .workspace
+            .as_ref()
+            .map(|space| space.take(0, notice.draft.agent_id.len()))
+            .transpose();
         let Ok(agent_owner) = agent_owner else {
             let _ = respond_to.send(Err("content budget exceeded".into()));
             return;
         };
         let agent_id = notice.draft.agent_id.clone();
-        match self.turn_ctx.chat.append_subagent_notice_owned(notice).await {
+        match self
+            .turn_ctx
+            .chat
+            .append_subagent_notice_owned(notice)
+            .await
+        {
             Ok(receipt) => {
                 let hold = self
                     .hub
@@ -2630,6 +3315,9 @@ impl SessionActor {
             });
             return;
         }
+        let immediate = self
+            .waiting_user
+            .then(|| self.hub.register_immediate_turn_cancel(None));
         if !turn_request_spans_ok(&request) {
             let _ = accept.send(Err("image attachment state invalid".into()));
             let _ = respond_to.send(TurnOutcome::Error {
@@ -2670,14 +3358,17 @@ impl SessionActor {
             Self::finish_cancelled_subagent_submit(accept, respond_to);
             return;
         }
-        let queue_prepared = match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
-            Ok(prepared) => prepared,
-            Err(()) => {
-                let _ = accept.send(Err("content budget exceeded".into()));
-                let _ = respond_to.send(TurnOutcome::Error { message: "content budget exceeded".into() });
-                return;
-            }
-        };
+        let queue_prepared =
+            match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
+                Ok(prepared) => prepared,
+                Err(()) => {
+                    let _ = accept.send(Err("content budget exceeded".into()));
+                    let _ = respond_to.send(TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    });
+                    return;
+                }
+            };
         let completion = {
             match self.turn_ctx.events.prepare_completion(&prompt_id) {
                 Ok(prepared) => Some(prepared),
@@ -2770,14 +3461,17 @@ impl SessionActor {
             return;
         }
         let persisted_prompt_index = registered.map(|(index, _, _)| index);
-        if self.start_turn_input(
-            prompt_id,
-            TurnStart {
-                request,
-                persisted_prompt_index,
-            },
-            respond_to,
-        ) {
+        let start = TurnStart {
+            request,
+            persisted_prompt_index,
+        };
+        let started = if self.waiting_user {
+            self.start_waiting_answer(prompt_id, start, respond_to, false, immediate)
+                .await
+        } else {
+            self.start_turn_input(prompt_id, start, respond_to)
+        };
+        if started {
             self.publish_queue_state();
         }
     }
@@ -3138,6 +3832,13 @@ impl SessionActor {
         if let Some(ledger) = &self.turn_ctx.changes {
             ledger.wait_saves().await;
         }
+        // Retire the actor's final snapshot without invalidating any reader of
+        // an earlier paid preview. Closed handles share the empty sentinel.
+        *self
+            .hub
+            .queue_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = super::QueuePreviews::empty_shared();
         let result = match failure {
             Some(message) => Err(message),
             None => Ok(()),
@@ -3869,7 +4570,7 @@ impl SessionActor {
             // address change still has to move the sampler and the request scope.
             let scope = match sampler::derive_provider_scope(
                 snapshot.endpoint.api_backend,
-                Some(snapshot.route_name.as_str()),
+                None,
                 snapshot.model_id.clone(),
                 &snapshot.endpoint.base_url,
             ) {
@@ -3887,7 +4588,7 @@ impl SessionActor {
             if self
                 .turn_ctx
                 .sampler
-                .update_endpoint_scoped(snapshot.endpoint.clone(), scope.clone())
+                .update_endpoint_for_route(snapshot.endpoint.clone(), &snapshot.route_name)
                 .is_err()
             {
                 let _ = respond_to.send(Err("model switch failed".into()));
@@ -3928,7 +4629,7 @@ impl SessionActor {
         }
         let scope = match sampler::derive_provider_scope(
             snapshot.endpoint.api_backend,
-            Some(snapshot.route_name.as_str()),
+            None,
             snapshot.model_id.clone(),
             &snapshot.endpoint.base_url,
         ) {
@@ -3942,7 +4643,7 @@ impl SessionActor {
         if self
             .turn_ctx
             .sampler
-            .update_endpoint_scoped(snapshot.endpoint.clone(), scope.clone())
+            .update_endpoint_for_route(snapshot.endpoint.clone(), &snapshot.route_name)
             .is_err()
         {
             self.finish_failed_switch(previous, respond_to).await;
@@ -4174,12 +4875,21 @@ impl SessionActor {
         change: Option<(&str, bool)>,
     ) -> Result<super::events::PreparedSessionEvent, String> {
         use crate::slash_commands::{command_catalog_bytes, command_fields, AvailableCommand};
-        let bytes = std::mem::size_of::<SessionEvent>().saturating_add(command_catalog_bytes(command_fields(catalog.skills(), change)));
-        let reservation = self.turn_ctx.events.reserve_content(1, bytes).map_err(|_| "content budget exceeded".to_owned())?;
+        let bytes = std::mem::size_of::<SessionEvent>().saturating_add(command_catalog_bytes(
+            command_fields(catalog.skills(), change),
+        ));
+        let reservation = self
+            .turn_ctx
+            .events
+            .reserve_content(1, bytes)
+            .map_err(|_| "content budget exceeded".to_owned())?;
         let count = command_fields(catalog.skills(), change).count();
         let mut commands = Vec::with_capacity(count);
-        commands.extend(command_fields(catalog.skills(), change).map(AvailableCommand::from_fields));
-        self.turn_ctx.events.prepare_event_reserved(SessionEvent::CommandsChanged { commands }, reservation)
+        commands
+            .extend(command_fields(catalog.skills(), change).map(AvailableCommand::from_fields));
+        self.turn_ctx
+            .events
+            .prepare_event_reserved(SessionEvent::CommandsChanged { commands }, reservation)
             .map_err(|error| match error {
                 SessionSendError::Budget(_) => "content budget exceeded".to_owned(),
                 SessionSendError::Closed(_) => "session event channel closed".to_owned(),
@@ -4199,13 +4909,18 @@ impl SessionActor {
             Ok(catalog) => {
                 let notification = match self.prepare_commands_change(&catalog, None) {
                     Ok(notification) => notification,
-                    Err(error) => { let _ = op.respond_to.send(Err(error)); return; }
+                    Err(error) => {
+                        let _ = op.respond_to.send(Err(error));
+                        return;
+                    }
                 };
                 self.turn_ctx.extensions.replace_skills(catalog);
                 self.turn_ctx
                     .extensions
                     .publish_skills(&self.turn_ctx.bridge);
-                let result = notification.send().map_err(|_| "command catalog delivery failed".to_owned());
+                let result = notification
+                    .send()
+                    .map_err(|_| "command catalog delivery failed".to_owned());
                 let _ = op.respond_to.send(result);
             }
             Err(error) => {
@@ -4442,7 +5157,7 @@ impl SessionActor {
                         self.release_local(prompt_id, start_next);
                     }
                     Some(SessionCommand::SkillClient { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }) => {
-                        self.handle_skill_client(prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to).await;
+                        self.handle_skill_client(ClientSkillRequest { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }).await;
                     }
                     Some(SessionCommand::Prompt {
                         prompt_id,
@@ -4453,16 +5168,10 @@ impl SessionActor {
                         accepted_to,
                         client_submission,
                     }) => {
-                        self.handle_prompt(
-                            prompt_id,
-                            text,
-                            image_spans,
-                            route,
-                            respond_to,
-                            accepted_to,
-                            client_submission,
-                            false,
-                        )
+                        self.handle_prompt(PromptRequest {
+                            prompt_id, text, image_spans, route, respond_to, accepted_to,
+                            client_submission, start_if_idle: false,
+                        })
                         .await;
                     }
                     Some(SessionCommand::SkillPrompt {
@@ -4755,7 +5464,7 @@ impl SessionActor {
                         self.release_local(prompt_id, start_next);
                     }
                     Some(SessionCommand::SkillClient { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }) => {
-                        self.handle_skill_client(prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to).await;
+                        self.handle_skill_client(ClientSkillRequest { prompt_id, name, args, original_input, image_spans, client_submission, accepted_to, respond_to }).await;
                     }
                     Some(SessionCommand::Prompt {
                         prompt_id,
@@ -4766,16 +5475,10 @@ impl SessionActor {
                         accepted_to,
                         client_submission,
                     }) => {
-                        self.handle_prompt(
-                            prompt_id,
-                            text,
-                            image_spans,
-                            route,
-                            respond_to,
-                            accepted_to,
-                            client_submission,
-                            false,
-                        )
+                        self.handle_prompt(PromptRequest {
+                            prompt_id, text, image_spans, route, respond_to, accepted_to,
+                            client_submission, start_if_idle: false,
+                        })
                         .await;
                     }
                     Some(SessionCommand::SkillPrompt {
@@ -5030,7 +5733,7 @@ impl SessionActor {
                     accepted_to,
                     respond_to,
                 }) => {
-                    self.handle_skill_client(
+                    self.handle_skill_client(ClientSkillRequest {
                         prompt_id,
                         name,
                         args,
@@ -5039,7 +5742,7 @@ impl SessionActor {
                         client_submission,
                         accepted_to,
                         respond_to,
-                    )
+                    })
                     .await;
                 }
                 Some(SessionCommand::Prompt {
@@ -5051,7 +5754,7 @@ impl SessionActor {
                     accepted_to,
                     client_submission,
                 }) => {
-                    self.handle_prompt(
+                    self.handle_prompt(PromptRequest {
                         prompt_id,
                         text,
                         image_spans,
@@ -5059,8 +5762,8 @@ impl SessionActor {
                         respond_to,
                         accepted_to,
                         client_submission,
-                        true,
-                    )
+                        start_if_idle: true,
+                    })
                     .await;
                 }
                 Some(SessionCommand::SkillPrompt {
@@ -5242,21 +5945,35 @@ impl SessionActor {
                     }
                     // normalize_skill_name keeps its capacity-sized buffer and
                     // trimmed result alive together before returning.
-                    let _normalized_name_owner = match self.turn_ctx.events.reserve_content(0, name.len().saturating_mul(2)) {
+                    let _normalized_name_owner = match self
+                        .turn_ctx
+                        .events
+                        .reserve_content(0, name.len().saturating_mul(2))
+                    {
                         Ok(owner) => owner,
-                        Err(()) => { let _ = respond_to.send(Err("content budget exceeded".into())); continue; }
+                        Err(()) => {
+                            let _ = respond_to.send(Err("content budget exceeded".into()));
+                            continue;
+                        }
                     };
                     let normalized_name = skills::normalize_skill_name(&name);
                     let catalog = self.turn_ctx.extensions.skills();
-                    let notification = match self.prepare_commands_change(&catalog, Some((&normalized_name, enabled))) {
+                    let notification = match self
+                        .prepare_commands_change(&catalog, Some((&normalized_name, enabled)))
+                    {
                         Ok(notification) => notification,
-                        Err(error) => { let _ = respond_to.send(Err(error)); continue; }
+                        Err(error) => {
+                            let _ = respond_to.send(Err(error));
+                            continue;
+                        }
                     };
                     self.turn_ctx.extensions.set_skill_enabled(&name, enabled);
                     self.turn_ctx
                         .extensions
                         .publish_skills(&self.turn_ctx.bridge);
-                    let result = notification.send().map_err(|_| "command catalog delivery failed".to_owned());
+                    let result = notification
+                        .send()
+                        .map_err(|_| "command catalog delivery failed".to_owned());
                     let _ = respond_to.send(result);
                 }
                 Some(SessionCommand::SubmitConfig {
@@ -5467,18 +6184,108 @@ fn history_has_unconsumed_question(jsonl: &str) -> bool {
     })
 }
 
+fn waiting_question_error(error: &chat::ChatError) -> &'static str {
+    match error {
+        chat::ChatError::PreconditionRejected => "provider access unavailable",
+        chat::ChatError::ContentBudgetExceeded => "content budget exceeded",
+        _ => "failed to consume the pending question",
+    }
+}
+
 impl SessionActor {
+    /// The provider and admission snapshot is owned and paid until the chat
+    /// writer checks it immediately before the durable rename.
+    async fn consume_waiting_question_checked(
+        &mut self,
+        immediate: Arc<super::ImmediateTurnCancel>,
+    ) -> Result<sampler::TurnSampling, chat::ChatError> {
+        let route_bytes = self.turn_ctx.route_name.len();
+        let scope = &self.turn_ctx.provider_scope;
+        let bytes = std::mem::size_of::<protocol::ProviderScope>()
+            .saturating_add(scope.provider_id.len())
+            .saturating_add(scope.model.len())
+            .saturating_add(route_bytes.saturating_mul(2))
+            .saturating_add(
+                self.turn_ctx
+                    .chat
+                    .path()
+                    .as_os_str()
+                    .len()
+                    .saturating_mul(2),
+            )
+            .saturating_add(512);
+        let hold = self
+            .turn_ctx
+            .events
+            .reserve_content(0, bytes)
+            .map_err(|_| chat::ChatError::ContentBudgetExceeded)?;
+        let route = self.turn_ctx.route_name.clone();
+        let mut scope = self.turn_ctx.provider_scope.clone();
+        if !route.is_empty() {
+            scope.provider_id = route.clone();
+        }
+        let disabled = self.hub.disabled_providers.clone();
+        let admission = self.hub.turn_admission.clone();
+        let cancel_check = immediate.clone();
+        let check = Arc::new(move || {
+            let _paid_guard = &hold;
+            if cancel_check.token.is_cancelled() {
+                return false;
+            }
+            let reader = disabled.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut unavailable = false;
+            reader(&mut |names| unavailable = names.contains(&route));
+            if unavailable {
+                return false;
+            }
+            let check = admission.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            check.as_ref().is_none_or(|check| check(&scope).is_ok())
+        });
+        let precheck = check.clone();
+        let sampler = self.turn_ctx.sampler.clone();
+        let claimed = Arc::new(Mutex::new(None));
+        let claim = claimed.clone();
+        let epoch = self
+            .turn_ctx
+            .chat
+            .consume_waiting_questions_with_admission(
+                move || precheck(),
+                move || {
+                    if !check() {
+                        return false;
+                    }
+                    match sampler.begin_execution() {
+                        Ok(sampling) => {
+                            *claim.lock().unwrap_or_else(|e| e.into_inner()) = Some(sampling);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                },
+                move |from, to| immediate.commit(from, to),
+            )
+            .await?;
+        let sampling = claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or(chat::ChatError::PreconditionRejected)?;
+        if let Some(epoch) = epoch {
+            self.turn_ctx.events.set_history_epoch(epoch);
+        }
+        let _ = mark_sidecar_consumed(&self.turn_ctx.chat.path());
+        self.waiting_user = false;
+        Ok(sampling)
+    }
+
     async fn consume_waiting_question(&mut self) -> bool {
-        let Ok(snapshot) = self.turn_ctx.chat.items().await else {
-            return false;
+        let epoch = match self.turn_ctx.chat.consume_waiting_questions().await {
+            Ok(epoch) => epoch,
+            Err(_) => return false,
         };
-        let Ok(mut items) = snapshot.try_to_mutable() else {
-            return false;
-        };
-        let changed = items.consume_waiting_questions();
-        drop(snapshot);
-        if changed && self.turn_ctx.chat.replace_items(items).await.is_err() {
-            return false;
+        if let Some(epoch) = epoch {
+            // Use the epoch returned by the same committed actor operation.
+            self.turn_ctx.events.set_history_epoch(epoch);
         }
         let _ = mark_sidecar_consumed(&self.turn_ctx.chat.path());
         self.waiting_user = false;
@@ -5539,9 +6346,10 @@ mod waiting_record_tests {
 
 fn stop_cause_from_outcome(outcome: &TurnOutcome) -> StopCause {
     match outcome {
-        TurnOutcome::Completed { .. } | TurnOutcome::Empty | TurnOutcome::Steered { .. } => {
-            StopCause::Normal
-        }
+        TurnOutcome::Completed { .. }
+        | TurnOutcome::Empty
+        | TurnOutcome::PermissionDenied
+        | TurnOutcome::Steered { .. } => StopCause::Normal,
         TurnOutcome::Cancelled => StopCause::Cancel,
         TurnOutcome::Error { .. } => StopCause::Error,
         TurnOutcome::StationarityEnded => StopCause::Stationarity,
@@ -5667,27 +6475,70 @@ fn deferred_queue_id(id: &str) -> String {
 fn queue_request_parts(request: &TurnRequest) -> (&str, &[ImageSpan]) {
     match request {
         TurnRequest::Prompt { text, image_spans } => (text, image_spans),
-        TurnRequest::Skill { original_input, image_spans, .. } => (original_input, image_spans),
+        TurnRequest::Skill {
+            original_input,
+            image_spans,
+            ..
+        } => (original_input, image_spans),
     }
 }
 fn queue_row_bytes(id: &str, request: &TurnRequest) -> usize {
     let (text, images) = queue_request_parts(request);
-    std::mem::size_of::<QueuedPromptView>() + id.len() + text.len() + preview_line(text, 80).len()
-        + images.iter().map(|image| std::mem::size_of::<ImageSpan>() + image.id.len() + image.placeholder.len() + match &image.image {
-            protocol::ImageRef::Path { path } => path.len(), protocol::ImageRef::Url { url } => url.len(),
-        }).sum::<usize>()
+    std::mem::size_of::<QueuedPromptView>()
+        + id.len()
+        + text.len()
+        + preview_line(text, 80).len()
+        + images
+            .iter()
+            .map(|image| {
+                std::mem::size_of::<ImageSpan>()
+                    + image.id.len()
+                    + image.placeholder.len()
+                    + match &image.image {
+                        protocol::ImageRef::Path { path } => path.len(),
+                        protocol::ImageRef::Url { url } => url.len(),
+                    }
+            })
+            .sum::<usize>()
 }
-fn queue_request_view(id: &str, request: &TurnRequest, inject: bool, leased: bool) -> QueuedPromptView {
+fn queue_request_view(
+    id: &str,
+    request: &TurnRequest,
+    inject: bool,
+    leased: bool,
+) -> QueuedPromptView {
     let (text, images) = queue_request_parts(request);
-    QueuedPromptView { prompt_id: id.to_owned(), preview: first_line_truncated(text, 80), text: text.to_owned(), image_spans: images.to_vec(),
-        kind: if matches!(request, TurnRequest::Prompt { .. }) { QueuedKind::Prompt } else { QueuedKind::Skill }, inject, leased }
+    QueuedPromptView {
+        prompt_id: id.to_owned(),
+        preview: first_line_truncated(text, 80),
+        text: text.to_owned(),
+        image_spans: images.to_vec(),
+        kind: if matches!(request, TurnRequest::Prompt { .. }) {
+            QueuedKind::Prompt
+        } else {
+            QueuedKind::Skill
+        },
+        inject,
+        leased,
+    }
 }
 fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
-    queue_request_view(&prompt.prompt_id, &prompt.request, prompt.inject_target.is_some(), prompt.lease_id.is_some())
+    queue_request_view(
+        &prompt.prompt_id,
+        &prompt.request,
+        prompt.inject_target.is_some(),
+        prompt.lease_id.is_some(),
+    )
 }
 fn preview_line(text: &str, max_chars: usize) -> &str {
-    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
-    let end = line.char_indices().nth(max_chars).map_or(line.len(), |(index, _)| index);
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let end = line
+        .char_indices()
+        .nth(max_chars)
+        .map_or(line.len(), |(index, _)| index);
     &line[..end]
 }
 fn first_line_truncated(text: &str, max_chars: usize) -> String {
@@ -5775,5 +6626,779 @@ mod tests {
                 },
             ]
         );
+    }
+    #[tokio::test]
+    async fn waiting_answer_rechecks_admission_after_paused_history_commit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-waiting.jsonl");
+        let budget = protocol::ContentBudget::new(2048, 8 * 1024 * 1024);
+        let chat = chat::ChatStateHandle::spawn_with_environment_budget(
+            path.clone(),
+            "system".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap();
+        let mut question = protocol::ConversationItem::tool_result("call", "waiting");
+        if let protocol::ConversationItem::ToolResult(result) = &mut question {
+            result.control = Some(protocol::WaitingUserControl {
+                version: 1,
+                question_id: "q".into(),
+                call_id: "call".into(),
+                message: "answer?".into(),
+                consumed: false,
+            });
+        }
+        chat.push_item(question).await.unwrap();
+        let before = tokio::fs::read(&path).await.unwrap();
+        let epoch = chat.history_epoch().await.unwrap();
+        let (sampler, probe) =
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("unexpected", vec![]),
+                },
+            ])]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            crate::SessionWiring::new(protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "provider",
+                "model",
+            ))
+            .with_delivery_policy(crate::EventDeliveryPolicy::Reliable(budget)),
+        );
+        let revoked = Arc::new(AtomicBool::new(false));
+        let check = revoked.clone();
+        *handle.hub().turn_admission.lock().unwrap() = Some(Arc::new(move |_| {
+            if check.load(Ordering::SeqCst) {
+                Err("provider access revoked".into())
+            } else {
+                Ok(())
+            }
+        }));
+        let mut events = handle.subscribe().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let observed = started.clone();
+        let drain = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if matches!(event, SessionEvent::PromptStarted { .. }) {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                events.finish_write();
+            }
+        });
+        let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::Rewrite);
+        struct ReleaseOnDrop<'a>(&'a chat::WriterPauseGate);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release = ReleaseOnDrop(&gate);
+        let (respond_to, response) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "answer".into(),
+            text: "answer".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to,
+            accepted_to: None,
+            client_submission: None,
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .unwrap();
+        revoked.store(true, Ordering::SeqCst);
+        gate.release();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat.history_epoch().await.unwrap(), epoch);
+        assert_eq!(
+            tokio::fs::read(&path).await.unwrap(),
+            before,
+            "denied admission must preserve the unconsumed question"
+        );
+        assert!(chat.items().await.unwrap().iter().any(
+            |item| matches!(item, protocol::ConversationItem::ToolResult(result)
+            if result.control.as_ref().is_some_and(|control| !control.consumed))
+        ));
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, TurnOutcome::Error { .. }),
+            "revoked admission must fail the answer: {outcome:?}"
+        );
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "revoked admission cannot publish a running turn"
+        );
+        assert_eq!(
+            probe.submits.load(Ordering::SeqCst),
+            0,
+            "revoked admission cannot start the sampler"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_answer_rechecks_admission_after_guard_before_rename() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revoked-after-guard.jsonl");
+        let budget = protocol::ContentBudget::new(2048, 8 * 1024 * 1024);
+        let chat = chat::ChatStateHandle::spawn_with_environment_budget(
+            path.clone(),
+            "system".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap();
+        let mut question = protocol::ConversationItem::tool_result("call", "waiting");
+        if let protocol::ConversationItem::ToolResult(result) = &mut question {
+            result.control = Some(protocol::WaitingUserControl {
+                version: 1,
+                question_id: "q".into(),
+                call_id: "call".into(),
+                message: "answer?".into(),
+                consumed: false,
+            });
+        }
+        chat.push_item(question).await.unwrap();
+        let before = tokio::fs::read(&path).await.unwrap();
+        let epoch = chat.history_epoch().await.unwrap();
+        let (sampler, probe) =
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("unexpected", vec![]),
+                },
+            ])]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            crate::SessionWiring::new(protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "provider",
+                "model",
+            ))
+            .with_delivery_policy(crate::EventDeliveryPolicy::Reliable(budget)),
+        );
+        let revoked = Arc::new(AtomicBool::new(false));
+        let check = revoked.clone();
+        *handle.hub().turn_admission.lock().unwrap() = Some(Arc::new(move |_| {
+            if check.load(Ordering::SeqCst) {
+                Err("provider access revoked".into())
+            } else {
+                Ok(())
+            }
+        }));
+        let mut events = handle.subscribe().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let observed = started.clone();
+        let drain = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if matches!(event, SessionEvent::PromptStarted { .. }) {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                events.finish_write();
+            }
+        });
+        let gate =
+            chat::arm_writer_pause_for_test(&path, chat::WriterPause::RewriteAfterPrecondition);
+        struct ReleaseOnDrop<'a>(&'a chat::WriterPauseGate);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release = ReleaseOnDrop(&gate);
+        let (respond_to, response) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "answer".into(),
+            text: "answer".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to,
+            accepted_to: None,
+            client_submission: None,
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .unwrap();
+        revoked.store(true, Ordering::SeqCst);
+        gate.release();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(chat.history_epoch().await.unwrap(), epoch);
+        assert_eq!(
+            tokio::fs::read(&path).await.unwrap(),
+            before,
+            "denied admission must preserve the unconsumed question"
+        );
+        assert!(chat.items().await.unwrap().iter().any(
+            |item| matches!(item, protocol::ConversationItem::ToolResult(result)
+            if result.control.as_ref().is_some_and(|control| !control.consumed))
+        ));
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, TurnOutcome::Error { .. }),
+            "revoked admission must fail the answer: {outcome:?}"
+        );
+        assert!(
+            !started.load(Ordering::SeqCst),
+            "revoked admission cannot publish a running turn"
+        );
+        assert_eq!(
+            probe.submits.load(Ordering::SeqCst),
+            0,
+            "revoked admission cannot start the sampler"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_answer_keeps_the_actual_guarded_permit_after_revocation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Source {
+            authority: sampler::SamplingAuthority,
+            config: sampler::SamplerConfig,
+            revoked: Arc<AtomicBool>,
+            begins: AtomicUsize,
+        }
+        impl sampler::SamplingAccess for Source {
+            fn owner(&self) -> sampler::SamplingOwner {
+                self.authority.owner()
+            }
+            fn begin_turn(
+                &self,
+                scope: &protocol::ProviderScope,
+            ) -> Result<sampler::SamplingPermit, sampler::SamplingAccessError> {
+                self.begins.fetch_add(1, Ordering::SeqCst);
+                if self.revoked.load(Ordering::SeqCst) || scope != &self.config.provider_scope {
+                    return Err(sampler::SamplingAccessError::AuthRequired);
+                }
+                self.authority.issue(1, self.config.clone())
+            }
+            fn is_current(&self, _permit: &sampler::SamplingPermit) -> bool {
+                !self.revoked.load(Ordering::SeqCst)
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0; 64 * 1024];
+            let n = stream.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase();
+            assert!(request.starts_with("post "));
+            assert!(request.contains("authorization: bearer synthetic-claim-token"));
+            observed_hits.fetch_add(1, Ordering::SeqCst);
+            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CLAIMED_TURN_OK\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "provider",
+            "model",
+        );
+        let config = sampler::SamplerConfig {
+            base_url: format!("http://{address}/v1"),
+            api_key: Some("synthetic-claim-token".into()),
+            model: "model".into(),
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::Bearer,
+            headers: vec![],
+            query_params: vec![],
+            context_window: 32000,
+            context_window_overridden: true,
+            max_completion_tokens: 4000,
+            max_completion_tokens_overridden: true,
+            auto_compact_threshold_percent: 85,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+            generation: 0,
+            provider_scope: scope.clone(),
+        };
+        let revoked = Arc::new(AtomicBool::new(false));
+        let source = Arc::new(Source {
+            authority: sampler::SamplingAuthority::new(),
+            config: config.clone(),
+            revoked: revoked.clone(),
+            begins: AtomicUsize::new(0),
+        });
+        let sampler = sampler::SamplerHandle::spawn_with_access(config, source.clone());
+        let sampler_probe = sampler.clone();
+        // Sampler startup has a separate discovery permit even when discovery
+        // is disabled; count it before the waiting-answer turn begins.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while source.begins.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("startup discovery permit");
+        let baseline = source.begins.load(Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("guarded-waiting.jsonl");
+        let budget = protocol::ContentBudget::new(2048, 8 * 1024 * 1024);
+        let chat = chat::ChatStateHandle::spawn_with_environment_budget(
+            path.clone(),
+            "system".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap();
+        chat.push_item(protocol::ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "call".into(),
+                name: "ask_user".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .await
+        .unwrap();
+        let mut question = protocol::ConversationItem::tool_result("call", "waiting");
+        if let protocol::ConversationItem::ToolResult(result) = &mut question {
+            result.control = Some(protocol::WaitingUserControl {
+                version: 1,
+                question_id: "q".into(),
+                call_id: "call".into(),
+                message: "answer?".into(),
+                consumed: false,
+            });
+        }
+        chat.push_item(question).await.unwrap();
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            crate::SessionWiring::new(scope)
+                .with_delivery_policy(crate::EventDeliveryPolicy::Reliable(budget)),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let drain = tokio::spawn(async move {
+            while events.recv().await.is_some() {
+                events.finish_write();
+            }
+        });
+        let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::RewriteAfterAdmission);
+        struct ReleaseOnDrop<'a>(&'a chat::WriterPauseGate);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release = ReleaseOnDrop(&gate);
+        let (respond_to, response) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "answer".into(),
+            text: "answer".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to,
+            accepted_to: None,
+            client_submission: None,
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .unwrap();
+        assert_eq!(
+            source.begins.load(Ordering::SeqCst),
+            baseline + 1,
+            "the actual guarded turn permit is already issued"
+        );
+        revoked.store(true, Ordering::SeqCst);
+        gate.release();
+        let outcome = tokio::time::timeout(Duration::from_secs(8), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "already admitted turn must complete: {outcome:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the claimed credential reached the actual model endpoint once"
+        );
+        assert_eq!(
+            source.begins.load(Ordering::SeqCst),
+            baseline + 1,
+            "the worker reused the exact admitted turn permit"
+        );
+        assert!(
+            matches!(
+                sampler_probe.begin_execution(),
+                Err(sampler::SamplingAccessError::AuthRequired)
+            ),
+            "the next turn cannot reacquire the revoked authority"
+        );
+        assert!(chat.items().await.unwrap().iter().any(
+            |item| matches!(item, protocol::ConversationItem::ToolResult(result)
+            if result.control.as_ref().is_some_and(|control| control.consumed))
+        ));
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_answer_writer_reopen_failure_never_loses_the_question() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("waiting-reopen.jsonl");
+        let budget = protocol::ContentBudget::new(2048, 8 * 1024 * 1024);
+        let chat = chat::ChatStateHandle::spawn_with_environment_budget(
+            path.clone(),
+            "system".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap();
+        chat.push_item(protocol::ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "call".into(),
+                name: "ask_user".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .await
+        .unwrap();
+        let mut question = protocol::ConversationItem::tool_result("call", "waiting");
+        if let protocol::ConversationItem::ToolResult(result) = &mut question {
+            result.control = Some(protocol::WaitingUserControl {
+                version: 1,
+                question_id: "q".into(),
+                call_id: "call".into(),
+                message: "answer?".into(),
+                consumed: false,
+            });
+        }
+        chat.push_item(question).await.unwrap();
+        let before = tokio::fs::read(&path).await.unwrap();
+        let (sampler, probe) =
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("answer complete", vec![]),
+                },
+            ])]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            crate::SessionWiring::new(protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "provider",
+                "model",
+            ))
+            .with_delivery_policy(crate::EventDeliveryPolicy::Reliable(budget)),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let observed = started.clone();
+        let drain = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if matches!(event, SessionEvent::PromptStarted { .. }) {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                events.finish_write();
+            }
+        });
+        let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::RewriteAfterAdmission);
+        let installed =
+            chat::arm_writer_pause_for_test(&path, chat::WriterPause::WaitingWriterInstalled);
+        struct ReleaseOnDrop<'a>(&'a chat::WriterPauseGate);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release = ReleaseOnDrop(&gate);
+        let _release_installed = ReleaseOnDrop(&installed);
+        let (respond_to, response) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "answer".into(),
+            text: "answer".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to,
+            accepted_to: None,
+            client_submission: None,
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .unwrap();
+        chat::persist_fault::fail_reopen_after_rewrite_for(path.clone());
+        chat::persist_fault::fail_reopen_after_rewrite_for(path.clone());
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(5), installed.wait_entered())
+            .await
+            .expect("actual replacement writer is installed");
+        assert!(
+            chat::persist_fault::take_fail_reopen_after_rewrite(&path),
+            "the waiting commit did not need the first fallible post-rename reopen"
+        );
+        assert!(
+            chat::persist_fault::take_fail_reopen_after_rewrite(&path),
+            "the waiting commit did not need the second fallible post-rename reopen"
+        );
+        installed.release();
+        let outcome = tokio::time::timeout(Duration::from_secs(8), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(outcome, TurnOutcome::Completed { .. }),
+            "{outcome:?}"
+        );
+        assert!(
+            started.load(Ordering::SeqCst) && probe.submits.load(Ordering::SeqCst) == 1,
+            "successful continuation must actually start and sample"
+        );
+        let raw = tokio::fs::read(&path).await.unwrap();
+        assert_ne!(raw, before);
+        assert!(String::from_utf8_lossy(&raw).contains("\"consumed\":true"));
+        let _ = handle.shutdown().await;
+        let _ = handle.shutdown_history().await;
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_waiting_turn_owner_cannot_commit_the_pending_question() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dropped-owner.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "system".into())
+            .await
+            .unwrap();
+        let mut question = protocol::ConversationItem::tool_result("call", "waiting");
+        if let protocol::ConversationItem::ToolResult(result) = &mut question {
+            result.control = Some(protocol::WaitingUserControl {
+                version: 1,
+                question_id: "q".into(),
+                call_id: "call".into(),
+                message: "answer?".into(),
+                consumed: false,
+            });
+        }
+        chat.push_item(question).await.unwrap();
+        let before = tokio::fs::read(&path).await.unwrap();
+        let epoch = chat.history_epoch().await.unwrap();
+        let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::RewriteAfterAdmission);
+        struct ReleaseOnDrop<'a>(&'a chat::WriterPauseGate);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release = ReleaseOnDrop(&gate);
+        let hub = super::SessionHub::new();
+        let owner = hub.register_immediate_turn_cancel(None);
+        let shared = owner.shared();
+        let task_chat = chat.clone();
+        let task = tokio::spawn(async move {
+            let result = task_chat
+                .consume_waiting_questions_with_admission(
+                    || true,
+                    || true,
+                    move |from, to| shared.commit(from, to),
+                )
+                .await;
+            drop(owner);
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_entered())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate.release();
+        let history = tokio::time::timeout(Duration::from_secs(5), chat.items())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(history.iter().any(
+            |item| matches!(item, protocol::ConversationItem::ToolResult(result)
+            if result.control.as_ref().is_some_and(|control| !control.consumed))
+        ));
+        drop(history);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), before);
+        assert_eq!(chat.history_epoch().await.unwrap(), epoch);
+        chat.push_item(protocol::ConversationItem::system_reminder(
+            "AFTER_DROPPED_OWNER",
+        ))
+        .await
+        .unwrap();
+        chat.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn waiting_client_cancelled_before_actor_admission_keeps_question() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("waiting-early-cancel.jsonl");
+        let budget = protocol::ContentBudget::new(2048, 8 * 1024 * 1024);
+        let chat = chat::ChatStateHandle::spawn_with_environment_budget(
+            path.clone(),
+            "system".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await
+        .unwrap();
+        let mut question = protocol::ConversationItem::tool_result("call", "waiting");
+        if let protocol::ConversationItem::ToolResult(result) = &mut question {
+            result.control = Some(protocol::WaitingUserControl {
+                version: 1,
+                question_id: "q".into(),
+                call_id: "call".into(),
+                message: "answer?".into(),
+                consumed: false,
+            });
+        }
+        chat.push_item(question).await.unwrap();
+        let (sampler, probe) =
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("unexpected", vec![]),
+                },
+            ])]);
+        let handle = crate::AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+            sampler,
+            chat.clone(),
+            Arc::new(tools::AtomicPermission::allow_all()),
+            crate::SessionWiring::new(protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "provider",
+                "model",
+            ))
+            .with_delivery_policy(crate::EventDeliveryPolicy::Reliable(budget)),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let observed = started.clone();
+        let drain = tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if matches!(event, SessionEvent::PromptStarted { .. }) {
+                    observed.store(true, Ordering::SeqCst);
+                }
+                events.finish_write();
+            }
+        });
+        let store = chat::ClientContentStore::open(&path).unwrap();
+        let staged = store
+            .stage(vec![serde_json::json!({"type":"text","text":"answer"})])
+            .await
+            .unwrap();
+        let prepared = store.publish_ready(staged).await.unwrap();
+        let meta = protocol::ClientMessageMeta {
+            message_id: "early-message".into(),
+            content_ref: prepared.content_ref().clone(),
+            history_epoch: 0,
+        };
+        let original_cancel = CancellationToken::new();
+        original_cancel.cancel();
+        let submission =
+            crate::ClientSubmission::new(prepared, meta).with_turn_cancel(original_cancel);
+        let (accepted, outcome) = handle
+            .prompt_client("answer".into(), "answer".into(), submission)
+            .unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), outcome)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::Cancelled
+        ));
+        let items = chat.items().await.unwrap();
+        assert!(items.iter().any(
+            |item| matches!(item, protocol::ConversationItem::ToolResult(result)
+            if result.control.as_ref().is_some_and(|control| !control.consumed))
+        ));
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item, protocol::ConversationItem::User(user)
+            if user.client_message.as_ref().is_some_and(|meta| meta.message_id == "early-message")))
+                .count(),
+            1
+        );
+        drop(items);
+        assert!(!started.load(Ordering::SeqCst));
+        assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop(handle);
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

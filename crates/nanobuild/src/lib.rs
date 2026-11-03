@@ -1,6 +1,8 @@
 mod acp_factory;
 mod acp_helper;
 mod acp_login;
+#[cfg(unix)]
+mod acp_terminal_handoff;
 pub mod acp_workspace_service;
 mod cli;
 mod config;
@@ -38,7 +40,8 @@ pub use acp_helper::{
     helper_reap_recorded_job, helper_recorded_pid, helper_release_token, helper_signal_targets,
 };
 pub use acp_login::{
-    normalize_terminal_args, run_masked_login, save_provider_key, LoginRequest, TERMINAL_LOGIN_ARG,
+    normalize_terminal_args, run_masked_login, run_public_login, run_terminal_login,
+    save_provider_key, LoginRequest, TERMINAL_LOGIN_ARG,
 };
 pub use cli::{
     acp_conflict, launch_plan, login_conflict, lookup_resume_path, resolve_resume_path,
@@ -74,9 +77,17 @@ pub fn session_wiring_from_app_config(
     provider_scope: ProviderScope,
 ) -> Result<SessionWiring, ConfigError> {
     let policy = session_policy_from_app_config(cfg, cwd)?;
+    Ok(session_wiring_with_policy(cfg, provider_scope, policy))
+}
+
+pub(crate) fn session_wiring_with_policy(
+    cfg: &AppConfig,
+    provider_scope: ProviderScope,
+    policy: tools::SessionPolicy,
+) -> SessionWiring {
     let (startup, routes) = route_snapshots(cfg);
     let live = Arc::new(Mutex::new(startup.clone()));
-    Ok(SessionWiring::new(provider_scope)
+    SessionWiring::new(provider_scope)
         .with_policy(policy)
         .with_mcp_servers(cfg.mcp_servers.clone())
         .with_skills(cfg.skills.clone())
@@ -85,7 +96,7 @@ pub fn session_wiring_from_app_config(
         .with_active_route(startup)
         .with_persisted_routes(true)
         .with_child_config_resolver(cfg.child_config_resolver())
-        .with_subagent_origins(cfg.subagent_origins().clone()))
+        .with_subagent_origins(cfg.subagent_origins().clone())
 }
 
 fn route_snapshots(cfg: &AppConfig) -> (RouteSnapshot, Vec<RouteSnapshot>) {

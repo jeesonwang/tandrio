@@ -170,6 +170,7 @@ impl TurnStatus {
             | SessionEvent::OperationStarted { .. }
             | SessionEvent::OperationFinished { .. } => unreachable!(),
             SessionEvent::ToolOutputDelta { .. }
+            | SessionEvent::ToolOutputBytes { .. }
             | SessionEvent::PromptQueued { .. }
             | SessionEvent::PromptStarted { .. }
             | SessionEvent::PromptSteered { .. }
@@ -191,12 +192,14 @@ impl TurnStatus {
             | SessionEvent::ImagesOmitted
             | SessionEvent::ModelWindows { .. }
             | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
             | SessionEvent::DisplayStarted { .. }
             | SessionEvent::CompactionStarted { .. }
             | SessionEvent::CompactionSummary { .. }
             | SessionEvent::CompactionFinished { .. }
             | SessionEvent::CommandTerminal { .. }
+            | SessionEvent::ToolTerminalAvailable { .. }
             | SessionEvent::Stopped { .. }
             | SessionEvent::InteractionOpened { .. }
             | SessionEvent::InteractionClosed { .. } => {}
@@ -652,12 +655,25 @@ mod tests {
         let started = Instant::now();
         let mut status = TurnStatus::default();
         status.begin_turn(started);
-        status.apply_event(&SessionEvent::TextDelta { text: "current".into() }, started);
-        status.apply_event(&SessionEvent::PromptCompletedBeforeStart {
-            prompt_id: "queued".into(), outcome: shell::TurnOutcome::Cancelled,
-        }, started);
+        status.apply_event(
+            &SessionEvent::TextDelta {
+                text: "current".into(),
+            },
+            started,
+        );
+        status.apply_event(
+            &SessionEvent::PromptCompletedBeforeStart {
+                report_idle: false,
+                prompt_id: "queued".into(),
+                outcome: shell::TurnOutcome::Cancelled,
+            },
+            started,
+        );
         assert_eq!(status.turn_started_at, Some(started));
-        assert_eq!(status.activity.as_ref().unwrap().kind, ActivityKind::Responding);
+        assert_eq!(
+            status.activity.as_ref().unwrap().kind,
+            ActivityKind::Responding
+        );
     }
 
     use std::time::Duration;

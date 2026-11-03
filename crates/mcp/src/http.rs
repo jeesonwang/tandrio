@@ -413,9 +413,16 @@ impl StreamableHttpClient for BoundedHttpClient {
         }
         if is_json(content_type.as_deref()) {
             let body = read_json_body(response, &self.exceeded).await?;
+            if body.iter().all(u8::is_ascii_whitespace)
+                && !matches!(message, ClientJsonRpcMessage::Request(_))
+            {
+                return Ok(StreamableHttpPostResponse::Accepted);
+            }
             match serde_json::from_slice::<ServerJsonRpcMessage>(&body) {
-                Ok(message) => Ok(StreamableHttpPostResponse::Json(message, session_id)),
-                Err(_) => Ok(StreamableHttpPostResponse::Accepted),
+                Ok(response) => Ok(StreamableHttpPostResponse::Json(response, session_id)),
+                Err(_) => Err(StreamableHttpError::UnexpectedServerResponse(
+                    "invalid JSON-RPC response".into(),
+                )),
             }
         } else {
             Err(StreamableHttpError::UnexpectedContentType(content_type))
@@ -521,17 +528,32 @@ pub(crate) fn classify_http_init(
         return McpError::CatalogLimit("RPC message exceeds 8 MiB before decode".into());
     }
     if err.is_authorization_required() {
-        return McpError::AuthRequired(
-            err.auth_challenge()
-                .filter(|value| !value.is_empty())
-                .unwrap_or("authentication required")
-                .to_string(),
-        );
+        return McpError::AuthRequired("authentication required".into());
     }
-    match err {
-        rmcp::service::ClientInitializeError::Cancelled => McpError::Cancelled,
-        other => McpError::Transport(other.to_string()),
-    }
+    use rmcp::service::ClientInitializeError;
+    let detail = match err {
+        ClientInitializeError::Cancelled => return McpError::Cancelled,
+        ClientInitializeError::JsonRpcError(error) => {
+            format!("initialize RPC error {}", error.code.0)
+        }
+        ClientInitializeError::ExpectedInitResponse(_) => "invalid initialize response".into(),
+        ClientInitializeError::ExpectedInitResult(_) => "invalid initialize result".into(),
+        ClientInitializeError::ConflictInitResponseId(..)
+        | ClientInitializeError::UncorrelatedErrorResponse { .. } => {
+            "initialize response id mismatch".into()
+        }
+        ClientInitializeError::ConnectionClosed(_) => "connection closed during initialize".into(),
+        ClientInitializeError::TransportError { .. } => "initialize transport error".into(),
+        ClientInitializeError::NoCompatibleProtocolVersion { .. } => {
+            "no compatible protocol version".into()
+        }
+        ClientInitializeError::NoPreferredProtocolVersion => "no preferred protocol version".into(),
+        ClientInitializeError::LegacyFallbackFailed { .. } => {
+            "initialize and legacy fallback failed".into()
+        }
+        _ => "MCP initialization failed".into(),
+    };
+    McpError::Transport(detail)
 }
 
 #[cfg(test)]

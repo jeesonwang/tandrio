@@ -9,6 +9,8 @@ use protocol::ExecutionOwner;
 use super::SandboxRequirement;
 
 pub const TOOL_PREPARE: &str = "nanobuild_helper_prepare";
+pub const TOOL_START: &str = "nanobuild_helper_start";
+pub const TOOL_STATUS: &str = "nanobuild_helper_status";
 pub const TOOL_OUTPUT: &str = "nanobuild_helper_output";
 pub const TOOL_STATE: &str = "nanobuild_helper_state";
 pub const TOOL_KILL: &str = "nanobuild_helper_kill";
@@ -153,6 +155,21 @@ impl std::fmt::Debug for PrepareParams {
             .field("exports_len", &self.exports.len())
             .finish()
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HelperExit {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HelperJobStatus {
+    Running,
+    Exited { exit: HelperExit },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

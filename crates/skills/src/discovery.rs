@@ -41,8 +41,8 @@ pub fn discover(roots: &DiscoveryRoots, config: &SkillsConfig) -> Result<SkillCa
         return Ok(SkillCatalog::default());
     }
 
-    let scan_roots = collect_scan_roots(roots, config)?;
-    let ignore = resolve_ignore(config, roots)?;
+    let scan_roots = collect_scan_roots(roots, config, false)?;
+    let ignore = resolve_ignore(config, roots, false)?;
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
     for root in &scan_roots {
@@ -62,15 +62,15 @@ pub async fn discover_with(
     if !config.enabled {
         return Ok(SkillCatalog::default());
     }
-    let scan_roots = collect_scan_roots(roots, config)?;
-    let ignore = resolve_ignore(config, roots)?;
+    let scan_roots = collect_scan_roots(roots, config, true)?;
+    let ignore = resolve_ignore(config, roots, true)?;
     let mut candidates = Vec::new();
     let mut diagnostics = Vec::new();
     for root in &scan_roots {
-        if let Err(error) =
-            collect_from_source(source, root, &mut candidates, &mut diagnostics).await
-        {
-            diagnostics.push(skill_error_diagnostic(&root.path, error));
+        match collect_from_source(source, root, &mut candidates, &mut diagnostics).await {
+            Ok(()) => {}
+            Err(SkillError::Cancelled) => return Err(SkillError::Cancelled),
+            Err(error) => diagnostics.push(skill_error_diagnostic(&root.path, error)),
         }
     }
     resolve_catalog(candidates, diagnostics, &ignore, &config.disabled)
@@ -85,6 +85,7 @@ async fn collect_from_source(
     let listed = match source.list(root.path.clone()).await {
         Ok(entries) => entries,
         Err(error) if source_missing(&error) => return Ok(()),
+        Err(error) if error.is_cancelled() => return Err(SkillError::Cancelled),
         Err(error) => {
             return Err(SkillError::Io(format!(
                 "{}: {}",
@@ -117,6 +118,7 @@ async fn collect_from_source(
         let children = match source.list(dir.clone()).await {
             Ok(entries) => entries,
             Err(error) if source_missing(&error) => continue,
+            Err(error) if error.is_cancelled() => return Err(SkillError::Cancelled),
             Err(error) => {
                 return Err(SkillError::Io(format!(
                     "{}: {}",
@@ -152,6 +154,7 @@ async fn collect_from_source(
     for file in files {
         let bytes = match source.read(file.clone()).await {
             Ok(bytes) => bytes,
+            Err(error) if error.is_cancelled() => return Err(SkillError::Cancelled),
             Err(error) => {
                 diagnostics.push(SkillDiagnostic {
                     path: file,
@@ -181,8 +184,7 @@ fn classify_entry(
 }
 
 fn source_missing(error: &SkillSourceError) -> bool {
-    let message = error.message.to_ascii_lowercase();
-    message.contains("not found") || message.contains("no such file")
+    error.is_not_found()
 }
 
 fn lexical_under(root: &Path, path: &Path) -> bool {
@@ -291,10 +293,11 @@ fn ingest_bytes(
 fn collect_scan_roots(
     roots: &DiscoveryRoots,
     config: &SkillsConfig,
+    remote: bool,
 ) -> Result<Vec<ScanRoot>, SkillError> {
     let mut out = Vec::new();
     let mut priority = 0u32;
-    for layer in project_layers(&roots.cwd, roots.git_root.as_deref()) {
+    for layer in project_layers(&roots.cwd, roots.git_root.as_deref(), remote) {
         push_root(
             &mut out,
             layer.join(".nanobuild").join("skills"),
@@ -333,13 +336,20 @@ fn push_root(out: &mut Vec<ScanRoot>, path: PathBuf, priority: &mut u32) {
     *priority += 1;
 }
 
-fn project_layers(cwd: &Path, git_root: Option<&Path>) -> Vec<PathBuf> {
-    let cwd = normalize_existing(cwd);
+fn project_layers(cwd: &Path, git_root: Option<&Path>, remote: bool) -> Vec<PathBuf> {
+    let normalize = |path: &Path| {
+        if remote {
+            normalize_lexical(path)
+        } else {
+            normalize_existing(path)
+        }
+    };
+    let cwd = normalize(cwd);
     let mut layers = vec![cwd.clone()];
     let Some(git_root) = git_root else {
         return layers;
     };
-    let git_root = normalize_existing(git_root);
+    let git_root = normalize(git_root);
     if !cwd.starts_with(&git_root) {
         return layers;
     }
@@ -382,6 +392,7 @@ fn expand_path(raw: &str, home: Option<&Path>, base: &Path) -> Result<PathBuf, S
 fn resolve_ignore(
     config: &SkillsConfig,
     roots: &DiscoveryRoots,
+    remote: bool,
 ) -> Result<Vec<PathBuf>, SkillError> {
     let base = roots
         .config_dir
@@ -391,7 +402,11 @@ fn resolve_ignore(
     let mut out = Vec::new();
     for raw in &config.ignore {
         let path = expand_path(raw, roots.home.as_deref(), base)?;
-        out.push(fs::canonicalize(&path).unwrap_or(path));
+        out.push(if remote {
+            normalize_lexical(&path)
+        } else {
+            fs::canonicalize(&path).unwrap_or(path)
+        });
     }
     Ok(out)
 }

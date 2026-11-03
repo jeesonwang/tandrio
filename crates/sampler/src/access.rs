@@ -43,15 +43,46 @@ impl SamplingAuthority {
         config
             .validate_provider_scope()
             .map_err(|_| SamplingAccessError::ScopeMismatch)?;
-        Ok(SamplingPermit {
+        let replay_scope = config.provider_scope.clone();
+        Ok(self.issue_validated(auth_generation, config, replay_scope))
+    }
+
+    /// Use the configured name for authorization and the actual endpoint for
+    /// replaying opaque provider state. Only the trusted source issues permits.
+    pub fn issue_for_endpoint(
+        &self,
+        auth_generation: u64,
+        config: SamplerConfig,
+    ) -> Result<SamplingPermit, SamplingAccessError> {
+        config
+            .validate_provider_scope()
+            .map_err(|_| SamplingAccessError::ScopeMismatch)?;
+        let replay_scope = crate::derive_provider_scope(
+            config.api_backend,
+            None,
+            config.model.clone(),
+            &config.base_url,
+        )
+        .map_err(|_| SamplingAccessError::ScopeMismatch)?;
+        Ok(self.issue_validated(auth_generation, config, replay_scope))
+    }
+
+    fn issue_validated(
+        &self,
+        auth_generation: u64,
+        config: SamplerConfig,
+        replay_scope: ProviderScope,
+    ) -> SamplingPermit {
+        SamplingPermit {
             snapshot: Arc::new(PermitSnapshot {
                 owner: self.owner(),
                 auth_generation,
                 config,
+                replay_scope,
                 windows: None,
             }),
             handle: None,
-        })
+        }
     }
 }
 
@@ -90,6 +121,10 @@ impl SamplingPermit {
     pub fn scope(&self) -> &ProviderScope {
         &self.snapshot.config.provider_scope
     }
+    /// Scope of provider state accepted and emitted by this exact endpoint.
+    pub fn replay_scope(&self) -> &ProviderScope {
+        &self.snapshot.replay_scope
+    }
     pub fn auth_generation(&self) -> u64 {
         self.snapshot.auth_generation
     }
@@ -103,6 +138,7 @@ pub(crate) struct PermitSnapshot {
     owner: SamplingOwner,
     pub(crate) auth_generation: u64,
     pub(crate) config: SamplerConfig,
+    pub(crate) replay_scope: ProviderScope,
     windows: Option<Arc<WindowResolution>>,
 }
 pub(crate) struct GuardedAccess {
@@ -223,6 +259,7 @@ impl GuardedAccess {
             owner: permit.snapshot.owner.clone(),
             auth_generation: permit.auth_generation(),
             config: permit.snapshot.config.clone(),
+            replay_scope: permit.snapshot.replay_scope.clone(),
             windows: Some(state),
         });
         // Binding is performed here, never by the caller or credential source.
@@ -283,7 +320,10 @@ impl GuardedAccess {
         permit: &SamplingPermit,
         scope: &ProviderScope,
     ) -> Result<(), SamplingAccessError> {
-        self.validate(permit, scope)?;
+        self.validate(permit, permit.scope())?;
+        if permit.replay_scope() != scope {
+            return Err(SamplingAccessError::ScopeMismatch);
+        }
         if !permit
             .handle
             .as_ref()

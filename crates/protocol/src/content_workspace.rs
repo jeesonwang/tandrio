@@ -38,9 +38,16 @@ impl ContentWorkspace {
 
     /// Prepare only the missing capacity. The caller commits with `supply`;
     /// dropping this guard rolls admission back without changing this workspace.
-    pub fn prepare_capacity(&self, items: usize, bytes: usize) -> Result<ContentReservation, BudgetExceeded> {
+    pub fn prepare_capacity(
+        &self,
+        items: usize,
+        bytes: usize,
+    ) -> Result<ContentReservation, BudgetExceeded> {
         let available = self.available.lock().unwrap_or_else(|e| e.into_inner());
-        self.budget.reserve_direct(items.saturating_sub(available.items()), bytes.saturating_sub(available.bytes()))
+        self.budget.reserve_direct(
+            items.saturating_sub(available.items()),
+            bytes.saturating_sub(available.bytes()),
+        )
     }
 
     pub fn supply(&self, guard: ContentReservation) {
@@ -122,13 +129,21 @@ pub(crate) fn reserve_current(
 /// Capture an existing exact-token scope for an explicit, same-ledger handoff.
 /// This does not install a scope or implicitly propagate into spawned tasks.
 pub fn capture_content_workspace(budget: &Arc<ContentBudget>) -> Option<Arc<ContentWorkspace>> {
-    CURRENT.with(|current| current.borrow().as_ref()
-        .filter(|workspace| workspace.belongs_to(budget)).cloned())
+    CURRENT.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .filter(|workspace| workspace.belongs_to(budget))
+            .cloned()
+    })
 }
 
 /// Enter explicit prepaid ownership for a synchronous handoff. No context
 /// escapes the call, including when the callback unwinds.
-pub fn with_content_workspace_sync<T>(workspace: Option<&Arc<ContentWorkspace>>, apply: impl FnOnce() -> T) -> T {
+pub fn with_content_workspace_sync<T>(
+    workspace: Option<&Arc<ContentWorkspace>>,
+    apply: impl FnOnce() -> T,
+) -> T {
     let _entered = workspace.map(|workspace| Entered::enter(Some(workspace.clone())));
     apply()
 }
@@ -168,8 +183,13 @@ mod tests {
         let budget = ContentBudget::new(4, 4096);
         let parent = ContentWorkspace::reserve_with_items(&budget, 2, 2048).unwrap();
         let state = budget.snapshot();
-        let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
-        let child = with_content_workspace_sync(Some(&parent), || ContentWorkspace::reserve_with_items(&budget, 1, 512)).expect("the explicit parent already paid for its child workspace");
+        let pressure = budget
+            .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+            .unwrap();
+        let child = with_content_workspace_sync(Some(&parent), || {
+            ContentWorkspace::reserve_with_items(&budget, 1, 512)
+        })
+        .expect("the explicit parent already paid for its child workspace");
         let owner = child.take(1, 512).unwrap();
         drop((pressure, parent, child));
         assert_eq!(budget.snapshot().bytes, 512);

@@ -2086,6 +2086,7 @@ id = "grok-4"
             .await
             .unwrap();
         let resumed_path = recorded.path();
+        recorded.shutdown_history().await.unwrap();
         drop(recorded);
         let mut resumed = factory(Some(resumed_path)).await.expect("resume session");
         {

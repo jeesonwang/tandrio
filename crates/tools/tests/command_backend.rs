@@ -59,6 +59,45 @@ fn ctx(dir: &std::path::Path) -> ToolContext {
     ToolContext::new(dir.to_path_buf(), CancellationToken::new()).with_execution(owner())
 }
 
+#[cfg(unix)]
+#[test]
+fn shell_state_cleanup_failure_remains_retryable() {
+    struct RemoveBlocker(std::path::PathBuf);
+    impl Drop for RemoveBlocker {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    let mut dump = OwnedStateDump::create(owner()).unwrap();
+    let path = dump.path().to_path_buf();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let _blocker = RemoveBlocker(path.clone());
+
+    assert!(
+        dump.cleanup(&owner()).is_err(),
+        "the real directory cannot be removed as a file"
+    );
+    assert!(
+        dump.cleanup(&owner()).is_err(),
+        "the same unresolved deletion must not report success on retry"
+    );
+    assert!(
+        path.is_dir(),
+        "failed cleanup must leave the blocking entry untouched"
+    );
+    std::fs::remove_dir(&path).unwrap();
+    assert!(
+        dump.cleanup(&owner()).is_ok(),
+        "cleanup may complete after the path is absent"
+    );
+    assert!(
+        dump.cleanup(&owner()).is_ok(),
+        "confirmed cleanup remains idempotent"
+    );
+}
+
 #[tokio::test]
 async fn native_foreground_and_background_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -377,6 +416,49 @@ async fn wait_file(path: &Path) {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn native_release_does_not_confirm_while_command_is_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let proceed = dir.path().join("proceed");
+    let command = format!(
+        "printf started > '{}'; while [ ! -f '{}' ]; do sleep 0.01; done; exit 0",
+        started.display(),
+        proceed.display(),
+    );
+    let mut spec = CommandSpec::new(
+        command,
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_secs(5),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = true;
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    wait_file(&started).await;
+    let premature = handle.release().await;
+    std::fs::write(&proceed, b"continue").unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(3), handle.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    let confirmed = handle.release().await;
+    assert_eq!(exit.code, Some(0));
+    assert!(
+        premature.is_err(),
+        "release must not report success while the command still runs"
+    );
+    assert!(
+        confirmed.is_ok(),
+        "release may complete once the supervisor has finished"
+    );
+}
+
 async fn wait_stdout_at_least(handle: &dyn CommandHandle, min: u64) -> CommandOutput {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -530,7 +612,1298 @@ async fn truncated_chunk_cursor_follows_tail_slide() {
         slid_text.contains("[truncated") && slid_text.contains('B'),
         "truncated chunk must still insert the truncation marker: {slid_text}"
     );
+    assert_eq!(handle.wait().await.expect("command exit").code, Some(0));
     handle.release().await.expect("release");
+}
+
+const BACKEND_ERROR_SECRET_CANARY: &str = "BACKEND_ERROR_SECRET_CANARY_6742";
+
+struct SecretErrorBackend {
+    fail_spawn: bool,
+}
+struct SecretErrorHandle;
+
+#[async_trait::async_trait]
+impl CommandBackend for SecretErrorBackend {
+    async fn spawn(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+        if self.fail_spawn {
+            Err(tools::BackendError::io(format!(
+                "untrusted backend reply: {BACKEND_ERROR_SECRET_CANARY}"
+            )))
+        } else {
+            Ok(Arc::new(SecretErrorHandle))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl CommandHandle for SecretErrorHandle {
+    async fn output(&self, _cursor: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
+        Ok(CommandOutput::empty(OutputView::Snapshot))
+    }
+    async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+        Err(tools::BackendError::io(format!(
+            "untrusted backend reply: {BACKEND_ERROR_SECRET_CANARY}"
+        )))
+    }
+    fn request_kill(&self) {}
+    async fn kill(&self) -> tools::BackendResult<()> {
+        Ok(())
+    }
+    async fn release(&self) -> tools::BackendResult<()> {
+        Ok(())
+    }
+}
+
+async fn check_backend_error_secret(fail_spawn: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        Arc::new(TaskRegistry::new()),
+        Arc::new(SecretErrorBackend { fail_spawn }),
+    );
+    let result = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(!result.ok);
+    assert!(result
+        .prompt_text
+        .contains(if fail_spawn { "spawn" } else { "wait" }));
+    assert!(
+        !result.prompt_text.contains(BACKEND_ERROR_SECRET_CANARY),
+        "backend error secret reached model tool result: {}",
+        result.prompt_text
+    );
+    assert!(!result.summary.contains(BACKEND_ERROR_SECRET_CANARY));
+}
+
+#[tokio::test]
+async fn backend_error_spawn_secret_does_not_enter_command_tool_result() {
+    check_backend_error_secret(true).await;
+}
+
+#[tokio::test]
+async fn backend_error_wait_secret_does_not_enter_command_tool_result() {
+    check_backend_error_secret(false).await;
+}
+
+struct UnconfirmedWaitBackend(Arc<AtomicUsize>);
+struct UnconfirmedWaitHandle(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl CommandBackend for UnconfirmedWaitBackend {
+    async fn spawn(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+        Ok(Arc::new(UnconfirmedWaitHandle(self.0.clone())))
+    }
+}
+
+#[async_trait::async_trait]
+impl CommandHandle for UnconfirmedWaitHandle {
+    async fn output(&self, _cursor: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
+        Ok(CommandOutput::empty(OutputView::Snapshot))
+    }
+    async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+        Err(tools::BackendError::io(format!(
+            "untrusted backend reply: {BACKEND_ERROR_SECRET_CANARY}"
+        )))
+    }
+    fn request_kill(&self) {}
+    async fn kill(&self) -> tools::BackendResult<()> {
+        Ok(())
+    }
+    async fn release(&self) -> tools::BackendResult<()> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn foreground_wait_error_keeps_unconfirmed_command_owned() {
+    let dir = tempfile::tempdir().unwrap();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        Arc::new(UnconfirmedWaitBackend(releases.clone())),
+    );
+    let result = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(!result.ok);
+    assert!(!result.prompt_text.contains(BACKEND_ERROR_SECRET_CANARY));
+    let ids = tasks.known_ids();
+    assert_eq!(ids.len(), 1, "the unconfirmed command must retain an owner");
+    assert!(
+        result.prompt_text.contains(&ids[0]),
+        "the owner must be discoverable"
+    );
+    assert_eq!(
+        tasks.snapshot(&ids[0]).unwrap().status,
+        TaskStatus::Unconfirmed
+    );
+    assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn background_wait_error_keeps_unconfirmed_command_owned() {
+    let dir = tempfile::tempdir().unwrap();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        Arc::new(UnconfirmedWaitBackend(releases.clone())),
+    );
+    let result = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: Some(true),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(result.ok);
+    let id = tasks.known_ids().pop().unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = tasks.snapshot(&id).unwrap();
+            if snapshot.output.contains("completion unconfirmed") || !snapshot.status.is_running() {
+                break snapshot;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        snapshot.status.is_running(),
+        "an unknown exit must not be reported as completed"
+    );
+    assert!(snapshot.output.contains("completion unconfirmed"));
+    assert!(!snapshot.output.contains(BACKEND_ERROR_SECRET_CANARY));
+    assert_eq!(
+        releases.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an unconfirmed command must retain its handle"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tasks.snapshot(&id).unwrap().status != TaskStatus::Unconfirmed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let killed = KillTaskTool {
+        tasks: tasks.clone(),
+    }
+    .run(
+        &ctx(dir.path()),
+        KillTaskArgs {
+            task_id: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        !killed.ok,
+        "kill must not claim success without a confirmed exit"
+    );
+    assert!(killed.prompt_text.contains("unconfirmed"));
+    assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Unconfirmed);
+    assert_eq!(releases.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+struct CleanupRetryBackend {
+    allowed: Arc<std::sync::atomic::AtomicBool>,
+    kills: Arc<AtomicUsize>,
+    releases: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl CommandBackend for CleanupRetryBackend {
+    async fn spawn(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+        Ok(Arc::new(CleanupRetryBackend {
+            allowed: self.allowed.clone(),
+            kills: self.kills.clone(),
+            releases: self.releases.clone(),
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl CommandHandle for CleanupRetryBackend {
+    async fn output(&self, _cursor: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
+        Ok(CommandOutput::empty(OutputView::Snapshot))
+    }
+    async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+        Ok(tools::CommandExit {
+            code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            shell: None,
+        })
+    }
+    fn request_kill(&self) {
+        self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn kill(&self) -> tools::BackendResult<()> {
+        self.request_kill();
+        Ok(())
+    }
+    async fn release(&self) -> tools::BackendResult<()> {
+        self.releases
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.allowed.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(tools::BackendError::io("unconfirmed cleanup"))
+        }
+    }
+}
+
+#[tokio::test]
+async fn foreground_cleanup_failure_keeps_the_confirmed_exit_owner() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let kills = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        Arc::new(CleanupRetryBackend {
+            allowed: allowed.clone(),
+            kills: kills.clone(),
+            releases: releases.clone(),
+        }),
+    );
+    let result = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(
+        !result.ok,
+        "a failed release must not be reported as complete"
+    );
+    let id = tasks.known_ids().pop().expect("cleanup owner retained");
+    assert!(result.prompt_text.contains(&id));
+    assert!(matches!(
+        tasks.snapshot(&id).unwrap().status,
+        TaskStatus::CleanupUnconfirmed { code: Some(0), .. }
+    ));
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    allowed.store(true, Ordering::SeqCst);
+    assert_eq!(tasks.kill(&id).await, KillOutcome::AlreadyExited);
+    assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Exited(0));
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn background_cleanup_retry_does_not_signal_a_confirmed_exit() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let kills = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        Arc::new(CleanupRetryBackend {
+            allowed: allowed.clone(),
+            kills: kills.clone(),
+            releases: releases.clone(),
+        }),
+    );
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: Some(true),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(started.ok);
+    let id = tasks.known_ids().pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = tasks.snapshot(&id).unwrap();
+            if snapshot.output.contains("cleanup unconfirmed")
+                && snapshot.status != TaskStatus::Running
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let kill_tool = KillTaskTool {
+        tasks: tasks.clone(),
+    };
+    let first = kill_tool
+        .run(
+            &ctx(dir.path()),
+            KillTaskArgs {
+                task_id: id.clone(),
+            },
+        )
+        .await;
+    assert!(!first.ok, "failed cleanup must remain unconfirmed");
+    assert_eq!(
+        kills.load(Ordering::SeqCst),
+        0,
+        "the exited command must not be signalled again"
+    );
+    allowed.store(true, Ordering::SeqCst);
+    let second = kill_tool
+        .run(
+            &ctx(dir.path()),
+            KillTaskArgs {
+                task_id: id.clone(),
+            },
+        )
+        .await;
+    assert!(
+        second.ok,
+        "cleanup should be retryable: {}",
+        second.prompt_text
+    );
+    assert!(second.prompt_text.contains("already_exited"));
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 3);
+    assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Exited(0));
+}
+
+struct GatedCleanupBackend {
+    entered: Arc<Notify>,
+    resume: Arc<Notify>,
+    kills: Arc<AtomicUsize>,
+    releases: Arc<AtomicUsize>,
+    fail_first: bool,
+}
+
+#[async_trait::async_trait]
+impl CommandBackend for GatedCleanupBackend {
+    async fn spawn(
+        &self,
+        _spec: CommandSpec,
+        _cancel: CancellationToken,
+    ) -> tools::BackendResult<Arc<dyn CommandHandle>> {
+        Ok(Arc::new(GatedCleanupBackend {
+            entered: self.entered.clone(),
+            resume: self.resume.clone(),
+            kills: self.kills.clone(),
+            releases: self.releases.clone(),
+            fail_first: self.fail_first,
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl CommandHandle for GatedCleanupBackend {
+    async fn output(&self, _cursor: Option<OutputCursor>) -> tools::BackendResult<CommandOutput> {
+        Ok(CommandOutput::empty(OutputView::Snapshot))
+    }
+    async fn wait(&self) -> tools::BackendResult<tools::CommandExit> {
+        Ok(tools::CommandExit {
+            code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+            shell: None,
+        })
+    }
+    fn request_kill(&self) {
+        self.kills.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    async fn kill(&self) -> tools::BackendResult<()> {
+        self.request_kill();
+        Ok(())
+    }
+    async fn release(&self) -> tools::BackendResult<()> {
+        let attempt = self
+            .releases
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail_first && attempt == 0 {
+            return Err(tools::BackendError::io("unconfirmed cleanup"));
+        }
+        self.entered.notify_one();
+        self.resume.notified().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn kill_during_confirmed_exit_cleanup_does_not_signal_or_duplicate_release() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let kills = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        Arc::new(GatedCleanupBackend {
+            entered: entered.clone(),
+            resume: resume.clone(),
+            kills: kills.clone(),
+            releases: releases.clone(),
+            fail_first: false,
+        }),
+    );
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: Some(true),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(started.ok);
+    let id = tasks.known_ids().pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        tasks.kill(&id).await,
+        KillOutcome::Unconfirmed,
+        "a pending cleanup cannot be reported as complete"
+    );
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    let mut kill = Box::pin(tasks.kill(&id));
+    tokio::select! {
+        biased;
+        _ = &mut kill => panic!("cleanup is still pending"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(
+        kills.load(Ordering::SeqCst),
+        0,
+        "the exit was already confirmed"
+    );
+    assert_eq!(
+        releases.load(Ordering::SeqCst),
+        1,
+        "share the outstanding cleanup"
+    );
+    resume.notify_one();
+    assert_eq!(kill.await, KillOutcome::AlreadyExited);
+    assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Exited(0));
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn concurrent_cleanup_retries_share_the_in_flight_release() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let kills = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        Arc::new(GatedCleanupBackend {
+            entered: entered.clone(),
+            resume: resume.clone(),
+            kills: kills.clone(),
+            releases: releases.clone(),
+            fail_first: true,
+        }),
+    );
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: Some(true),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(started.ok);
+    let id = tasks.known_ids().pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                tasks.snapshot(&id).unwrap().status,
+                TaskStatus::CleanupUnconfirmed { .. }
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut first = Box::pin(tasks.kill(&id));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("retry remains pending"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    let mut second = Box::pin(tasks.kill(&id));
+    tokio::select! {
+        biased;
+        _ = &mut second => panic!("retry remains pending"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(
+        releases.load(Ordering::SeqCst),
+        2,
+        "one failed release and one shared retry"
+    );
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    resume.notify_one();
+    assert_eq!(first.await, KillOutcome::AlreadyExited);
+    assert_eq!(second.await, KillOutcome::AlreadyExited);
+    assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Exited(0));
+}
+
+#[tokio::test]
+async fn cancelled_cleanup_retry_remains_unconfirmed_and_retryable() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let kills = Arc::new(AtomicUsize::new(0));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks.clone(),
+        Arc::new(GatedCleanupBackend {
+            entered: entered.clone(),
+            resume: resume.clone(),
+            kills: kills.clone(),
+            releases: releases.clone(),
+            fail_first: true,
+        }),
+    );
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(1_000),
+                description: None,
+                background: Some(true),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(started.ok);
+    let id = tasks.known_ids().pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                tasks.snapshot(&id).unwrap().status,
+                TaskStatus::CleanupUnconfirmed { .. }
+            ) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut first = Box::pin(tasks.kill(&id));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("retry remains pending"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    drop(first);
+    assert!(matches!(
+        tasks.snapshot(&id).unwrap().status,
+        TaskStatus::CleanupUnconfirmed { .. }
+    ));
+    let mut second = Box::pin(tasks.kill(&id));
+    tokio::select! {
+        biased;
+        _ = &mut second => panic!("new retry remains pending"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(releases.load(Ordering::SeqCst), 3);
+    assert_eq!(kills.load(Ordering::SeqCst), 0);
+    resume.notify_one();
+    assert_eq!(second.await, KillOutcome::AlreadyExited);
+    assert_eq!(tasks.snapshot(&id).unwrap().status, TaskStatus::Exited(0));
+}
+
+#[cfg(unix)]
+struct RejectOutputAfterRelease {
+    entered: Notify,
+    release: Notify,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl tools::ToolOutputObserver for RejectOutputAfterRelease {
+    async fn send(&self, delta: tools::ToolOutputDelta) -> bool {
+        assert_eq!(delta.bytes.as_deref(), Some(b"ONE\n".as_slice()));
+        self.entered.notify_one();
+        self.release.notified().await;
+        false
+    }
+}
+
+#[cfg(unix)]
+struct PanicOutputObserver;
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl tools::ToolOutputObserver for PanicOutputObserver {
+    async fn send(&self, _delta: tools::ToolOutputDelta) -> bool {
+        panic!("controlled output observer panic");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn panicking_output_reader_stops_and_reaps_the_live_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("panicking-output.pid");
+    let mut spec = CommandSpec::new(
+        format!(
+            "echo $$ > '{}'; printf 'ONE\\n'; exec sleep 30",
+            pid_path.display()
+        ),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_secs(5),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = false;
+    spec.output_observer = Some(Arc::new(PanicOutputObserver));
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    wait_file(&pid_path).await;
+    let result = tokio::time::timeout(Duration::from_secs(2), handle.wait())
+        .await
+        .expect("a panicking output reader must not leave the live child running");
+    wait_for_reaped_shell(&pid_path).await;
+    assert_eq!(
+        result
+            .expect_err("the reader panic must be reported")
+            .message,
+        "command output delivery failed"
+    );
+    handle.release().await.unwrap();
+}
+
+// The shell writes its own PID before output. kill(pid, 0) returning ESRCH
+// proves its supervisor has already reaped that exact shell before rejection.
+#[cfg(unix)]
+async fn wait_for_pid(path: &Path) -> i32 {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                if let Ok(pid) = contents.trim().parse::<i32>() {
+                    if pid > 1 {
+                        return pid;
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the process must write its PID")
+}
+
+#[cfg(unix)]
+async fn wait_for_reaped_shell(pid_path: &Path) {
+    let pid = wait_for_pid(pid_path).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the actual command must exit and be reaped before rejection");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejected_output_after_shell_exit_is_not_reported_as_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("rejected-output.pid");
+    let observer = Arc::new(RejectOutputAfterRelease {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut spec = CommandSpec::new(
+        format!("echo $$ > '{}'; printf 'ONE\\n'", pid_path.display()),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_secs(5),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = false;
+    spec.output_observer = Some(observer.clone());
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), observer.entered.notified())
+        .await
+        .unwrap();
+    wait_for_reaped_shell(&pid_path).await;
+    observer.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(3), handle.wait())
+        .await
+        .unwrap();
+    let completion = handle
+        .wait_completion()
+        .await
+        .expect("the actual exit is available");
+    let kill = handle.kill().await;
+    handle.release().await.unwrap();
+    let error = result.expect_err("rejected output must not become a successful shell exit");
+    assert_eq!(error.message, "command output delivery failed");
+    assert!(completion.output_failed);
+    assert_eq!(completion.exit.code, Some(0));
+    assert_eq!(completion.exit.signal, None);
+    assert!(
+        kill.is_ok(),
+        "an output error must not erase confirmed termination"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_task_reports_output_delivery_failure_after_shell_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("background-rejected-output.pid");
+    let observer = Arc::new(RejectOutputAfterRelease {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let registry = Arc::new(TaskRegistry::new());
+    let tool = bash_tool(
+        Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        registry.clone(),
+        Arc::new(NativeCommandBackend::new()),
+    );
+    let context = ctx(dir.path()).with_output_observer(observer.clone());
+    let result = tool
+        .run(
+            &context,
+            BashArgs {
+                command: format!("echo $$ > '{}'; printf 'ONE\\n'", pid_path.display()),
+                timeout: Some(5_000),
+                description: None,
+                background: Some(true),
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(
+        result.ok,
+        "background command should start: {}",
+        result.prompt_text
+    );
+    let ids = registry.known_ids();
+    assert_eq!(ids.len(), 1);
+    tokio::time::timeout(Duration::from_secs(3), observer.entered.notified())
+        .await
+        .unwrap();
+    wait_for_reaped_shell(&pid_path).await;
+    observer.release.notify_one();
+    let task = registry
+        .wait(&ids[0], 3_000)
+        .await
+        .expect("background task exists");
+    assert!(!task.status.is_running());
+    assert_ne!(
+        task.status,
+        TaskStatus::Exited(0),
+        "rejected output is a failed task"
+    );
+    assert_eq!(
+        task.status,
+        TaskStatus::OutputFailed {
+            code: Some(0),
+            signal: None,
+            timed_out: false,
+            cancelled: false,
+        }
+    );
+    assert!(
+        task.output.contains("command output delivery failed"),
+        "failure must be visible on the owning task: {}",
+        task.output
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn foreground_output_rejection_preserves_confirmed_shell_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("after-output-rejection");
+    std::fs::create_dir(&nested).unwrap();
+    let pid_path = dir.path().join("state-output.pid");
+    let observer = Arc::new(RejectOutputAfterRelease {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let state = Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf())));
+    let tool = bash_tool(
+        state.clone(),
+        Arc::new(TaskRegistry::new()),
+        Arc::new(NativeCommandBackend::new()),
+    );
+    let context = ctx(dir.path()).with_output_observer(observer.clone());
+    let args = BashArgs {
+        command: format!(
+            "echo $$ > '{}'; cd '{}'; export ACP_STATE_CANARY=preserved; printf 'ONE\\n'",
+            pid_path.display(),
+            nested.display()
+        ),
+        timeout: Some(5_000),
+        description: None,
+        background: None,
+        block_until_ms: None,
+    };
+    let run = tokio::spawn(async move { tool.run(&context, args).await });
+    tokio::time::timeout(Duration::from_secs(3), observer.entered.notified())
+        .await
+        .unwrap();
+    wait_for_reaped_shell(&pid_path).await;
+    observer.release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(3), run)
+        .await
+        .unwrap()
+        .unwrap();
+    let snapshot = shell_snapshot(&state);
+    assert_eq!(
+        snapshot.cwd, nested,
+        "confirmed shell cwd must survive a delivery error"
+    );
+    assert!(
+        snapshot.exports.contains("ACP_STATE_CANARY=") && snapshot.exports.contains("preserved"),
+        "confirmed exports must survive a delivery error"
+    );
+    assert!(
+        !result.ok,
+        "rejected output must be reported as a failed tool result"
+    );
+}
+
+#[cfg(unix)]
+async fn interrupted_output_after_exit(kind: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("interrupted-output.pid");
+    let observer = Arc::new(RejectOutputAfterRelease {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let cancel = CancellationToken::new();
+    let mut spec = CommandSpec::new(
+        format!("echo $$ > '{}'; printf 'ONE\\n'", pid_path.display()),
+        dir.path().to_path_buf(),
+        Default::default(),
+        if kind == "deadline" {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(5)
+        },
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.output_observer = Some(observer.clone());
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, cancel.clone())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), observer.entered.notified())
+        .await
+        .unwrap();
+    wait_for_reaped_shell(&pid_path).await;
+    match kind {
+        "cancel" => cancel.cancel(),
+        "kill" => handle.request_kill(),
+        "deadline" => {}
+        _ => unreachable!(),
+    }
+    let outcome = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
+    observer.release.notify_one();
+    if outcome.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
+    }
+    let _ = handle.release().await;
+    let exit = outcome
+        .expect("interrupted output must not keep the reaped shell waiting")
+        .expect("interrupt should return a typed exit");
+    assert_eq!(
+        exit.code,
+        Some(0),
+        "the already-reaped shell's real exit must be retained"
+    );
+    assert_eq!(exit.signal, None);
+    if kind == "deadline" {
+        assert!(
+            exit.timed_out,
+            "the deadline covers the outstanding reader: {exit:?}"
+        );
+    } else {
+        assert!(
+            exit.cancelled,
+            "undelivered output cannot report a successful exit: {exit:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_output_after_reaped_shell_reports_cancel() {
+    interrupted_output_after_exit("cancel").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_output_after_reaped_shell_reports_kill() {
+    interrupted_output_after_exit("kill").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_output_after_reaped_shell_obeys_deadline() {
+    interrupted_output_after_exit("deadline").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_output_of_live_shell_obeys_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("deadline-live.pid");
+    let observer = Arc::new(RejectOutputAfterRelease {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut spec = CommandSpec::new(
+        format!(
+            "echo $$ > '{}'; printf 'ONE\\n'; exec sleep 30",
+            pid_path.display()
+        ),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_millis(500),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.output_observer = Some(observer.clone());
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), observer.entered.notified())
+        .await
+        .unwrap();
+    wait_for_reaped_shell(&pid_path).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
+    observer.release.notify_one();
+    if outcome.is_err() {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle.wait()).await;
+    }
+    let _ = handle.release().await;
+    let exit = outcome
+        .expect("deadline must unblock the real output reader")
+        .expect("deadline exit");
+    assert!(
+        exit.timed_out,
+        "deadline must be reported after the live process is reaped: {exit:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_timeout_keeps_the_reaped_process_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_path = dir.path().join("timeout-status.pid");
+    let mut spec = CommandSpec::new(
+        format!("echo $$ > '{}'; exec sleep 30", pid_path.display()),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_millis(500),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = false;
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    wait_file(&pid_path).await;
+    let exit = tokio::time::timeout(Duration::from_secs(3), handle.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_reaped_shell(&pid_path).await;
+    assert!(exit.timed_out);
+    assert_eq!(exit.code, None);
+    assert_eq!(
+        exit.signal,
+        Some(libc::SIGTERM),
+        "retain the real status returned by wait"
+    );
+    handle.release().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancellation_after_shell_reap_interrupts_inherited_pipe_without_signalling_descendant() {
+    struct Cleanup(i32);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let shell_pid = dir.path().join("shell.pid");
+    let descendant_pid = dir.path().join("descendant.pid");
+    let mut spec = CommandSpec::new(
+        format!(
+            "echo $$ > '{}'; sleep 30 & echo $! > '{}'",
+            shell_pid.display(),
+            descendant_pid.display()
+        ),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_secs(5),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = false;
+    let cancel = CancellationToken::new();
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, cancel.clone())
+        .await
+        .unwrap();
+    let descendant = wait_for_pid(&descendant_pid).await;
+    let _cleanup = Cleanup(descendant);
+    wait_for_reaped_shell(&shell_pid).await;
+    assert_eq!(
+        unsafe { libc::kill(descendant, 0) },
+        0,
+        "descendant should retain the pipe"
+    );
+    cancel.cancel();
+    let exit = tokio::time::timeout(Duration::from_secs(2), handle.wait())
+        .await
+        .expect("cancel must interrupt the inherited pipe read")
+        .expect("confirmed exit");
+    assert!(exit.cancelled);
+    assert_eq!(exit.code, Some(0));
+    assert_eq!(
+        unsafe { libc::kill(descendant, 0) },
+        0,
+        "do not signal the old process group after reaping its leader"
+    );
+    handle.release().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_live_native_handle_still_terminates_its_process_group() {
+    struct Cleanup(Option<i32>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let shell_pid = dir.path().join("dropped-shell.pid");
+    let descendant_pid = dir.path().join("dropped-descendant.pid");
+    let mut spec = CommandSpec::new(
+        format!(
+            "trap '' TERM; echo $$ > '{}'; sleep 30 & echo $! > '{}'; wait",
+            shell_pid.display(),
+            descendant_pid.display()
+        ),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_secs(5),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = false;
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    let descendant = wait_for_pid(&descendant_pid).await;
+    let mut cleanup = Cleanup(Some(descendant));
+    assert_eq!(unsafe { libc::kill(descendant, 0) }, 0);
+    drop(handle);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if unsafe { libc::kill(descendant, 0) } != 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the process group must be terminated after its last handle is dropped");
+    cleanup.0 = None;
+    wait_for_reaped_shell(&shell_pid).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn termination_reaps_leader_and_stops_descendant_that_ignores_term() {
+    struct Cleanup(Option<i32>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let shell_pid = dir.path().join("term-leader.pid");
+    let descendant_pid = dir.path().join("term-descendant.pid");
+    let mut spec = CommandSpec::new(
+        format!(
+            "echo $$ > '{}'; sh -c 'trap \"\" TERM; echo $$ > \"{}\"; exec sleep 30' & wait",
+            shell_pid.display(),
+            descendant_pid.display()
+        ),
+        dir.path().to_path_buf(),
+        Default::default(),
+        Duration::from_secs(5),
+        owner(),
+        SandboxRequirement::NotRequired,
+    );
+    spec.capture_shell_state = false;
+    let handle = NativeCommandBackend::new()
+        .spawn(spec, CancellationToken::new())
+        .await
+        .unwrap();
+    let descendant = wait_for_pid(&descendant_pid).await;
+    let mut cleanup = Cleanup(Some(descendant));
+    assert_eq!(unsafe { libc::kill(descendant, 0) }, 0);
+    handle.request_kill();
+    tokio::time::timeout(Duration::from_secs(3), handle.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if unsafe { libc::kill(descendant, 0) } != 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH)
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a TERM-ignoring descendant must not survive its terminated group leader");
+    cleanup.0 = None;
+    wait_for_reaped_shell(&shell_pid).await;
+    handle.release().await.unwrap();
 }
 
 fn running_task(command: &str, handle: Arc<dyn CommandHandle>) -> BackgroundTask {

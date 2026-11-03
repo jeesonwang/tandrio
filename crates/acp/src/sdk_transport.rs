@@ -4,13 +4,16 @@
 //! injects that quota through the same admit and rollback path.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use agent_client_protocol::{AdmitKind, FlushAccount, SharedBudgetHook, TransportBudgetHook, TransportTermination};
+use agent_client_protocol::{
+    AdmitKind, FlushAccount, SharedBudgetHook, TransportBudgetHook, TransportTermination,
+};
 use futures::io::AsyncWrite;
 use protocol::{ContentBudget, ContentReservation};
 
@@ -92,6 +95,8 @@ struct ControlInner {
     accepted: AtomicUsize,
     waker: Mutex<Option<Waker>>,
     flushed: tokio::sync::Notify,
+    progress_epoch: AtomicU64,
+    progress: tokio::sync::Notify,
     ready: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -100,6 +105,29 @@ struct ControlInner {
 #[derive(Clone)]
 pub struct SdkTransportControl {
     inner: Arc<ControlInner>,
+}
+
+/// The blocking stdio worker may outlive the async writer. Do not keep the
+/// transport alive solely to report progress from that worker.
+#[derive(Clone)]
+pub(crate) struct PhysicalProgress(Weak<ControlInner>);
+
+impl PhysicalProgress {
+    pub(crate) fn report(&self) {
+        if let Some(inner) = self.0.upgrade() {
+            inner.note_physical_progress();
+        }
+    }
+}
+
+impl ControlInner {
+    fn note_physical_progress(&self) {
+        self.progress_epoch.fetch_add(1, Ordering::AcqRel);
+        // A custom waker must not unwind through the blocking IO worker.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.progress.notify_waiters();
+        }));
+    }
 }
 
 impl SdkTransportControl {
@@ -137,6 +165,8 @@ impl SdkTransportControl {
                 accepted: AtomicUsize::new(0),
                 waker: Mutex::new(None),
                 flushed: tokio::sync::Notify::new(),
+                progress_epoch: AtomicU64::new(0),
+                progress: tokio::sync::Notify::new(),
                 ready: tokio::sync::Notify::new(),
                 resume: tokio::sync::Notify::new(),
             }),
@@ -198,10 +228,36 @@ impl SdkTransportControl {
     /// Wait until `ticket` has been flushed. Does not wait for earlier frames
     /// that are not part of this ticket.
     pub async fn written(&self, ticket: WriteTicket) -> AcpResult<()> {
-        match tokio::time::timeout(Duration::from_secs(10), self.wait_receipt(ticket)).await {
-            Ok(WriteReceipt::Written) => Ok(()),
-            Ok(WriteReceipt::TransportEnded(_)) => Err(ProtocolError::internal("transport ended before the ticket was flushed")),
-            Err(_) => Err(ProtocolError::internal("write barrier timed out before the ticket was flushed")),
+        let timeout = Duration::from_secs(10);
+        let mut progress = self.inner.progress_epoch.load(Ordering::Acquire);
+        let timer = tokio::time::sleep(timeout);
+        tokio::pin!(timer);
+        loop {
+            // Register before checking the epoch to avoid losing a write that
+            // races creation of the notification future.
+            let changed = self.inner.progress.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let current = self.inner.progress_epoch.load(Ordering::Acquire);
+            if current != progress {
+                progress = current;
+                timer.as_mut().reset(tokio::time::Instant::now() + timeout);
+            }
+            tokio::select! {
+                receipt = self.wait_receipt(ticket) => return match receipt {
+                    WriteReceipt::Written => Ok(()),
+                    WriteReceipt::TransportEnded(_) => Err(ProtocolError::internal("transport ended before the ticket was flushed")),
+                },
+                _ = &mut changed => {},
+                _ = &mut timer => {
+                    let current = self.inner.progress_epoch.load(Ordering::Acquire);
+                    if current == progress {
+                        return Err(ProtocolError::internal("write barrier timed out before the ticket was flushed"));
+                    }
+                    progress = current;
+                    timer.as_mut().reset(tokio::time::Instant::now() + timeout);
+                }
+            }
         }
     }
 
@@ -209,8 +265,12 @@ impl SdkTransportControl {
     pub async fn wait_receipt(&self, ticket: WriteTicket) -> WriteReceipt {
         loop {
             let notified = self.inner.flushed.notified();
-            if self.is_written(ticket) { return WriteReceipt::Written; }
-            if let Some(reason) = self.termination() { return WriteReceipt::TransportEnded(reason); }
+            if self.is_written(ticket) {
+                return WriteReceipt::Written;
+            }
+            if let Some(reason) = self.termination() {
+                return WriteReceipt::TransportEnded(reason);
+            }
             notified.await;
         }
     }
@@ -218,13 +278,19 @@ impl SdkTransportControl {
     pub async fn wait_termination(&self) -> TransportTermination {
         loop {
             let changed = self.inner.flushed.notified();
-            if let Some(reason) = self.termination() { return reason; }
+            if let Some(reason) = self.termination() {
+                return reason;
+            }
             changed.await;
         }
     }
 
     pub fn termination(&self) -> Option<TransportTermination> {
-        self.inner.state.lock().expect("transport budget").termination
+        self.inner
+            .state
+            .lock()
+            .expect("transport budget")
+            .termination
     }
 
     /// Reserve an id from the same counter the SDK uses when it mints one.
@@ -353,6 +419,10 @@ impl SdkTransportControl {
 
     pub(crate) fn note_accepted(&self, bytes: usize) {
         self.inner.accepted.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    fn physical_progress(&self) -> PhysicalProgress {
+        PhysicalProgress(Arc::downgrade(&self.inner))
     }
 
     pub(crate) fn register_waker(&self, waker: &Waker) {
@@ -486,10 +556,14 @@ impl TransportBudgetHook for ControlInner {
 
     fn transport_terminated(&self, reason: TransportTermination) {
         let mut state = self.state.lock().expect("transport budget");
-        if state.termination.is_some() { return; }
+        if state.termination.is_some() {
+            return;
+        }
         state.termination = Some(reason);
         let tokens: Vec<_> = state.tokens.keys().copied().collect();
-        for token in tokens { rollback_state(&mut state, token); }
+        for token in tokens {
+            rollback_state(&mut state, token);
+        }
         drop(state);
         self.flushed.notify_waiters();
     }
@@ -604,11 +678,169 @@ fn release_raw_state(state: &mut State, token: u64) {
 pub struct GatedWrite<W> {
     inner: W,
     control: SdkTransportControl,
+    output_idle: Option<Duration>,
+    idle_timer: Option<OutputIdleTimer>,
+    stdio_progress: Option<crate::stdio::Receipt>,
+}
+
+struct OutputIdleTimer {
+    // Drop the actual allocation before returning its reservation.
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    _credit: Option<ContentReservation>,
+    _stdio_credit: Option<crate::stdio::OutputTimerPermit>,
+    stdio_deadline: Option<std::time::Instant>,
+    armed: bool,
 }
 
 impl<W> GatedWrite<W> {
     pub fn new(inner: W, control: SdkTransportControl) -> Self {
-        Self { inner, control }
+        Self {
+            inner,
+            control,
+            output_idle: None,
+            idle_timer: None,
+            stdio_progress: None,
+        }
+    }
+
+    pub(crate) fn with_output_idle(mut self, limit: Duration) -> Self {
+        self.output_idle = Some(limit);
+        self
+    }
+
+    pub(crate) fn with_stdio_progress(mut self, receipt: crate::stdio::Receipt) -> Self {
+        self.stdio_progress = Some(receipt);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner_mut_for_test(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
+    fn clear_stall(&mut self) {
+        self.idle_timer = None;
+        if let Some(receipt) = &self.stdio_progress {
+            receipt.clear_output_idle();
+        }
+    }
+
+    fn note_progress(&mut self) {
+        if let Some(timer) = &mut self.idle_timer {
+            timer.armed = false;
+            timer.stdio_deadline = None;
+        }
+        if let Some(receipt) = &self.stdio_progress {
+            receipt.clear_output_idle();
+        }
+    }
+
+    fn idle_expired(&self) -> bool {
+        let (Some(limit), Some(timer)) = (self.output_idle, self.idle_timer.as_ref()) else {
+            return false;
+        };
+        if !timer.armed {
+            return false;
+        }
+        match &self.stdio_progress {
+            Some(receipt) => receipt.output_idle_deadline(limit) <= std::time::Instant::now(),
+            None => timer.sleep.deadline() <= tokio::time::Instant::now(),
+        }
+    }
+
+    fn ensure_idle_timer(&mut self) -> std::io::Result<()> {
+        let Some(limit) = self.output_idle else {
+            return Ok(());
+        };
+        if self.idle_timer.is_none() {
+            let stdio_credit = match &self.stdio_progress {
+                Some(receipt) => Some(
+                    receipt
+                        .reserve_output_timer(self.control.physical_progress())
+                        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Other))?,
+                ),
+                None => None,
+            };
+            let credit = if stdio_credit.is_some() {
+                None
+            } else {
+                // Take the budget handle out of the transport lock before
+                // reserving: other paths take these locks in the opposite order.
+                let budget = self
+                    .control
+                    .inner
+                    .state
+                    .lock()
+                    .expect("transport budget")
+                    .content
+                    .clone();
+                match budget {
+                    Some(budget) => Some(
+                        budget
+                            .try_reserve(0, std::mem::size_of::<tokio::time::Sleep>())
+                            .map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?,
+                    ),
+                    None => None,
+                }
+            };
+            self.idle_timer = Some(OutputIdleTimer {
+                sleep: Box::pin(tokio::time::sleep(limit)),
+                _credit: credit,
+                _stdio_credit: stdio_credit,
+                stdio_deadline: None,
+                armed: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn poll_stalled<T>(&mut self, cx: &mut Context<'_>) -> Poll<std::io::Result<T>> {
+        let Some(limit) = self.output_idle else {
+            return Poll::Pending;
+        };
+        let timer = self.idle_timer.as_mut().expect("output idle timer");
+        if !timer.armed {
+            timer
+                .sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + limit);
+            timer.armed = true;
+        }
+        loop {
+            if let Some(receipt) = &self.stdio_progress {
+                let deadline = receipt.output_idle_deadline(limit);
+                if timer.stdio_deadline != Some(deadline) {
+                    timer.stdio_deadline = Some(deadline);
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    timer
+                        .sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + remaining);
+                }
+            }
+            if timer.sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            // A blocking stdio worker can write bytes while poll_flush stays
+            // pending. Recheck its deadline after the timer fires so that a
+            // concurrent physical write cannot be mistaken for a stall.
+            if let Some(receipt) = &self.stdio_progress {
+                let deadline = receipt.output_idle_deadline(limit);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    timer.stdio_deadline = Some(deadline);
+                    timer
+                        .sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + remaining);
+                    if timer.sleep.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    continue;
+                }
+            }
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
     }
 }
 
@@ -619,26 +851,81 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWrite<W> {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // Stdio has an independently prepaid timer because its blocking
+        // worker can continue after Pending. For a generic writer, do not
+        // allocate a timer at all when the operation is immediately ready.
+        if this.stdio_progress.is_some() {
+            if let Err(error) = this.ensure_idle_timer() {
+                return Poll::Ready(Err(error));
+            }
+        }
+        if this.idle_expired() {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
         if this.control.is_paused() {
+            if let Err(error) = this.ensure_idle_timer() {
+                return Poll::Ready(Err(error));
+            }
             this.control.register_waker(cx.waker());
-            return Poll::Pending;
+            return this.poll_stalled(cx);
         }
         match Pin::new(&mut this.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.note_progress();
+                    // A stdio wrapper may only have buffered these bytes;
+                    // its blocking worker reports actual physical writes.
+                    if this.stdio_progress.is_none() {
+                        this.control.inner.note_physical_progress();
+                    }
+                }
                 this.control.note_accepted(n);
                 Poll::Ready(Ok(n))
             }
-            other => other,
+            Poll::Pending => {
+                if let Err(error) = this.ensure_idle_timer() {
+                    return Poll::Ready(Err(error));
+                }
+                this.poll_stalled(cx)
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.control.is_paused() {
-            this.control.register_waker(cx.waker());
-            return Poll::Pending;
+        if this.stdio_progress.is_some() {
+            if let Err(error) = this.ensure_idle_timer() {
+                return Poll::Ready(Err(error));
+            }
         }
-        Pin::new(&mut this.inner).poll_flush(cx)
+        if this.idle_expired() {
+            return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+        }
+        if this.control.is_paused() {
+            if let Err(error) = this.ensure_idle_timer() {
+                return Poll::Ready(Err(error));
+            }
+            this.control.register_waker(cx.waker());
+            return this.poll_stalled(cx);
+        }
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            Poll::Ready(result) => {
+                if result.is_ok() {
+                    this.clear_stall();
+                }
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                if let Err(error) = this.ensure_idle_timer() {
+                    return Poll::Ready(Err(error));
+                }
+                this.poll_stalled(cx)
+            }
+        }
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

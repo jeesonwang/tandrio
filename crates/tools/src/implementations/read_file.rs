@@ -89,11 +89,11 @@ impl Tool for ReadFileTool {
                         );
                     }
                     Err(err) => {
-                        return failed_read(&path, std::io::Error::other(err.message));
+                        return failed_read(&path, std::io::Error::other(err.user_message()));
                     }
                 }
             }
-            Err(err) => return failed_read(&path, std::io::Error::other(err.message)),
+            Err(err) => return failed_read(&path, std::io::Error::other(err.user_message())),
         };
         if image_magic(&bytes) {
             return image_read_result(ctx, &args.target_file, &bytes);
@@ -332,6 +332,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -354,6 +356,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let read = ReadFileTool
             .run(
@@ -411,6 +414,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -430,6 +435,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -512,6 +518,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -535,6 +543,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -554,6 +563,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(&deny, dir.path().to_path_buf())),
             read_phase: ReadGuardPhase::Execute(ApprovedAccessSet::for_call(
                 "c1",
@@ -574,6 +585,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -629,6 +641,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -648,6 +662,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = GrepTool
             .run(
@@ -692,6 +707,8 @@ mod tests {
             cwd: cwd.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 cwd.path().to_path_buf(),
@@ -714,6 +731,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = ReadFileTool
             .run(
@@ -745,6 +763,8 @@ mod tests {
             cwd: cwd.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 cwd.path().to_path_buf(),
@@ -767,6 +787,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -803,6 +824,8 @@ mod tests {
             cwd: cwd.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 cwd.path().to_path_buf(),
@@ -825,6 +848,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = ReadFileTool
             .run(

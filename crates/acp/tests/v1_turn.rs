@@ -405,7 +405,7 @@ async fn v1_cancel_keeps_session_usable() {
         )
         .await;
     assert_eq!(stop_reason(&again), "end_turn", "{again}");
-    assert_eq!(gateway.trace().agent_text().contains("done"), true);
+    assert!(gateway.trace().agent_text().contains("done"));
 
     let tool_session = open(&mut gateway).await;
     gateway
@@ -786,8 +786,17 @@ async fn v1_usage_reports_window_not_used_count() {
     let (mut gateway, _, scripts) = start(scripts, None).await;
     let session = open(&mut gateway).await;
     let initial = usage_updates(gateway.trace());
-    assert!(!initial.is_empty(), "expected initial usage: {}", trace_of(&gateway));
-    assert!(initial.iter().all(|update| update["size"].as_u64() == Some(256_000)), "initial route window: {initial:?}");
+    assert!(
+        !initial.is_empty(),
+        "expected initial usage: {}",
+        trace_of(&gateway)
+    );
+    assert!(
+        initial
+            .iter()
+            .all(|update| update["size"].as_u64() == Some(256_000)),
+        "initial route window: {initial:?}"
+    );
     let baseline = gateway.trace().frames.len();
     {
         let handles = scripts.handles.lock().expect("handles");
@@ -795,17 +804,27 @@ async fn v1_usage_reports_window_not_used_count() {
     }
     let changed = timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(index) = gateway.trace().frames.iter().enumerate().skip(baseline).find_map(|(index, frame)| {
-                (frame["method"] == "session/update"
-                    && frame["params"]["sessionId"] == session
-                    && frame["params"]["update"]["sessionUpdate"] == "usage_update"
-                    && frame["params"]["update"]["size"].as_u64() == Some(WINDOW)).then_some(index)
-            }) {
+            if let Some(index) = gateway
+                .trace()
+                .frames
+                .iter()
+                .enumerate()
+                .skip(baseline)
+                .find_map(|(index, frame)| {
+                    (frame["method"] == "session/update"
+                        && frame["params"]["sessionId"] == session
+                        && frame["params"]["update"]["sessionUpdate"] == "usage_update"
+                        && frame["params"]["update"]["size"].as_u64() == Some(WINDOW))
+                    .then_some(index)
+                })
+            {
                 break index;
             }
             gateway.collect().await;
         }
-    }).await.expect("this session must publish its new context window");
+    })
+    .await
+    .expect("this session must publish its new context window");
     let response = gateway
         .call(
             "session/prompt",
@@ -813,10 +832,13 @@ async fn v1_usage_reports_window_not_used_count() {
         )
         .await;
     assert_eq!(stop_reason(&response), "end_turn", "{response}");
-    let updates: Vec<_> = gateway.trace().frames[changed..].iter()
-        .filter(|frame| frame["method"] == "session/update"
-            && frame["params"]["sessionId"] == session
-            && frame["params"]["update"]["sessionUpdate"] == "usage_update")
+    let updates: Vec<_> = gateway.trace().frames[changed..]
+        .iter()
+        .filter(|frame| {
+            frame["method"] == "session/update"
+                && frame["params"]["sessionId"] == session
+                && frame["params"]["update"]["sessionUpdate"] == "usage_update"
+        })
         .map(|frame| frame["params"]["update"].clone())
         .collect();
     assert!(
@@ -890,17 +912,33 @@ async fn v1_exhausted_outbox_keeps_terminal_ahead_of_next_turn() {
     .await;
     assert!(
         found.is_ok(),
-        "exhausted outbox dropped this turn's terminal response, so the next turn can pass it: {}",
-        trace_of(&gateway)
+        "exhausted outbox dropped this turn's terminal response, so the next turn can pass it: {}; consumer failure: {:?}; queued bytes: {}",
+        trace_of(&gateway),
+        gateway.gateway().lifecycle().session(&session).and_then(|cell| cell.consumer_failure()),
+        gateway.outbox_queued_bytes()
     );
     let trace = gateway.trace().clone();
     let budget_at = frame_position(&trace, "budget").expect("budget frame");
-    assert!(
-        trace.frames[..budget_at]
-            .iter()
-            .any(|frame| frame["method"] == "session/update"),
-        "terminal response was written before this turn's notifications: {}",
-        trace_of(&gateway)
+    let witness: Vec<_> = trace.frames[..budget_at]
+        .iter()
+        .filter_map(|frame| {
+            (frame["method"] == "session/update"
+                && frame["params"]["update"]["sessionUpdate"] == "agent_thought_chunk")
+                .then(|| frame["params"]["update"]["content"]["text"].as_str())
+                .flatten()
+                .filter(|text| text.starts_with("WITNESS-"))
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        witness,
+        (0..6).map(|i| format!("WITNESS-{i}")).collect::<Vec<_>>(),
+        "all original output must precede the terminal response exactly once"
+    );
+    assert_eq!(
+        stop_reason(&trace.frames[budget_at]),
+        "end_turn",
+        "successful output cannot become a resource error"
     );
     gateway
         .begin_call_id(
@@ -961,4 +999,630 @@ async fn v1_prompt_reply_waits_for_its_wire_id() {
         "ReleaseTurn ran before the bound prompt response flushed: {}",
         trace_of(&gateway)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_bash_burst_drains_written_events_under_a_small_budget() {
+    let args = json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(300)))'",
+        "timeout": 30_000,
+    });
+    let script = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: "bash-burst".into(),
+                name: "bash".into(),
+                arguments: args.to_string(),
+            }],
+        ),
+    }]);
+    let scripts = Scripts::new(vec![vec![script, done_turn()]]);
+    let home = tempfile::tempdir().unwrap();
+    let factory = scripts.factory(home.path(), None);
+    let mut limits = ServerLimits::default();
+    limits.content_resource_bytes = 4 * 1024 * 1024;
+    let mut gateway =
+        AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory, home).await;
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = open(&mut gateway).await;
+    let id = gateway
+        .begin_call(
+            "session/prompt",
+            prompt(&session, json!([text_block("run burst")])),
+        )
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut answered = std::collections::HashSet::new();
+    let response = loop {
+        let request = gateway.trace().frames.iter().rev().find_map(|frame| {
+            if frame["method"] != "session/request_permission" {
+                return None;
+            }
+            let request_id = frame["id"].as_str()?.to_owned();
+            (!answered.contains(&request_id)).then_some(request_id)
+        });
+        if let Some(request_id) = request {
+            answered.insert(request_id.clone());
+            gateway
+                .reply(
+                    &request_id,
+                    json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+                )
+                .await;
+        }
+        if let Some(response) = gateway.take_matching(&id) {
+            break response;
+        }
+        let chunks = gateway
+            .trace()
+            .frames
+            .iter()
+            .filter(|frame| {
+                frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                    && frame["params"]["update"]["content"].is_array()
+            })
+            .count();
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "v1 burst did not finish; output updates={chunks}, content={}, queued={}",
+            gateway.content_bytes(),
+            gateway.outbox_queued_bytes()
+        );
+        gateway.collect().await;
+    };
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    let mut actual = String::new();
+    let mut chunks = 0;
+    for frame in &gateway.trace().frames {
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] != "tool_call_update" {
+            continue;
+        }
+        for content in update["content"].as_array().into_iter().flatten() {
+            if let Some(text) = content["content"]["text"].as_str() {
+                if text.len() == 5
+                    && text.ends_with('\n')
+                    && text[..4].bytes().all(|b| b.is_ascii_digit())
+                {
+                    actual.push_str(text);
+                    chunks += 1;
+                }
+            }
+        }
+    }
+    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
+    assert_eq!(chunks, 300, "each line must reach the v1 client once");
+    assert_eq!(actual, expected);
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close burst session");
+}
+
+/// A following sample must not overtake a terminal output frame that the
+/// physical writer has not yet accepted.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_next_sample_waits_for_bash_output_to_be_written() {
+    use std::sync::atomic::AtomicBool;
+
+    let args = json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(300)))'",
+        "timeout": 30_000,
+    });
+    let first = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: "barrier-bash".into(),
+                name: "bash".into(),
+                arguments: args.to_string(),
+            }],
+        ),
+    }]);
+    let scripts = Scripts::new(vec![vec![first, done_turn()]]);
+    let home = tempfile::tempdir().unwrap();
+    let factory = scripts.factory(home.path(), None);
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("0299"),
+        update: Some("tool_call_update"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut gateway = AcpTestRig::start_with_write_gate(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        factory,
+        home,
+        "native",
+        Some(writer.clone()),
+    )
+    .await;
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = open(&mut gateway).await;
+    let id = gateway
+        .begin_call(
+            "session/prompt",
+            prompt(&session, json!([text_block("run burst")])),
+        )
+        .await;
+    let entered = writer.entered.notified();
+    tokio::pin!(entered);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        let request = gateway.trace().frames.iter().rev().find_map(|frame| {
+            if frame["method"] != "session/request_permission" {
+                return None;
+            }
+            let request_id = frame["id"].as_str()?.to_owned();
+            (!answered.contains(&request_id)).then_some(request_id)
+        });
+        if let Some(request_id) = request {
+            answered.insert(request_id.clone());
+            gateway
+                .reply(
+                    &request_id,
+                    json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+                )
+                .await;
+        }
+        tokio::select! {
+            _ = &mut entered => break,
+            _ = gateway.collect() => {},
+            _ = tokio::time::sleep_until(deadline) => panic!("last output did not reach the physical writer"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        scripts.submits(),
+        1,
+        "a second sample overtook an unwritten Bash output frame"
+    );
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    let response = gateway.wait_id(&id).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(scripts.submits(), 2);
+    let mut actual = String::new();
+    for frame in &gateway.trace().frames {
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] != "tool_call_update" {
+            continue;
+        }
+        for content in update["content"].as_array().into_iter().flatten() {
+            if let Some(text) = content["content"]["text"].as_str() {
+                if text.len() == 5
+                    && text.ends_with('\n')
+                    && text[..4].bytes().all(|b| b.is_ascii_digit())
+                {
+                    actual.push_str(text);
+                }
+            }
+        }
+    }
+    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
+    assert_eq!(
+        actual, expected,
+        "each output line must arrive once and in order"
+    );
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close barrier session");
+}
+
+#[cfg(unix)]
+async fn v1_output_barrier_cancels_or_fails(fail: bool) {
+    use std::sync::atomic::AtomicBool;
+    let args = json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(4)))'",
+        "timeout": 30_000,
+    });
+    let first = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: "cancel-barrier-bash".into(),
+                name: "bash".into(),
+                arguments: args.to_string(),
+            }],
+        ),
+    }]);
+    let scripts = Scripts::new(vec![vec![first, done_turn()]]);
+    let home = tempfile::tempdir().unwrap();
+    let factory = scripts.factory(home.path(), None);
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("0003"),
+        update: Some("tool_call_update"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut gateway = AcpTestRig::start_with_write_gate(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        factory,
+        home,
+        "native",
+        Some(writer.clone()),
+    )
+    .await;
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = open(&mut gateway).await;
+    let id = gateway
+        .begin_call(
+            "session/prompt",
+            prompt(&session, json!([text_block("run burst")])),
+        )
+        .await;
+    let entered = writer.entered.notified();
+    tokio::pin!(entered);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        let request = gateway.trace().frames.iter().rev().find_map(|frame| {
+            if frame["method"] != "session/request_permission" {
+                return None;
+            }
+            let request_id = frame["id"].as_str()?.to_owned();
+            (!answered.contains(&request_id)).then_some(request_id)
+        });
+        if let Some(request_id) = request {
+            answered.insert(request_id.clone());
+            gateway
+                .reply(
+                    &request_id,
+                    json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+                )
+                .await;
+        }
+        tokio::select! {
+            _ = &mut entered => break,
+            _ = gateway.collect() => {},
+            _ = tokio::time::sleep_until(deadline) => panic!("last output did not reach the physical writer"),
+        }
+    }
+    if fail {
+        let cell = gateway
+            .gateway()
+            .lifecycle()
+            .session(&session)
+            .expect("barrier session");
+        assert!(
+            gateway.content_bytes() > 0,
+            "unwritten output must remain charged"
+        );
+        writer.failed.store(true, Ordering::SeqCst);
+        writer.waker.wake();
+        timeout(Duration::from_secs(10), async {
+            while cell.consumer_failure().is_none()
+                || gateway.outbox().control().termination()
+                    != Some(agent_client_protocol::TransportTermination::Failed)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual writer failure must reach the session");
+        assert_eq!(
+            scripts.submits(),
+            1,
+            "failed writes cannot release the next sample"
+        );
+        timeout(
+            Duration::from_secs(10),
+            gateway.gateway().lifecycle().close(&session),
+        )
+        .await
+        .expect("failed writer close must be bounded")
+        .expect("failed writer owner must close");
+        drop(cell);
+        let probes = scripts.probes.lock().expect("probes").clone();
+        for probe in probes {
+            probe.wait_until_idle().await;
+            probe.requests.lock().expect("scripted requests").clear();
+        }
+        gateway.close_client().await;
+        gateway.join_agent().await;
+        timeout(Duration::from_secs(3), async {
+            while gateway.content_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed barrier owners must be released after actual shutdown");
+        return;
+    }
+    let previous = gateway.cancel_count();
+    gateway
+        .notify("session/cancel", json!({"sessionId":session}))
+        .await;
+    timeout(Duration::from_secs(3), async {
+        while gateway.cancel_count() == previous {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancel must reach the session while its writer is blocked");
+    assert_eq!(
+        scripts.submits(),
+        1,
+        "cancellation must not start another sample"
+    );
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    let response = gateway.wait_id(&id).await;
+    assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
+    let mut actual = String::new();
+    for frame in &gateway.trace().frames {
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] != "tool_call_update" {
+            continue;
+        }
+        for content in update["content"].as_array().into_iter().flatten() {
+            if let Some(text) = content["content"]["text"].as_str() {
+                if text.len() == 5
+                    && text.ends_with('\n')
+                    && text[..4].bytes().all(|b| b.is_ascii_digit())
+                {
+                    actual.push_str(text);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        actual,
+        (0..4).map(|i| format!("{i:04}\n")).collect::<String>()
+    );
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close cancelled barrier session");
+    let probes = scripts.probes.lock().expect("probes").clone();
+    for probe in probes {
+        probe.wait_until_idle().await;
+        probe.requests.lock().expect("scripted requests").clear();
+    }
+    timeout(Duration::from_secs(3), async {
+        while gateway.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("barrier and output reservations must be released");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_cancel_interrupts_the_output_barrier() {
+    v1_output_barrier_cancels_or_fails(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_writer_failure_does_not_confirm_the_output_barrier() {
+    v1_output_barrier_cancels_or_fails(true).await;
+}
+
+/// Waiting for a live background task must not let the next model request
+/// overtake that task's output at the physical ACP writer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_get_task_output_waits_for_background_output_to_be_written() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::{oneshot, Notify};
+
+    let args = json!({
+        "command": "while [ ! -f acp-release-wait-task ]; do sleep 0.02; done; printf 'BG-BARRIER-%s\\n' 'WITNESS'; sleep 0.1",
+        "background": true,
+        "timeout": 30_000,
+    });
+    let first = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: "barrier-bg".into(),
+                name: "bash".into(),
+                arguments: args.to_string(),
+            }],
+        ),
+    }]);
+    let started = Arc::new(Notify::new());
+    let (events_tx, events_rx) = oneshot::channel();
+    let second = ScriptedResponse::DeferredEvents {
+        started: started.clone(),
+        events: events_rx,
+    };
+    let scripts = Scripts::new(vec![vec![first, second, done_turn()]]);
+    let home = tempfile::tempdir().unwrap();
+    let factory = scripts.factory(home.path(), None);
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("BG-BARRIER-WITNESS"),
+        update: Some("tool_call_update"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut gateway = AcpTestRig::start_with_write_gate(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        factory,
+        home,
+        "native",
+        Some(writer.clone()),
+    )
+    .await;
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = open(&mut gateway).await;
+    let prompt_id = gateway
+        .begin_call(
+            "session/prompt",
+            prompt(&session, json!([text_block("wait for task")])),
+        )
+        .await;
+    let started_wait = started.notified();
+    tokio::pin!(started_wait);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        let request = gateway.trace().frames.iter().rev().find_map(|frame| {
+            if frame["method"] != "session/request_permission" {
+                return None;
+            }
+            let request_id = frame["id"].as_str()?.to_owned();
+            (!answered.contains(&request_id)).then_some(request_id)
+        });
+        if let Some(request_id) = request {
+            answered.insert(request_id.clone());
+            gateway
+                .reply(
+                    &request_id,
+                    json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+                )
+                .await;
+        }
+        tokio::select! {
+            _ = &mut started_wait => break,
+            _ = gateway.collect() => {},
+            _ = tokio::time::sleep_until(deadline) => panic!("second sample did not start"),
+        }
+    }
+    let cell = gateway
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("resident session");
+    let tasks = cell
+        .handle()
+        .tool_bridge()
+        .expect("tool bridge")
+        .tasks
+        .clone();
+    let ids = tasks.known_ids();
+    assert_eq!(
+        ids.len(),
+        1,
+        "the background command must have an actual registered task"
+    );
+    let task_id = ids[0].clone();
+    assert!(tasks.snapshot(&task_id).unwrap().status.is_running());
+    events_tx
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "wait-task".into(),
+                    name: "get_task_output".into(),
+                    arguments: json!({"task_ids":[task_id], "timeout":20_000}).to_string(),
+                }],
+            ),
+        }])
+        .expect("provide response");
+    wait_until(&mut gateway, |trace| {
+        let wait_call = trace.frames.iter().find_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "tool_call" && update["name"] == "get_task_output")
+                .then(|| update["toolCallId"].as_str())
+                .flatten()
+        });
+        trace.frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "tool_call_update"
+                && update["toolCallId"].as_str() == wait_call
+                && update["status"] == "in_progress"
+        })
+    })
+    .await;
+    let bash_call_id = gateway
+        .trace()
+        .frames
+        .iter()
+        .find_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "tool_call" && update["name"] == "bash")
+                .then(|| update["toolCallId"].as_str())
+                .flatten()
+        })
+        .expect("bash call id")
+        .to_owned();
+    assert!(
+        tasks.snapshot(&task_id).unwrap().status.is_running(),
+        "the wait must start while the task is live"
+    );
+    let entered = writer.entered.notified();
+    tokio::pin!(entered);
+    std::fs::write(gateway.cwd().join("acp-release-wait-task"), b"").expect("release command");
+    timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                _ = &mut entered => break,
+                _ = gateway.collect() => {},
+            }
+        }
+    })
+    .await
+    .expect("background output did not reach the physical writer");
+    timeout(Duration::from_secs(5), async {
+        while tasks.snapshot(&task_id).unwrap().status.is_running() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background task did not finish");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        scripts.submits(),
+        2,
+        "a sample overtook unwritten background task output"
+    );
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    let response = gateway.wait_id(&prompt_id).await;
+    assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
+    assert_eq!(scripts.submits(), 3);
+    let actual: String = gateway
+        .trace()
+        .frames
+        .iter()
+        .filter_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "tool_call_update" && update["toolCallId"] == bash_call_id)
+                .then_some(update["content"].as_array())
+                .flatten()
+        })
+        .flatten()
+        .filter_map(|content| content["content"]["text"].as_str())
+        .filter(|text| text.contains("BG-BARRIER-WITNESS"))
+        .collect();
+    assert_eq!(
+        actual, "BG-BARRIER-WITNESS\n",
+        "background bytes must arrive exactly once"
+    );
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close session");
 }

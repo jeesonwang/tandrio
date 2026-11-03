@@ -117,14 +117,11 @@ async fn catalog_preserves_snapshot() {
     assert!(paged_ids.contains(&deleted_id));
     assert!(paged_ids.contains(&renamed_id));
     assert!(!paged_ids.contains(&created_id));
-    assert!(
-        catalog
-            .page(dir.to_str().unwrap(), 0)
-            .unwrap_err()
-            .to_string()
-            .len()
-            > 0
-    );
+    assert!(!catalog
+        .page(dir.to_str().unwrap(), 0)
+        .unwrap_err()
+        .to_string()
+        .is_empty());
     assert_eq!(std::env::var_os("HOME"), home_before);
 }
 

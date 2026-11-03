@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -451,6 +451,113 @@ struct Agent {
     buffer: VecDeque<Value>,
     seen: Vec<Value>,
     next_id: u64,
+    editor: Option<String>,
+    editor_reads: usize,
+    editor_writes: usize,
+    docker_terminal: Option<DockerTerminalClient>,
+}
+
+struct DockerTerminalClient {
+    docker: PathBuf,
+    container: String,
+    helper_root: String,
+    next_id: usize,
+    processes: std::collections::HashMap<String, DockerTerminalProcess>,
+    created: usize,
+    released: usize,
+}
+struct DockerTerminalProcess {
+    child: Child,
+    status: Option<std::process::ExitStatus>,
+}
+impl DockerTerminalClient {
+    fn respond(&mut self, method: &str, params: &Value) -> Value {
+        match method {
+            "terminal/create" => {
+                let command = params["command"].as_str().expect("terminal command");
+                let args = params["args"].as_array().expect("terminal args");
+                assert_eq!(command, "/opt/acp-bins/nanobuild-acp-helper");
+                assert_eq!(args.len(), 1);
+                assert!(args[0].as_str().unwrap().starts_with("nbjob1_"));
+                let mut child = Command::new(&self.docker);
+                child
+                    .args(["--context", "desktop-linux", "exec", "-i", "--workdir"])
+                    .arg(params["cwd"].as_str().expect("terminal cwd"))
+                    .arg("--env")
+                    .arg(format!("NANOBUILD_HELPER_ROOT={}", self.helper_root))
+                    .arg(&self.container)
+                    .arg(command);
+                for arg in args {
+                    child.arg(arg.as_str().unwrap());
+                }
+                let child = child
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("start helper through container terminal");
+                let id = format!("docker-terminal-{}", self.next_id);
+                self.next_id += 1;
+                self.created += 1;
+                assert!(self
+                    .processes
+                    .insert(
+                        id.clone(),
+                        DockerTerminalProcess {
+                            child,
+                            status: None
+                        }
+                    )
+                    .is_none());
+                json!({"terminalId":id})
+            }
+            "terminal/wait_for_exit" => {
+                let process = self
+                    .processes
+                    .get_mut(params["terminalId"].as_str().unwrap())
+                    .expect("live terminal");
+                if process.status.is_none() {
+                    process.status = Some(process.child.wait().expect("wait terminal process"));
+                }
+                let status = process.status.unwrap();
+                json!({"exitCode":status.code().expect("normal helper process exit")})
+            }
+            "terminal/output" => {
+                let process = self
+                    .processes
+                    .get(params["terminalId"].as_str().unwrap())
+                    .expect("live terminal");
+                let mut output = json!({"output":"", "truncated":false});
+                if let Some(status) = process.status {
+                    output["exitStatus"] = json!({"exitCode":status.code()});
+                }
+                output
+            }
+            "terminal/release" => {
+                let process = self
+                    .processes
+                    .remove(params["terminalId"].as_str().unwrap())
+                    .expect("release exactly once");
+                assert!(
+                    process.status.is_some(),
+                    "terminal must be reaped before release"
+                );
+                self.released += 1;
+                json!({})
+            }
+            other => panic!("unexpected Docker terminal request: {other}"),
+        }
+    }
+}
+impl Drop for DockerTerminalClient {
+    fn drop(&mut self) {
+        for process in self.processes.values_mut() {
+            if process.status.is_none() {
+                let _ = process.child.kill();
+                let _ = process.child.wait();
+            }
+        }
+    }
 }
 
 impl Agent {
@@ -519,6 +626,10 @@ impl Agent {
             buffer: VecDeque::new(),
             seen: Vec::new(),
             next_id: 1,
+            editor: None,
+            editor_reads: 0,
+            editor_writes: 0,
+            docker_terminal: None,
         }
     }
 
@@ -587,11 +698,27 @@ impl Agent {
             return;
         };
         let method = frame["method"].as_str().unwrap_or("");
+        if method.starts_with("terminal/") {
+            if let Some(terminal) = self.docker_terminal.as_mut() {
+                let result = terminal.respond(method, &frame["params"]);
+                self.write_value(&json!({"jsonrpc":"2.0", "id":id, "result":result}));
+                return;
+            }
+        }
         let result = match method {
             "session/request_permission" => {
                 json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}})
             }
             "elicitation/create" => json!({"action": "decline"}),
+            "fs/read_text_file" => {
+                self.editor_reads += 1;
+                json!({"content":self.editor.as_ref().expect("editor fixture is configured")})
+            }
+            "fs/write_text_file" => {
+                self.editor_writes += 1;
+                self.editor = Some(frame["params"]["content"].as_str().unwrap().to_string());
+                json!({})
+            }
             _ => json!({}),
         };
         self.write_value(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -655,6 +782,12 @@ struct Mock {
     url: String,
     chat: AtomicUsize,
     models: AtomicUsize,
+    saw_remote_marker: AtomicBool,
+    saw_remote_agents: AtomicBool,
+    saw_remote_skill: AtomicBool,
+    saw_remote_agents_order: AtomicBool,
+    saw_remote_command_output: AtomicBool,
+    saw_host_decoy: AtomicBool,
     scripts: Mutex<VecDeque<Script>>,
 }
 
@@ -676,6 +809,12 @@ impl Mock {
             url: format!("http://127.0.0.1:{port}/v1"),
             chat: AtomicUsize::new(0),
             models: AtomicUsize::new(0),
+            saw_remote_marker: AtomicBool::new(false),
+            saw_remote_agents: AtomicBool::new(false),
+            saw_remote_skill: AtomicBool::new(false),
+            saw_remote_agents_order: AtomicBool::new(false),
+            saw_remote_command_output: AtomicBool::new(false),
+            saw_host_decoy: AtomicBool::new(false),
             scripts: Mutex::new(scripts.into_iter().collect()),
         });
         let serve = Arc::clone(&mock);
@@ -737,6 +876,56 @@ async fn handle_http(socket: tokio::net::TcpStream, mock: Arc<Mock>) -> std::io:
     if length > 0 {
         let mut body = vec![0; length];
         tokio::io::AsyncReadExt::read_exact(&mut socket, &mut body).await?;
+        if body
+            .windows(b"remote-marker.txt".len())
+            .any(|part| part == b"remote-marker.txt")
+        {
+            mock.saw_remote_marker.store(true, Ordering::SeqCst);
+        }
+        if body
+            .windows(b"REMOTE_AGENTS_SENTINEL".len())
+            .any(|part| part == b"REMOTE_AGENTS_SENTINEL")
+        {
+            mock.saw_remote_agents.store(true, Ordering::SeqCst);
+        }
+        if body
+            .windows(b"remote-demo-skill".len())
+            .any(|part| part == b"remote-demo-skill")
+        {
+            mock.saw_remote_skill.store(true, Ordering::SeqCst);
+        }
+        let position = |needle: &[u8]| body.windows(needle.len()).position(|part| part == needle);
+        if matches!((position(b"REMOTE_AGENTS_SENTINEL"), position(b"REMOTE_MIDDLE_RULES"), position(b"REMOTE_LEAF_RULES")),
+            (Some(root), Some(middle), Some(leaf)) if root < middle && middle < leaf)
+        {
+            mock.saw_remote_agents_order.store(true, Ordering::SeqCst);
+        }
+        if serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .map(|messages| {
+                        messages.iter().any(|message| {
+                            message.get("role").and_then(Value::as_str) == Some("tool")
+                                && message
+                                    .get("content")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|text| text.contains("ACTUAL_REMOTE_STDOUT"))
+                        })
+                    })
+            })
+            .unwrap_or(false)
+        {
+            mock.saw_remote_command_output.store(true, Ordering::SeqCst);
+        }
+        if body
+            .windows(b"HOST_ONLY_DECOY".len())
+            .any(|part| part == b"HOST_ONLY_DECOY")
+        {
+            mock.saw_host_decoy.store(true, Ordering::SeqCst);
+        }
     }
     if request.contains("/models") {
         mock.models.fetch_add(1, Ordering::SeqCst);
@@ -1125,4 +1314,1157 @@ async fn shutdown_waits_cleanup_hard_and_names_unconfirmed_resource() {
     let line = nanobuild::format_acp_shutdown(unconfirmed.len(), &unconfirmed);
     assert!(line.contains("unconfirmed=stuck-session"), "{line}");
     assert!(line.contains("live_owned_resources=1"), "{line}");
+}
+
+#[test]
+fn acp_secure_entry_configuration_is_explicit_and_redacted() {
+    let state = tempfile::tempdir().unwrap();
+    let defaults = nanobuild::load_acp_config(None, state.path(), None).unwrap();
+    assert!(defaults.secure_entry_url.is_none());
+    let configured = nanobuild::load_acp_config(
+        Some("[acp]\nsecure_entry_url = 'https://auth.example.test/login?state=PRIVATE_CANARY'\n"),
+        state.path(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        configured.secure_entry_url.as_ref().unwrap().as_str(),
+        "https://auth.example.test/login?state=PRIVATE_CANARY"
+    );
+    assert!(!format!("{configured:?}").contains("PRIVATE_CANARY"));
+    for invalid in [
+        "http://auth.example.test/login",
+        "https://user:password@auth.example.test/login",
+        "https://[",
+    ] {
+        let text = format!("[acp]\nsecure_entry_url = '{invalid}'\n");
+        let error = nanobuild::load_acp_config(Some(&text), state.path(), None).unwrap_err();
+        assert!(!error.to_string().contains("password"));
+    }
+}
+
+/// Production ACP process, configured private workspace service, and real tools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_remote_workspace_is_used_by_real_acp_tools() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_nanobuild"));
+    let service = PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-workspace"));
+    let state = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(remote.path()).unwrap();
+    let forbidden = outside.path().join("must-not-run");
+    std::fs::write(root.join("remote-marker.txt"), "remote source").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "REMOTE_AGENTS_SENTINEL\n").unwrap();
+    let skill = root.join(".agents/skills/remote-demo-skill");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: remote-demo-skill\ndescription: Remote workspace skill\n---\nRemote body.\n",
+    )
+    .unwrap();
+    let bash_args =
+        serde_json::to_string(&json!({"command":format!("printf bad > {}", forbidden.display())}))
+            .unwrap();
+    let bash = Script::Raw(json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"remote-bash","type":"function","function":{"name":"bash","arguments":bash_args}}]},"finish_reason":"tool_calls"}]}).to_string());
+    let mock = Mock::spawn_with([
+        Script::Tool,
+        Script::Text("listed".into()),
+        write_script(&root.join("written.txt"), "remote write"),
+        Script::Text("wrote".into()),
+        bash,
+        Script::Text("done".into()),
+    ])
+    .await;
+    write_config(state.path(), &mock.url, "remote-test-secret");
+    let args = json!([
+        "--namespace",
+        "container",
+        "--root",
+        root,
+        "--write-root",
+        root
+    ]);
+    let config_path = state.path().join(".nanobuild/config.toml");
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(config_path)
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'container'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n",
+        json!(service), args, json!(root), json!(root)).unwrap();
+    drop(config);
+    let mut agent = Agent::spawn(&bin, state.path());
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,
+        "clientInfo":{"name":"remote-workspace-test","version":"1"},"clientCapabilities":{}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    let auth = agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+    let rejected = agent
+        .call(
+            "session/new",
+            json!({"cwd":outside.path(),"mcpServers":[],
+        "_meta":{"workspaceProfile":"local"}}),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["code"], -32602,
+        "untrusted cwd is rejected: {rejected}"
+    );
+    let session = open_session(&mut agent, &root).await;
+    let listed = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"list remote"}]}),
+        )
+        .await;
+    assert_eq!(listed["result"]["stopReason"], "end_turn", "{listed}");
+    assert!(
+        mock.saw_remote_marker.load(Ordering::SeqCst),
+        "the next actual model request must contain the remote directory listing"
+    );
+    assert!(
+        mock.saw_remote_agents.load(Ordering::SeqCst),
+        "the model must receive remote AGENTS content"
+    );
+    assert!(
+        mock.saw_remote_skill.load(Ordering::SeqCst),
+        "the model must receive the remote skill catalog"
+    );
+    let written = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"write remote"}]}),
+        )
+        .await;
+    assert_eq!(written["result"]["stopReason"], "end_turn", "{written}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("written.txt")).unwrap(),
+        "remote write"
+    );
+    let attempted = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"run remote command"}]}),
+        )
+        .await;
+    assert_eq!(attempted["result"]["stopReason"], "end_turn", "{attempted}");
+    assert!(
+        !forbidden.exists(),
+        "missing remote terminal must not fall back to a local process"
+    );
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+    assert!(!stderr.contains("remote-test-secret"));
+}
+
+/// The editor buffer and the trusted remote path verifier share one operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_editor_write_uses_real_service_with_distinct_read_and_write_roots() {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_nanobuild"));
+    let service = PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-workspace"));
+    let state = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(remote.path()).unwrap();
+    let writable = root.join("writable");
+    std::fs::create_dir(&writable).unwrap();
+    let note = writable.join("note.txt");
+    let denied = root.join("outside-write-root.txt");
+    std::fs::write(&note, "REMOTE_DISK_BEFORE").unwrap();
+    std::fs::write(&denied, "REMOTE_OUTSIDE_BEFORE").unwrap();
+    let mock = Mock::spawn_with([
+        write_script(&note, "REMOTE_EDITOR_AFTER"),
+        Script::Text("written".into()),
+        write_script(&denied, "MUST_NOT_WRITE"),
+        Script::Text("rejected".into()),
+    ])
+    .await;
+    write_config(state.path(), &mock.url, "remote-editor-secret");
+    let args = json!([
+        "--namespace",
+        "container",
+        "--root",
+        root,
+        "--write-root",
+        writable
+    ]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.path().join(".nanobuild/config.toml"))
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'container'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n",
+        json!(service), args, json!(root), json!(writable)).unwrap();
+    drop(config);
+    let mut agent = Agent::spawn(&bin, state.path());
+    agent.editor = Some("REMOTE_EDITOR_BEFORE".into());
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,
+        "clientInfo":{"name":"remote-editor-test","version":"1"},
+        "clientCapabilities":{"fs":{"readTextFile":true,"writeTextFile":true}}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    let auth = agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+    let session = open_session(&mut agent, &root).await;
+    let written = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"write editor"}]}),
+        )
+        .await;
+    assert_eq!(written["result"]["stopReason"], "end_turn", "{written}");
+    assert_eq!(agent.editor.as_deref(), Some("REMOTE_EDITOR_AFTER"));
+    assert!(agent.editor_reads > 0);
+    assert_eq!(agent.editor_writes, 1);
+    assert_eq!(
+        std::fs::read_to_string(&note).unwrap(),
+        "REMOTE_DISK_BEFORE",
+        "client write changes the buffer only"
+    );
+    let rejected = agent.call("session/prompt", json!({"sessionId":session,"prompt":[{"type":"text","text":"write outside service root"}]})).await;
+    assert_eq!(rejected["result"]["stopReason"], "end_turn", "{rejected}");
+    assert_eq!(
+        agent.editor_writes, 1,
+        "service write boundary rejects before editor callback"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&denied).unwrap(),
+        "REMOTE_OUTSIDE_BEFORE"
+    );
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+    assert!(!stderr.contains("remote-editor-secret"));
+}
+
+/// Explicitly run against the task's isolated Linux container, not a host-path mock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an explicitly prepared local Docker runtime container"]
+async fn remote_workspace_service_runs_in_isolated_linux_namespace() {
+    let docker = std::env::var_os("NANOBUILD_ACP_TEST_DOCKER").expect("Docker executable");
+    let container = std::env::var("NANOBUILD_ACP_TEST_CONTAINER").expect("task-owned container");
+    let host_root = tempfile::Builder::new()
+        .prefix("acp-docker-proof-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = std::fs::canonicalize(host_root.path()).unwrap();
+    std::fs::write(root.join("HOST_ONLY_DECOY.txt"), "HOST_ONLY_DECOY").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "HOST_ONLY_DECOY\n").unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/HOST_ONLY_DECOY\n").unwrap();
+    let cwd = root.join("src/project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let provision = r#"set -eu
+root=$1
+mkdir -p "$root/.git" "$root/src/project" "$root/.agents/skills/remote-demo-skill"
+printf 'ref: refs/heads/remote\n' > "$root/.git/HEAD"
+printf 'linux remote source\n' > "$root/src/project/remote-marker.txt"
+printf 'REMOTE_AGENTS_SENTINEL\n' > "$root/AGENTS.md"
+printf 'REMOTE_MIDDLE_RULES\n' > "$root/src/AGENTS.md"
+printf 'REMOTE_LEAF_RULES\n' > "$root/src/project/AGENTS.md"
+printf '%s\n' '---' 'name: remote-demo-skill' 'description: Remote workspace skill' '---' 'Remote body.' > "$root/.agents/skills/remote-demo-skill/SKILL.md"
+"#;
+    let setup = std::process::Command::new(&docker)
+        .args([
+            "--context",
+            "desktop-linux",
+            "exec",
+            &container,
+            "sh",
+            "-c",
+            provision,
+            "sh",
+        ])
+        .arg(&root)
+        .output()
+        .expect("provision isolated Linux workspace");
+    assert!(
+        setup.status.success(),
+        "container workspace provisioning failed"
+    );
+
+    let state = tempfile::tempdir().unwrap();
+    let mock = Mock::spawn_with([
+        Script::Tool,
+        Script::Text("listed".into()),
+        write_script(&root.join("written.txt"), "linux remote write"),
+        Script::Text("wrote".into()),
+    ])
+    .await;
+    write_config(state.path(), &mock.url, "docker-remote-test-secret");
+    let args = json!([
+        "--context",
+        "desktop-linux",
+        "exec",
+        "-i",
+        container,
+        "/opt/acp-bins/nanobuild-acp-workspace",
+        "--namespace",
+        "linux-container",
+        "--root",
+        root,
+        "--write-root",
+        root
+    ]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.path().join(".nanobuild/config.toml"))
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'linux-container'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n",
+        json!(PathBuf::from(&docker)), args, json!(root), json!(root)).unwrap();
+    drop(config);
+
+    let mut agent = Agent::spawn(
+        &PathBuf::from(env!("CARGO_BIN_EXE_nanobuild")),
+        state.path(),
+    );
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,
+        "clientInfo":{"name":"docker-workspace-test","version":"1"},"clientCapabilities":{}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    let auth = agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+    let outside = root.parent().unwrap().join("acp-untrusted-outside");
+    let rejected = agent
+        .call(
+            "session/new",
+            json!({"cwd":outside,"mcpServers":[],
+        "_meta":{"workspaceProfile":"local"}}),
+        )
+        .await;
+    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    let opened = agent
+        .call(
+            "session/new",
+            json!({"cwd":cwd,"additionalDirectories":[root],"mcpServers":[]}),
+        )
+        .await;
+    let session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("remote session opened")
+        .to_string();
+    let listed = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,
+        "prompt":[{"type":"text","text":"list isolated workspace"}]}),
+        )
+        .await;
+    assert_eq!(listed["result"]["stopReason"], "end_turn", "{listed}");
+    assert!(
+        mock.saw_remote_marker.load(Ordering::SeqCst),
+        "remote listing reached the model"
+    );
+    assert!(
+        mock.saw_remote_agents.load(Ordering::SeqCst),
+        "remote AGENTS reached the model"
+    );
+    assert!(
+        mock.saw_remote_agents_order.load(Ordering::SeqCst),
+        "remote instructions reached the model from root to leaf"
+    );
+    assert!(
+        mock.saw_remote_skill.load(Ordering::SeqCst),
+        "remote ancestor skill reached the model"
+    );
+    assert!(
+        !mock.saw_host_decoy.load(Ordering::SeqCst),
+        "host decoy must not reach the model"
+    );
+    let written = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,
+        "prompt":[{"type":"text","text":"write isolated workspace"}]}),
+        )
+        .await;
+    assert_eq!(written["result"]["stopReason"], "end_turn", "{written}");
+    let remote_file = std::process::Command::new(&docker)
+        .args(["--context", "desktop-linux", "exec", &container, "cat"])
+        .arg(root.join("written.txt"))
+        .output()
+        .expect("read isolated file");
+    assert!(
+        remote_file.status.success(),
+        "remote write was not available in container"
+    );
+    assert_eq!(remote_file.stdout, b"linux remote write");
+    assert!(
+        !root.join("written.txt").exists(),
+        "host same-path decoy remains unchanged"
+    );
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+    assert!(!stderr.contains("docker-remote-test-secret"));
+}
+
+/// A remote workspace with a configured helper must execute without v1 terminal callbacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_helper_executes_without_client_terminal_and_keeps_shell_state() {
+    let state = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(remote.path()).unwrap();
+    let helper_root = state.path().join("helper-private");
+    let bash_script = |id: &str, command: &str| {
+        let arguments = serde_json::to_string(&json!({"command":command})).unwrap();
+        Script::Raw(
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":id,"type":"function","function":{"name":"bash","arguments":arguments}
+        }]},"finish_reason":"tool_calls"}]})
+            .to_string(),
+        )
+    };
+    let mock = Mock::spawn_with([
+        bash_script("remote-first", "printf REMOTE_PROCESS > command.txt; mkdir next; cd next; export ACP_STATE=REMOTE_STATE_VALUE; printf ACTUAL_REMOTE_STDOUT"),
+        Script::Text("first completed".into()),
+        bash_script("remote-second", "printf '%s' \"$ACP_STATE\" > state-proof.txt"),
+        Script::Text("second completed".into()),
+    ]).await;
+    write_config(state.path(), &mock.url, "helper-test-secret");
+    let args = json!([
+        "--namespace",
+        "helper-remote",
+        "--root",
+        root,
+        "--write-root",
+        root
+    ]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.path().join(".nanobuild/config.toml"))
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'helper-remote'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n[acp.helper]\nprogram = {}\nshared_root = {}\n",
+        json!(PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-workspace"))), args,
+        json!(root), json!(root), json!(PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-helper"))),
+        json!(helper_root)).unwrap();
+    drop(config);
+    let mut agent = Agent::spawn(
+        &PathBuf::from(env!("CARGO_BIN_EXE_nanobuild")),
+        state.path(),
+    );
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,
+        "clientInfo":{"name":"remote-helper-test","version":"1"},"clientCapabilities":{}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    let auth = agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+    let session = open_session(&mut agent, &root).await;
+    for prompt in ["run first command", "run next command"] {
+        let reply = agent
+            .call(
+                "session/prompt",
+                json!({"sessionId":session,
+            "prompt":[{"type":"text","text":prompt}]}),
+            )
+            .await;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    }
+    let first = std::fs::read_to_string(root.join("command.txt")).ok();
+    let second = std::fs::read_to_string(root.join("next/state-proof.txt")).ok();
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert!(!stderr.contains("helper-test-secret"));
+    assert_eq!(
+        first.as_deref(),
+        Some("REMOTE_PROCESS"),
+        "helper must start the command"
+    );
+    assert_eq!(
+        second.as_deref(),
+        Some("REMOTE_STATE_VALUE"),
+        "cwd and exports must survive a foreground command"
+    );
+    assert!(
+        mock.saw_remote_command_output.load(Ordering::SeqCst),
+        "actual tool output must reach the next model request"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_helper_background_process_is_reaped_on_session_close() {
+    let state = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(remote.path()).unwrap();
+    let helper_root = state.path().join("helper-private");
+    let arguments = serde_json::to_string(&json!({"command":"printf '%s' $$ > running.pid; while :; do sleep 1; done", "background":true})).unwrap();
+    let bash = Script::Raw(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"remote-background","type":"function","function":{"name":"bash","arguments":arguments}
+    }]},"finish_reason":"tool_calls"}]}).to_string());
+    let mock = Mock::spawn_with([bash, Script::Text("background started".into())]).await;
+    write_config(state.path(), &mock.url, "helper-test-secret");
+    let args = json!([
+        "--namespace",
+        "helper-remote",
+        "--root",
+        root,
+        "--write-root",
+        root
+    ]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.path().join(".nanobuild/config.toml"))
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'helper-remote'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n[acp.helper]\nprogram = {}\nshared_root = {}\n",
+        json!(PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-workspace"))), args,
+        json!(root), json!(root), json!(PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-helper"))),
+        json!(helper_root)).unwrap();
+    drop(config);
+    let mut agent = Agent::spawn(
+        &PathBuf::from(env!("CARGO_BIN_EXE_nanobuild")),
+        state.path(),
+    );
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,
+        "clientInfo":{"name":"remote-background-test","version":"1"},"clientCapabilities":{}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    assert!(agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await
+        .get("result")
+        .is_some());
+    let session = open_session(&mut agent, &root).await;
+    let prompt = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,
+        "prompt":[{"type":"text","text":"run background command"}]}),
+        )
+        .await;
+    assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+    let pid = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(root.join("running.pid")) {
+                break pid.parse::<i32>().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("real remote background command started");
+    assert!(pid > 1);
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "background process is actually alive"
+    );
+    let close = agent
+        .call("session/close", json!({"sessionId":session}))
+        .await;
+    assert!(close.get("result").is_some(), "{close}");
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "close must reap the actual shell process"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+    let remaining = std::fs::read_dir(helper_root.join("jobs")).unwrap().count();
+    assert_eq!(remaining, 0, "private helper job must be removed");
+    let listed = agent.call("session/list", json!({})).await;
+    assert!(
+        listed.get("result").is_some(),
+        "same connection must remain usable: {listed}"
+    );
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_helper_v2_streams_terminal_and_completes() {
+    use base64::Engine;
+    let state = tempfile::tempdir().unwrap();
+    let remote = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(remote.path()).unwrap();
+    let helper_root = state.path().join("helper-private");
+    let arguments = serde_json::to_string(&json!({"command":"printf V2_PROCESS > v2.txt; printf 'A\\344'; sleep 0.2; printf '\\275\\240B\\377'"})).unwrap();
+    let bash = Script::Raw(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"remote-v2","type":"function","function":{"name":"bash","arguments":arguments}
+    }]},"finish_reason":"tool_calls"}]}).to_string());
+    let mock = Mock::spawn_with([bash, Script::Text("v2 completed".into())]).await;
+    write_config(state.path(), &mock.url, "helper-test-secret");
+    let args = json!([
+        "--namespace",
+        "helper-remote",
+        "--root",
+        root,
+        "--write-root",
+        root
+    ]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.path().join(".nanobuild/config.toml"))
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'helper-remote'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n[acp.helper]\nprogram = {}\nshared_root = {}\n",
+        json!(PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-workspace"))), args,
+        json!(root), json!(root), json!(PathBuf::from(env!("CARGO_BIN_EXE_nanobuild-acp-helper"))),
+        json!(helper_root)).unwrap();
+    drop(config);
+    let mut agent = Agent::spawn(
+        &PathBuf::from(env!("CARGO_BIN_EXE_nanobuild")),
+        state.path(),
+    );
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":2,
+        "info":{"name":"remote-v2-test","version":"1"},"capabilities":{}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    assert!(agent
+        .call("auth/login", json!({"methodId":"configured_credentials"}))
+        .await
+        .get("result")
+        .is_some());
+    let session = open_session(&mut agent, &root).await;
+    let prompt = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,
+        "prompt":[{"type":"text","text":"run remote v2"}]}),
+        )
+        .await;
+    assert!(prompt.get("result").is_some(), "{prompt}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !agent.seen.iter().any(|frame| {
+            frame["params"]["update"]["sessionUpdate"] == "state_update"
+                && frame["params"]["update"]["state"] == "idle"
+                && frame["params"]["update"].get("stopReason").is_some()
+        }) {
+            let frame = agent
+                .incoming
+                .recv()
+                .await
+                .expect("agent closed before v2 idle");
+            agent.push(frame);
+        }
+    })
+    .await
+    .expect("v2 command never completed");
+    assert_eq!(
+        std::fs::read_to_string(root.join("v2.txt")).unwrap(),
+        "V2_PROCESS"
+    );
+    let mut bytes = Vec::new();
+    for frame in &agent.seen {
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == "terminal_output_chunk" {
+            bytes.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(update["data"].as_str().unwrap())
+                    .unwrap(),
+            );
+        }
+    }
+    assert_eq!(
+        bytes, b"A\xe4\xbd\xa0B\xff",
+        "v2 terminal chunks must preserve raw bytes across split UTF-8"
+    );
+    let snapshot = agent
+        .seen
+        .iter()
+        .rev()
+        .find_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "terminal_update")
+                .then(|| update["output"]["data"].as_str())
+                .flatten()
+        })
+        .expect("terminal snapshot");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(snapshot)
+            .unwrap(),
+        bytes
+    );
+    let before = agent.seen.len();
+    let resumed = agent
+        .call(
+            "session/resume",
+            json!({"sessionId":session,"cwd":root,
+        "mcpServers":[],"replayFrom":{"type":"start"}}),
+        )
+        .await;
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    let replayed: Vec<u8> = agent.seen[before..]
+        .iter()
+        .filter_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "terminal_output_chunk")
+                .then(|| update["data"].as_str().unwrap())
+        })
+        .flat_map(|data| {
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        replayed, bytes,
+        "v2 replay must preserve the exact original terminal bytes"
+    );
+    assert!(agent.seen.iter().all(|frame| !frame["method"]
+        .as_str()
+        .is_some_and(|name| name.starts_with("terminal/"))));
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_v2_terminal_stream_preserves_binary_bytes() {
+    use base64::Engine;
+    let state = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(workspace.path()).unwrap();
+    let arguments = serde_json::to_string(
+        &json!({"command":"printf 'A\\344'; sleep 0.2; printf '\\275\\240B\\377'"}),
+    )
+    .unwrap();
+    let bash = Script::Raw(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"native-v2","type":"function","function":{"name":"bash","arguments":arguments}
+    }]},"finish_reason":"tool_calls"}]}).to_string());
+    let mock = Mock::spawn_with([bash, Script::Text("native completed".into())]).await;
+    write_config(state.path(), &mock.url, "native-test-secret");
+    let mut agent = Agent::spawn(
+        &PathBuf::from(env!("CARGO_BIN_EXE_nanobuild")),
+        state.path(),
+    );
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":2,
+        "info":{"name":"native-v2-test","version":"1"},"capabilities":{}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    let auth = agent
+        .call("auth/login", json!({"methodId":"configured_credentials"}))
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+    let session = open_session(&mut agent, &root).await;
+    let prompt = agent
+        .call(
+            "session/prompt",
+            json!({"sessionId":session,
+        "prompt":[{"type":"text","text":"run native v2"}]}),
+        )
+        .await;
+    assert!(prompt.get("result").is_some(), "{prompt}");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !agent.seen.iter().any(|frame| {
+            frame["params"]["update"]["sessionUpdate"] == "state_update"
+                && frame["params"]["update"]["state"] == "idle"
+                && frame["params"]["update"].get("stopReason").is_some()
+        }) {
+            let frame = agent
+                .incoming
+                .recv()
+                .await
+                .expect("agent closed before v2 idle");
+            agent.push(frame);
+        }
+    })
+    .await
+    .expect("native command never completed");
+    let bytes: Vec<u8> = agent
+        .seen
+        .iter()
+        .filter_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "terminal_output_chunk")
+                .then(|| update["data"].as_str().unwrap())
+        })
+        .flat_map(|data| {
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(bytes, b"A\xe4\xbd\xa0B\xff");
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+}
+
+/// The ACP process is on the host; workspace and helper run in a separate Linux namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an explicitly prepared local Docker runtime container"]
+async fn remote_helper_runs_and_reaps_commands_in_isolated_linux_namespace() {
+    let docker = std::env::var_os("NANOBUILD_ACP_TEST_DOCKER").expect("Docker executable");
+    let container = std::env::var("NANOBUILD_ACP_TEST_CONTAINER").expect("task-owned container");
+    let host_root = tempfile::Builder::new()
+        .prefix("acp-docker-helper-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = std::fs::canonicalize(host_root.path()).unwrap();
+    std::fs::write(root.join("host-decoy.txt"), "HOST_DECOY").unwrap();
+    let helper_root = "/tmp/acp-docker-helper-private";
+    let setup = std::process::Command::new(&docker)
+        .args([
+            "--context",
+            "desktop-linux",
+            "exec",
+            &container,
+            "mkdir",
+            "-p",
+        ])
+        .arg(&root)
+        .output()
+        .expect("provision Linux workspace");
+    assert!(
+        setup.status.success(),
+        "container workspace provisioning failed"
+    );
+    let bash_script = |id: &str, command: &str, background: bool| {
+        let arguments =
+            serde_json::to_string(&json!({"command":command,"background":background})).unwrap();
+        Script::Raw(
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":id,"type":"function","function":{"name":"bash","arguments":arguments}
+        }]},"finish_reason":"tool_calls"}]})
+            .to_string(),
+        )
+    };
+    let mock = Mock::spawn_with([
+        bash_script("docker-first", "printf CONTAINER_ONLY > command.txt; mkdir next; cd next; export ACP_DOCKER_STATE=linux-state; printf ACTUAL_REMOTE_STDOUT", false),
+        Script::Text("first done".into()),
+        bash_script("docker-second", "printf '%s' \"$ACP_DOCKER_STATE\" > state.txt", false),
+        Script::Text("second done".into()),
+        bash_script("docker-background", "printf '%s' $$ > running.pid; sleep 300 & printf '%s' $! > child.pid; wait", true),
+        Script::Text("background started".into()),
+    ]).await;
+    let state = tempfile::tempdir().unwrap();
+    write_config(state.path(), &mock.url, "docker-helper-test-secret");
+    let service_args = json!([
+        "--context",
+        "desktop-linux",
+        "exec",
+        "-i",
+        container,
+        "/opt/acp-bins/nanobuild-acp-workspace",
+        "--namespace",
+        "linux-helper",
+        "--root",
+        root,
+        "--write-root",
+        root
+    ]);
+    let helper_env = format!("NANOBUILD_HELPER_ROOT={helper_root}");
+    let helper_args = json!([
+        "--context",
+        "desktop-linux",
+        "exec",
+        "-i",
+        "--env",
+        helper_env,
+        container,
+        "/opt/acp-bins/nanobuild-acp-helper"
+    ]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.path().join(".nanobuild/config.toml"))
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'linux-helper'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n[acp.helper]\nprogram = {}\nargs = {}\n",
+        json!(PathBuf::from(&docker)), service_args, json!(root), json!(root),
+        json!(PathBuf::from(&docker)), helper_args).unwrap();
+    drop(config);
+    let mut agent = Agent::spawn(
+        &PathBuf::from(env!("CARGO_BIN_EXE_nanobuild")),
+        state.path(),
+    );
+    let init = agent
+        .call(
+            "initialize",
+            json!({"protocolVersion":1,
+        "clientInfo":{"name":"docker-helper-test","version":"1"},"clientCapabilities":{}}),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    let auth = agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await;
+    assert!(auth.get("result").is_some(), "{auth}");
+    let session = open_session(&mut agent, &root).await;
+    for text in ["first command", "second command", "background command"] {
+        let prompt = agent
+            .call(
+                "session/prompt",
+                json!({"sessionId":session,
+            "prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+        assert_eq!(prompt["result"]["stopReason"], "end_turn", "{prompt}");
+    }
+    let read = |path: &Path| {
+        std::process::Command::new(&docker)
+            .args(["--context", "desktop-linux", "exec", &container, "cat"])
+            .arg(path)
+            .output()
+            .expect("read remote workspace file")
+    };
+    assert_eq!(read(&root.join("command.txt")).stdout, b"CONTAINER_ONLY");
+    assert_eq!(read(&root.join("next/state.txt")).stdout, b"linux-state");
+    assert!(
+        !root.join("command.txt").exists(),
+        "host path must not be used"
+    );
+    assert!(
+        !root.join("next/state.txt").exists(),
+        "shell state must stay in Linux"
+    );
+    assert!(
+        mock.saw_remote_command_output.load(Ordering::SeqCst),
+        "remote stdout must reach the next model request"
+    );
+    let pid = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let output = read(&root.join("next/running.pid"));
+            if output.status.success() {
+                break String::from_utf8(output.stdout)
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("background command started in container");
+    let child_pid = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let output = read(&root.join("next/child.pid"));
+            if output.status.success() {
+                break String::from_utf8(output.stdout)
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("background child started in container");
+    assert!(pid > 1 && child_pid > 1 && pid != child_pid);
+    let alive = |pid: u32| {
+        std::process::Command::new(&docker)
+            .args([
+                "--context",
+                "desktop-linux",
+                "exec",
+                &container,
+                "sh",
+                "-c",
+                "kill -0 \"$1\"",
+                "sh",
+                &pid.to_string(),
+            ])
+            .output()
+            .expect("check Linux process")
+            .status
+            .success()
+    };
+    assert!(
+        alive(pid) && alive(child_pid),
+        "shell and child must actually be alive before close"
+    );
+    let close = agent
+        .call("session/close", json!({"sessionId":session}))
+        .await;
+    assert!(close.get("result").is_some(), "{close}");
+    let gone = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if !alive(pid) && !alive(child_pid) {
+                break true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        gone,
+        "session close must leave neither the Linux shell nor its child, including zombies"
+    );
+    let jobs = std::process::Command::new(&docker)
+        .args([
+            "--context",
+            "desktop-linux",
+            "exec",
+            &container,
+            "sh",
+            "-c",
+            "test -d \"$1\" && test -z \"$(ls -A \"$1\")\"",
+            "sh",
+            &format!("{helper_root}/jobs"),
+        ])
+        .status()
+        .expect("inspect helper job directory");
+    assert!(jobs.success(), "private helper jobs must be removed");
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+    assert!(!stderr.contains("docker-helper-test-secret"));
+}
+
+/// A real v1 client terminal runs the opaque helper job in the helper's Linux namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an explicitly prepared local Docker runtime container"]
+async fn v1_client_terminal_uses_remote_helper_in_isolated_linux_namespace() {
+    let docker = std::env::var_os("NANOBUILD_ACP_TEST_DOCKER").expect("Docker executable");
+    let container = std::env::var("NANOBUILD_ACP_TEST_CONTAINER").expect("task-owned container");
+    let host_root = tempfile::Builder::new()
+        .prefix("acp-docker-v1-terminal-")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    let root = std::fs::canonicalize(host_root.path()).unwrap();
+    std::fs::write(root.join("host-decoy"), b"HOST_ONLY").unwrap();
+    let setup = Command::new(&docker)
+        .args([
+            "--context",
+            "desktop-linux",
+            "exec",
+            &container,
+            "mkdir",
+            "-p",
+        ])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(setup.status.success());
+    let script = |id: &str, command: &str| {
+        let arguments = serde_json::to_string(&json!({"command":command})).unwrap();
+        Script::Raw(
+            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+            "index":0,"id":id,"type":"function","function":{"name":"bash","arguments":arguments}
+        }]},"finish_reason":"tool_calls"}]})
+            .to_string(),
+        )
+    };
+    let mock = Mock::spawn_with([
+        script("v1-first", "printf V1_CONTAINER > marker.txt; mkdir next; cd next; export V1_STATE=FROM_HELPER; printf ACTUAL_REMOTE_STDOUT"),
+        Script::Text("first complete".into()),
+        script("v1-second", "printf '%s' \"$V1_STATE\" > state.txt"), Script::Text("second complete".into()),
+    ]).await;
+    let state = tempfile::tempdir().unwrap();
+    write_config(state.path(), &mock.url, "docker-v1-helper-secret");
+    let helper_root = "/tmp/acp-docker-v1-private";
+    let service_args = json!([
+        "--context",
+        "desktop-linux",
+        "exec",
+        "-i",
+        container,
+        "/opt/acp-bins/nanobuild-acp-workspace",
+        "--namespace",
+        "linux-v1",
+        "--root",
+        root,
+        "--write-root",
+        root
+    ]);
+    let helper_args = json!([
+        "--context",
+        "desktop-linux",
+        "exec",
+        "-i",
+        "--env",
+        format!("NANOBUILD_HELPER_ROOT={helper_root}"),
+        container,
+        "/opt/acp-bins/nanobuild-acp-helper"
+    ]);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(state.path().join(".nanobuild/config.toml"))
+        .unwrap();
+    write!(config, "\n[acp]\nactive_profile = 'remote'\n[[acp.workspace_profiles]]\nname = 'remote'\nnamespace = 'linux-v1'\nservice = {}\nservice_args = {}\ntrusted_roots = [{}]\nwritable_roots = [{}]\n[acp.helper]\nprogram = {}\nargs = {}\n",
+        json!(PathBuf::from(&docker)), service_args, json!(root), json!(root), json!(PathBuf::from(&docker)), helper_args).unwrap();
+    drop(config);
+    let mut agent = Agent::spawn(
+        &PathBuf::from(env!("CARGO_BIN_EXE_nanobuild")),
+        state.path(),
+    );
+    agent.docker_terminal = Some(DockerTerminalClient {
+        docker: docker.into(),
+        container: container.clone(),
+        helper_root: helper_root.into(),
+        next_id: 1,
+        processes: Default::default(),
+        created: 0,
+        released: 0,
+    });
+    let init = agent.call("initialize", json!({"protocolVersion":1,
+        "clientInfo":{"name":"docker-v1-terminal","version":"1"},"clientCapabilities":{"terminal":true}})).await;
+    assert!(init.get("result").is_some(), "{init}");
+    assert!(agent
+        .call("authenticate", json!({"methodId":"configured_credentials"}))
+        .await
+        .get("result")
+        .is_some());
+    let session = open_session(&mut agent, &root).await;
+    for text in ["first terminal command", "second terminal command"] {
+        let result = agent
+            .call(
+                "session/prompt",
+                json!({"sessionId":session,
+            "prompt":[{"type":"text","text":text}]}),
+            )
+            .await;
+        assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
+    }
+    let read = |path: &Path| {
+        Command::new(&agent.docker_terminal.as_ref().unwrap().docker)
+            .args(["--context", "desktop-linux", "exec", &container, "cat"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(read(&root.join("marker.txt")).stdout, b"V1_CONTAINER");
+    assert_eq!(read(&root.join("next/state.txt")).stdout, b"FROM_HELPER");
+    assert!(!root.join("marker.txt").exists() && !root.join("next/state.txt").exists());
+    assert!(mock.saw_remote_command_output.load(Ordering::SeqCst));
+    let client = agent.docker_terminal.as_ref().unwrap();
+    assert_eq!(
+        (client.created, client.released, client.processes.len()),
+        (2, 2, 0)
+    );
+    let close = agent
+        .call("session/close", json!({"sessionId":session}))
+        .await;
+    assert!(close.get("result").is_some(), "{close}");
+    let (_stdout, stderr, status) = agent.close().await;
+    assert!(status.success(), "{status} {stderr}");
+    assert_eq!(shutdown_report(&stderr).live_owned_resources, 0, "{stderr}");
+    assert!(!stderr.contains("docker-v1-helper-secret"));
 }

@@ -144,6 +144,21 @@ pub fn render_current_environment_context(cwd: &Path) -> String {
     render_environment_context(cwd, chrono::Local::now().date_naive())
 }
 
+/// Remote paths and platform details cannot be inferred from the agent host.
+pub fn render_remote_environment_context(cwd: &Path, now: NaiveDate) -> String {
+    let cwd = protocol::workspace::normalize_lexically(cwd);
+    let body = format!(
+        "<cwd>{}</cwd>\n<os>unknown</os>\n<shell>unknown</shell>\n<current_date>{}</current_date>",
+        xml_text(&cwd.display().to_string()),
+        now.format("%Y-%m-%d"),
+    );
+    format!("{ENVIRONMENT_CONTEXT_OPEN_TAG}\n{body}\n{ENVIRONMENT_CONTEXT_CLOSE_TAG}")
+}
+
+pub fn render_current_remote_environment_context(cwd: &Path) -> String {
+    render_remote_environment_context(cwd, chrono::Local::now().date_naive())
+}
+
 pub fn render_environment_context(cwd: &Path, now: NaiveDate) -> String {
     let cwd_display = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let mut body = format!(

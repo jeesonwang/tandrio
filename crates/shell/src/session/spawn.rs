@@ -43,6 +43,7 @@ pub(crate) fn prepare_session(
     let mut turn_ctx = turn_ctx;
     turn_ctx.cmd_tx = cmd_tx.clone();
     let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+    let workspace = turn_ctx.workspace.clone();
     let chat = turn_ctx.chat.clone();
     let session_path = turn_ctx.chat.path();
     let session_id = session_path
@@ -64,7 +65,7 @@ pub(crate) fn prepare_session(
     let events = turn_ctx.events.clone();
     let rewind = Arc::clone(&turn_ctx.rewind);
     let hub = SessionHub::new();
-    let handle = SessionHandle::from_parts(
+    let mut handle = SessionHandle::from_parts(
         cmd_tx.clone(),
         event_rx,
         session_id,
@@ -87,6 +88,11 @@ pub(crate) fn prepare_session(
     .with_subagent_accept_send_hold(Arc::clone(&accept_send_hold))
     .with_hub(hub.clone())
     .with_changes(turn_ctx.changes.clone());
+    if let Some(workspace) = workspace {
+        handle = handle
+            .with_workspace(workspace.clone())
+            .with_authorized_workspace(workspace);
+    }
     PreparedSession {
         agent,
         turn_ctx,

@@ -95,6 +95,12 @@ pub enum WriterPause {
     RecoveryRepair,
     Rewind,
     Rewrite,
+    /// Test the window after authorization was checked but before rename.
+    RewriteAfterPrecondition,
+    /// Test a turn claim held while the committed rename is still pending.
+    RewriteAfterAdmission,
+    /// Test the replacement writer installed after the committed rename.
+    WaitingWriterInstalled,
     HistoryWrite,
     HistoryStreamWrite,
     HistoryTempFlush,

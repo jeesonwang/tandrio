@@ -117,26 +117,44 @@ impl EventIdentity {
     }
 
     pub fn set_turn(&mut self, turn_id: &str) {
-        if self.active_turn() == turn_id { return; }
+        if self.active_turn() == turn_id {
+            return;
+        }
         self.presentation_source = None;
         self.active_turn = turn_id.to_string();
     }
 
     pub(crate) fn active_turn(&self) -> &str {
-        self.presentation_source.as_ref().and_then(|source| source.source.owner.turn_id.as_deref())
+        self.presentation_source
+            .as_ref()
+            .and_then(|source| source.source.owner.turn_id.as_deref())
             .unwrap_or(&self.active_turn)
     }
-    pub(crate) fn activate_source(&mut self, source: std::sync::Arc<super::processing::PresentationSource>) {
+    pub(crate) fn activate_source(
+        &mut self,
+        source: std::sync::Arc<super::processing::PresentationSource>,
+    ) {
         self.active_turn = String::new();
         self.presentation_source = Some(source);
     }
-    pub(crate) fn source_bytes(&self) -> usize { self.source_bytes_for_turn(self.active_turn()) }
-    pub(crate) fn source_bytes_for_turn(&self, turn: &str) -> usize {
-        self.session_id.len().saturating_add(self.executor_id.len()).saturating_add(turn.len())
+    pub(crate) fn source_bytes(&self) -> usize {
+        self.source_bytes_for_turn(self.active_turn())
     }
-    pub(crate) fn session_id(&self) -> &str { &self.session_id }
-    pub(crate) fn executor_id(&self) -> &str { &self.executor_id }
-    pub fn source(&self) -> DisplaySource { self.source_for_turn(self.active_turn()) }
+    pub(crate) fn source_bytes_for_turn(&self, turn: &str) -> usize {
+        self.session_id
+            .len()
+            .saturating_add(self.executor_id.len())
+            .saturating_add(turn.len())
+    }
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    pub(crate) fn executor_id(&self) -> &str {
+        &self.executor_id
+    }
+    pub fn source(&self) -> DisplaySource {
+        self.source_for_turn(self.active_turn())
+    }
     pub(crate) fn source_for_turn(&self, turn: &str) -> DisplaySource {
         DisplaySource {
             owner: ExecutionOwner {
@@ -150,10 +168,7 @@ impl EventIdentity {
 
     pub fn alloc_tool_display_id(&mut self, provider_call_id: &str) -> Result<String, String> {
         let turn = self.active_turn().to_owned();
-        let ordinal = self
-            .next_ordinal
-            .entry(turn)
-            .or_insert(0);
+        let ordinal = self.next_ordinal.entry(turn).or_insert(0);
         let occurrence = *ordinal;
         *ordinal = occurrence.saturating_add(1);
         self.tool_display_id(occurrence, provider_call_id)
@@ -174,7 +189,9 @@ impl EventIdentity {
         }
         let display_id = format!(
             "tool:{}:{}:{}:{occurrence}",
-            self.session_id, self.executor_id, self.active_turn()
+            self.session_id,
+            self.executor_id,
+            self.active_turn()
         );
         self.persist_line(&serde_json::json!({
             "kind": "tool",
@@ -212,7 +229,9 @@ impl EventIdentity {
             let seen = *seen;
             let display_id = format!(
                 "{kind_name}:{}:{}:{}:{seen}",
-                self.session_id, self.executor_id, self.active_turn()
+                self.session_id,
+                self.executor_id,
+                self.active_turn()
             );
             self.persist_line(&serde_json::json!({
                 "kind": kind_name,
@@ -230,7 +249,9 @@ impl EventIdentity {
             if seen > 1 {
                 let display_id = format!(
                     "{kind_name}:{}:{}:{}:{seen}",
-                    self.session_id, self.executor_id, self.active_turn()
+                    self.session_id,
+                    self.executor_id,
+                    self.active_turn()
                 );
                 self.persist_line(&serde_json::json!({
                     "kind": kind_name,
@@ -246,7 +267,9 @@ impl EventIdentity {
         }
         let display_id = format!(
             "{kind_name}:{}:{}:{}",
-            self.session_id, self.executor_id, self.active_turn()
+            self.session_id,
+            self.executor_id,
+            self.active_turn()
         );
         self.persist_line(&serde_json::json!({
             "kind": kind_name,
@@ -264,7 +287,9 @@ impl EventIdentity {
         let latest = if seen > 1 {
             Some(format!(
                 "assistant:{}:{}:{}:{seen}",
-                self.session_id, self.executor_id, self.active_turn()
+                self.session_id,
+                self.executor_id,
+                self.active_turn()
             ))
         } else {
             self.displays.get(&key).cloned()
@@ -274,7 +299,10 @@ impl EventIdentity {
             _ => self.display_id(DisplayKind::Assistant)?,
         };
         self.claimed_assistants.insert(id.clone());
-        Ok(protocol::NativeAssistantDisplay { id, source: self.source() })
+        Ok(protocol::NativeAssistantDisplay {
+            id,
+            source: self.source(),
+        })
     }
 
     fn persist_line(&self, value: &serde_json::Value) -> Result<(), String> {
@@ -350,7 +378,15 @@ mod native_projection_tests {
         let third = identity.claim_native_assistant().unwrap();
         assert_ne!(first.id, third.id);
         assert_eq!(third.source.history_epoch, 1);
-        let rows = ProjectionJournal::open(&path).unwrap().snapshot().await.unwrap();
-        assert!(rows.iter().all(|row| row.payload.get("nativeProjection").is_none()), "an uncommitted native claim may reserve an ID, never bind an occurrence");
+        let rows = ProjectionJournal::open(&path)
+            .unwrap()
+            .snapshot()
+            .await
+            .unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.payload.get("nativeProjection").is_none()),
+            "an uncommitted native claim may reserve an ID, never bind an occurrence"
+        );
     }
 }

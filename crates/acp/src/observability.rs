@@ -88,10 +88,14 @@ pub struct CompactionProjection {
 /// control byte per bucket and a trailing SIMD group. Capacity excludes spare
 /// buckets, so charging capacity * element size alone misses real storage.
 pub(crate) fn hash_storage<K, V>(capacity: usize) -> usize {
-    if capacity == 0 { return 0; }
+    if capacity == 0 {
+        return 0;
+    }
     let buckets = capacity.checked_next_power_of_two().unwrap_or(usize::MAX);
-    buckets.saturating_mul(std::mem::size_of::<(K, V)>())
-        .saturating_add(buckets).saturating_add(16)
+    buckets
+        .saturating_mul(std::mem::size_of::<(K, V)>())
+        .saturating_add(buckets)
+        .saturating_add(16)
         .saturating_add(std::mem::align_of::<(K, V)>().saturating_sub(1))
 }
 
@@ -101,8 +105,11 @@ impl CompactionProjection {
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        hash_storage::<String, OpState>(self.ops.capacity())
-            .saturating_add(self.ops.keys().fold(0usize, |n, key| n.saturating_add(key.capacity())))
+        hash_storage::<String, OpState>(self.ops.capacity()).saturating_add(
+            self.ops
+                .keys()
+                .fold(0usize, |n, key| n.saturating_add(key.capacity())),
+        )
     }
 
     pub fn new() -> Self {

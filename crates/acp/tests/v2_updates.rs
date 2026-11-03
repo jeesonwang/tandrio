@@ -48,6 +48,18 @@ impl Scripts {
         Arc::new(factory)
     }
 
+    async fn release_recorded_requests(&self) -> usize {
+        let probes = self.probes.lock().expect("probes").clone();
+        let mut count = 0;
+        for probe in probes {
+            probe.wait_until_idle().await;
+            let mut requests = probe.requests.lock().expect("scripted requests");
+            count += requests.len();
+            requests.clear();
+        }
+        count
+    }
+
     fn submits(&self) -> u32 {
         self.probes
             .lock()
@@ -126,7 +138,9 @@ fn permission_id(trace: &Trace, answered: &std::collections::HashSet<String>) ->
 }
 
 async fn drive_until_idle(gateway: &mut AcpTestRig, idles_needed: usize) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // The burst case runs alongside this test and journals every output frame.
+    // Keep a hard deadline without assuming an idle local disk or scheduler.
+    let deadline = Instant::now() + Duration::from_secs(90);
     let mut answered = std::collections::HashSet::new();
     loop {
         let trace = gateway.trace();
@@ -482,15 +496,21 @@ async fn v2_acceptance_and_upserts() {
             prompt(&queued_session, "queue-second"),
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let rejected = gateway.wait_id("queued-prompt").await;
+    assert_eq!(rejected["error"]["code"], -32600, "{rejected}");
+    assert!(rejected.to_string().contains("active prompt"), "{rejected}");
     assert!(
         !serde_json::to_string(&gateway.trace().frames)
             .unwrap_or_default()
             .contains("second-turn"),
-        "the queued turn must not emit content before it is released"
+        "a concurrent standard prompt must not start a second turn"
     );
     release.notify_one();
-    let second = gateway.wait_id("queued-prompt").await;
+    drive_until_idle(&mut gateway, 2).await;
+    let second = gateway
+        .call("session/prompt", prompt(&queued_session, "queue-second"))
+        .await;
+    assert!(second["result"]["messageId"].is_string(), "{second}");
     drive_until_idle(&mut gateway, 3).await;
     let queued_updates = session_updates(gateway.trace());
     let agent_text = |update: &Value, needle: &str| {
@@ -609,8 +629,19 @@ async fn v2_cancelled_todo_is_plan_status_cancelled() {
 /// without waiting for the next turn to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_background_output_releases_content_after_idle() {
-    let command = "sleep 1.2; printf '%4096s' '' | tr ' ' 'Q'";
-    let (mut gateway, _) = start(Scripts::new(vec![vec![
+    background_output_releases_content(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_background_output_keeps_its_original_source_after_another_turn() {
+    background_output_releases_content(true).await;
+}
+
+async fn background_output_releases_content(start_next_turn: bool) {
+    // The real command cannot emit until the test observes the desired idle
+    // boundary; this also avoids treating a slow machine as a protocol error.
+    let command = "while [ ! -f acp-background-release ]; do sleep 0.02; done; printf '%4096s' '' | tr ' ' 'Q'";
+    let (mut gateway, scripts) = start(Scripts::new(vec![vec![
         finish(
             vec![],
             "",
@@ -628,6 +659,7 @@ async fn v2_background_output_releases_content_after_idle() {
             "after-tool",
             vec![],
         ),
+        finish(vec![], "next-turn", vec![]),
     ]]))
     .await;
     let session = gateway.open_session().await;
@@ -635,7 +667,7 @@ async fn v2_background_output_releases_content_after_idle() {
         .call("session/prompt", prompt(&session, "background later"))
         .await;
     assert!(response["result"]["messageId"].is_string(), "{response}");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut answered = std::collections::HashSet::new();
     loop {
         answer_permissions(&mut gateway, &mut answered).await;
@@ -652,8 +684,20 @@ async fn v2_background_output_releases_content_after_idle() {
         );
         gateway.collect().await;
     }
+    if start_next_turn {
+        let response = gateway
+            .call("session/prompt", prompt(&session, "next turn"))
+            .await;
+        assert!(response["result"]["messageId"].is_string(), "{response}");
+        drive_until_idle(&mut gateway, 2).await;
+    }
     gateway.collect().await;
-    let baseline = gateway.content_bytes();
+    let lifecycle = gateway.gateway().lifecycle();
+    let cell = lifecycle.session(&session).expect("resident session");
+    let baseline_pending = cell.handle().pending_event_content_bytes();
+    let baseline_projection = cell.v2_projection_retained_bytes_for_test();
+    std::fs::write(gateway.cwd().join("acp-background-release"), b"")
+        .expect("release background command");
     let background_deadline = Instant::now() + Duration::from_secs(8);
     loop {
         answer_permissions(&mut gateway, &mut answered).await;
@@ -664,31 +708,748 @@ async fn v2_background_output_releases_content_after_idle() {
                 update["sessionUpdate"] == "state_update" && update["state"] == "idle"
             })
             .unwrap_or(0);
-        let saw_background = updates.iter().skip(idle_at + 1).any(|update| {
-            let raw = update.to_string();
-            raw.contains("QQQQQQ") || raw.contains("UVFRUVFR")
-        });
-        if saw_background {
+        let bytes = updates
+            .iter()
+            .skip(idle_at + 1)
+            .filter(|update| update["sessionUpdate"] == "terminal_output_chunk")
+            .filter_map(|update| update["data"].as_str())
+            .flat_map(|data| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .expect("terminal chunk is base64")
+            })
+            .collect::<Vec<_>>();
+        if bytes.iter().filter(|byte| **byte == b'Q').count() >= 4096 {
+            assert_eq!(
+                bytes.iter().filter(|byte| **byte == b'Q').count(),
+                4096,
+                "background output must not be duplicated"
+            );
             break;
         }
         assert!(
             Instant::now() < background_deadline,
-            "background output after idle was not written: {}",
-            serde_json::to_string(&gateway.trace().frames).unwrap_or_default()
+            "background output after idle was not written: {}; task snapshots: {:?}",
+            serde_json::to_string(&gateway.trace().frames).unwrap_or_default(),
+            gateway
+                .gateway()
+                .lifecycle()
+                .session(&session)
+                .unwrap()
+                .handle()
+                .tool_bridge()
+                .unwrap()
+                .tasks
+                .snapshots()
+                .iter()
+                .map(|task| (task.status, task.output.len()))
+                .collect::<Vec<_>>()
         );
         gateway.collect().await;
     }
     let release_deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if gateway.content_bytes() <= baseline {
-            return;
+        let pending = cell.handle().pending_event_content_bytes();
+        if pending <= baseline_pending && gateway.outbox_queued_bytes() == 0 {
+            break;
         }
-        assert!(
-            Instant::now() < release_deadline,
-            "background output kept {} content bytes after the frame was written (baseline {baseline})",
-            gateway.content_bytes()
-        );
+        assert!(Instant::now() < release_deadline,
+            "background source or outbox is still pending: event={pending}, baseline={baseline_pending}, outbox={}",
+            gateway.outbox_queued_bytes());
         tokio::time::sleep(Duration::from_millis(30)).await;
         gateway.collect().await;
     }
+    let retained = cell.v2_projection_retained_bytes_for_test();
+    assert!(
+        retained > baseline_projection,
+        "the real terminal snapshot and chunks stay in the replay projection"
+    );
+    assert!(
+        gateway.content_bytes() >= retained,
+        "the retained projection must stay charged"
+    );
+    let updates = session_updates(gateway.trace());
+    let last_idle = updates
+        .iter()
+        .rposition(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
+        .expect("idle before background output");
+    assert!(
+        updates
+            .iter()
+            .skip(last_idle + 1)
+            .all(|update| update["sessionUpdate"] != "state_update"),
+        "background output must not reactivate the foreground"
+    );
+    let rows = chat::ProjectionJournal::open(&cell.handle().session_path())
+        .unwrap()
+        .snapshot()
+        .await
+        .unwrap();
+    let creation = rows
+        .iter()
+        .find(|row| {
+            row.payload["update"]["sessionUpdate"] == "terminal_update"
+                && row.payload["update"]["command"].as_str() == Some(command)
+        })
+        .expect("original terminal creation journal row");
+    let output = rows
+        .iter()
+        .find(|row| {
+            row.payload["update"]["sessionUpdate"] == "terminal_output_chunk"
+                && row.payload["update"]["data"]
+                    .as_str()
+                    .is_some_and(|data| data.contains("UVFR"))
+        })
+        .expect("background output journal row");
+    assert_eq!(
+        output.source.owner.turn_id, creation.source.owner.turn_id,
+        "output after a later turn keeps its original journal source"
+    );
+    drop(rows);
+    lifecycle
+        .close(&session)
+        .await
+        .expect("close background session");
+    drop(cell);
+    assert!(
+        gateway.content_bytes() > 0,
+        "the test sampler still owns its recorded requests"
+    );
+    assert_eq!(
+        scripts.release_recorded_requests().await,
+        if start_next_turn { 3 } else { 2 }
+    );
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while gateway.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if closed.is_err() {
+        let after_close = gateway.content_bytes();
+        gateway.close_client().await;
+        gateway.join_agent().await;
+        panic!(
+            "closed session still owns {after_close} content bytes; after client disconnect: {}",
+            gateway.content_bytes()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_completed_prompt_releases_session_content_on_close() {
+    let (mut gateway, scripts) =
+        start(Scripts::new(vec![vec![finish(vec![], "plain", vec![])]])).await;
+    let session = gateway.open_session().await;
+    let response = gateway
+        .call("session/prompt", prompt(&session, "plain turn"))
+        .await;
+    assert!(response["result"]["messageId"].is_string(), "{response}");
+    drive_until_idle(&mut gateway, 1).await;
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close session");
+    assert!(
+        gateway.content_bytes() > 0,
+        "the test sampler still owns its recorded request"
+    );
+    assert_eq!(scripts.release_recorded_requests().await, 1);
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while gateway.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if closed.is_err() {
+        let after_close = gateway.content_bytes();
+        gateway.close_client().await;
+        gateway.join_agent().await;
+        panic!("closed plain session still owns {after_close} content bytes; after client disconnect: {}", gateway.content_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_bash_burst_preserves_every_terminal_byte() {
+    let args = json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(300)))'",
+        "timeout": 30_000,
+    });
+    let (mut gateway, scripts) = start(Scripts::new(vec![vec![
+        finish(
+            vec![],
+            "",
+            vec![tool("bash-burst", "bash", &args.to_string())],
+        ),
+        finish(vec![], "done", vec![]),
+    ]]))
+    .await;
+    let session = gateway.open_session().await;
+    let response = gateway
+        .call("session/prompt", prompt(&session, "run burst"))
+        .await;
+    assert!(response["result"]["messageId"].is_string(), "{response}");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        let updates = session_updates(gateway.trace());
+        if updates
+            .iter()
+            .any(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
+        {
+            break;
+        }
+        let chunks = updates
+            .iter()
+            .filter(|update| update["sessionUpdate"] == "terminal_output_chunk")
+            .count();
+        assert!(
+            Instant::now() < deadline,
+            "burst did not finish; delivered {chunks} chunks, content={}, queued={}",
+            gateway.content_bytes(),
+            gateway.outbox_queued_bytes()
+        );
+        gateway.collect().await;
+    }
+    let updates = session_updates(gateway.trace());
+    let mut bytes = Vec::new();
+    let mut chunks = 0;
+    for update in &updates {
+        if update["sessionUpdate"] == "terminal_output_chunk" {
+            let data = update["data"]
+                .as_str()
+                .expect("terminal bytes must be base64");
+            bytes.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap(),
+            );
+            chunks += 1;
+        }
+    }
+    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
+    let cell = gateway
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("burst session");
+    let status: Vec<_> = updates
+        .iter()
+        .filter(|update| {
+            matches!(
+                update["sessionUpdate"].as_str(),
+                Some("state_update" | "tool_call_update")
+            )
+        })
+        .map(|update| {
+            (
+                update["sessionUpdate"].clone(),
+                update["state"].clone(),
+                update["status"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(chunks, 300, "every line must reach the ACP client exactly once; bytes={}, queued={}, content={}, consumer={:?}, failure_event={:?}, status={status:?}",
+        bytes.len(), gateway.outbox_queued_bytes(), gateway.content_bytes(), cell.consumer_failure(), cell.consumer_failure_event_for_test());
+    assert_eq!(bytes, expected.as_bytes());
+    drop(cell);
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close burst session");
+    assert_eq!(scripts.release_recorded_requests().await, 2);
+    timeout(Duration::from_secs(3), async {
+        while gateway.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close must release the burst output owners");
+}
+
+// Exercise the real v2 estimator and terminal retained state under a small
+// connection budget. An incomplete stream must terminate with an explicit
+// resource error; a successful turn must deliver the full byte sequence.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
+    let lines = 1_500usize;
+    let args = json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(1500)))'",
+        "timeout": 60_000,
+    });
+    let scripts = Scripts::new(vec![vec![
+        finish(
+            vec![],
+            "",
+            vec![tool("retained-bash", "bash", &args.to_string())],
+        ),
+        finish(vec![], "done", vec![]),
+    ]]);
+    let home = tempfile::tempdir().unwrap();
+    let factory = scripts.factory(home.path());
+    let mut limits = acp::ServerLimits::default();
+    limits.content_resource_bytes = 4 * 1024 * 1024;
+    let mut gateway =
+        AcpTestRig::start_with_factory(acp::ProtocolFlavor::V2, limits, factory, home).await;
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = gateway.open_session().await;
+    let response = gateway
+        .call("session/prompt", prompt(&session, "run retained output"))
+        .await;
+    assert!(response["result"]["messageId"].is_string(), "{response}");
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(60);
+    let mut last_progress = started;
+    let mut seen = 0usize;
+    let mut answered = std::collections::HashSet::new();
+    let idle = loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        let updates = session_updates(gateway.trace());
+        if let Some(idle) = updates
+            .iter()
+            .find(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
+        {
+            break Some(idle.clone());
+        }
+        let chunks = updates
+            .iter()
+            .filter(|update| update["sessionUpdate"] == "terminal_output_chunk")
+            .count();
+        if chunks > seen {
+            seen = chunks;
+            last_progress = Instant::now();
+        }
+        if Instant::now() >= deadline
+            || (seen > 0 && last_progress.elapsed() >= Duration::from_secs(35))
+        {
+            break None;
+        }
+        gateway.collect().await;
+    };
+    let updates = session_updates(gateway.trace());
+    let mut actual = Vec::new();
+    for update in &updates {
+        if update["sessionUpdate"] == "terminal_output_chunk" {
+            actual.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(
+                        update["data"]
+                            .as_str()
+                            .expect("terminal output must be base64"),
+                    )
+                    .unwrap(),
+            );
+        }
+    }
+    let expected: String = (0..lines).map(|i| format!("{i:04}\n")).collect();
+    let queued = gateway.outbox_queued_bytes();
+    let content = gateway.content_bytes();
+    let elapsed = started.elapsed();
+    let since_progress = last_progress.elapsed();
+    let transport = gateway.gateway().control().termination();
+    let consumer_failure = gateway
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .and_then(|cell| cell.consumer_failure());
+    let session_state = gateway.gateway().lifecycle().session(&session).map(|cell| {
+        let handle = cell.handle();
+        let budget_failed = handle
+            .frozen_event_sender_for_test()
+            .map(|sender| sender.budget_failed());
+        (
+            cell.is_busy(),
+            handle.pending_event_content_bytes(),
+            budget_failed,
+        )
+    });
+    if idle.is_none() && !gateway.trace().closed {
+        gateway
+            .notify("session/cancel", json!({"sessionId": session}))
+            .await;
+    }
+    let closed = timeout(
+        Duration::from_secs(10),
+        gateway.gateway().lifecycle().close(&session),
+    )
+    .await;
+    if closed.is_err() {
+        gateway.close_client().await;
+    }
+    assert!(
+        actual.len() <= expected.len() && expected.as_bytes().starts_with(&actual),
+        "delivered bytes must remain an exact prefix"
+    );
+    let idle = idle.unwrap_or_else(|| panic!(
+        "v2 output neither finished nor reported an explicit error before the deadline or progress limit; chunks={seen}, bytes={}, queued={queued}, content={content}, elapsed={elapsed:?}, since_progress={since_progress:?}, transport={transport:?}, consumer_failure={consumer_failure:?}, session_state={session_state:?}, close={closed:?}",
+        actual.len(),
+    ));
+    if idle["stopReason"] == "end_turn" {
+        assert_eq!(seen, lines);
+        assert_eq!(actual, expected.as_bytes());
+    } else {
+        assert!(
+            idle.to_string().contains("content budget"),
+            "incomplete output must report its resource error: {idle}"
+        );
+    }
+    closed
+        .expect("session close must not hang")
+        .expect("session close must succeed");
+}
+
+#[cfg(unix)]
+async fn v2_output_barrier_waits_for_writer(cancel: bool, fail: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // The separate burst test checks all 300 lines; this case isolates the write gate.
+    let args = json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(4)))'",
+        "timeout": 30_000,
+    });
+    let scripts = Scripts::new(vec![vec![
+        finish(
+            vec![],
+            "",
+            vec![tool("barrier-bash", "bash", &args.to_string())],
+        ),
+        finish(vec![], "done", vec![]),
+    ]]);
+    let home = tempfile::tempdir().unwrap();
+    let factory = scripts.factory(home.path());
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("MDAwMwo="), // base64 of the last line: 0003\n
+        update: Some("terminal_output_chunk"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut gateway = AcpTestRig::start_with_write_gate(
+        acp::ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+        "native",
+        Some(writer.clone()),
+    )
+    .await;
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = gateway.open_session().await;
+    let response = gateway
+        .call("session/prompt", prompt(&session, "run burst"))
+        .await;
+    assert!(response["result"]["messageId"].is_string(), "{response}");
+    let entered = writer.entered.notified();
+    tokio::pin!(entered);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        tokio::select! {
+            _ = &mut entered => break,
+            _ = gateway.collect() => {},
+            _ = tokio::time::sleep_until(deadline) => panic!("last output did not reach the physical writer"),
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        scripts.submits(),
+        1,
+        "a second sample overtook unwritten output"
+    );
+    if fail {
+        let cell = gateway
+            .gateway()
+            .lifecycle()
+            .session(&session)
+            .expect("barrier session");
+        assert!(cell.is_busy());
+        assert!(
+            gateway.content_bytes() > 0,
+            "unwritten output must remain charged"
+        );
+        writer.failed.store(true, Ordering::SeqCst);
+        writer.waker.wake();
+        timeout(Duration::from_secs(10), async {
+            while cell.is_busy()
+                || gateway.outbox().control().termination()
+                    != Some(agent_client_protocol::TransportTermination::Failed)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual writer failure must settle the foreground");
+        assert_eq!(
+            scripts.submits(),
+            1,
+            "failed writes cannot release the next sample"
+        );
+        timeout(
+            Duration::from_secs(10),
+            gateway.gateway().lifecycle().close(&session),
+        )
+        .await
+        .expect("failed writer close must be bounded")
+        .expect("failed writer owner must close");
+        drop(cell);
+        assert_eq!(scripts.release_recorded_requests().await, 1);
+        gateway.close_client().await;
+        gateway.join_agent().await;
+        timeout(Duration::from_secs(3), async {
+            while gateway.content_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed barrier owners must be released after actual shutdown");
+        return;
+    }
+    if cancel {
+        let previous = gateway.cancel_count();
+        gateway
+            .notify("session/cancel", json!({"sessionId":session}))
+            .await;
+        timeout(Duration::from_secs(3), async {
+            while gateway.cancel_count() == previous {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancel must reach the session while its writer is blocked");
+    }
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    drive_until_idle(&mut gateway, 1).await;
+    let updates = session_updates(gateway.trace());
+    let idle = updates
+        .iter()
+        .find(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
+        .expect("idle");
+    assert_eq!(
+        idle["stopReason"],
+        if cancel { "cancelled" } else { "end_turn" }
+    );
+    assert_eq!(scripts.submits(), if cancel { 1 } else { 2 });
+    let mut bytes = Vec::new();
+    let mut chunks = 0;
+    for update in &updates {
+        if update["sessionUpdate"] == "terminal_output_chunk" {
+            bytes.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(update["data"].as_str().unwrap())
+                    .unwrap(),
+            );
+            chunks += 1;
+        }
+    }
+    let expected: String = (0..4).map(|i| format!("{i:04}\n")).collect();
+    assert_eq!(chunks, 4);
+    assert_eq!(bytes, expected.as_bytes());
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close barrier session");
+    assert_eq!(
+        scripts.release_recorded_requests().await,
+        if cancel { 1 } else { 2 }
+    );
+    timeout(Duration::from_secs(3), async {
+        while gateway.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("barrier and output reservations must be released");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_output_barrier_waits_for_writer_and_allows_cancel() {
+    v2_output_barrier_waits_for_writer(false, false).await;
+    v2_output_barrier_waits_for_writer(true, false).await;
+    v2_output_barrier_waits_for_writer(false, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_get_task_output_waits_for_background_output_to_be_written() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
+
+    let args = json!({
+        "command": "while [ ! -f acp-release-wait-task ]; do sleep 0.02; done; printf 'BG-BARRIER-%s\\n' 'WITNESS'; sleep 0.1",
+        "background": true,
+        "timeout": 30_000,
+    });
+    let started = Arc::new(Notify::new());
+    let (events_tx, events_rx) = oneshot::channel();
+    let scripts = Scripts::new(vec![vec![
+        finish(
+            vec![],
+            "",
+            vec![tool("barrier-bg", "bash", &args.to_string())],
+        ),
+        ScriptedResponse::DeferredEvents {
+            started: started.clone(),
+            events: events_rx,
+        },
+        finish(vec![], "done", vec![]),
+    ]]);
+    let home = tempfile::tempdir().unwrap();
+    let factory = scripts.factory(home.path());
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("QkctQkFSUklFUi1XSVRORVNTCg=="),
+        update: Some("terminal_output_chunk"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut gateway = AcpTestRig::start_with_write_gate(
+        acp::ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+        "native",
+        Some(writer.clone()),
+    )
+    .await;
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = gateway.open_session().await;
+    let response = gateway
+        .call("session/prompt", prompt(&session, "wait for task"))
+        .await;
+    assert!(response["result"]["messageId"].is_string(), "{response}");
+    let started_wait = started.notified();
+    tokio::pin!(started_wait);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        tokio::select! {
+            _ = &mut started_wait => break,
+            _ = gateway.collect() => {},
+            _ = tokio::time::sleep_until(deadline) => panic!("second sample did not start"),
+        }
+    }
+    let cell = gateway
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("resident session");
+    let tasks = cell
+        .handle()
+        .tool_bridge()
+        .expect("tool bridge")
+        .tasks
+        .clone();
+    let ids = tasks.known_ids();
+    assert_eq!(
+        ids.len(),
+        1,
+        "the background command must have an actual registered task"
+    );
+    let task_id = ids[0].clone();
+    assert!(tasks.snapshot(&task_id).unwrap().status.is_running());
+    events_tx
+        .send(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![tool(
+                    "wait-task",
+                    "get_task_output",
+                    &json!({"task_ids":[task_id], "timeout":20_000}).to_string(),
+                )],
+            ),
+        }])
+        .expect("provide response");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        answer_permissions(&mut gateway, &mut answered).await;
+        if session_updates(gateway.trace()).iter().any(|update| {
+            update["sessionUpdate"] == "tool_call_update"
+                && update["name"] == "get_task_output"
+                && update["status"] == "in_progress"
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "get_task_output did not start");
+        gateway.collect().await;
+    }
+    assert!(
+        tasks.snapshot(&task_id).unwrap().status.is_running(),
+        "the wait must start while the task is live"
+    );
+    let entered = writer.entered.notified();
+    tokio::pin!(entered);
+    std::fs::write(gateway.cwd().join("acp-release-wait-task"), b"").expect("release command");
+    timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                _ = &mut entered => break,
+                _ = gateway.collect() => {},
+            }
+        }
+    })
+    .await
+    .expect("background output did not reach the physical writer");
+    timeout(Duration::from_secs(5), async {
+        while tasks.snapshot(&task_id).unwrap().status.is_running() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background task did not finish");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        scripts.submits(),
+        2,
+        "a sample overtook unwritten background task output"
+    );
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    drive_until_idle(&mut gateway, 1).await;
+    assert_eq!(scripts.submits(), 3);
+    let bytes = session_updates(gateway.trace())
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "terminal_output_chunk")
+        .filter_map(|update| update["data"].as_str())
+        .flat_map(|data| {
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .expect("terminal base64")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        bytes, b"BG-BARRIER-WITNESS\n",
+        "background bytes must arrive exactly once"
+    );
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close session");
+    drop((tasks, cell));
+    assert_eq!(scripts.release_recorded_requests().await, 3);
+    timeout(Duration::from_secs(3), async {
+        while gateway.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("background and barrier owners must be released");
 }

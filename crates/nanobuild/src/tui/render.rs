@@ -2786,7 +2786,7 @@ fn apply_timestamp(lines: &mut Vec<PaintedLine>, stamp: &str, content_w: usize) 
         lines.push(painted_line(Vec::new(), LineStyle::Plain));
     }
     pad_line(&mut lines[0], content_w);
-    lines[0].timestamp = Some(format!("{stamp:>width$}", width = TIMESTAMP_COLS));
+    lines[0].timestamp = Some(format!("{stamp:>TIMESTAMP_COLS$}"));
 }
 
 fn pad_line(line: &mut PaintedLine, cols: usize) {

@@ -110,7 +110,7 @@ fn roles(helper: bool) -> Arc<dyn Fn(&str) -> McpServerRole + Send + Sync> {
     })
 }
 
-fn allow() -> Arc<dyn Fn(&str, &str) -> bool + Send + Sync> {
+fn allow() -> mcp::ResourcePermit {
     Arc::new(|_, _| true)
 }
 

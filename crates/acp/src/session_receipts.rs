@@ -4,6 +4,7 @@ use crate::resources::TurnLease;
 use crate::sdk_transport::{WriteReceipt, WriteTicket};
 use crate::session::TurnGuard;
 use crate::transport::RpcToken;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 pub(crate) struct ReceiptOwner {
@@ -48,6 +49,7 @@ struct ReceiptState {
     operation_active: bool,
     close_authority: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
     close_report: Option<CleanupReport>,
+    deferred_close: bool,
     batch: Option<agent_client_protocol::ResponseBatchId>,
 }
 
@@ -60,9 +62,33 @@ pub(super) struct ReceiptEntry {
 }
 
 #[derive(Default)]
+struct ReceiptTasks {
+    active: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+struct ReceiptTask(Arc<ReceiptTasks>);
+
+impl ReceiptTasks {
+    fn start(self: &Arc<Self>) -> ReceiptTask {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        ReceiptTask(self.clone())
+    }
+}
+
+impl Drop for ReceiptTask {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.changed.notify_waiters();
+        }
+    }
+}
+
+#[derive(Default)]
 pub(super) struct PendingReceipts {
     entries: Mutex<HashMap<u64, Arc<ReceiptEntry>>>,
     stop: tokio_util::sync::CancellationToken,
+    tasks: Arc<ReceiptTasks>,
 }
 
 /// Request scope carries only identity and a weak operation-completion handle.
@@ -71,6 +97,12 @@ pub(crate) struct SetupResponse {
     rpc: RpcToken,
     batch: Option<agent_client_protocol::ResponseBatchId>,
     _operation: ReceiptOperation,
+}
+
+impl SetupResponse {
+    pub(crate) fn rpc(&self) -> RpcToken {
+        self.rpc
+    }
 }
 
 pub(crate) struct ReceiptOperation {
@@ -162,64 +194,103 @@ impl SessionLifecycleService {
                     operation_active,
                     close_authority: None,
                     close_report: None,
+                    deferred_close: false,
                     batch: None,
                 }),
                 changed: changed.clone(),
                 close,
             }),
         );
+        // Count the real waiter before publishing the unlocked receipt map.
+        // Its guard outlives the inner future, including all cleanup it owns.
+        let task = self.inner.receipts.tasks.start();
         drop(entries);
         let service = self.link();
         let control = self.inner.links.outbox.control();
         let stop = self.inner.receipts.stop.clone();
         tokio::spawn(async move {
-            loop {
-                let changed = changed.notified();
-                let Some((tickets, written)) = service
-                    .upgrade()
-                    .and_then(|service| service.receipt_progress(id))
-                else {
-                    return;
-                };
-                if written {
-                    return;
-                }
-                let completion = async {
-                    if let Some(tickets) = tickets {
-                        for ticket in tickets {
-                            if let WriteReceipt::TransportEnded(reason) =
-                                control.wait_receipt(ticket).await
-                            {
-                                return WriteReceipt::TransportEnded(reason);
-                            }
-                        }
-                        WriteReceipt::Written
-                    } else {
-                        WriteReceipt::TransportEnded(control.wait_termination().await)
-                    }
-                };
-                tokio::select! {
-                    _ = stop.cancelled() => return,
-                    _ = changed => continue,
-                    receipt = completion => {
-                        if let Some(service) = service.upgrade() {
-                            match receipt {
-                                WriteReceipt::Written => service.receipt_written(id),
-                                WriteReceipt::TransportEnded(_) => {
-                                    // Admission and actor execution must be stopped before
-                                    // dropping a turn lease can send ReleaseTurn.
+            let _task = task;
+            async move {
+                loop {
+                    let changed = changed.notified();
+                    let Some((tickets, written)) = service
+                        .upgrade()
+                        .and_then(|service| service.receipt_progress(id))
+                    else {
+                        return;
+                    };
+                    if written {
+                        tokio::select! {
+                            _ = stop.cancelled() => return,
+                            _ = changed => continue,
+                            _ = control.wait_termination() => {
+                                if let Some(service) = service.upgrade() {
                                     if let Some(cell) = service.receipt_cell(id) {
                                         if !matches!(tokio::time::timeout(service.inner.limits.cleanup_hard, cell.seal_transport_ended()).await, Ok(Ok(()))) { return; }
                                     }
                                     service.receipt_terminated(id);
                                 }
+                                return;
                             }
                         }
-                        return;
+                    }
+                    let completion = async {
+                        if let Some(tickets) = tickets {
+                            for ticket in tickets {
+                                if let WriteReceipt::TransportEnded(reason) =
+                                    control.wait_receipt(ticket).await
+                                {
+                                    return WriteReceipt::TransportEnded(reason);
+                                }
+                            }
+                            WriteReceipt::Written
+                        } else {
+                            WriteReceipt::TransportEnded(control.wait_termination().await)
+                        }
+                    };
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = changed => continue,
+                        receipt = completion => {
+                            if let Some(service) = service.upgrade() {
+                                match receipt {
+                                    WriteReceipt::Written => service.receipt_written(id),
+                                    WriteReceipt::TransportEnded(_) => {
+                                        // Admission and actor execution must be stopped before
+                                        // dropping a turn lease can send ReleaseTurn.
+                                        if let Some(cell) = service.receipt_cell(id) {
+                                            if !matches!(tokio::time::timeout(service.inner.limits.cleanup_hard, cell.seal_transport_ended()).await, Ok(Ok(()))) { return; }
+                                        }
+                                        service.receipt_terminated(id);
+                                        return;
+                                    }
+                                }
+                            } else {
+                                return;
+                            }
+                            continue;
+                        }
                     }
                 }
             }
+            .await;
         });
+    }
+
+    /// Wait for the actual receipt waiters and their cleanup futures to exit.
+    /// Call after request admission has stopped; otherwise a new waiter can start.
+    #[doc(hidden)]
+    pub async fn wait_receipt_tasks_for_test(&self) {
+        let tasks = &self.inner.receipts.tasks;
+        loop {
+            let changed = tasks.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if tasks.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            changed.await;
+        }
     }
 
     fn receipt_progress(&self, id: RpcToken) -> Option<(Option<Vec<WriteTicket>>, bool)> {
@@ -255,7 +326,15 @@ impl SessionLifecycleService {
             .expect("pending receipts")
             .get(&id.raw())
         {
-            entry.state.lock().expect("receipt").tickets = Some(tickets);
+            let mut state = entry.state.lock().expect("receipt");
+            let existing = state.tickets.get_or_insert_with(Vec::new);
+            for ticket in tickets {
+                if !existing.contains(&ticket) {
+                    existing.push(ticket);
+                }
+            }
+            state.written = false;
+            drop(state);
             entry.changed.notify_waiters();
         }
     }
@@ -392,6 +471,14 @@ impl SessionLifecycleService {
             };
             {
                 let mut state = entry.state.lock().expect("receipt");
+                let control = self.inner.links.outbox.control();
+                if !state.tickets.as_ref().is_some_and(|tickets| {
+                    tickets
+                        .iter()
+                        .all(|ticket| control.ticket_flush(*ticket).is_some())
+                }) {
+                    return;
+                }
                 state.written = true;
                 if state.closing || state.operation_active {
                     return;
@@ -427,12 +514,8 @@ impl SessionLifecycleService {
             // A close waiter may have been cancelled after confirmed quiescence.
             // Keep its authority and completed phase available for the next close.
             if entries.get(&id.raw()).is_some_and(|entry| {
-                entry
-                    .state
-                    .lock()
-                    .expect("receipt")
-                    .close_authority
-                    .is_some()
+                let state = entry.state.lock().expect("receipt");
+                state.close_authority.is_some() && !state.deferred_close
             }) {
                 return;
             }
@@ -516,7 +599,11 @@ impl SessionLifecycleService {
 
     /// Called only after actor/consumer quiescence. Their shutdown does not
     /// confirm terminal responses already queued in the physical writer.
-    pub(super) async fn wait_close_receipts(&self, session: &str) {
+    pub(super) async fn wait_close_receipts(
+        &self,
+        session: &str,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) {
         let entries: Vec<_> = self
             .inner
             .receipts
@@ -531,10 +618,18 @@ impl SessionLifecycleService {
         for entry in entries {
             loop {
                 let changed = entry.changed.notified();
-                let (tickets, active) = {
+                let (tickets, active, same_batch) = {
                     let state = entry.state.lock().expect("receipt");
-                    (state.tickets.clone(), state.operation_active)
+                    (
+                        state.tickets.clone(),
+                        state.operation_active,
+                        batch.is_some() && batch == state.batch,
+                    )
                 };
+                // The batch cannot be written until this close reply is submitted.
+                if same_batch {
+                    break;
+                }
                 if control.termination().is_some() {
                     return;
                 }
@@ -562,8 +657,12 @@ impl SessionLifecycleService {
         }
     }
 
-    pub(super) fn finish_receipt_cleanup(&self, session: &str) {
-        let removed = {
+    pub(super) fn finish_receipt_cleanup(
+        &self,
+        session: &str,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) {
+        let (removed, deferred) = {
             let mut entries = self
                 .inner
                 .receipts
@@ -575,11 +674,33 @@ impl SessionLifecycleService {
                 .filter(|(_, entry)| entry.session == session)
                 .map(|(key, _)| *key)
                 .collect();
-            keys.into_iter()
-                .filter_map(|key| entries.remove(&key))
-                .collect::<Vec<_>>()
+            let mut removed = Vec::new();
+            let mut deferred = Vec::new();
+            for key in keys {
+                let entry = entries.get(&key).expect("indexed receipt");
+                let mut state = entry.state.lock().expect("receipt");
+                if batch.is_some() && batch == state.batch {
+                    // Actor and consumer are quiescent, but the same-batch
+                    // response has not necessarily reached the physical writer.
+                    state.closing = false;
+                    state.deferred_close = true;
+                    deferred.push(entry.id);
+                    drop(state);
+                    entry.changed.notify_waiters();
+                } else {
+                    drop(state);
+                    removed.push(entries.remove(&key).expect("indexed receipt"));
+                }
+            }
+            (removed, deferred)
         };
+        for entry in &removed {
+            entry.changed.notify_waiters();
+        }
         drop(removed);
+        for id in deferred {
+            self.receipt_written(id);
+        }
     }
 }
 
@@ -599,15 +720,15 @@ impl ReceiptEntry {
         let setup_pending = state.owners.iter().any(|owner| owner.setup.is_some());
         let unconfirmed = match &state.tickets {
             Some(tickets) => {
-                (same_batch || setup_pending)
+                setup_pending
+                    && !same_batch
                     && tickets
                         .iter()
                         .any(|ticket| control.ticket_flush(*ticket).is_none())
             }
-            None => (same_batch || setup_pending) && state.operation_active,
+            None => setup_pending && !same_batch && state.operation_active,
         };
         if control.termination().is_none() && unconfirmed {
-            // A close in the same batch must submit its own response immediately.
             return Err(ProtocolError::internal(
                 "response write unconfirmed; retry close",
             ));

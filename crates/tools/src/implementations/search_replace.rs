@@ -81,7 +81,7 @@ impl Tool for SearchReplaceTool {
             Err(err) => {
                 return ToolRunResult::new(
                     false,
-                    format!("failed to read {}: {err}", path.display()),
+                    format!("failed to read {}: {}", path.display(), err.user_message()),
                     String::new(),
                 );
             }
@@ -120,7 +120,7 @@ impl Tool for SearchReplaceTool {
             Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                 return ToolRunResult::new(false, "cancelled", String::new());
             }
-            Err(err) => Err(std::io::Error::other(err.to_string())),
+            Err(err) => Err(std::io::Error::other(err.user_message())),
         };
         if let Some(fault) = crate::changes::take_write_fault(&path) {
             write_result = fault(write_result);
@@ -365,6 +365,8 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 dir.path().to_path_buf(),
@@ -387,6 +389,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let result = SearchReplaceTool
             .run(
@@ -432,6 +435,8 @@ mod tests {
             cwd: cwd.path().to_path_buf(),
             cancel: CancellationToken::new(),
             output: None,
+            output_observer: None,
+            workspace: None,
             read_guard: Some(ReadPathGuard::from_policy(
                 &session,
                 cwd.path().to_path_buf(),
@@ -454,6 +459,7 @@ mod tests {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

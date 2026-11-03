@@ -26,6 +26,11 @@ pub enum ScriptedResponse {
         release: Arc<Notify>,
         response: Box<ScriptedResponse>,
     },
+    /// Test-only: supply events after observing state created by an earlier request.
+    DeferredEvents {
+        started: Arc<Notify>,
+        events: tokio::sync::oneshot::Receiver<Vec<SamplingEvent>>,
+    },
     /// Test-only: notify `started` (keeping the permit), then wait for `release` or cancel.
     Gated {
         started: Arc<Notify>,
@@ -319,6 +324,41 @@ async fn run_script(
                 reason,
             });
             hang_until_cancel(request_id, cancel, event_tx).await;
+        }
+        Some(ScriptedResponse::DeferredEvents { started, events }) => {
+            started.notify_one();
+            tokio::select! {
+                result = events => match result {
+                    Ok(events) => {
+                        for ev in events {
+                            if cancel.is_cancelled() {
+                                let _ = event_tx.send(SamplingEvent::Error {
+                                    request_id,
+                                    error: SamplingError::Cancelled,
+                                });
+                                return;
+                            }
+                            let _ = event_tx.send(bind_request_id(ev, &request_id));
+                        }
+                    }
+                    Err(_) => {
+                        let _ = event_tx.send(SamplingEvent::Error {
+                            request_id,
+                            error: SamplingError::Stream {
+                                message: "deferred scripted response dropped".into(),
+                                error_code: None,
+                                should_retry: None,
+                            },
+                        });
+                    }
+                },
+                _ = cancel.cancelled() => {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                }
+            }
         }
         Some(ScriptedResponse::Gated {
             started,

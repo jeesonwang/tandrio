@@ -407,6 +407,7 @@ extern "C" {
     fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
 }
 
+#[cfg(any(target_os = "macos", test))]
 const ENCODED_PASTEBOARD_TYPES: &[&str] = &[
     "public.png",
     "public.jpeg",
@@ -415,6 +416,7 @@ const ENCODED_PASTEBOARD_TYPES: &[&str] = &[
     "public.webp",
 ];
 
+#[cfg(any(target_os = "macos", test))]
 enum EncodedPasteboardRead {
     Missing,
     Bytes(Vec<u8>),
@@ -426,6 +428,7 @@ enum EncodedPasteboardRead {
 /// A matching signature is not enough. The header, byte cap, and pixel cap have
 /// to pass, or a broken PNG hides a later JPEG and the TIFF bitmap fallback.
 /// `public.tiff` is absent here. Screenshots already advertise `public.png`.
+#[cfg(any(target_os = "macos", test))]
 fn first_encoded_pasteboard_image(
     mut read: impl FnMut(&str) -> EncodedPasteboardRead,
 ) -> Result<Option<Vec<u8>>, ClipboardError> {

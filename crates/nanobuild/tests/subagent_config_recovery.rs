@@ -491,6 +491,13 @@ fn mcp_reload_environment_probe() {
             .submit_prompt("prepare resident children".into())
             .unwrap();
         first.accepted.await.unwrap().unwrap();
+        timeout(Duration::from_secs(5), async {
+            while handle.open_checkpoint_taints().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("parent checkpoint must be open before reloading a child");
         let control = handle.subagent_control().unwrap();
         assert!(handle
             .subagents()

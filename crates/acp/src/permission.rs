@@ -272,7 +272,7 @@ impl PermissionHandle for AcpPermission {
         let rpc_cancel = turn_cancel
             .clone()
             .map(|token| token.child_token())
-            .unwrap_or_else(CancellationToken::new);
+            .unwrap_or_default();
         let mut cancel_on_drop = CancelOnDrop(Some(rpc_cancel.clone()));
         let owner = ResourceOwner::new(self.connection, resource_session);
         let request = self.peer.request(

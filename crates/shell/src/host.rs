@@ -48,6 +48,9 @@ pub struct ToolBackends {
 #[derive(Clone)]
 pub struct SessionInheritance {
     pub workspace: WorkspaceIdentity,
+    /// Explicit session read scope. None is unconfirmed; workspace may be a legacy fallback.
+    /// Each path still requires the applicable permission and backend checks.
+    pub authorized_workspace: Option<WorkspaceIdentity>,
     pub backends: ToolBackends,
     pub budget: Option<Arc<protocol::ContentBudget>>,
     pub discovery: Option<Arc<dyn DiscoverySource>>,
@@ -83,7 +86,7 @@ pub struct SessionWiring {
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
     child_sampler_factory: Option<ChildSamplerFactory>,
-    child_turn_admission: Option<Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>>,
+    child_turn_admission: Option<crate::session::ChildTurnAdmission>,
     child_observer: Option<ChildSessionObserver>,
     sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
     prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
@@ -91,6 +94,7 @@ pub struct SessionWiring {
     fail_subagent_bind: bool,
     delivery_policy: EventDeliveryPolicy,
     workspace: Option<WorkspaceIdentity>,
+    authorized_workspace: Option<WorkspaceIdentity>,
     backends: Option<ToolBackends>,
     storage: Option<chat::SessionStorageLayout>,
     interaction: Option<Arc<dyn tools::interaction::InteractionHandle>>,
@@ -135,6 +139,7 @@ impl SessionWiring {
             fail_subagent_bind: false,
             delivery_policy: EventDeliveryPolicy::Native,
             workspace: None,
+            authorized_workspace: None,
             backends: None,
             storage: None,
             interaction: None,
@@ -171,6 +176,7 @@ impl SessionWiring {
     }
 
     pub fn with_backends(mut self, workspace: WorkspaceIdentity, backends: ToolBackends) -> Self {
+        self.authorized_workspace = Some(workspace.clone());
         self.workspace = Some(workspace);
         self.backends = Some(backends);
         self
@@ -344,20 +350,30 @@ struct BuiltTools {
     bridge: Arc<ToolBridge>,
 }
 
-fn build_agent_and_bridge(
+struct AgentBuild<'a> {
     cwd: PathBuf,
     definition: AgentDefinition,
     file_op_lock: Option<FileOpLock>,
     delegation: DelegationPromptMode,
     subagent_slot: Option<Arc<SubagentControlSlot>>,
-    backends: Option<&ToolBackends>,
+    backends: Option<&'a ToolBackends>,
     agents_text: Option<String>,
-    agent_paths: Option<(
-        Vec<std::path::PathBuf>,
-        Option<std::path::PathBuf>,
-        Vec<std::path::PathBuf>,
-    )>,
-) -> BuiltTools {
+    agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
+    remote_workspace: bool,
+}
+
+fn build_agent_and_bridge(input: AgentBuild<'_>) -> BuiltTools {
+    let AgentBuild {
+        cwd,
+        definition,
+        file_op_lock,
+        delegation,
+        subagent_slot,
+        backends,
+        agents_text,
+        agent_paths,
+        remote_workspace,
+    } = input;
     let commands = backends
         .map(|backends| Arc::clone(&backends.commands))
         .unwrap_or_else(|| Arc::new(NativeCommandBackend::new()) as Arc<dyn tools::CommandBackend>);
@@ -377,6 +393,9 @@ fn build_agent_and_bridge(
     let mut builder = AgentBuilder::new(cwd, definition)
         .tools(bridge.clone())
         .delegation_prompt_mode(delegation);
+    if remote_workspace {
+        builder = builder.with_remote_workspace();
+    }
     if let Some(text) = agents_text {
         builder = builder.with_agents_text(text);
     }
@@ -414,16 +433,25 @@ fn open_changes_blocking(resume: bool, cwd: &Path, session_path: &Path) -> Arc<C
     )
 }
 
-fn finish_session(
-    cwd: PathBuf,
-    built: BuiltTools,
+struct SessionRuntime {
     sampler: SamplerHandle,
     chat: ChatStateHandle,
     permission: Arc<dyn PermissionHandle>,
+}
+
+fn finish_session(
+    cwd: PathBuf,
+    built: BuiltTools,
+    runtime: SessionRuntime,
     wiring: SessionWiring,
     boot: SessionBoot,
     changes: Option<Arc<crate::ChangesLedger>>,
 ) -> crate::session::PreparedSession {
+    let SessionRuntime {
+        sampler,
+        chat,
+        permission,
+    } = runtime;
     match built.agent.definition.permission_mode {
         PermissionMode::BypassPermissions => permission.set_bypass(true),
         PermissionMode::AcceptEdits => permission.set_accept_edits(true),
@@ -449,14 +477,28 @@ fn finish_session(
     let subagents_enabled = wiring.subagents_enabled;
     let mcp_servers = wiring.mcp_servers.clone();
     let extensions = {
-        let mut runtime = ExtensionRuntime::new(
-            wiring.mcp_servers,
-            cwd.clone(),
-            wiring.skills,
-            wiring.skill_user_dir,
-            wiring.skill_home,
-            wiring.skill_config_dir,
-        );
+        let explicit_discovery = wiring.backends.as_ref().is_some_and(|backends| {
+            crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
+        });
+        let mut runtime = if explicit_discovery {
+            ExtensionRuntime::without_skill_scan(
+                wiring.mcp_servers,
+                cwd.clone(),
+                wiring.skills,
+                wiring.skill_user_dir,
+                wiring.skill_home,
+                wiring.skill_config_dir,
+            )
+        } else {
+            ExtensionRuntime::new(
+                wiring.mcp_servers,
+                cwd.clone(),
+                wiring.skills,
+                wiring.skill_user_dir,
+                wiring.skill_home,
+                wiring.skill_config_dir,
+            )
+        };
         if runtime.mcp.is_some() || !wiring.mcp_bindings.is_empty() {
             let injected_names: std::collections::HashSet<_> = wiring
                 .mcp_bindings
@@ -493,7 +535,9 @@ fn finish_session(
             runtime.discovery_roots,
             Arc::clone(&runtime.skills),
         );
-        ops.publish_skills(&built.bridge);
+        if !explicit_discovery {
+            ops.publish_skills(&built.bridge);
+        }
         ops
     };
     let turn_ctx = TurnCtx {
@@ -504,6 +548,7 @@ fn finish_session(
         bridge: built.bridge,
         permission,
         cwd,
+        workspace: wiring.authorized_workspace.clone(),
         provider_scope: boot.state.provider_scope,
         policy: wiring.policy,
         events: event_tx,
@@ -568,12 +613,27 @@ pub(crate) async fn load_child_chat(
         .tools(Arc::new(bridge))
         .delegation_prompt_mode(DelegationPromptMode::Child);
     if let Some(inherited) = &inherited {
+        if !matches!(inherited.workspace.namespace(), "native" | "local") {
+            builder = builder.with_remote_workspace();
+        }
         if crate::discovery_backend::uses_explicit_discovery(
             inherited.backends.discovery_files.as_ref(),
         ) {
+            let workspace = inherited.authorized_workspace.as_ref().ok_or_else(|| {
+                HostError::Resume("remote discovery requires an authorized workspace".into())
+            })?;
+            if !config.cwd.is_absolute()
+                || !workspace.roots().iter().any(|root| {
+                    protocol::workspace::normalize_lexically(&config.cwd).starts_with(root)
+                })
+            {
+                return Err(HostError::Resume(
+                    "child cwd is outside authorized workspace".into(),
+                ));
+            }
             let (text, paths, chain) = crate::discovery_backend::read_agents_markdown(
                 Arc::clone(&inherited.backends.discovery_files),
-                &inherited.workspace,
+                workspace,
                 &config.discovery_roots,
                 CancellationToken::new(),
             )
@@ -617,16 +677,25 @@ pub(crate) async fn load_child_chat(
     })
 }
 
+pub(crate) struct ChildSessionRuntime {
+    pub sampler: SamplerHandle,
+    pub permission: Arc<dyn PermissionHandle>,
+    pub provider_scope: ProviderScope,
+}
+
 pub(crate) fn finish_child_session(
     mut config: ChildSessionConfig,
     loaded: LoadedChildChat,
-    sampler: SamplerHandle,
-    permission: Arc<dyn PermissionHandle>,
-    provider_scope: ProviderScope,
+    runtime: ChildSessionRuntime,
     changes: Option<Arc<crate::ChangesLedger>>,
     delivery: EventDeliveryPolicy,
     inherited: Option<SessionInheritance>,
 ) -> SessionHandle {
+    let ChildSessionRuntime {
+        sampler,
+        permission,
+        provider_scope,
+    } = runtime;
     let LoadedChildChat {
         agent,
         chat,
@@ -703,6 +772,9 @@ pub(crate) fn finish_child_session(
         bridge,
         permission,
         cwd: config.cwd.clone(),
+        workspace: inherited
+            .as_ref()
+            .and_then(|item| item.authorized_workspace.clone()),
         provider_scope,
         policy: config.policy.clone(),
         events: event_tx,
@@ -765,10 +837,12 @@ impl AgentHost {
         wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
         let cwd = tokio::fs::canonicalize(cwd).await?;
+        let authorized_workspace = WorkspaceIdentity::new("native".into(), cwd.clone(), vec![])
+            .map_err(|err| HostError::Resume(err.to_string()))?;
         let workspace =
             WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
                 .map_err(|err| HostError::Resume(err.to_string()))?;
-        Self::new_session_in_workspace(
+        Self::new_session_in_workspace_with_authorized_scope(
             workspace,
             definition,
             sampler,
@@ -776,6 +850,7 @@ impl AgentHost {
             resume_path,
             None,
             wiring,
+            authorized_workspace,
         )
         .await
     }
@@ -790,10 +865,12 @@ impl AgentHost {
         wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
         let cwd = tokio::fs::canonicalize(cwd).await?;
+        let authorized_workspace = WorkspaceIdentity::new("native".into(), cwd.clone(), vec![])
+            .map_err(|err| HostError::Resume(err.to_string()))?;
         let workspace =
             WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
                 .map_err(|err| HostError::Resume(err.to_string()))?;
-        Self::new_session_in_workspace(
+        Self::new_session_in_workspace_with_authorized_scope(
             workspace,
             definition,
             sampler,
@@ -801,6 +878,7 @@ impl AgentHost {
             resume_path,
             max_turns,
             wiring,
+            authorized_workspace,
         )
         .await
     }
@@ -812,9 +890,44 @@ impl AgentHost {
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
         max_turns: Option<u32>,
-        mut wiring: SessionWiring,
+        wiring: SessionWiring,
     ) -> Result<SessionHandle, HostError> {
+        let authorized_workspace = workspace.clone();
+        Self::new_session_in_workspace_with_authorized_scope(
+            workspace,
+            definition,
+            sampler,
+            permission,
+            resume_path,
+            max_turns,
+            wiring,
+            authorized_workspace,
+        )
+        .await
+    }
+
+    async fn new_session_in_workspace_with_authorized_scope(
+        workspace: WorkspaceIdentity,
+        definition: AgentDefinition,
+        sampler: SamplerConfig,
+        permission: Arc<dyn PermissionHandle>,
+        resume_path: Option<PathBuf>,
+        max_turns: Option<u32>,
+        mut wiring: SessionWiring,
+        authorized_workspace: WorkspaceIdentity,
+    ) -> Result<SessionHandle, HostError> {
+        let remote_workspace = !matches!(workspace.namespace(), "native" | "local");
+        wiring.policy.policy = wiring
+            .policy
+            .policy
+            .clone()
+            .with_workspace_path_mode(remote_workspace);
         if wiring.backends.is_none() {
+            if remote_workspace {
+                return Err(HostError::Resume(
+                    "remote workspace requires bound backends".into(),
+                ));
+            }
             wiring = install_native(&workspace, wiring);
         } else {
             wiring.workspace = Some(workspace.clone());
@@ -827,6 +940,7 @@ impl AgentHost {
                 wiring.file_op_lock = Some(workspace_mutations().lock_for(&authority));
             }
         }
+        wiring.authorized_workspace = Some(authorized_workspace);
         let cwd = workspace
             .roots()
             .first()
@@ -848,18 +962,19 @@ impl AgentHost {
             DelegationPromptMode::Disabled
         };
         let agents = prepare_agents(&wiring, &workspace).await;
-        let built = build_agent_and_bridge(
-            cwd.clone(),
+        let built = build_agent_and_bridge(AgentBuild {
+            cwd: cwd.clone(),
             definition,
-            wiring.file_op_lock.clone(),
+            file_op_lock: wiring.file_op_lock.clone(),
             delegation,
-            slot.clone(),
-            wiring.backends.as_ref(),
-            agents.as_ref().map(|(text, _, _)| text.clone()),
-            agents
+            subagent_slot: slot.clone(),
+            backends: wiring.backends.as_ref(),
+            agents_text: agents.as_ref().map(|(text, _, _, _)| text.clone()),
+            agent_paths: agents
                 .as_ref()
-                .map(|(_, paths, chain)| (paths.clone(), None, chain.clone())),
-        );
+                .map(|(_, paths, chain, _)| (paths.clone(), None, chain.clone())),
+            remote_workspace,
+        });
         if let Some(interaction) = wiring.interaction.clone() {
             built.bridge.set_interaction(interaction);
         }
@@ -891,7 +1006,7 @@ impl AgentHost {
                     path,
                     built.agent.system_prompt.clone(),
                     Some(built.agent.environment_context.clone()),
-                wiring.delivery_policy.budget().cloned(),
+                    wiring.delivery_policy.budget().cloned(),
                 )
                 .await?
             }
@@ -962,9 +1077,11 @@ impl AgentHost {
         let mut prepared = finish_session(
             cwd,
             built,
-            sampler,
-            chat,
-            permission,
+            SessionRuntime {
+                sampler,
+                chat,
+                permission,
+            },
             wiring.clone(),
             boot,
             changes,
@@ -976,7 +1093,8 @@ impl AgentHost {
                 .with_discovery_files(Arc::clone(&backends.discovery_files));
             if crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref())
             {
-                let roots = prepared.handle.extensions().discovery_roots();
+                let mut roots = prepared.handle.extensions().discovery_roots();
+                roots.git_root = agents.as_ref().and_then(|(_, _, _, root)| root.clone());
                 let config = prepared.handle.extensions().skills_config();
                 let catalog = crate::discovery_backend::discover_authorized(
                     Arc::clone(&backends.discovery_files),
@@ -1035,9 +1153,42 @@ impl AgentHost {
         sampler: SamplerHandle,
         chat: ChatStateHandle,
         permission: Arc<dyn PermissionHandle>,
-        wiring: SessionWiring,
+        mut wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
+        if let Some(scope) = wiring.authorized_workspace.as_ref() {
+            let remote = !matches!(scope.namespace(), "native" | "local");
+            let contained = if !cwd.is_absolute() {
+                false
+            } else if remote {
+                let logical = protocol::workspace::normalize_lexically(&cwd);
+                scope.roots().iter().any(|root| logical.starts_with(root))
+            } else {
+                tools::path_within_roots(&cwd, scope.roots())
+            };
+            if !contained {
+                let path = chat.path();
+                let session_id = session_stem(&path);
+                let (event_tx, event_rx) = session_event_channel();
+                if wiring.delivery_policy.budget().is_some() {
+                    event_tx.bind_identity(&session_id, &session_id, &path, 0);
+                }
+                let event_tx = event_tx.with_policy(wiring.delivery_policy.clone());
+                let _ = event_tx.send(SessionEvent::Notice {
+                    text: "session working directory is outside authorized workspace".into(),
+                });
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                drop(cmd_rx);
+                return SessionHandle::from_parts(
+                    cmd_tx, event_rx, session_id, cwd, path, permission,
+                );
+            }
+            wiring.policy.policy = wiring
+                .policy
+                .policy
+                .clone()
+                .with_workspace_path_mode(remote);
+        }
         let prepared_boot = take_prepared_boot(&wiring);
         let assemble = wiring.subagents_enabled
             && wiring.child_config_resolver.is_some()
@@ -1048,29 +1199,40 @@ impl AgentHost {
         } else {
             DelegationPromptMode::Disabled
         };
-        let built = build_agent_and_bridge(
-            cwd.clone(),
+        let built = build_agent_and_bridge(AgentBuild {
+            cwd: cwd.clone(),
             definition,
-            wiring.file_op_lock.clone(),
+            file_op_lock: wiring.file_op_lock.clone(),
             delegation,
-            slot.clone(),
-            wiring.backends.as_ref(),
-            None,
-            None,
-        );
+            subagent_slot: slot.clone(),
+            backends: wiring.backends.as_ref(),
+            agents_text: None,
+            agent_paths: None,
+            remote_workspace: wiring.workspace.as_ref().map_or_else(
+                || wiring.policy.policy.uses_remote_paths(),
+                |workspace| !matches!(workspace.namespace(), "native" | "local"),
+            ),
+        });
         let boot = session_boot(&sampler, &wiring, max_turns);
         let session_path = chat.path();
         let changes = Some(open_changes_blocking(false, &cwd, &session_path));
-        let prepared = finish_session(
+        let mut prepared = finish_session(
             cwd,
             built,
-            sampler,
-            chat,
-            permission,
+            SessionRuntime {
+                sampler,
+                chat,
+                permission,
+            },
             wiring.clone(),
             boot,
             changes,
         );
+        if let Some(backends) = wiring.backends.as_ref() {
+            prepared.handle = prepared
+                .handle
+                .with_discovery_files(Arc::clone(&backends.discovery_files));
+        }
         if assemble {
             if let (Some(subagent_boot), Some(resolver), Some(slot)) =
                 (prepared_boot, wiring.child_config_resolver.clone(), slot)
@@ -1119,14 +1281,22 @@ fn install_native(workspace: &WorkspaceIdentity, mut wiring: SessionWiring) -> S
 async fn prepare_agents(
     wiring: &SessionWiring,
     workspace: &WorkspaceIdentity,
-) -> Option<(String, Vec<PathBuf>, Vec<PathBuf>)> {
+) -> Option<(String, Vec<PathBuf>, Vec<PathBuf>, Option<PathBuf>)> {
     let backends = wiring.backends.as_ref()?;
     if !crate::discovery_backend::uses_explicit_discovery(backends.discovery_files.as_ref()) {
         return None;
     }
+    let cwd = workspace.roots().first().cloned().unwrap_or_default();
+    let git_root = crate::discovery_backend::workspace_git_root(
+        Arc::clone(&backends.discovery_files),
+        workspace,
+        &cwd,
+        CancellationToken::new(),
+    )
+    .await;
     let roots = DiscoveryRoots {
-        cwd: workspace.roots().first().cloned().unwrap_or_default(),
-        git_root: None,
+        cwd,
+        git_root: git_root.clone(),
         user_dir: wiring.skill_user_dir.clone(),
         home: wiring.skill_home.clone(),
         config_dir: wiring.skill_config_dir.clone(),
@@ -1138,7 +1308,7 @@ async fn prepare_agents(
         CancellationToken::new(),
     )
     .await;
-    Some((text, paths, chain))
+    Some((text, paths, chain, git_root))
 }
 
 fn take_sampler_override(wiring: &SessionWiring) -> Option<SamplerHandle> {
@@ -1296,16 +1466,17 @@ mod tests {
 
     #[test]
     fn agent_and_turn_ctx_share_the_single_tool_bridge() {
-        let built = build_agent_and_bridge(
-            std::env::temp_dir(),
-            AgentDefinition::builtin(),
-            None,
-            DelegationPromptMode::Disabled,
-            None,
-            None,
-            None,
-            None,
-        );
+        let built = build_agent_and_bridge(AgentBuild {
+            cwd: std::env::temp_dir(),
+            definition: AgentDefinition::builtin(),
+            file_op_lock: None,
+            delegation: DelegationPromptMode::Disabled,
+            subagent_slot: None,
+            backends: None,
+            agents_text: None,
+            agent_paths: None,
+            remote_workspace: false,
+        });
         assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));
     }
 

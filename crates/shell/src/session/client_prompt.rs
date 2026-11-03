@@ -10,11 +10,26 @@ use protocol::ClientMessageMeta;
 pub struct ClientSubmission {
     prepared: PreparedContent,
     meta: ClientMessageMeta,
+    turn_cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl ClientSubmission {
     pub fn new(prepared: PreparedContent, meta: ClientMessageMeta) -> Self {
-        Self { prepared, meta }
+        Self {
+            prepared,
+            meta,
+            turn_cancel: None,
+        }
+    }
+
+    /// Carry the original client turn cancellation through queued actor work.
+    pub fn with_turn_cancel(mut self, cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.turn_cancel = Some(cancel);
+        self
+    }
+
+    pub(crate) fn turn_cancel(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.turn_cancel.clone()
     }
 
     pub fn with_content_reservation(mut self, reservation: protocol::ContentReservation) -> Self {

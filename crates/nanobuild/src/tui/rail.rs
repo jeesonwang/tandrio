@@ -120,18 +120,18 @@ pub(crate) fn plan_rail(input: &RailInput<'_>) -> RailFrame {
         {
             return closed_frame(false);
         }
-        let frame = assemble(
-            &subagents,
-            &running,
-            input.changes,
-            &changes_body,
+        let frame = assemble(RailAssembly {
+            subagents: &subagents,
+            running: &running,
+            changes: input.changes,
+            changes_body: &changes_body,
             changes_kind,
             wants_todo,
             todo_card,
             card_rows,
             drop_running,
             blanks,
-        );
+        });
         if frame.blocks.is_empty() && frame.todo_rows == 0 {
             return closed_frame(wants_todo);
         }
@@ -180,18 +180,32 @@ fn closed_frame(wants_todo: bool) -> RailFrame {
     }
 }
 
-fn assemble(
-    subagents: &Option<Vec<String>>,
-    running: &Option<Vec<String>>,
-    changes: &SessionChangesSnapshot,
-    changes_body: &[String],
+struct RailAssembly<'a> {
+    subagents: &'a Option<Vec<String>>,
+    running: &'a Option<Vec<String>>,
+    changes: &'a SessionChangesSnapshot,
+    changes_body: &'a [String],
     changes_kind: ChangesKind,
     wants_todo: bool,
     todo_card: bool,
     card_rows: u16,
     drop_running: bool,
     blanks: bool,
-) -> RailFrame {
+}
+
+fn assemble(input: RailAssembly<'_>) -> RailFrame {
+    let RailAssembly {
+        subagents,
+        running,
+        changes,
+        changes_body,
+        changes_kind,
+        wants_todo,
+        todo_card,
+        card_rows,
+        drop_running,
+        blanks,
+    } = input;
     let mut blocks = Vec::new();
     if let Some(lines) = subagents {
         blocks.push(RailBlock::Subagents(lines.clone()));

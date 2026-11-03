@@ -99,6 +99,22 @@ async fn wait_status(
     .expect("status")
 }
 
+async fn wait_completed_submission(manager: &SubagentManager, id: &str, submission: &str) {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if manager.lookup(id).is_ok_and(|snapshot| {
+                snapshot.status == SubagentStatus::Completed
+                    && snapshot.submission_id.as_deref() == Some(submission)
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the specific child submission must complete");
+}
+
 async fn notice_rows(manager: &SubagentManager) -> tools::SubagentWaitResult {
     let manager = manager.clone();
     timeout(Duration::from_secs(3), async move {
@@ -319,7 +335,7 @@ async fn subagent_followup_and_wait() {
     assert!(next.resident && next.reloadable);
 
     queued_release.notify_waiters();
-    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    wait_completed_submission(&manager, &spawned.agent_id, &submission_3).await;
     let idle_queue = manager
         .send_message(
             &spawned.agent_id,
@@ -330,7 +346,7 @@ async fn subagent_followup_and_wait() {
         .await
         .expect("idle queue");
     assert_ne!(idle_queue, submission_3);
-    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    wait_completed_submission(&manager, &spawned.agent_id, &idle_queue).await;
     let idle_steer = manager
         .send_message(
             &spawned.agent_id,
@@ -341,7 +357,7 @@ async fn subagent_followup_and_wait() {
         .await
         .expect("idle steer");
     assert_ne!(idle_steer, idle_queue);
-    wait_status(&manager, &spawned.agent_id, SubagentStatus::Completed).await;
+    wait_completed_submission(&manager, &spawned.agent_id, &idle_steer).await;
     let transcript = child_text(&fixture);
     assert!(transcript.contains(&format!("{QUEUE_PREFIX}\n\nidle-queue")));
     assert!(transcript.contains("idle-steer"));
@@ -2328,7 +2344,8 @@ async fn subagent_wait_does_not_restart_its_deadline() {
             status: SubagentNoticeStatus::Completed,
             message: "done".into(),
             result_truncated: false,
-        }.into(),
+        }
+        .into(),
         before_announce: None,
         respond_to: tx,
     });

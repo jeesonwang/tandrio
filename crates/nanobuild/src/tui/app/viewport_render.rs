@@ -183,7 +183,7 @@ impl TuiView {
         let rows: Vec<usize> = slots
             .iter()
             .enumerate()
-            .filter(|&(_, slot)| slot.line().is_some_and(&same))
+            .filter(|&(_, slot)| slot.line().is_some_and(same))
             .map(|(row, _)| row)
             .collect();
         let Some((first, last)) = rows.first().copied().zip(rows.last().copied()) else {
@@ -340,8 +340,8 @@ impl TuiView {
                 .line_hit(index)
                 .is_some_and(|hit| hit.target == target)
         };
-        let above_clear = first > 0 && !slots[first - 1].line().is_some_and(&same);
-        let below_clear = last + 1 < slots.len() && !slots[last + 1].line().is_some_and(&same);
+        let above_clear = first > 0 && !slots[first - 1].line().is_some_and(same);
+        let below_clear = last + 1 < slots.len() && !slots[last + 1].line().is_some_and(same);
         let cap_above = first == 0 && area.y > 0;
         if above_clear {
             self.push_body_hit_row(area.y.saturating_add((first - 1) as u16), target);

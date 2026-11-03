@@ -294,28 +294,6 @@ fn parse_output(output: &[u8]) -> Result<Vec<(bool, Vec<bool>)>, PatternError> {
     Ok(parsed)
 }
 
-#[cfg(test)]
-mod cap_tests {
-    use super::{acquire_worker, PatternError};
-
-    #[test]
-    fn worker_caps_fail_before_a_match_result() {
-        let first = acquire_worker("cap-a", 1).expect("first");
-        let second = acquire_worker("cap-a", 1).expect("second");
-        assert!(matches!(
-            acquire_worker("cap-a", 1),
-            Err(PatternError::Budget)
-        ));
-        let other = acquire_worker("cap-b", 1).expect("other connection");
-        let fourth = acquire_worker("cap-c", 1).expect("fourth");
-        assert!(matches!(
-            acquire_worker("cap-d", 1),
-            Err(PatternError::Budget)
-        ));
-        drop((first, second, other, fourth));
-    }
-}
-
 fn evaluate(checks: &[Value]) -> Result<String, &'static str> {
     let runtime = rquickjs::Runtime::new().map_err(|_| "runtime")?;
     runtime.set_memory_limit(16 * 1024 * 1024);
@@ -350,4 +328,26 @@ fn evaluate(checks: &[Value]) -> Result<String, &'static str> {
         Ok(())
     })?;
     Ok(json!({"results": results}).to_string())
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::{acquire_worker, PatternError};
+
+    #[test]
+    fn worker_caps_fail_before_a_match_result() {
+        let first = acquire_worker("cap-a", 1).expect("first");
+        let second = acquire_worker("cap-a", 1).expect("second");
+        assert!(matches!(
+            acquire_worker("cap-a", 1),
+            Err(PatternError::Budget)
+        ));
+        let other = acquire_worker("cap-b", 1).expect("other connection");
+        let fourth = acquire_worker("cap-c", 1).expect("fourth");
+        assert!(matches!(
+            acquire_worker("cap-d", 1),
+            Err(PatternError::Budget)
+        ));
+        drop((first, second, other, fourth));
+    }
 }

@@ -1,4 +1,5 @@
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -6,9 +7,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use tools::{
-    BackendAuthorityId, BackendError, BackendOperationContext, BackendResult, DirectoryEntry,
-    DirectoryEntryKind, FileBackend, FileIntent, PathIdentity, TextRevision, TextSnapshot,
-    WriteGuarantee, WritePrecondition, WriteReceipt,
+    workspace_mutations, BackendAuthorityId, BackendError, BackendOperationContext, BackendResult,
+    DirectoryEntry, DirectoryEntryKind, FileBackend, FileIntent, PathIdentity, TextRevision,
+    TextSnapshot, WriteGuarantee, WritePrecondition, WriteReceipt,
 };
 
 use crate::config::{McpServerConfig, McpServerRole};
@@ -169,14 +170,21 @@ impl McpWorkspaceBackend {
             return Err(BackendError::cancelled_before_start());
         }
         let session_id = self.session_id()?;
-        self.transport
+        let value = self
+            .transport
             .request(
                 method,
                 Some(self.request_params(&session_id, params)),
                 op.cancel.clone(),
             )
             .await
-            .map_err(backend_rpc)
+            .map_err(backend_rpc)?;
+        if has_failure_indicator(&value) {
+            return Err(BackendError::io(
+                "workspace response contains a failure indicator",
+            ));
+        }
+        Ok(value)
     }
 }
 
@@ -263,36 +271,67 @@ impl FileBackend for McpWorkspaceBackend {
                     "workspace revision method is not atomic CAS",
                 ));
             }
-            WritePrecondition::CheckRevision(expected) => {
-                if self.binding.revision_method.is_empty() {
-                    return Err(BackendError::unsupported(
-                        "workspace revision method is omitted",
+            WritePrecondition::CheckRevision(_) if self.binding.revision_method.is_empty() => {
+                return Err(BackendError::unsupported(
+                    "workspace revision method is omitted",
+                ));
+            }
+            _ => {}
+        }
+        let local_id = next_write_operation_id();
+        let session_id = self.session_id()?;
+        let authority = self.authority();
+        let mut tracked = workspace_mutations()
+            .try_begin_tracked_write(&authority, &path.logical_path, &local_id, &op.owner)
+            .ok_or_else(|| {
+                BackendError::conflict("workspace path has an active or unconfirmed write")
+            })?;
+        if let WritePrecondition::CheckRevision(expected) = &precondition {
+            let current = self
+                .call(
+                    &self.binding.revision_method,
+                    json!({"path": path_string(&path.logical_path)}),
+                    op,
+                )
+                .await
+                .map_err(|error| {
+                    if error.kind() == tools::BackendErrorKind::Cancelled {
+                        BackendError::cancelled_before_start()
+                    } else {
+                        error
+                    }
+                })?;
+            match current.get("missing") {
+                None | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    return Err(BackendError::io(
+                        "workspace revision response reports a missing file",
                     ));
                 }
-                let current = self
-                    .call(
-                        &self.binding.revision_method,
-                        json!({"path": path_string(&path.logical_path)}),
-                        op,
-                    )
-                    .await?;
-                let token = current
-                    .get("revision")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if token != expected.token {
-                    return Err(BackendError::conflict(
-                        "revision changed; preview and authorize again before writing",
-                    ));
+                Some(_) => {
+                    return Err(BackendError::io(
+                        "workspace revision missing flag is not boolean",
+                    ))
                 }
             }
-            WritePrecondition::None => {}
+            let token = current
+                .get("revision")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    BackendError::io("workspace revision response is missing revision")
+                })?;
+            if token != expected.token {
+                return Err(BackendError::conflict(
+                    "revision changed; preview and authorize again before writing",
+                ));
+            }
         }
         if op.cancel.is_cancelled() {
             return Err(BackendError::cancelled_before_start());
         }
-        let local_id = next_write_operation_id();
-        let session_id = self.session_id()?;
+        if !tracked.mark_sent() {
+            return Err(BackendError::conflict("workspace write admission was lost"));
+        }
         let written = self
             .transport
             .request(
@@ -305,13 +344,48 @@ impl FileBackend for McpWorkspaceBackend {
             )
             .await
             .map_err(|err| write_sent_error(err, op, &local_id))?;
-        let operation_id = written
-            .get("operationId")
-            .or_else(|| written.get("operation_id"))
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .unwrap_or(local_id.as_str())
+        let camel_id = written.get("operationId");
+        let snake_id = written.get("operation_id");
+        let operation_id = match (camel_id, snake_id) {
+            (Some(Value::String(id)), None) | (None, Some(Value::String(id)))
+                if !id.trim().is_empty() =>
+            {
+                Some(id)
+            }
+            (Some(Value::String(first)), Some(Value::String(second)))
+                if first == second && !first.trim().is_empty() =>
+            {
+                Some(first)
+            }
+            _ => None,
+        };
+        let operation_id = operation_id
+            .filter(|_| !has_failure_indicator(&written))
+            .ok_or_else(|| {
+                BackendError::commit_unknown(
+                    &local_id,
+                    op.owner.clone(),
+                    "workspace write returned an invalid receipt",
+                )
+                .with_untrusted_detail()
+                .with_quarantine_recorded()
+            })?
             .to_string();
+        if !tracked.confirm() {
+            workspace_mutations().note_unconfirmed(
+                &authority,
+                &path.logical_path,
+                &local_id,
+                &op.owner,
+            );
+            return Err(BackendError::commit_unknown(
+                &local_id,
+                op.owner.clone(),
+                "workspace write receipt could not settle its admission",
+            )
+            .with_untrusted_detail()
+            .with_quarantine_recorded());
+        }
         Ok(WriteReceipt {
             operation_id,
             after: snapshot_from_value(&written).ok(),
@@ -370,24 +444,56 @@ impl FileBackend for McpWorkspaceBackend {
         let entries = value
             .get("entries")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        Ok(entries
+            .ok_or_else(|| BackendError::io("workspace directory response is missing entries"))?;
+        let parent = tools::logical_workspace_path(Path::new("."), &path.logical_path);
+        let mut seen = HashSet::new();
+        entries
             .iter()
-            .filter_map(|entry| {
-                let path = entry.get("path").and_then(Value::as_str)?;
-                let kind = match entry.get("kind").and_then(Value::as_str).unwrap_or("file") {
-                    "directory" => DirectoryEntryKind::Directory,
-                    "symlink" => DirectoryEntryKind::Symlink,
-                    _ => DirectoryEntryKind::File,
+            .map(|entry| {
+                let raw = entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| {
+                        BackendError::io("workspace directory entry is missing a path")
+                    })?;
+                let raw = Path::new(raw);
+                if raw
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir))
+                {
+                    return Err(BackendError::io(
+                        "workspace directory entry is not a direct child",
+                    ));
+                }
+                let child = tools::logical_workspace_path(&parent, raw);
+                if child.parent() != Some(parent.as_path()) || !seen.insert(child.clone()) {
+                    return Err(BackendError::io(
+                        "workspace directory entry is not a unique direct child",
+                    ));
+                }
+                let kind = match entry.get("kind").and_then(Value::as_str) {
+                    Some("file") => DirectoryEntryKind::File,
+                    Some("directory") => DirectoryEntryKind::Directory,
+                    Some("symlink") => DirectoryEntryKind::Symlink,
+                    _ => {
+                        return Err(BackendError::io(
+                            "workspace directory entry has an unknown kind",
+                        ))
+                    }
                 };
-                Some(DirectoryEntry {
-                    path: PathBuf::from(path),
-                    kind,
-                })
+                Ok(DirectoryEntry { path: child, kind })
             })
-            .collect())
+            .collect()
     }
+}
+
+// Custom workspace results must not claim success and failure at once.
+fn has_failure_indicator(value: &Value) -> bool {
+    value.get("error").is_some_and(|error| !error.is_null())
+        || value
+            .get("isError")
+            .is_some_and(|error| error.as_bool() != Some(false))
 }
 
 fn snapshot_from_value(value: &Value) -> BackendResult<TextSnapshot> {
@@ -413,33 +519,16 @@ fn next_write_operation_id() -> String {
     format!("mcp-write-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Local timeout, transport loss, and cancel after `request` returns do not
-/// prove the server rejected the write. rmcp stringifies those as `-32603`
-/// Display text or the local cancel code; a JSON-RPC error keeps its own
-/// code and message.
-fn rpc_outcome_unknown(err: &McpRpcError) -> bool {
-    if err.code == -32800 {
-        return true;
-    }
-    if err.code != -32603 {
-        return false;
-    }
-    let message = err.message.as_str();
-    message.starts_with("request timeout after ")
-        || message.starts_with("Transport send error")
-        || message == "Transport closed"
-}
-
+/// Once the write transport is called, neither the generic RPC code nor
+/// free-form message proves that the server did not already change the file.
 fn write_sent_error(
     err: McpRpcError,
     op: &BackendOperationContext,
     operation_id: &str,
 ) -> BackendError {
-    if rpc_outcome_unknown(&err) {
-        BackendError::commit_unknown(operation_id, op.owner.clone(), err.to_string())
-    } else {
-        backend_rpc(err)
-    }
+    BackendError::commit_unknown(operation_id, op.owner.clone(), err.to_string())
+        .with_untrusted_detail()
+        .with_quarantine_recorded()
 }
 
 fn path_string(path: &Path) -> String {
@@ -450,6 +539,6 @@ fn backend_rpc(err: McpRpcError) -> BackendError {
     if err.code == -32800 {
         BackendError::cancelled()
     } else {
-        BackendError::io(err.to_string())
+        BackendError::io(err.to_string()).with_untrusted_detail()
     }
 }

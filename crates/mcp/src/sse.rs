@@ -75,13 +75,12 @@ pub(crate) async fn connect_legacy_sse(
     });
     let endpoint = tokio::time::timeout(startup, async {
         while let Some(event) = event_rx.recv().await {
-            if event.event == "endpoint"
+            if (event.event == "endpoint"
                 || event.data.starts_with('/')
-                || event.data.starts_with("http")
+                || event.data.starts_with("http"))
+                && (event.event == "endpoint" || event.event.is_empty())
             {
-                if event.event == "endpoint" || event.event.is_empty() {
-                    return Some(event.data);
-                }
+                return Some(event.data);
             }
         }
         None
@@ -119,22 +118,29 @@ impl Transport<RoleClient> for LegacySseTransport {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let post = Arc::clone(&self.post);
         async move {
-            let body = serde_json::to_vec(&item).map_err(|err| std::io::Error::other(err))?;
+            let body = serde_json::to_vec(&item).map_err(std::io::Error::other)?;
             post.post(body).await
         }
     }
 
-    fn receive(&mut self) -> impl Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send {
-        async move {
-            while let Some(event) = self.events.recv().await {
-                if event.event == "endpoint" || event.data.is_empty() {
-                    continue;
-                }
-                if let Ok(message) = serde_json::from_str::<ServerJsonRpcMessage>(&event.data) {
-                    return Some(message);
-                }
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                event = self.events.recv() => event?,
+            };
+            if event.event == "endpoint" || event.data.is_empty() {
+                continue;
             }
-            None
+            match serde_json::from_str::<ServerJsonRpcMessage>(&event.data) {
+                Ok(message) => return Some(message),
+                Err(_) if rmcp::model::is_conflicting_json_rpc_envelope(event.data.as_bytes()) => {
+                    self.cancel.cancel();
+                    return None;
+                }
+                Err(_) => continue,
+            }
         }
     }
 
@@ -191,14 +197,26 @@ impl PostState {
             }
             return Ok(());
         }
-        if let Ok(message) = serde_json::from_slice::<ServerJsonRpcMessage>(&bytes) {
-            let data = serde_json::to_string(&message).unwrap_or_default();
-            let _ = self.events.send(SseEvent {
-                event: "message".into(),
-                data,
-            });
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(());
         }
-        Ok(())
+        match serde_json::from_slice::<ServerJsonRpcMessage>(&bytes) {
+            Ok(message) => {
+                let data = serde_json::to_string(&message).unwrap_or_default();
+                let _ = self.events.send(SseEvent {
+                    event: "message".into(),
+                    data,
+                });
+                Ok(())
+            }
+            Err(_) => {
+                self.cancel.cancel();
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid JSON-RPC response",
+                ))
+            }
+        }
     }
 }
 

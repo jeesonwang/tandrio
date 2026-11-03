@@ -1,4 +1,3 @@
-mod projection_identity;
 mod actor;
 mod catalog;
 mod changes;
@@ -7,7 +6,10 @@ mod commands;
 mod compact;
 mod handle;
 mod history_items;
-pub use history_items::{native_history_growth_bytes, HistoryReplacement, HistorySnapshot, OwnedHistory};
+mod projection_identity;
+pub use history_items::{
+    native_history_growth_bytes, HistoryReplacement, HistorySnapshot, OwnedHistory,
+};
 mod images;
 mod lease;
 mod model_context;
@@ -71,7 +73,10 @@ pub use usage::{
 use std::sync::Arc;
 
 pub use projection::assistant_projection_digest;
-pub use projection::{projection_allocation_bound, projection_value_bound, projection_wire_bound, projection_shape_bounds, ProjectionAppendWorkspace};
+pub use projection::{
+    projection_allocation_bound, projection_shape_bounds, projection_value_bound,
+    projection_wire_bound, ProjectionAppendWorkspace,
+};
 use protocol::ConversationItem;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +154,8 @@ pub enum ChatError {
     AtomicBatchUnsupported,
     #[error("concurrent mutation")]
     ConcurrentMutation,
+    #[error("history rewrite precondition rejected")]
+    PreconditionRejected,
     #[error("session history writer is already active")]
     WriterActive,
     #[error("compact size exceeded")]
@@ -165,4 +172,9 @@ pub use session_transactions::{
     ForkNativeIdentity, ForkedSession, SessionTransactions,
 };
 
-pub use native_append::{native_fallback_display_id, native_fallback_identity_bound, NATIVE_FALLBACK_DISPLAY_ID_BYTES,native_assistant_display_bound, native_display_bytes,native_assistant_append_bound, NativeAppendError, NativeAppendPhase, NativeAppendReceipt, NativeAppendRequest, NativeAppendResult};
+pub use native_append::{
+    native_assistant_append_bound, native_assistant_display_bound, native_display_bytes,
+    native_fallback_display_id, native_fallback_identity_bound, NativeAppendError,
+    NativeAppendPhase, NativeAppendReceipt, NativeAppendRequest, NativeAppendResult,
+    NATIVE_FALLBACK_DISPLAY_ID_BYTES,
+};

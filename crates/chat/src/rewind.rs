@@ -257,14 +257,19 @@ pub fn snapshot_root_for(cwd: &Path, extra_roots: &[PathBuf], path: &Path) -> Op
 fn history_open_io(error: crate::ChatError) -> std::io::Error {
     match error {
         crate::ChatError::Io(error) => error,
-        crate::ChatError::ContentBudgetExceeded => std::io::Error::new(std::io::ErrorKind::OutOfMemory, "history content budget exceeded"),
+        crate::ChatError::ContentBudgetExceeded => std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            "history content budget exceeded",
+        ),
         error => std::io::Error::other(error),
     }
 }
 
 pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<()> {
     validate_and_repair_append_tail(path, point.prompt_index).await?;
-    let mut file = crate::persist::open_private_append(path).await.map_err(history_open_io)?;
+    let mut file = crate::persist::open_private_append(path)
+        .await
+        .map_err(history_open_io)?;
     let mut line = serde_json::to_vec(point).map_err(std::io::Error::other)?;
     line.push(b'\n');
     file.write_all(&line).await?;
@@ -274,7 +279,9 @@ pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<(
 
 pub async fn write_points_file(path: &Path, points: &[RewindPoint]) -> std::io::Result<()> {
     validate_strictly_increasing(points)?;
-    let mut file = crate::persist::open_private_create(path).await.map_err(history_open_io)?;
+    let mut file = crate::persist::open_private_create(path)
+        .await
+        .map_err(history_open_io)?;
     for point in points {
         let mut line = serde_json::to_vec(point).map_err(std::io::Error::other)?;
         line.push(b'\n');

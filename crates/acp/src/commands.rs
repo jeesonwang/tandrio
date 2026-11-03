@@ -21,28 +21,46 @@ pub struct AvailableCommand {
     pub hint: Option<String>,
 }
 impl AvailableCommand {
-    pub fn v1(&self) -> v1::AvailableCommand { command_v1(&self.name, &self.description, self.hint.as_deref()) }
-    pub fn v2(&self) -> v2::AvailableCommand { command_v2(&self.name, &self.description, self.hint.as_deref()) }
+    pub fn v1(&self) -> v1::AvailableCommand {
+        command_v1(&self.name, &self.description, self.hint.as_deref())
+    }
+    pub fn v2(&self) -> v2::AvailableCommand {
+        command_v2(&self.name, &self.description, self.hint.as_deref())
+    }
 }
 fn command_v1(name: &str, description: &str, hint: Option<&str>) -> v1::AvailableCommand {
     let mut command = v1::AvailableCommand::new(name, description);
     if let Some(hint) = hint {
-        command = command.input(v1::AvailableCommandInput::Unstructured(v1::UnstructuredCommandInput::new(hint)));
+        command = command.input(v1::AvailableCommandInput::Unstructured(
+            v1::UnstructuredCommandInput::new(hint),
+        ));
     }
     command
 }
 fn command_v2(name: &str, description: &str, hint: Option<&str>) -> v2::AvailableCommand {
     let mut command = v2::AvailableCommand::new(name, description);
     if let Some(hint) = hint {
-        command = command.input(v2::AvailableCommandInput::Text(v2::TextCommandInput::new(hint)));
+        command = command.input(v2::AvailableCommandInput::Text(v2::TextCommandInput::new(
+            hint,
+        )));
     }
     command
 }
-pub(crate) fn v1_catalog_commands(commands: &[shell::slash_commands::AvailableCommand]) -> Vec<v1::AvailableCommand> {
-    commands.iter().map(|command| command_v1(&command.name, &command.description, command.hint.as_deref())).collect()
+pub(crate) fn v1_catalog_commands(
+    commands: &[shell::slash_commands::AvailableCommand],
+) -> Vec<v1::AvailableCommand> {
+    commands
+        .iter()
+        .map(|command| command_v1(&command.name, &command.description, command.hint.as_deref()))
+        .collect()
 }
-pub(crate) fn v2_catalog_commands(commands: &[shell::slash_commands::AvailableCommand]) -> Vec<v2::AvailableCommand> {
-    commands.iter().map(|command| command_v2(&command.name, &command.description, command.hint.as_deref())).collect()
+pub(crate) fn v2_catalog_commands(
+    commands: &[shell::slash_commands::AvailableCommand],
+) -> Vec<v2::AvailableCommand> {
+    commands
+        .iter()
+        .map(|command| command_v2(&command.name, &command.description, command.hint.as_deref()))
+        .collect()
 }
 
 pub struct CommandCatalog;
@@ -51,7 +69,13 @@ impl CommandCatalog {
         Self::from_skills(skills)
     }
     pub fn from_skills(skills: &[SkillInfo]) -> Vec<AvailableCommand> {
-        shell::slash_commands::command_fields(skills.iter(), None).map(|(name, description, hint)| AvailableCommand { name: name.to_owned(), description: description.to_owned(), hint: hint.map(str::to_owned) }).collect()
+        shell::slash_commands::command_fields(skills.iter(), None)
+            .map(|(name, description, hint)| AvailableCommand {
+                name: name.to_owned(),
+                description: description.to_owned(),
+                hint: hint.map(str::to_owned),
+            })
+            .collect()
     }
 }
 fn commands_from_skills(skills: &[SkillInfo]) -> Vec<AvailableCommand> {
@@ -359,9 +383,7 @@ impl CommandExecutor {
             && !report.message.is_empty()
             && report.conflicts.is_empty()
         {
-            if report.message != "rewound" {
-                return Err(ProtocolError::invalid_request(report.message));
-            }
+            return Err(ProtocolError::invalid_request(report.message));
         }
         if !report.conflicts.is_empty() {
             return Err(ProtocolError::invalid_request(report.message));

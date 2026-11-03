@@ -13,6 +13,7 @@ mod commands;
 mod extensions;
 mod interaction;
 pub use commands::{available_command_names, AvailableCommand, CommandCatalog, CommandExecutor};
+pub use interaction::SecureEntryUrl;
 mod client_fs;
 mod client_terminal;
 mod config;
@@ -33,12 +34,15 @@ pub use mcp_tunnel::{AcpMcpPeer, AcpMcpRegistry, AcpMcpTransport, TunnelLease};
 mod history;
 mod permission;
 mod protocol;
+mod remote_helper;
 mod resources;
 mod sdk_transport;
 mod session;
 mod session_catalog;
 mod session_lifecycle;
 mod session_transactions;
+mod stdio;
+pub use stdio::StdioCleanupStatus;
 mod subagents;
 pub use history::{HistoryProjector, ReplayStart, ReplayTicket};
 pub use subagents::script_child_notify_faults;
@@ -53,7 +57,10 @@ mod transport;
 
 pub use ::protocol::{ContentBudget, CONNECTION_CONTENT_BYTES};
 pub use chat::SessionStorageLayout;
-pub use client_fs::{select_file_backend, ClientFileBackend, FsCaps};
+pub use client_fs::{
+    select_file_backend, with_standalone_reader, with_standalone_reader_and_images,
+    ClientFileBackend, FsCaps,
+};
 pub use client_terminal::{
     select_command_backend, ClientTerminalBackend, TerminalCaps, TerminalDisplay, TerminalHelper,
     TerminalLeaseRegistry, TransferredTerminal,
@@ -88,7 +95,9 @@ pub use auth::{
     CONFIGURED_CREDENTIALS,
 };
 #[doc(hidden)]
-pub use auth_wire::{arm_auth_commit_gate, AuthCommitGate};
+pub use auth_wire::{
+    arm_auth_commit_gate, AuthCommitGate, TerminalAuthHandoff, TerminalAuthHandoffError,
+};
 pub use providers::{
     map_wire_api, wire_api_label, ProviderOverlay, PublicProvider, REDACTED_BASE_URL,
 };

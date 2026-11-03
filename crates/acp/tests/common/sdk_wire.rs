@@ -20,6 +20,19 @@ const DUPLEX_BYTES: usize = 256 * 1024;
 
 type TokioWrite = tokio_util::compat::Compat<tokio::io::WriteHalf<tokio::io::DuplexStream>>;
 type TokioRead = tokio_util::compat::Compat<tokio::io::ReadHalf<tokio::io::DuplexStream>>;
+type RawDuplex = (
+    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+);
+type FlushedAgent = ByteStreams<FlushGate<TokioWrite>, TokioRead>;
+type GatedAgent = ByteStreams<GatedWrite<TokioWrite>, TokioRead>;
+type SplitDuplex = (
+    TokioRead,
+    TokioWrite,
+    TokioRead,
+    TokioWrite,
+    Arc<Mutex<Vec<Vec<u8>>>>,
+);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandshakeTrace {
@@ -452,13 +465,7 @@ fn byte_pipe(
     }
 }
 
-fn raw_pipe() -> Pipe<
-    (
-        tokio::io::ReadHalf<tokio::io::DuplexStream>,
-        tokio::io::WriteHalf<tokio::io::DuplexStream>,
-    ),
-    ByteStreams<FlushGate<TokioWrite>, TokioRead>,
-> {
+fn raw_pipe() -> Pipe<RawDuplex, FlushedAgent> {
     let (client_io, agent_io) = tokio::io::duplex(DUPLEX_BYTES);
     let (client_read, client_write) = tokio::io::split(client_io);
     let (agent_read, agent_write) = tokio::io::split(agent_io);
@@ -473,13 +480,7 @@ fn raw_pipe() -> Pipe<
     }
 }
 
-fn split_duplex() -> (
-    TokioRead,
-    TokioWrite,
-    TokioRead,
-    TokioWrite,
-    Arc<Mutex<Vec<Vec<u8>>>>,
-) {
+fn split_duplex() -> SplitDuplex {
     let (client_io, agent_io) = tokio::io::duplex(DUPLEX_BYTES);
     let (client_read, client_write) = tokio::io::split(client_io);
     let (agent_read, agent_write) = tokio::io::split(agent_io);
@@ -500,15 +501,7 @@ fn router(shared: Shared) -> impl ConnectTo<Client> {
         .with_v2(v2_agent(shared, None))
 }
 
-fn gated_pipe(
-    control: SdkTransportControl,
-) -> (
-    (
-        tokio::io::ReadHalf<tokio::io::DuplexStream>,
-        tokio::io::WriteHalf<tokio::io::DuplexStream>,
-    ),
-    ByteStreams<GatedWrite<TokioWrite>, TokioRead>,
-) {
+fn gated_pipe(control: SdkTransportControl) -> (RawDuplex, GatedAgent) {
     let (client_io, agent_io) = tokio::io::duplex(DUPLEX_BYTES);
     let (client_read, client_write) = tokio::io::split(client_io);
     let (agent_read, agent_write) = tokio::io::split(agent_io);

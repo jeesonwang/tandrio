@@ -502,17 +502,34 @@ pub struct AcpConfig {
     pub workspace_profiles: Vec<WorkspaceProfileConfig>,
     pub active_profile: String,
     pub helper: Option<HelperBinding>,
+    pub secure_entry_url: Option<acp::SecureEntryUrl>,
     pub state_dir: PathBuf,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WorkspaceProfileConfig {
     pub name: String,
     pub namespace: String,
     /// Extra writable roots merged into each session policy.
     pub writable_roots: Vec<PathBuf>,
-    /// Command for a non-local workspace service. Stdio refuses remote namespaces.
+    /// Trusted remote roots, set by the deployment rather than session requests.
+    pub trusted_roots: Vec<PathBuf>,
+    /// Configured stdio command and static arguments for the private workspace service.
     pub service: Option<PathBuf>,
+    pub service_args: Vec<String>,
+}
+
+impl std::fmt::Debug for WorkspaceProfileConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceProfileConfig")
+            .field("name", &self.name)
+            .field("namespace", &self.namespace)
+            .field("writable_roots", &self.writable_roots)
+            .field("trusted_roots", &self.trusted_roots)
+            .field("service", &self.service)
+            .field("service_args", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -643,7 +660,9 @@ pub fn load_acp_config(
             name: "local".into(),
             namespace: "native".into(),
             writable_roots: Vec::new(),
+            trusted_roots: Vec::new(),
             service: None,
+            service_args: Vec::new(),
         }]
     } else {
         let mut profiles = Vec::new();
@@ -657,18 +676,40 @@ pub fn load_acp_config(
                     profile.name
                 )));
             }
-            if !matches!(profile.namespace.as_str(), "native" | "local") {
-                return Err(ConfigError::BadAcp(format!(
-                    "workspace profile '{}' uses namespace '{}', which is not a shared local filesystem. Deploy nanobuild-acp-workspace separately; a session request cannot select this namespace",
-                    profile.name, profile.namespace
-                )));
-            }
+            let remote = !matches!(profile.namespace.as_str(), "native" | "local");
             let service = match profile.service {
                 Some(path) => Some(resolve_config_path(config_dir, &path)?),
                 None => None,
             };
+            if remote && service.is_none() {
+                return Err(ConfigError::BadAcp(
+                    "remote workspace service is required".into(),
+                ));
+            }
+            let mut trusted_roots = Vec::new();
+            for root in profile.trusted_roots {
+                if !root.is_absolute() {
+                    return Err(ConfigError::BadAcp(
+                        "trusted workspace roots must be absolute".into(),
+                    ));
+                }
+                let root = protocol::workspace::normalize_lexically(&root);
+                if !trusted_roots.contains(&root) {
+                    trusted_roots.push(root);
+                }
+            }
+            if remote && trusted_roots.is_empty() {
+                return Err(ConfigError::BadAcp(
+                    "remote workspace trusted roots are required".into(),
+                ));
+            }
             let mut writable_roots = Vec::new();
             for root in profile.writable_roots {
+                if remote && !root.is_absolute() {
+                    return Err(ConfigError::BadAcp(
+                        "remote writable roots must be absolute".into(),
+                    ));
+                }
                 let root = if root.is_absolute() {
                     root
                 } else {
@@ -684,13 +725,29 @@ pub fn load_acp_config(
                         "workspace writable root must be absolute".into(),
                     ));
                 }
+                let root = if remote {
+                    protocol::workspace::normalize_lexically(&root)
+                } else {
+                    root
+                };
+                if remote
+                    && !trusted_roots
+                        .iter()
+                        .any(|trusted| root.starts_with(trusted))
+                {
+                    return Err(ConfigError::BadAcp(
+                        "remote writable root is outside trusted roots".into(),
+                    ));
+                }
                 writable_roots.push(root);
             }
             profiles.push(WorkspaceProfileConfig {
                 name: profile.name,
                 namespace: profile.namespace,
                 writable_roots,
+                trusted_roots,
                 service,
+                service_args: profile.service_args,
             });
         }
         profiles
@@ -726,11 +783,18 @@ pub fn load_acp_config(
         }
         None => None,
     };
+    let secure_entry_url = section
+        .secure_entry_url
+        .as_deref()
+        .map(acp::SecureEntryUrl::parse)
+        .transpose()
+        .map_err(|_| ConfigError::BadAcp("invalid secure entry URL".into()))?;
     Ok(AcpConfig {
         limits,
         workspace_profiles,
         active_profile,
         helper,
+        secure_entry_url,
         state_dir: state_dir.to_path_buf(),
     })
 }
@@ -806,6 +870,7 @@ struct AcpFileSection {
     workspace_profiles: Vec<WorkspaceProfileFile>,
     active_profile: Option<String>,
     helper: Option<HelperFile>,
+    secure_entry_url: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -838,7 +903,11 @@ struct WorkspaceProfileFile {
     namespace: String,
     #[serde(default)]
     writable_roots: Vec<PathBuf>,
+    #[serde(default)]
+    trusted_roots: Vec<PathBuf>,
     service: Option<PathBuf>,
+    #[serde(default)]
+    service_args: Vec<String>,
 }
 
 fn default_native_namespace() -> String {
@@ -2880,6 +2949,14 @@ pub fn session_policy_from_app_config(
     cfg: &AppConfig,
     cwd: &Path,
 ) -> Result<SessionPolicy, ConfigError> {
+    session_policy_for_workspace(cfg, cwd, false)
+}
+
+pub(crate) fn session_policy_for_workspace(
+    cfg: &AppConfig,
+    cwd: &Path,
+    remote: bool,
+) -> Result<SessionPolicy, ConfigError> {
     let mut rules = Vec::new();
     if !cfg.disable_default_deny {
         rules.extend(default_sensitive_rules());
@@ -2887,7 +2964,26 @@ pub fn session_policy_from_app_config(
     rules.extend(cfg.permission_rules.clone());
     let policy = PermissionPolicy::compile(&rules)
         .map_err(|e| ConfigError::BadPermissionRule(e.to_string()))?;
-    let writable_roots = resolve_writable_roots(cwd, &cfg.writable_roots)?;
+    let policy = if remote {
+        policy.with_remote_paths()
+    } else {
+        policy
+    };
+    let writable_roots = if remote {
+        cfg.writable_roots
+            .iter()
+            .map(|root| {
+                let path = if root.is_absolute() {
+                    root.clone()
+                } else {
+                    cwd.join(root)
+                };
+                protocol::workspace::normalize_lexically(&path)
+            })
+            .collect()
+    } else {
+        resolve_writable_roots(cwd, &cfg.writable_roots)?
+    };
     let bash_enforcement = if cfg.bash_requires_sandbox {
         BashEnforcement::RequireSandbox
     } else {

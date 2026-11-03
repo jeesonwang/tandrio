@@ -68,7 +68,7 @@ impl AcpTestRig {
         factory: Arc<dyn SessionFactory>,
         home: tempfile::TempDir,
     ) -> Self {
-        Self::start_with_namespace(version, limits, factory, home, "test").await
+        Self::start_with_namespace(version, limits, factory, home, "native").await
     }
 
     pub async fn start_with_namespace(
@@ -88,6 +88,18 @@ impl AcpTestRig {
         home: tempfile::TempDir,
         namespace: &str,
         gate: Option<Arc<super::write_gate::FinalGate>>,
+    ) -> Self {
+        Self::start_with_write_gates(version, limits, factory, home, namespace, gate, None).await
+    }
+
+    pub async fn start_with_write_gates(
+        version: ProtocolFlavor,
+        limits: ServerLimits,
+        factory: Arc<dyn SessionFactory>,
+        home: tempfile::TempDir,
+        namespace: &str,
+        first: Option<Arc<super::write_gate::FinalGate>>,
+        second: Option<Arc<super::write_gate::FinalGate>>,
     ) -> Self {
         let cwd = home.path().join("workspace");
         std::fs::create_dir_all(&cwd).expect("workspace");
@@ -116,14 +128,28 @@ impl AcpTestRig {
             let read = agent_read.compat();
             let write = agent_write.compat_write();
             let _ = ready_tx.send(());
-            if let Some(gate) = gate {
-                let write = super::write_gate::ResponseWriter {
-                    writer: write,
-                    gate,
-                };
-                let _ = gateway_task.serve_streams(read, write).await;
-            } else {
-                let _ = gateway_task.serve_streams(read, write).await;
+            match (first, second) {
+                (Some(first), Some(second)) => {
+                    let inner = super::write_gate::ResponseWriter {
+                        writer: write,
+                        gate: first,
+                    };
+                    let outer = super::write_gate::ResponseWriter {
+                        writer: inner,
+                        gate: second,
+                    };
+                    let _ = gateway_task.serve_streams(read, outer).await;
+                }
+                (Some(gate), None) | (None, Some(gate)) => {
+                    let write = super::write_gate::ResponseWriter {
+                        writer: write,
+                        gate,
+                    };
+                    let _ = gateway_task.serve_streams(read, write).await;
+                }
+                (None, None) => {
+                    let _ = gateway_task.serve_streams(read, write).await;
+                }
             }
         });
         ready_rx.await.expect("gateway task did not start");
@@ -176,6 +202,13 @@ impl AcpTestRig {
 
     pub fn content_bytes(&self) -> usize {
         self.gateway.content_bytes()
+    }
+
+    pub async fn join_agent(&mut self) {
+        tokio::time::timeout(Duration::from_secs(5), &mut self._agent)
+            .await
+            .expect("actual SDK serving task must exit")
+            .expect("SDK serving task must not panic");
     }
 
     pub fn queued_bytes(&self) -> usize {

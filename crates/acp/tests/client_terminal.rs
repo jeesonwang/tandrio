@@ -33,13 +33,22 @@ const EXPECTED_BACKGROUND: &str = "hello-from-term";
 
 struct Script {
     hold_create: AtomicBool,
+    create_error: AtomicBool,
+    create_error_message: Mutex<String>,
+    hold_kill: AtomicBool,
+    hold_release: AtomicBool,
+    kill_without_exit: AtomicBool,
     output_error: AtomicBool,
     wait_error: AtomicBool,
+    wait_error_message: Mutex<String>,
     kill_count: AtomicUsize,
+    kill_failures: AtomicUsize,
     release_count: AtomicUsize,
     release_before_exit: AtomicUsize,
     answered: Mutex<HashSet<String>>,
     exited: Mutex<HashSet<String>>,
+    released: Mutex<HashSet<String>>,
+    strict_after_release: AtomicBool,
     commands: Mutex<Vec<String>>,
     args: Mutex<Vec<Vec<String>>>,
     frames: Mutex<Vec<String>>,
@@ -51,13 +60,22 @@ impl Script {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             hold_create: AtomicBool::new(false),
+            create_error: AtomicBool::new(false),
+            create_error_message: Mutex::new("create failed".into()),
+            hold_kill: AtomicBool::new(false),
+            hold_release: AtomicBool::new(false),
+            kill_without_exit: AtomicBool::new(false),
             output_error: AtomicBool::new(false),
             wait_error: AtomicBool::new(false),
+            wait_error_message: Mutex::new("wait failed".into()),
             kill_count: AtomicUsize::new(0),
+            kill_failures: AtomicUsize::new(0),
             release_count: AtomicUsize::new(0),
             release_before_exit: AtomicUsize::new(0),
             answered: Mutex::new(HashSet::new()),
             exited: Mutex::new(HashSet::new()),
+            released: Mutex::new(HashSet::new()),
+            strict_after_release: AtomicBool::new(false),
             commands: Mutex::new(Vec::new()),
             args: Mutex::new(Vec::new()),
             frames: Mutex::new(Vec::new()),
@@ -584,11 +602,11 @@ async fn create_timeout_duplicate_cleanup_and_rpc_errors() {
     let spawn_terminal = Arc::clone(&terminal);
     let spawn_task =
         tokio::spawn(async move { spawn_terminal.spawn(spec, CancellationToken::new()).await });
-    drive_until(&mut rig, &script, || spawn_task.is_finished()).await;
+    drive_until_fast(&mut rig, &script, || spawn_task.is_finished()).await;
     let timed = spawn_task.await.expect("timeout spawn");
     assert!(timed.is_err(), "create timeout");
     script.hold_create.store(false, Ordering::SeqCst);
-    drive_until(&mut rig, &script, || {
+    drive_until_fast(&mut rig, &script, || {
         script.kill_count.load(Ordering::SeqCst) >= 1
             && script.release_count.load(Ordering::SeqCst) >= 1
     })
@@ -651,6 +669,142 @@ async fn create_timeout_duplicate_cleanup_and_rpc_errors() {
     drive_until(&mut rig, &script, || third_task.is_finished()).await;
     third_task.await.expect("third");
     assert_eq!(script.release_count.load(Ordering::SeqCst), releases);
+}
+
+#[tokio::test]
+async fn terminal_rpc_wait_error_is_redacted_from_bash_result() {
+    const CANARY: &str = "TERMINAL_RPC_SECRET_CANARY_8145";
+    // v2 uses agent-owned terminals; this client reverse RPC belongs to v1.
+    let flavor = acp::ProtocolFlavor::V1;
+    let mut rig = AcpTestRig::start(flavor).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let script = Script::new();
+    script.wait_error.store(true, Ordering::SeqCst);
+    *script.wait_error_message.lock().unwrap() = format!("untrusted terminal error: {CANARY}");
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_peer(gateway.peer(), "redact-sess")
+        .remote();
+    let backend = Arc::new(ClientTerminalBackend::new(caps, registry));
+    let dir = tempfile::tempdir().unwrap();
+    let tool = BashTool {
+        registry: Arc::new(BashRegistry::new()),
+        state: Arc::new(Mutex::new(ShellState::new(dir.path().to_path_buf()))),
+        tasks: Arc::new(TaskRegistry::new()),
+        backend: backend as Arc<dyn CommandBackend>,
+    };
+    let context = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new())
+        .with_execution(execution("redact-sess"));
+    let task = tokio::spawn(async move {
+        tool.run(
+            &context,
+            BashArgs {
+                command: "true".into(),
+                timeout: Some(5_000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await
+    });
+    drive_until_fast(&mut rig, &script, || task.is_finished()).await;
+    let result = task.await.unwrap();
+    assert!(!result.ok, "{flavor:?}");
+    assert!(
+        result.prompt_text.contains("wait") && result.prompt_text.contains("backend I/O error"),
+        "{flavor:?}: {}",
+        result.prompt_text
+    );
+    assert!(
+        !result.prompt_text.contains(CANARY),
+        "{flavor:?}: terminal error secret reached model tool result"
+    );
+    assert!(!result.summary.contains(CANARY));
+    assert!(
+        script
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| frame.contains("terminal/wait_for_exit")),
+        "the real terminal wait RPC must execute"
+    );
+}
+
+#[tokio::test]
+async fn terminal_rpc_create_error_redacts_raw_backend_diagnostic() {
+    const CANARY: &str = "TERMINAL_CREATE_SECRET_CANARY_9821";
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let script = Script::new();
+    script.create_error.store(true, Ordering::SeqCst);
+    *script.create_error_message.lock().unwrap() = format!("client private data: {CANARY}");
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_peer(gateway.peer(), "create-origin-sess")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry));
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "true", "create-origin-sess");
+    let spawn = tokio::spawn(async move { terminal.spawn(spec, CancellationToken::new()).await });
+    drive_until_fast(&mut rig, &script, || spawn.is_finished()).await;
+    let error = match spawn.await.unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("terminal create must fail"),
+    };
+    assert_eq!(error.kind(), tools::BackendErrorKind::Io);
+    assert!(
+        !format!("{error:?} {error}").contains(CANARY),
+        "raw backend diagnostic leaked terminal create data"
+    );
+}
+
+#[tokio::test]
+async fn terminal_rpc_wait_error_redacts_raw_backend_diagnostic() {
+    const CANARY: &str = "TERMINAL_ORIGIN_SECRET_CANARY_7418";
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    rig.initialize().await;
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let script = Script::new();
+    script.wait_error.store(true, Ordering::SeqCst);
+    *script.wait_error_message.lock().unwrap() = format!("client private data: {CANARY}");
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(5))
+        .with_peer(gateway.peer(), "origin-sess")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry));
+    let dir = tempfile::tempdir().unwrap();
+    let spawn_terminal = terminal.clone();
+    let spec = command_spec(dir.path(), "true", "origin-sess");
+    let spawn =
+        tokio::spawn(async move { spawn_terminal.spawn(spec, CancellationToken::new()).await });
+    drive_until_fast(&mut rig, &script, || spawn.is_finished()).await;
+    let handle = spawn.await.unwrap().unwrap();
+    let wait_handle = handle.clone();
+    let wait = tokio::spawn(async move { wait_handle.wait().await });
+    drive_until_fast(&mut rig, &script, || wait.is_finished()).await;
+    let error = wait.await.unwrap().expect_err("terminal wait must fail");
+    script.wait_error.store(false, Ordering::SeqCst);
+    for id in terminal.live_terminal_ids() {
+        script.exited.lock().unwrap().insert(id);
+    }
+    let release = tokio::spawn(async move { handle.release().await });
+    drive_until_fast(&mut rig, &script, || release.is_finished()).await;
+    release.await.unwrap().unwrap();
+    assert_eq!(error.kind(), tools::BackendErrorKind::Io);
+    assert!(
+        !format!("{error:?} {error}").contains(CANARY),
+        "raw backend diagnostic leaked terminal error data"
+    );
 }
 
 #[tokio::test]
@@ -756,6 +910,293 @@ async fn unconfirmed_rpc_still_cleans_client_and_helper_lease() {
     );
     assert!(!lease.exists(), "retry must not resurrect the helper lease");
     assert_eq!(again.failed.len(), 0);
+}
+
+#[tokio::test]
+async fn terminal_wait_is_not_limited_by_the_short_control_rpc_timeout() {
+    for deadline in [Duration::from_secs(3), Duration::MAX] {
+        let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+        rig.set_client_capabilities(json!({"terminal": true}));
+        assert!(rig.initialize().await.get("result").is_some());
+        let gateway = rig.gateway();
+        let script = Script::new();
+        let caps = TerminalCaps::new(true)
+            .with_timeout(Duration::from_millis(250))
+            .with_peer(gateway.peer(), "long-wait-sess")
+            .remote();
+        let terminal = Arc::new(ClientTerminalBackend::new(
+            caps,
+            gateway.lifecycle().registry(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = command_spec(dir.path(), "sleep 1", "long-wait-sess");
+        spec.deadline = deadline;
+        spec.capture_shell_state = false;
+        let spawned = tokio::spawn({
+            let terminal = terminal.clone();
+            async move { terminal.spawn(spec, CancellationToken::new()).await }
+        });
+        drive_until_fast(&mut rig, &script, || spawned.is_finished()).await;
+        let handle = spawned.await.unwrap().unwrap();
+        let wait = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.wait().await }
+        });
+        drive_until_fast(&mut rig, &script, || {
+            script
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|frame| frame.contains("terminal/wait_for_exit"))
+        })
+        .await;
+        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < until && !wait.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+            answer(&mut rig, &script).await;
+        }
+        assert!(
+            !wait.is_finished(),
+            "the running command must outlive a short control RPC timeout"
+        );
+        assert_eq!(script.kill_count.load(Ordering::SeqCst), 0);
+        for id in terminal.live_terminal_ids() {
+            script.exited.lock().unwrap().insert(id);
+        }
+        drive_until_fast(&mut rig, &script, || wait.is_finished()).await;
+        assert_eq!(wait.await.unwrap().unwrap().code, Some(0));
+        let release = tokio::spawn(async move { handle.release().await });
+        drive_until_fast(&mut rig, &script, || release.is_finished()).await;
+        release.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn terminal_timeout_does_not_confirm_exit_from_a_kill_acknowledgement() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let script = Script::new();
+    script.kill_without_exit.store(true, Ordering::SeqCst);
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_millis(250))
+        .with_peer(gateway.peer(), "kill-ack-sess")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        caps,
+        gateway.lifecycle().registry(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = command_spec(dir.path(), "sleep 30", "kill-ack-sess");
+    spec.deadline = Duration::from_millis(120);
+    spec.capture_shell_state = false;
+    let spawned = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until_fast(&mut rig, &script, || spawned.is_finished()).await;
+    let handle = spawned.await.unwrap().unwrap();
+    let first = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.wait().await }
+    });
+    drive_until_fast(&mut rig, &script, || first.is_finished()).await;
+    assert!(
+        first.await.unwrap().is_err(),
+        "a kill acknowledgement alone does not confirm process exit"
+    );
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 1);
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 0);
+
+    for id in terminal.live_terminal_ids() {
+        script.exited.lock().unwrap().insert(id);
+    }
+    handle.request_kill();
+    let second = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.wait().await }
+    });
+    drive_until_fast(&mut rig, &script, || second.is_finished()).await;
+    let exit = second.await.unwrap().unwrap();
+    assert!(
+        exit.timed_out,
+        "a later cleanup request must preserve the original deadline cause"
+    );
+    assert!(!exit.cancelled);
+    assert_eq!(exit.code, Some(0));
+    assert_eq!(
+        script.kill_count.load(Ordering::SeqCst),
+        1,
+        "retry must reuse the confirmed kill receipt"
+    );
+    let release = tokio::spawn(async move { handle.release().await });
+    drive_until_fast(&mut rig, &script, || release.is_finished()).await;
+    release.await.unwrap().unwrap();
+}
+
+async fn release_request_survives_waiter_stop(abort: bool) {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let script = Script::new();
+    let caps = TerminalCaps::new(true)
+        .with_timeout(if abort {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(250)
+        })
+        .with_peer(gateway.peer(), "release-owner-sess")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        caps,
+        gateway.lifecycle().registry(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = command_spec(dir.path(), "true", "release-owner-sess");
+    spec.capture_shell_state = false;
+    let spawned = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until_fast(&mut rig, &script, || spawned.is_finished()).await;
+    let handle = spawned.await.unwrap().unwrap();
+    for id in terminal.live_terminal_ids() {
+        script.exited.lock().unwrap().insert(id);
+    }
+    let waiting = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.wait().await }
+    });
+    drive_until_fast(&mut rig, &script, || waiting.is_finished()).await;
+    assert_eq!(waiting.await.unwrap().unwrap().code, Some(0));
+
+    script.hold_release.store(true, Ordering::SeqCst);
+    let first = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.release().await }
+    });
+    drive_until_fast(&mut rig, &script, || {
+        script
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| frame.contains("terminal/release"))
+    })
+    .await;
+    if abort {
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+    } else {
+        drive_until_fast(&mut rig, &script, || first.is_finished()).await;
+        assert!(
+            first.await.unwrap().is_err(),
+            "a stalled release must report an unconfirmed timeout"
+        );
+    }
+    let second = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.release().await }
+    });
+    let until = tokio::time::Instant::now() + Duration::from_millis(100);
+    while tokio::time::Instant::now() < until && !second.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+        answer(&mut rig, &script).await;
+    }
+    assert!(
+        !second.is_finished(),
+        "a sent release cannot be confirmed before its actual reply"
+    );
+    script.hold_release.store(false, Ordering::SeqCst);
+    drive_until_fast(&mut rig, &script, || second.is_finished()).await;
+    second.await.unwrap().unwrap();
+    let release_requests = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "terminal/release")
+        .count();
+    assert_eq!(
+        release_requests, 1,
+        "retry must share the original physical request"
+    );
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn aborted_terminal_release_keeps_the_actual_request_owned_until_reply() {
+    release_request_survives_waiter_stop(true).await;
+}
+
+#[tokio::test]
+async fn timed_out_terminal_release_keeps_the_actual_request_owned_until_reply() {
+    release_request_survives_waiter_stop(false).await;
+}
+
+#[tokio::test]
+async fn timed_out_terminal_kill_keeps_the_actual_request_owned_until_reply() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let script = Script::new();
+    script.hold_kill.store(true, Ordering::SeqCst);
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_millis(250))
+        .with_peer(gateway.peer(), "kill-owner-sess")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        caps,
+        gateway.lifecycle().registry(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = command_spec(dir.path(), "sleep 30", "kill-owner-sess");
+    spec.capture_shell_state = false;
+    let spawned = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until_fast(&mut rig, &script, || spawned.is_finished()).await;
+    let handle = spawned.await.unwrap().unwrap();
+    let first = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.kill().await }
+    });
+    drive_until_fast(&mut rig, &script, || first.is_finished()).await;
+    assert!(
+        first.await.unwrap().is_err(),
+        "a stalled kill must remain unconfirmed"
+    );
+    let second = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.kill().await }
+    });
+    let until = tokio::time::Instant::now() + Duration::from_millis(100);
+    while tokio::time::Instant::now() < until && !second.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+        answer(&mut rig, &script).await;
+    }
+    let kill_requests = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "terminal/kill")
+        .count();
+    assert_eq!(
+        kill_requests, 1,
+        "retry must share the original physical kill request"
+    );
+    assert!(!second.is_finished());
+    script.hold_kill.store(false, Ordering::SeqCst);
+    drive_until_fast(&mut rig, &script, || second.is_finished()).await;
+    second.await.unwrap().unwrap();
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 1);
+    let release = tokio::spawn(async move { handle.release().await });
+    drive_until_fast(&mut rig, &script, || release.is_finished()).await;
+    release.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -1035,11 +1476,12 @@ async fn terminal_capability_without_shared_filesystem_is_remote() {
                 sampler::scripted_handle(vec![scripted_bash("printf hi"), scripted_done()]);
             handle
         });
-    let mut rig = AcpTestRig::start_with_factory(
+    let mut rig = AcpTestRig::start_with_namespace(
         acp::ProtocolFlavor::V1,
         acp::ServerLimits::default(),
         Arc::new(factory),
         home,
+        "remote",
     )
     .await;
     rig.set_client_capabilities(json!({"terminal": true}));
@@ -1444,8 +1886,8 @@ async fn wait_for_terminal_create(rig: &mut AcpTestRig, session: &str) -> Value 
 
 fn head_mid_tail(head: u8, mid: u8, tail: u8) -> Vec<u8> {
     let mut bytes = vec![head; 20_000];
-    bytes.extend(std::iter::repeat(mid).take(40_000));
-    bytes.extend(std::iter::repeat(tail).take(20_000));
+    bytes.extend(std::iter::repeat_n(mid, 40_000));
+    bytes.extend(std::iter::repeat_n(tail, 20_000));
     bytes
 }
 
@@ -1455,6 +1897,23 @@ fn task_id_from(text: &str) -> String {
         .unwrap_or_else(|| panic!("missing task id in {text}"))
         .trim()
         .to_string()
+}
+
+// Peer::collect normally waits 200 ms for idle, which exceeds this test's
+// 80 ms RPC deadline. Its incoming channel receive is cancellation-safe and
+// already collected frames remain in the trace when the short poll expires.
+async fn drive_until_fast(rig: &mut AcpTestRig, script: &Script, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+        answer(rig, script).await;
+        if done() {
+            return;
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("terminal rpc stalled: {}", trace_text(rig));
+        }
+    }
 }
 
 async fn drive_until(rig: &mut AcpTestRig, script: &Script, done: impl Fn() -> bool) {
@@ -1505,6 +1964,13 @@ async fn reply_frame(rig: &mut AcpTestRig, script: &Script, frame: &Value) {
         .expect("frames")
         .push(frame.to_string());
     if method == "terminal/create" {
+        if script.create_error.load(Ordering::SeqCst) {
+            let message = script.create_error_message.lock().unwrap().clone();
+            rig.send_value(json!({"jsonrpc":"2.0", "id":id,
+                "error":{"code":-32603,"message":message.clone(),"data":{"private":message}}}))
+                .await;
+            return;
+        }
         let command = frame["params"]["command"]
             .as_str()
             .unwrap_or("")
@@ -1542,18 +2008,59 @@ async fn reply_frame(rig: &mut AcpTestRig, script: &Script, frame: &Value) {
         .unwrap_or("")
         .to_string();
     if method == "terminal/kill" {
+        if script.hold_kill.load(Ordering::SeqCst) {
+            script
+                .answered
+                .lock()
+                .expect("answered")
+                .remove(&id.to_string());
+            return;
+        }
         script.kill_count.fetch_add(1, Ordering::SeqCst);
-        script.exited.lock().expect("exited").insert(terminal_id);
+        if script
+            .kill_failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            rig.send_value(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32603,"message":"injected kill failure"}})).await;
+            return;
+        }
+        if script.strict_after_release.load(Ordering::SeqCst)
+            && script
+                .released
+                .lock()
+                .expect("released")
+                .contains(&terminal_id)
+        {
+            rig.send_value(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32002,"message":"terminal released"}})).await;
+            return;
+        }
+        if !script.kill_without_exit.load(Ordering::SeqCst) {
+            script.exited.lock().expect("exited").insert(terminal_id);
+        }
         rig.send_value(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
             .await;
         return;
     }
     if method == "terminal/release" {
+        if script.hold_release.load(Ordering::SeqCst) {
+            script
+                .answered
+                .lock()
+                .expect("answered")
+                .remove(&id.to_string());
+            return;
+        }
         let exited = script.exited.lock().expect("exited").contains(&terminal_id);
         if !exited {
             script.release_before_exit.fetch_add(1, Ordering::SeqCst);
         }
         script.release_count.fetch_add(1, Ordering::SeqCst);
+        script
+            .released
+            .lock()
+            .expect("released")
+            .insert(terminal_id);
         rig.send_value(json!({"jsonrpc": "2.0", "id": id, "result": {}}))
             .await;
         return;
@@ -1579,10 +2086,15 @@ async fn reply_frame(rig: &mut AcpTestRig, script: &Script, frame: &Value) {
     }
     if method == "terminal/wait_for_exit" {
         if script.wait_error.load(Ordering::SeqCst) {
+            let message = script
+                .wait_error_message
+                .lock()
+                .expect("wait error")
+                .clone();
             rig.send_value(json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "error": {"code": -32603, "message": "wait failed"}
+                "error": {"code": -32603, "message": message.clone(), "data": {"private": message}}
             }))
             .await;
             return;
@@ -1673,7 +2185,9 @@ async fn real_helper_wait_then_single_snapshot_and_cursor_chunks() {
     let runtime = mcp::McpRuntime::new(configs, work.path().into());
     runtime.initialize(CancellationToken::new()).await.unwrap();
     let helper = Arc::new(mcp::HelperClient::from_connected(
-        runtime.connected_client("helper").unwrap(),
+        runtime
+            .connected_client("helper")
+            .unwrap_or_else(|| panic!("real helper did not connect: {:?}", runtime.status_list())),
         "test",
     ));
     let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
@@ -1763,4 +2277,759 @@ async fn real_helper_wait_then_single_snapshot_and_cursor_chunks() {
     drop(terminal);
     drop(helper);
     runtime.shutdown().await.unwrap();
+}
+
+struct HeldPrepareHelper {
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    kills: AtomicUsize,
+    releases: AtomicUsize,
+    fail_releases: usize,
+}
+
+#[async_trait::async_trait]
+impl acp::TerminalHelper for HeldPrepareHelper {
+    async fn prepare(&self, spec: CommandSpec) -> tools::BackendResult<tools::PreparedShellJob> {
+        self.entered.notify_one();
+        self.resume.notified().await;
+        Ok(tools::PreparedShellJob {
+            program: "helper".into(),
+            args: vec!["opaque-job".into()],
+            cwd: spec.cwd,
+            job: tools::HelperJobId {
+                lease_id: "lease".into(),
+                owner: spec.owner,
+                namespace: "test".into(),
+                token: "late-job".into(),
+            },
+        })
+    }
+    async fn output(
+        &self,
+        _: &tools::HelperJobId,
+        cursor: OutputCursor,
+    ) -> tools::BackendResult<tools::HelperOutput> {
+        Ok(tools::HelperOutput {
+            stdout: vec![],
+            stderr: vec![],
+            cursor,
+            eof: true,
+            snapshot: None,
+        })
+    }
+    async fn state(&self, _: &tools::HelperJobId) -> tools::BackendResult<ShellStateSnapshot> {
+        Ok(ShellStateSnapshot {
+            cwd: PathBuf::from("/tmp"),
+            exports: String::new(),
+        })
+    }
+    async fn kill(&self, _: &tools::HelperJobId) -> tools::BackendResult<()> {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn release(&self, _: &tools::HelperJobId) -> tools::BackendResult<()> {
+        let attempt = self.releases.fetch_add(1, Ordering::SeqCst);
+        if attempt < self.fail_releases {
+            Err(tools::BackendError::io("injected release failure"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct StalledCleanupHelper {
+    inner: HeldPrepareHelper,
+    block_kill: bool,
+    held: AtomicBool,
+    entered: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl StalledCleanupHelper {
+    async fn stall(&self) {
+        self.entered.store(true, Ordering::SeqCst);
+        loop {
+            let notified = self.wake.notified();
+            if !self.held.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl acp::TerminalHelper for StalledCleanupHelper {
+    async fn prepare(&self, spec: CommandSpec) -> tools::BackendResult<tools::PreparedShellJob> {
+        acp::TerminalHelper::prepare(&self.inner, spec).await
+    }
+    async fn output(
+        &self,
+        job: &tools::HelperJobId,
+        cursor: OutputCursor,
+    ) -> tools::BackendResult<tools::HelperOutput> {
+        acp::TerminalHelper::output(&self.inner, job, cursor).await
+    }
+    async fn state(&self, job: &tools::HelperJobId) -> tools::BackendResult<ShellStateSnapshot> {
+        acp::TerminalHelper::state(&self.inner, job).await
+    }
+    async fn kill(&self, job: &tools::HelperJobId) -> tools::BackendResult<()> {
+        if self.block_kill {
+            self.stall().await;
+        }
+        acp::TerminalHelper::kill(&self.inner, job).await
+    }
+    async fn release(&self, job: &tools::HelperJobId) -> tools::BackendResult<()> {
+        if !self.block_kill {
+            self.stall().await;
+        }
+        acp::TerminalHelper::release(&self.inner, job).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_helper_cleanup_times_out_and_keeps_owner_for_retry() {
+    for block_kill in [true, false] {
+        let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+        rig.set_client_capabilities(json!({"terminal":true}));
+        assert!(rig.initialize().await.get("result").is_some());
+        let gateway = rig.gateway();
+        let registry = gateway.lifecycle().registry();
+        let owner = owner_for(gateway.connection_id(), "stalled-cleanup");
+        let helper = Arc::new(StalledCleanupHelper {
+            inner: HeldPrepareHelper {
+                entered: tokio::sync::Notify::new(),
+                resume: tokio::sync::Notify::new(),
+                kills: AtomicUsize::new(0),
+                releases: AtomicUsize::new(0),
+                fail_releases: 0,
+            },
+            block_kill,
+            held: AtomicBool::new(true),
+            entered: AtomicBool::new(false),
+            wake: tokio::sync::Notify::new(),
+        });
+        helper.inner.resume.notify_one();
+        let terminal = Arc::new(ClientTerminalBackend::new(
+            TerminalCaps::new(true)
+                .with_timeout(Duration::from_secs(1))
+                .with_peer(gateway.peer(), "stalled-cleanup")
+                .remote()
+                .with_helper(helper.clone()),
+            registry.clone(),
+        ));
+        let script = Script::new();
+        script.strict_after_release.store(true, Ordering::SeqCst);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = command_spec(dir.path(), "printf done", "stalled-cleanup");
+        let task = tokio::spawn({
+            let terminal = terminal.clone();
+            async move { terminal.spawn(spec, CancellationToken::new()).await }
+        });
+        drive_until(&mut rig, &script, || task.is_finished()).await;
+        let handle = task.await.unwrap().unwrap();
+        script
+            .exited
+            .lock()
+            .unwrap()
+            .insert(handle.terminal_label().unwrap());
+        let wait = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.wait().await }
+        });
+        drive_until(&mut rig, &script, || wait.is_finished()).await;
+        assert_eq!(wait.await.unwrap().unwrap().code, Some(0));
+        let first = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.release().await }
+        });
+        drive_until(&mut rig, &script, || helper.entered.load(Ordering::SeqCst)).await;
+        let returned = tokio::time::timeout(
+            Duration::from_millis(1800),
+            drive_until(&mut rig, &script, || first.is_finished()),
+        )
+        .await
+        .is_ok();
+        let owned = registry.live_count();
+        helper.held.store(false, Ordering::SeqCst);
+        helper.wake.notify_waiters();
+        if !returned {
+            drive_until(&mut rig, &script, || first.is_finished()).await;
+            let _ = first.await;
+            panic!(
+                "helper {} must not block release indefinitely",
+                if block_kill { "kill" } else { "release" }
+            );
+        }
+        assert!(
+            first.await.unwrap().is_err(),
+            "unconfirmed cleanup must return an error"
+        );
+        assert_eq!(owned, 1, "the unresolved helper job must remain owned");
+        let cleanup = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.cleanup(owner).await }
+        });
+        drive_until(&mut rig, &script, || cleanup.is_finished()).await;
+        let report = cleanup.await.unwrap();
+        assert_eq!(
+            report.confirmed, 1,
+            "retry must confirm the helper release: {report:?}"
+        );
+        assert_eq!(registry.live_count(), 0);
+        assert_eq!(script.kill_count.load(Ordering::SeqCst), 0);
+        assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+        assert_eq!(helper.inner.releases.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_client_terminal_prepare_keeps_owner_and_cleans_late_job() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let helper = Arc::new(HeldPrepareHelper {
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+        kills: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+        fail_releases: 0,
+    });
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_secs(3))
+        .with_peer(gateway.peer(), "prepare-session")
+        .remote()
+        .with_helper(helper.clone());
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf never", "prepare-session");
+    let cancel = CancellationToken::new();
+    let mut task = tokio::spawn({
+        let terminal = terminal.clone();
+        let cancel = cancel.clone();
+        async move { terminal.spawn(spec, cancel).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), helper.entered.notified())
+        .await
+        .expect("prepare entered");
+    let owned_before_cancel = registry.live_count();
+    cancel.cancel();
+    let early = tokio::time::timeout(Duration::from_millis(500), &mut task).await;
+    let returned_before_prepare = early.is_ok();
+    let still_owned = registry.live_count();
+    let creates_before_prepare = terminal.creates();
+    helper.resume.notify_one();
+    let result = match early {
+        Ok(result) => result.unwrap(),
+        Err(_) => tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap(),
+    };
+    let cleaned = tokio::time::timeout(Duration::from_secs(3), async {
+        while helper.releases.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let creates = terminal.creates();
+    terminal.release_all().await;
+    assert_eq!(
+        owned_before_cancel, 1,
+        "helper preparation must be registered before its RPC"
+    );
+    assert!(
+        returned_before_prepare,
+        "cancel must not wait for the pending helper RPC"
+    );
+    assert_eq!(
+        still_owned, 1,
+        "a late prepare needs a retained physical owner"
+    );
+    assert_eq!(creates_before_prepare, 0);
+    assert!(matches!(result, Err(ref error) if error.kind() == tools::BackendErrorKind::Cancelled));
+    assert!(cleaned, "a late prepared job must actually be released");
+    assert_eq!(
+        creates, 0,
+        "cancelled preparation must not create a client terminal"
+    );
+    assert_eq!(helper.kills.load(Ordering::SeqCst), 1);
+    assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_client_helper_release_failure_retains_owner_for_retry() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let owner = owner_for(gateway.connection_id(), "retry-session");
+    let helper = Arc::new(HeldPrepareHelper {
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+        kills: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+        fail_releases: 1,
+    });
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "retry-session")
+            .remote()
+            .with_helper(helper.clone()),
+        registry.clone(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf never", "retry-session");
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn({
+        let terminal = terminal.clone();
+        let cancel = cancel.clone();
+        async move { terminal.spawn(spec, cancel).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), helper.entered.notified())
+        .await
+        .unwrap();
+    cancel.cancel();
+    assert!(
+        matches!(tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap(),
+        Err(ref error) if error.kind() == tools::BackendErrorKind::Cancelled)
+    );
+    helper.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while helper.releases.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        registry.live_count(),
+        1,
+        "failed release must retain its actual job owner"
+    );
+    let report = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let report = registry.cleanup(owner.clone()).await;
+            if report.confirmed == 1 {
+                break report;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retry must confirm actual release");
+    assert_eq!(report.confirmed, 1);
+    assert_eq!(registry.live_count(), 0);
+    assert_eq!(helper.releases.load(Ordering::SeqCst), 2);
+    assert_eq!(terminal.creates(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_client_terminal_retries_helper_release_without_rekilling_terminal() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let owner = owner_for(gateway.connection_id(), "release-retry");
+    let helper = Arc::new(HeldPrepareHelper {
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+        kills: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+        fail_releases: 1,
+    });
+    helper.resume.notify_one();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "release-retry")
+            .remote()
+            .with_helper(helper.clone()),
+        registry.clone(),
+    ));
+    let script = Script::new();
+    script.strict_after_release.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf done", "release-retry");
+    let task = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until(&mut rig, &script, || task.is_finished()).await;
+    let handle = task.await.unwrap().unwrap();
+    script
+        .exited
+        .lock()
+        .unwrap()
+        .insert(handle.terminal_label().unwrap());
+    let wait = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.wait().await }
+    });
+    drive_until(&mut rig, &script, || wait.is_finished()).await;
+    assert_eq!(wait.await.unwrap().unwrap().code, Some(0));
+    let first = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.release().await }
+    });
+    drive_until(&mut rig, &script, || first.is_finished()).await;
+    assert!(
+        first.await.unwrap().is_err(),
+        "unconfirmed helper release must surface"
+    );
+    assert_eq!(registry.live_count(), 1);
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+    let cleanup = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    drive_until(&mut rig, &script, || cleanup.is_finished()).await;
+    let report = cleanup.await.unwrap();
+    assert_eq!(
+        report.confirmed, 1,
+        "helper retry after a released terminal must succeed: {report:?}"
+    );
+    assert_eq!(registry.live_count(), 0);
+    assert_eq!(
+        script.kill_count.load(Ordering::SeqCst),
+        0,
+        "released terminal must not be killed again"
+    );
+    assert_eq!(helper.releases.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timed_out_or_aborted_helper_prepare_stays_owned_until_late_cleanup() {
+    for abort in [false, true] {
+        let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+        rig.set_client_capabilities(json!({"terminal":true}));
+        assert!(rig.initialize().await.get("result").is_some());
+        let gateway = rig.gateway();
+        let registry = gateway.lifecycle().registry();
+        let helper = Arc::new(HeldPrepareHelper {
+            entered: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+            kills: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
+            fail_releases: 0,
+        });
+        let terminal = Arc::new(ClientTerminalBackend::new(
+            TerminalCaps::new(true)
+                .with_timeout(Duration::from_millis(100))
+                .with_peer(gateway.peer(), "prepare-abort")
+                .remote()
+                .with_helper(helper.clone()),
+            registry.clone(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let spec = command_spec(dir.path(), "printf never", "prepare-abort");
+        let task = tokio::spawn({
+            let terminal = terminal.clone();
+            async move { terminal.spawn(spec, CancellationToken::new()).await }
+        });
+        tokio::time::timeout(Duration::from_secs(3), helper.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(registry.live_count(), 1);
+        if abort {
+            task.abort();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap();
+        if abort {
+            assert!(matches!(&result, Err(error) if error.is_cancelled()));
+        } else {
+            assert!(
+                matches!(result.unwrap(), Err(ref error) if error.kind() == tools::BackendErrorKind::Io)
+            );
+        }
+        assert_eq!(
+            registry.live_count(),
+            1,
+            "pending helper still needs its owner"
+        );
+        helper.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while registry.live_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("late helper job must actually be retired");
+        assert_eq!(terminal.creates(), 0);
+        assert_eq!(helper.kills.load(Ordering::SeqCst), 1);
+        assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_release_waits_for_concurrent_cleanup_kill() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let owner = owner_for(gateway.connection_id(), "kill-release-race");
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "kill-release-race")
+            .remote(),
+        registry.clone(),
+    ));
+    let script = Script::new();
+    script.hold_kill.store(true, Ordering::SeqCst);
+    script.strict_after_release.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf running", "kill-release-race");
+    let spawn = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until(&mut rig, &script, || spawn.is_finished()).await;
+    let handle = spawn.await.unwrap().unwrap();
+    let cleanup = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    drive_until(&mut rig, &script, || {
+        script
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| frame.contains("terminal/kill"))
+    })
+    .await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = tokio::spawn({
+        let handle = handle.clone();
+        let entered = entered.clone();
+        async move {
+            entered.notify_one();
+            handle.release().await
+        }
+    });
+    entered.notified().await;
+    let until = tokio::time::Instant::now() + Duration::from_millis(300);
+    while tokio::time::Instant::now() < until {
+        rig.collect().await;
+        answer(&mut rig, &script).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let released_before_kill = script.release_count.load(Ordering::SeqCst);
+    script.hold_kill.store(false, Ordering::SeqCst);
+    drive_until(&mut rig, &script, || {
+        cleanup.is_finished() && release.is_finished()
+    })
+    .await;
+    let report = cleanup.await.unwrap();
+    let released = release.await.unwrap();
+    assert_eq!(
+        released_before_kill, 0,
+        "release must wait for the in-flight kill response"
+    );
+    assert_eq!(report.confirmed, 1, "{report:?}");
+    assert!(released.is_ok());
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 1);
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_terminal_kill_retains_owner_and_retries_before_release() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let owner = owner_for(gateway.connection_id(), "kill-retry");
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "kill-retry")
+            .remote(),
+        registry.clone(),
+    ));
+    let script = Script::new();
+    script.kill_failures.store(1, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf running", "kill-retry");
+    let spawn = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until(&mut rig, &script, || spawn.is_finished()).await;
+    let _handle = spawn.await.unwrap().unwrap();
+    let first = tokio::spawn({
+        let registry = registry.clone();
+        let owner = owner.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    drive_until(&mut rig, &script, || first.is_finished()).await;
+    let report = first.await.unwrap();
+    assert_eq!(report.confirmed, 0);
+    assert_eq!(
+        report.unconfirmed.len(),
+        1,
+        "failed kill is not cleanup confirmation: {report:?}"
+    );
+    assert_eq!(registry.live_count(), 1);
+    assert_eq!(
+        script.release_count.load(Ordering::SeqCst),
+        0,
+        "must not release before kill is confirmed"
+    );
+    let retry = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    drive_until(&mut rig, &script, || retry.is_finished()).await;
+    let report = retry.await.unwrap();
+    assert_eq!(report.confirmed, 1, "{report:?}");
+    assert_eq!(registry.live_count(), 0);
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 2);
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_late_client_create_releases_its_helper_after_terminal() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let helper = Arc::new(HeldPrepareHelper {
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+        kills: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+        fail_releases: 0,
+    });
+    helper.resume.notify_one();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "late-create-helper")
+            .remote()
+            .with_helper(helper.clone()),
+        registry.clone(),
+    ));
+    let script = Script::new();
+    script.hold_create.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf never", "late-create-helper");
+    let cancel = CancellationToken::new();
+    let spawn = tokio::spawn({
+        let terminal = terminal.clone();
+        let cancel = cancel.clone();
+        async move { terminal.spawn(spec, cancel).await }
+    });
+    drive_until(&mut rig, &script, || terminal.creates() == 1).await;
+    cancel.cancel();
+    drive_until(&mut rig, &script, || spawn.is_finished()).await;
+    assert!(
+        matches!(spawn.await.unwrap(), Err(ref error) if error.kind() == tools::BackendErrorKind::Cancelled)
+    );
+    assert_eq!(
+        helper.releases.load(Ordering::SeqCst),
+        0,
+        "helper cannot retire before terminal create settles"
+    );
+    script.hold_create.store(false, Ordering::SeqCst);
+    drive_until(&mut rig, &script, || {
+        helper.releases.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 1);
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+    assert_eq!(helper.kills.load(Ordering::SeqCst), 1);
+    terminal.release_all().await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while registry.live_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both terminal and helper must retire once");
+    assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborted_terminal_kill_keeps_physical_request_owned_until_reply() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let owner = owner_for(gateway.connection_id(), "aborted-kill");
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "aborted-kill")
+            .remote(),
+        registry.clone(),
+    ));
+    let script = Script::new();
+    script.hold_kill.store(true, Ordering::SeqCst);
+    script.strict_after_release.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf running", "aborted-kill");
+    let spawn = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until(&mut rig, &script, || spawn.is_finished()).await;
+    let handle = spawn.await.unwrap().unwrap();
+    let killing = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.kill().await }
+    });
+    drive_until(&mut rig, &script, || {
+        script
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| frame.contains("terminal/kill"))
+    })
+    .await;
+    assert_eq!(rig.pending_reverse_requests(), 1);
+    killing.abort();
+    assert!(killing.await.unwrap_err().is_cancelled());
+    tokio::task::yield_now().await;
+    let retained = rig.pending_reverse_requests();
+    let cleanup = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    let _ = tokio::time::timeout(
+        Duration::from_millis(300),
+        drive_until_fast(&mut rig, &script, || cleanup.is_finished()),
+    )
+    .await;
+    script.hold_kill.store(false, Ordering::SeqCst);
+    drive_until(&mut rig, &script, || cleanup.is_finished()).await;
+    let report = cleanup.await.unwrap();
+    assert_eq!(
+        retained, 1,
+        "aborting the caller must not drop an already-written kill request"
+    );
+    assert_eq!(
+        report.confirmed, 1,
+        "cleanup must wait for the original kill: {report:?}"
+    );
+    assert_eq!(
+        script.kill_count.load(Ordering::SeqCst),
+        1,
+        "no duplicate kill may race the original response"
+    );
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+    assert_eq!(registry.live_count(), 0);
 }

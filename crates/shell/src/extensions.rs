@@ -72,7 +72,11 @@ impl ExtensionRuntime {
         scan_local_skills: bool,
     ) -> Self {
         let discovery_roots = DiscoveryRoots {
-            git_root: git_root(&cwd),
+            git_root: if scan_local_skills {
+                git_root(&cwd)
+            } else {
+                None
+            },
             cwd,
             user_dir: skill_user_dir,
             home: skill_home,
@@ -126,6 +130,26 @@ mod tests {
         let mut config = McpServerConfig::http(name, "http://127.0.0.1:9/mcp");
         config.enabled = false;
         config
+    }
+
+    #[test]
+    fn external_discovery_does_not_use_the_hosts_git_root() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".git")).unwrap();
+        let cwd = home.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        let runtime = ExtensionRuntime::without_skill_scan(
+            BTreeMap::new(),
+            cwd,
+            SkillsConfig::default(),
+            None,
+            None,
+            None,
+        );
+        assert!(
+            runtime.discovery_roots.git_root.is_none(),
+            "a host .git directory is not evidence of a remote workspace git root"
+        );
     }
 
     #[test]

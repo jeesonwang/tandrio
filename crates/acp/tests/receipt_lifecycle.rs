@@ -63,6 +63,7 @@ async fn sdk_prompt_and_close_share_a_batch_without_waiting_for_its_flush() {
         let mut rig = AcpTestRig::start(version).await;
         rig.initialize().await;
         let session = rig.open_session().await;
+        let cell = rig.gateway().lifecycle().session(&session).unwrap();
         rig.send_value(json!([
             {"jsonrpc":"2.0","id":"prompt-slot","method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"text","text":"/help"}]}},
             {"jsonrpc":"2.0","id":"close-slot","method":"session/close","params":{"sessionId":session}}
@@ -74,7 +75,7 @@ async fn sdk_prompt_and_close_share_a_batch_without_waiting_for_its_flush() {
             )
         })
         .await
-        .expect("neither handler may await the batch's own physical write");
+        .unwrap_or_else(|_| panic!("batch deadlock for {version:?}: prompt_ticket={:?}, close_ticket={:?}, busy={}, consumer_failure={:?}, shutdown_requested={}, content={}, queued={}, frames={:?}", rig.gateway().response_ticket("prompt-slot"), rig.gateway().response_ticket("close-slot"), cell.is_busy(), cell.consumer_failure(), cell.consumer_shutdown_requested(), rig.content_bytes(), rig.queued_bytes(), rig.trace().frames));
         assert!(
             prompt["result"].is_object() || prompt["error"].is_object(),
             "{prompt}"
@@ -712,6 +713,9 @@ async fn close_retained_receipt(version: u64, context: &str, fail: bool) {
         acp::AcpServerOptions {
             limits: acp::ServerLimits {
                 parallel_foreground_turns: 1,
+                // This fixture advances beyond the cleanup deadline while
+                // deliberately keeping the physical writer alive.
+                output_idle: Duration::from_secs(120),
                 ..Default::default()
             },
             storage,
@@ -945,4 +949,234 @@ async fn close_retained_receipt(version: u64, context: &str, fail: bool) {
         .unwrap()
         .unwrap();
     assert_eq!(result.is_err(), fail);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_batch_prompt_keeps_foreground_until_its_real_reply_is_written() {
+    use std::sync::Arc;
+    let home = tempfile::tempdir().unwrap();
+    let factory = Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let scripts = (0..3)
+                .map(|_| {
+                    let mut response =
+                        protocol::ConversationResponse::assistant("real batch answer", vec![]);
+                    response.stop_reason = Some(protocol::StopReason::Stop);
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response,
+                    }])
+                })
+                .collect();
+            sampler::scripted_handle(scripts).0
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V2,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let first = rig.open_session().await;
+    let held = rig.open_session().await;
+    let held_cell = rig.gateway().lifecycle().session(&held).unwrap();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    held_cell
+        .handle()
+        .set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+            started: started.clone(),
+            release: release.clone(),
+            fail_with: None,
+        }));
+    rig.send_value(json!([
+        {"jsonrpc":"2.0","id":"pending-prompt","method":"session/prompt","params":{"sessionId":first,"prompt":[{"type":"text","text":"first batch prompt"}]}},
+        {"jsonrpc":"2.0","id":"held-close","method":"session/close","params":{"sessionId":held}}
+    ])).await;
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("other batch response really waits for shutdown");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if rig.trace().frames.iter().any(|frame| {
+                frame["params"]["sessionId"] == first
+                    && frame["params"]["update"]["state"] == "idle"
+            }) {
+                break;
+            }
+            rig.collect().await;
+        }
+    })
+    .await
+    .expect("first session idle was actually written");
+    assert!(!rig
+        .trace()
+        .frames
+        .iter()
+        .any(|frame| frame["id"] == "pending-prompt"));
+    for _ in 0..8 {
+        let second = rig.call("session/prompt", json!({"sessionId":first,"prompt":[{"type":"text","text":"must wait for batch reply"}]})).await;
+        assert_eq!(
+            second["error"]["code"], -32600,
+            "foreground retired before its response was written: {second}"
+        );
+    }
+    release.notify_one();
+    let prompt = rig.wait_id("pending-prompt").await;
+    let closed = rig.wait_id("held-close").await;
+    assert!(prompt["result"]["messageId"].is_string(), "{prompt}");
+    assert!(closed.get("result").is_some(), "{closed}");
+    let next = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId":first,"prompt":[{"type":"text","text":"after batch reply"}]}),
+        )
+        .await;
+    assert!(
+        next["result"]["messageId"].is_string(),
+        "confirmed batch reply must release the foreground: {next}"
+    );
+    let closed = rig.call("session/close", json!({"sessionId":first})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_same_batch_close_retains_owners_until_the_batch_is_written() {
+    same_batch_close(ProtocolFlavor::V1, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_same_batch_close_retains_owners_until_the_batch_is_written() {
+    same_batch_close(ProtocolFlavor::V2, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_batch_writer_failure_retires_owners_only_after_transport_end() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        same_batch_close(version, true).await;
+    }
+}
+
+async fn same_batch_close(version: ProtocolFlavor, fail: bool) {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let factory = Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::HangUntilCancel]).0
+        }),
+    );
+    let gate = Arc::new(FinalGate {
+        text: None,
+        update: None,
+        idle: false,
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut rig = AcpTestRig::start_with_write_gate(
+        version,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+        "native",
+        Some(gate.clone()),
+    )
+    .await;
+    rig.initialize().await;
+    let session = rig.open_session().await;
+    let cell = rig.gateway().lifecycle().session(&session).unwrap();
+    rig.send_value(json!([
+        {"jsonrpc":"2.0","id":"batch-prompt","method":"session/prompt","params":{"sessionId":session,"prompt":[{"type":"text","text":"same batch"}]}},
+        {"jsonrpc":"2.0","id":"held-final","method":"session/close","params":{"sessionId":session}}
+    ])).await;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("both actual responses must reach the paused batch writer");
+    let prompt_ticket = rig.response_ticket("batch-prompt").await;
+    let close_ticket = rig.response_ticket("held-final").await;
+    assert!(rig.gateway_ticket_flush(prompt_ticket).is_none());
+    assert!(rig.gateway_ticket_flush(close_ticket).is_none());
+    assert!(
+        cell.is_busy(),
+        "the unconfirmed batch must still own its foreground turn"
+    );
+    assert!(
+        rig.outbox_queued_bytes() > 0,
+        "the unconfirmed batch must retain its real outbound reservation"
+    );
+    gate.failed.store(fail, Ordering::SeqCst);
+    gate.blocked.store(false, Ordering::SeqCst);
+    gate.waker.wake();
+    if fail {
+        let termination = tokio::time::timeout(
+            Duration::from_secs(3),
+            rig.gateway().control().wait_termination(),
+        )
+        .await
+        .expect("physical writer failure must terminate the transport");
+        assert_eq!(
+            termination,
+            agent_client_protocol::TransportTermination::Failed
+        );
+        assert!(
+            rig.gateway_ticket_flush(prompt_ticket).is_none(),
+            "failed write must not invent a prompt receipt"
+        );
+        assert!(
+            rig.gateway_ticket_flush(close_ticket).is_none(),
+            "failed write must not invent a close receipt"
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while cell.is_busy() || rig.content_bytes() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("physical termination and quiescence must retire retained owners");
+        return;
+    }
+    let prompt = rig.wait_id("batch-prompt").await;
+    let close = rig.wait_id("held-final").await;
+    if version == ProtocolFlavor::V2 {
+        assert!(
+            prompt["result"]["messageId"].is_string(),
+            "accepted prompt must retain its real message id: {prompt}"
+        );
+    } else {
+        assert!(
+            matches!(
+                prompt["result"]["stopReason"].as_str(),
+                Some("cancelled" | "end_turn")
+            ),
+            "v1 prompt must have a real terminal result: {prompt}"
+        );
+    }
+    assert!(
+        close.get("result").is_some(),
+        "same-batch close must complete: {close}"
+    );
+    assert_eq!(
+        rig.gateway_ticket_flush(prompt_ticket),
+        rig.gateway_ticket_flush(close_ticket)
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while cell.is_busy() || rig.content_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("physical batch completion must retire all retained session owners");
+    assert_eq!(rig.session_count(), 0);
 }

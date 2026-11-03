@@ -301,8 +301,11 @@ fn ack_snapshot(
             };
         }
     };
-    if sampler.current_endpoint() != snapshot.endpoint
-        && sampler.update_endpoint(snapshot.endpoint.clone()).is_err()
+    if (sampler.current_endpoint() != snapshot.endpoint
+        || current.route_name != snapshot.route_name)
+        && sampler
+            .update_endpoint_for_route(snapshot.endpoint.clone(), &snapshot.route_name)
+            .is_err()
     {
         notices.push("model switch failed".to_string());
         return RouteBind {

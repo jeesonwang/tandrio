@@ -3979,6 +3979,7 @@ async fn session_ui_new_session_receives_resume_path() {
         .await
         .unwrap();
     chat.push_user_message("remember me".into()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let h = AgentHost::new_session(
@@ -4380,6 +4381,7 @@ async fn session_exit_deletes_system_and_route_only() {
     })
     .await
     .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let handle = AgentHost::new_session_with_max_turns(
@@ -4441,6 +4443,7 @@ async fn exit_after_user_turn_keeps_session() {
         .await
         .unwrap();
     chat.push_user_message("keep this".into()).await.unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
     let (permission, _asks_rx) = InteractivePermission::pair();
     let done = Arc::new(AtomicUsize::new(0));
@@ -4882,8 +4885,10 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Err("rewind is already running".into()));
                 }
                 SessionCommand::GetItems { respond_to } => {
-                    let _ = respond_to
-                        .send(Ok(test_history_snapshot(vec![ConversationItem::indexed_user("latest prompt", 1)]).await));
+                    let _ = respond_to.send(Ok(test_history_snapshot(vec![
+                        ConversationItem::indexed_user("latest prompt", 1),
+                    ])
+                    .await));
                 }
                 SessionCommand::Delete { respond_to } => {
                     let _ = respond_to.send(Ok(()));
@@ -8426,7 +8431,6 @@ async fn no_ledger_changes_subscription_stays_pending() {
         .await
         .is_err());
 }
-
 
 async fn test_history_snapshot(items: Vec<ConversationItem>) -> chat::HistorySnapshot {
     let dir = tempfile::tempdir().unwrap();

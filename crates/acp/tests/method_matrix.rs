@@ -16,6 +16,17 @@ use common::matrix::{declared_keys, manifest_value, MethodMatrix, TurnTrace};
 use common::runtime::AcpTestRig;
 
 #[test]
+fn trace_matches_string_and_numeric_ids_in_batches() {
+    let trace = common::trace::Trace {
+        frames: vec![json!([{ "id": 17, "result": "number" }, { "id": "17", "result": "string" }])],
+        closed: false,
+    };
+    assert_eq!(trace.matching("17").count(), 2);
+    assert_eq!(trace.matching("\"17\"").count(), 1);
+    assert_eq!(trace.matching("017").count(), 0);
+}
+
+#[test]
 fn matrix_covers_declared_methods_and_keeps_legacy_model_on_v1() {
     let manifest = manifest_value();
     for version in [1, 2] {
@@ -221,8 +232,10 @@ async fn live_errors_notifications_and_unknown_content() {
         assert_code(&parsed, ProtocolError::PARSE_ERROR, "malformed frame");
     }
 
-    let mut limited = ServerLimits::default();
-    limited.resident_sessions = 0;
+    let limited = ServerLimits {
+        resident_sessions: 0,
+        ..ServerLimits::default()
+    };
     let mut rig = AcpTestRig::start_with(ProtocolFlavor::V2, limited).await;
     rig.initialize().await;
     let limited_new = rig

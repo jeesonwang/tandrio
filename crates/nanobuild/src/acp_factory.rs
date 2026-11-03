@@ -15,7 +15,10 @@ use acp::{
 use agent::PermissionMode;
 use async_trait::async_trait;
 use chat::SessionDescriptor;
-use mcp::{HelperClient, McpRuntime, McpServerConfig, McpServerRole};
+use mcp::{
+    HelperClient, McpClient, McpRuntime, McpServerConfig, McpServerRole, McpSource,
+    McpWorkspaceBackend, McpWorkspaceBinding,
+};
 use protocol::ProviderScope;
 use sampler::{SamplerConfig, SamplerHandle, SamplingAccess};
 use shell::{
@@ -23,7 +26,8 @@ use shell::{
 };
 use tokio_util::sync::CancellationToken;
 use tools::{
-    CommandSpec, HelperJobId, HelperOutput, NativeFileBackend, OutputCursor, PreparedShellJob,
+    BackendOperationContext, CommandSpec, ExecutionOwner, FileBackend, FileIntent, HelperJobId,
+    HelperOutput, NativeFileBackend, OutputCursor, PreparedShellJob, ReadGuardPhase,
     ShellStateSnapshot,
 };
 use tracing::field::{Field, Visit};
@@ -33,7 +37,7 @@ use tracing::{Id, Metadata, Subscriber};
 use crate::acp_auth::AppCredentialSource;
 use crate::cli::{acp_conflict, Cli};
 use crate::config::{
-    load_acp_config, session_policy_from_app_config, AppConfig, EnvSnapshot, HelperBinding,
+    load_acp_config, session_policy_for_workspace, AppConfig, EnvSnapshot, HelperBinding,
     WorkspaceProfileConfig,
 };
 use crate::load_startup_config;
@@ -50,16 +54,20 @@ pub struct NanobuildSessionFactory {
     access: Arc<Mutex<Option<Arc<dyn SamplingAccess>>>>,
 }
 
+struct SkillPaths {
+    user_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+}
+
 impl NanobuildSessionFactory {
-    pub fn new(
+    fn new(
         cfg: AppConfig,
         storage: SessionStorageLayout,
         profile: WorkspaceProfileConfig,
         permission_mode: PermissionMode,
         max_turns: Option<u32>,
-        skill_user_dir: Option<PathBuf>,
-        skill_home: Option<PathBuf>,
-        skill_config_dir: Option<PathBuf>,
+        skill_paths: SkillPaths,
     ) -> Self {
         Self {
             cfg,
@@ -67,9 +75,9 @@ impl NanobuildSessionFactory {
             profile,
             permission_mode,
             max_turns,
-            skill_user_dir,
-            skill_home,
-            skill_config_dir,
+            skill_user_dir: skill_paths.user_dir,
+            skill_home: skill_paths.home,
+            skill_config_dir: skill_paths.config_dir,
             access: Arc::new(Mutex::new(None)),
         }
     }
@@ -130,6 +138,54 @@ impl SessionFactory for NanobuildSessionFactory {
                 "session workspace bindings do not match",
             ));
         }
+        if !matches!(self.profile.namespace.as_str(), "native" | "local") {
+            if !start.workspace.roots().iter().all(|root| {
+                self.profile
+                    .trusted_roots
+                    .iter()
+                    .any(|trusted| root.starts_with(trusted))
+            }) {
+                return Err(ProtocolError::invalid_params(
+                    "workspace root is outside the trusted profile",
+                ));
+            }
+            let binding = bindings.workspace_mcp.clone().ok_or_else(|| {
+                ProtocolError::internal("remote workspace service is unavailable")
+            })?;
+            if binding.namespace != self.profile.namespace {
+                return Err(ProtocolError::invalid_params(
+                    "workspace service namespace does not match",
+                ));
+            }
+            let transport = binding.transport().ok_or_else(|| {
+                ProtocolError::internal("remote workspace service is unavailable")
+            })?;
+            let backend = McpWorkspaceBackend::new(
+                binding,
+                transport,
+                McpSource {
+                    server: "configured-workspace".into(),
+                    session_id: "workspace-validation".into(),
+                },
+            );
+            let operation = BackendOperationContext {
+                owner: ExecutionOwner {
+                    session_id: "workspace-validation".into(),
+                    executor_id: None,
+                    turn_id: None,
+                },
+                cancel: bindings.cancel.clone(),
+                phase: ReadGuardPhase::Preview,
+            };
+            for root in start.workspace.roots() {
+                backend
+                    .resolve(root, FileIntent::Read, &operation)
+                    .await
+                    .map_err(|_| {
+                        ProtocolError::invalid_params("remote workspace root could not be verified")
+                    })?;
+            }
+        }
         self.catalog(&start.context).await?;
         let files = select_file_backend(
             bindings.fs_caps.clone(),
@@ -182,12 +238,24 @@ impl SessionFactory for NanobuildSessionFactory {
                 cfg.writable_roots.push(root.clone());
             }
         }
-        let policy = session_policy_from_app_config(&cfg, &cwd)
+        let remote = !matches!(bindings.workspace.namespace(), "native" | "local");
+        let policy = session_policy_for_workspace(&cfg, &cwd, remote)
             .map_err(|_| ProtocolError::internal("session configuration is invalid"))?;
+        if remote
+            && !policy.writable_roots.iter().all(|root| {
+                self.profile
+                    .trusted_roots
+                    .iter()
+                    .any(|trusted| root.starts_with(trusted))
+            })
+        {
+            return Err(ProtocolError::invalid_params(
+                "writable root is outside the trusted profile",
+            ));
+        }
         let scope = scope_for_route(&startup, cfg.auto_compact_threshold_percent)?;
         let mut wiring =
-            crate::session_wiring_from_app_config(&cfg, &cwd, scope.provider_scope.clone())
-                .map_err(|_| ProtocolError::internal("session configuration is invalid"))?;
+            crate::session_wiring_with_policy(&cfg, scope.provider_scope.clone(), policy.clone());
         let live = Arc::new(Mutex::new(startup.clone()));
         let servers = merge_mcp(&cfg.mcp_servers, start.mcp_servers.clone())?;
         let selected = select_file_backend(
@@ -196,6 +264,8 @@ impl SessionFactory for NanobuildSessionFactory {
             bindings.workspace_mcp.clone(),
         )?;
         let authority = selected.authority();
+        let standalone_reader = selected.standalone_source_reader();
+        let image_source = selected.standalone_image_source();
         let files = if authority == "native" {
             let mut native = NativeFileBackend::new(
                 bindings.workspace.clone(),
@@ -209,11 +279,37 @@ impl SessionFactory for NanobuildSessionFactory {
         } else {
             selected
         };
-        let discovery = Arc::new(NativeFileBackend::new(
-            bindings.workspace.clone(),
-            policy.clone(),
-            tools::workspace_mutations().lock_for(&authority),
-        ));
+        let files = match (standalone_reader, image_source) {
+            (Some(reader), Some(image)) => {
+                let image = if image.authority() == "native" {
+                    Arc::new(NativeFileBackend::new(
+                        bindings.workspace.clone(),
+                        policy.clone(),
+                        tools::workspace_mutations().lock_for(&"native".to_string()),
+                    )) as Arc<dyn tools::FileBackend>
+                } else {
+                    image
+                };
+                acp::with_standalone_reader_and_images(files, reader, image)
+            }
+            _ => files,
+        };
+        let discovery: Arc<dyn tools::FileBackend> =
+            if matches!(bindings.workspace.namespace(), "native" | "local") {
+                Arc::new(NativeFileBackend::new(
+                    bindings.workspace.clone(),
+                    policy.clone(),
+                    tools::workspace_mutations().lock_for(&authority),
+                ))
+            } else {
+                // Discovery needs directory and binary operations from the private
+                // workspace authority even when the editor exposes text callbacks.
+                select_file_backend(
+                    bindings.fs_caps.clone().v2(),
+                    &bindings.workspace,
+                    bindings.workspace_mcp.clone(),
+                )?
+            };
         let mut backends = bindings.backends.clone();
         backends.files = files;
         backends.discovery_files = discovery;
@@ -460,6 +556,14 @@ impl TerminalHelper for BoundHelper {
         self.0.prepare(spec, state).await
     }
 
+    async fn start(&self, job: &HelperJobId) -> tools::BackendResult<()> {
+        self.0.start(job).await
+    }
+
+    async fn status(&self, job: &HelperJobId) -> tools::BackendResult<tools::HelperJobStatus> {
+        self.0.status(job).await
+    }
+
     async fn output(
         &self,
         job: &HelperJobId,
@@ -498,7 +602,7 @@ impl HelperSupervisor {
 
 async fn bind_helper(
     binding: &HelperBinding,
-    namespace: &str,
+    profile: &WorkspaceProfileConfig,
     cwd: &Path,
 ) -> Result<HelperSupervisor, String> {
     if !binding.program.is_file() {
@@ -507,6 +611,12 @@ async fn bind_helper(
     let mut config =
         McpServerConfig::stdio("nanobuild-helper", binding.program.display().to_string());
     config.args = binding.args.clone();
+    if !matches!(profile.namespace.as_str(), "native" | "local") {
+        for root in &profile.trusted_roots {
+            config.args.push("--workspace-root".into());
+            config.args.push(root.to_string_lossy().into_owned());
+        }
+    }
     config.role = McpServerRole::WorkspaceHelper;
     if let Some(root) = &binding.shared_root {
         config
@@ -525,8 +635,47 @@ async fn bind_helper(
         .ok_or_else(|| "helper did not become ready".to_string())?;
     Ok(HelperSupervisor {
         runtime,
-        client: Arc::new(HelperClient::from_connected(client, namespace)),
+        client: Arc::new(HelperClient::from_connected(client, &profile.namespace)),
     })
+}
+
+struct WorkspaceSupervisor {
+    client: Arc<McpClient>,
+}
+
+impl WorkspaceSupervisor {
+    async fn shutdown(self) -> usize {
+        let pid = self.client.child_pid();
+        let _ = self.client.shutdown().await;
+        usize::from(process_alive(pid))
+    }
+}
+
+async fn bind_workspace(
+    profile: &WorkspaceProfileConfig,
+    cwd: &Path,
+) -> Result<(WorkspaceSupervisor, McpWorkspaceBinding), String> {
+    let program = profile
+        .service
+        .as_ref()
+        .ok_or_else(|| "workspace service is not configured".to_string())?;
+    let mut config = McpServerConfig::stdio("nanobuild-workspace", program.to_string_lossy());
+    config.args = profile.service_args.clone();
+    config.role = McpServerRole::WorkspaceHelper;
+    let client = McpClient::connect(config, cwd.to_path_buf(), CancellationToken::new())
+        .await
+        .map_err(|_| "workspace service did not become ready".to_string())?;
+    let binding = McpWorkspaceBinding::new(
+        &profile.namespace,
+        crate::acp_workspace_service::READ,
+        crate::acp_workspace_service::WRITE,
+        crate::acp_workspace_service::DIRECTORY,
+        crate::acp_workspace_service::BINARY,
+        crate::acp_workspace_service::METADATA,
+        crate::acp_workspace_service::REVISION,
+    )
+    .with_transport(client.message_transport(), "workspace-validation");
+    Ok((WorkspaceSupervisor { client }, binding))
 }
 
 pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>) -> i32 {
@@ -601,9 +750,11 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         profile.clone(),
         permission_mode,
         cli.max_turns,
-        skill_user_dir,
-        skill_home,
-        config_file.parent().map(Path::to_path_buf),
+        SkillPaths {
+            user_dir: skill_user_dir,
+            home: skill_home,
+            config_dir: config_file.parent().map(Path::to_path_buf),
+        },
     ));
     let shutdown = CancellationToken::new();
     let gateway = Gateway::new(
@@ -620,6 +771,7 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
             shutdown: shutdown.clone(),
         },
     );
+    gateway.set_secure_entry_url(acp_cfg.secure_entry_url.clone());
     let auth = match gateway.install_auth(
         Arc::new(AppCredentialSource::new(Some(config_file.clone()), cli)),
         &cfg.route_name,
@@ -631,14 +783,18 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
         }
     };
     factory.install_sampling_access(auth);
-    gateway.set_terminal_login_config(config_file);
+    gateway.set_terminal_login_config(config_file.clone());
+    #[cfg(unix)]
+    gateway.set_terminal_login_handoff(Arc::new(
+        crate::acp_terminal_handoff::TerminalHandoff::new(config_file),
+    ));
     gateway.set_terminal_login_ready(true);
     let helper = if let Some(binding) = &acp_cfg.helper {
         if let Some(root) = &binding.shared_root {
             gateway.set_shared_helper_root(root.clone());
         }
         let cwd = std::env::current_dir().unwrap_or_else(|_| state_dir.clone());
-        match bind_helper(binding, &profile.namespace, &cwd).await {
+        match bind_helper(binding, &profile, &cwd).await {
             Ok(helper) => {
                 gateway.set_shell_helper(Arc::new(BoundHelper(helper.client.clone())));
                 Some(helper)
@@ -651,20 +807,76 @@ pub async fn run_acp(cli: Cli, env: EnvSnapshot, fallback_home: Option<PathBuf>)
     } else {
         None
     };
+    let workspace_service = if !matches!(profile.namespace.as_str(), "native" | "local") {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| state_dir.clone());
+        match bind_workspace(&profile, &cwd).await {
+            Ok((supervisor, binding)) => match gateway.set_workspace_mcp(binding) {
+                Ok(()) => Some(supervisor),
+                Err(_) => {
+                    let _ = supervisor.shutdown().await;
+                    if let Some(helper) = helper {
+                        let _ = helper.shutdown().await;
+                    }
+                    eprintln!("acp workspace: invalid service binding");
+                    return 2;
+                }
+            },
+            Err(error) => {
+                if let Some(helper) = helper {
+                    let _ = helper.shutdown().await;
+                }
+                eprintln!("acp workspace: {error}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
     let registry = gateway.lifecycle().registry();
     let served = gateway.serve_stdio().await;
     shutdown.cancel();
-    let unconfirmed = wait_for_acp_cleanup(acp_cfg.limits.cleanup_hard, &TokioCleanupClock, || {
-        registry.live_identities()
-    })
+    let deadline = gateway
+        .stdio_cleanup_deadline()
+        .unwrap_or_else(|| std::time::Instant::now() + acp_cfg.limits.cleanup_hard);
+    let unconfirmed = wait_for_acp_cleanup(
+        deadline.saturating_duration_since(std::time::Instant::now()),
+        &TokioCleanupClock,
+        || registry.live_identities(),
+    )
     .await;
-    let mut live = unconfirmed.len();
+    let stdio = gateway
+        .stdio_cleanup_status()
+        .unwrap_or(acp::StdioCleanupStatus {
+            retirement_thread_joined: true,
+            ..Default::default()
+        });
+    // Fixed identities for the actual IO owner and its retained thread handle;
+    // no count-based guess and no dynamically growing stdio resource registry.
+    let stdio_unconfirmed = [
+        stdio.pending_input.then_some("stdio:stdin"),
+        stdio.pending_output.then_some("stdio:stdout"),
+        (!stdio.retirement_thread_joined).then_some("stdio:retirement_thread"),
+    ];
+    let mut live = unconfirmed.len() + stdio_unconfirmed.iter().flatten().count();
     drop(gateway);
     if let Some(helper) = helper {
         live = live.saturating_add(helper.shutdown().await);
     }
-    eprintln!("{}", format_acp_shutdown(live, &unconfirmed));
-    let cleanup_finished = unconfirmed.is_empty();
+    if let Some(workspace_service) = workspace_service {
+        live = live.saturating_add(workspace_service.shutdown().await);
+    }
+    eprintln!(
+        "{} stdio_unconfirmed={},{},{}",
+        format_acp_shutdown(live, &unconfirmed),
+        stdio_unconfirmed[0].unwrap_or("-"),
+        stdio_unconfirmed[1].unwrap_or("-"),
+        stdio_unconfirmed[2].unwrap_or("-")
+    );
+    eprintln!("acp_stdio_cleanup pending_input={} pending_output={} failed_input={} failed_output={} thread_joined={} thread_failed={} io_failed={} soft_deadline_exceeded={}",
+        stdio.pending_input, stdio.pending_output, stdio.failed_input, stdio.failed_output,
+        stdio.retirement_thread_joined, stdio.retirement_thread_failed, stdio.io_failed, stdio.soft_deadline_exceeded);
+    let cleanup_finished =
+        unconfirmed.is_empty() && live == 0 && stdio.confirmed() && !stdio.retirement_thread_failed;
     match served {
         Ok(()) if cleanup_finished => 0,
         Err(error) if cleanup_finished => {

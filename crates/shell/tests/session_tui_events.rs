@@ -118,7 +118,7 @@ async fn turn_end_emits_usage_before_turn_ended() {
 #[tokio::test]
 async fn get_items_returns_system_and_user() {
     let handle = spawn_session(vec![completed_text("hi")]).await;
-    let _ = handle.subscribe().unwrap();
+    let _events = handle.subscribe().unwrap();
     let _ = prompt(&handle, "p1", "hello").await;
     let items = handle.items().await.expect("items");
     assert!(items
@@ -139,7 +139,7 @@ async fn get_items_answers_while_turn_hangs() {
         }],
     }])
     .await;
-    let _ = handle.subscribe().unwrap();
+    let _events = handle.subscribe().unwrap();
     let (tx, _rx) = oneshot::channel();
     handle.send(SessionCommand::Prompt {
         accepted_to: None,
@@ -243,6 +243,7 @@ async fn resume_emits_usage_from_sidecar_without_a_new_turn() {
     chat.record_usage(Some(complete_usage(4_200)))
         .await
         .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let handle = spawn_resumed_session(path).await;

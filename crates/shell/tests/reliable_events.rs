@@ -1993,38 +1993,35 @@ async fn subagent_updated_budget_ends_child_with_error() {
     let mut child_outcome = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
-        match timeout(Duration::from_millis(200), events.recv()).await {
-            Ok(Some(event)) => {
-                if let SessionEvent::SubagentTranscript {
-                    written: Some(receipt),
-                    ..
-                } = &event
-                {
-                    receipt.confirm(shell::SubagentWriteStatus::Written);
-                }
-                release_received(&mut events);
-                match event {
-                    SessionEvent::SubagentUpdated { snapshot } => {
-                        if snapshot
-                            .activity_summary
-                            .as_ref()
-                            .is_some_and(|summary| summary.len() >= summary_len)
-                        {
-                            saw_update = true;
-                        }
-                    }
-                    SessionEvent::SubagentTranscript { event, .. } => {
-                        if let SessionEvent::TurnEnded { outcome, .. } = event.as_ref() {
-                            saw_error = matches!(outcome, TurnOutcome::Error { .. });
-                            saw_cancel = matches!(outcome, TurnOutcome::Cancelled);
-                            child_outcome = Some(outcome.clone());
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
+        if let Ok(Some(event)) = timeout(Duration::from_millis(200), events.recv()).await {
+            if let SessionEvent::SubagentTranscript {
+                written: Some(receipt),
+                ..
+            } = &event
+            {
+                receipt.confirm(shell::SubagentWriteStatus::Written);
             }
-            _ => {}
+            release_received(&mut events);
+            match event {
+                SessionEvent::SubagentUpdated { snapshot } => {
+                    if snapshot
+                        .activity_summary
+                        .as_ref()
+                        .is_some_and(|summary| summary.len() >= summary_len)
+                    {
+                        saw_update = true;
+                    }
+                }
+                SessionEvent::SubagentTranscript { event, .. } => {
+                    if let SessionEvent::TurnEnded { outcome, .. } = event.as_ref() {
+                        saw_error = matches!(outcome, TurnOutcome::Error { .. });
+                        saw_cancel = matches!(outcome, TurnOutcome::Cancelled);
+                        child_outcome = Some(outcome.clone());
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     drop(pressure);
@@ -2516,7 +2513,10 @@ async fn frozen_child_sender_preserves_actual_old_turn_and_generation_after_new_
     .unwrap();
     rx.recv().await.unwrap();
     let current = rx.last_source().unwrap();
-    assert_eq!(current.display_source().owner.turn_id.as_deref(), Some("new"));
+    assert_eq!(
+        current.display_source().owner.turn_id.as_deref(),
+        Some("new")
+    );
     assert_eq!(current.generation(), 8);
     rx.finish_write();
     rx.recv().await.unwrap();
@@ -2524,7 +2524,10 @@ async fn frozen_child_sender_preserves_actual_old_turn_and_generation_after_new_
     assert_eq!(late.display_source().owner.turn_id.as_deref(), Some("old"));
     assert_eq!(late.generation(), 7);
     rx.finish_write();
-    assert!(Arc::ptr_eq(&late, &rx.last_source().unwrap()), "legacy last_source remains observable after finish_write");
+    assert!(
+        Arc::ptr_eq(&late, &rx.last_source().unwrap()),
+        "legacy last_source remains observable after finish_write"
+    );
 }
 
 #[test]
@@ -2584,86 +2587,97 @@ fn fix1_dequeue_tokens_release_only_the_named_event_and_native_needs_no_token() 
 #[tokio::test]
 async fn accepted_prompt_keeps_completion_funding_when_content_is_full() {
     for (full_items, full_bytes) in [(false, true), (true, false), (true, true)] {
-    let dir = tempfile::tempdir().unwrap();
-    let budget = ContentBudget::new(4096, 2 * 1024 * 1024);
-    let processing = shell::EventProcessingAdmission::new(budget.clone(), |event, _| {
-        shell::EventProcessingEstimate { workspace_items: 0,
-            workspace_bytes: if matches!(
-                event,
-                SessionEvent::TurnEnded { .. } | SessionEvent::TextDelta { .. }
-            ) {
-                1024
-            } else {
-                0
-            },
-            retained_growth: 0,
+        let dir = tempfile::tempdir().unwrap();
+        let budget = ContentBudget::new(4096, 2 * 1024 * 1024);
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |event, _| {
+            shell::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: if matches!(
+                    event,
+                    SessionEvent::TurnEnded { .. } | SessionEvent::TextDelta { .. }
+                ) {
+                    1024
+                } else {
+                    0
+                },
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
+            started: started.clone(),
+            release,
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![]),
+            }],
+        }]);
+        let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(budget.clone()).with_delivery_policy(
+                EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing.clone()),
+            ),
+        );
+        let mut events = handle.subscribe().unwrap();
+        let (done, reply) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "prepaid".into(),
+            text: "start".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::Queue,
+            respond_to: done,
+            accepted_to: None,
+            client_submission: None,
+        });
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        drop(handle.config_snapshot().await.unwrap());
+        while events.try_recv().is_ok() {
+            events.finish_write();
         }
-    })
-    .unwrap();
-    let started = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::new(tokio::sync::Notify::new());
-    let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
-        started: started.clone(),
-        release,
-        events: vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant("", vec![]),
-        }],
-    }]);
-    let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into())
-        .await
-        .unwrap();
-    let handle = AgentHost::new_session_with_handles(
-        dir.path().to_path_buf(),
-        AgentDefinition::builtin(),
-        sampler,
-        chat,
-        Arc::new(AtomicPermission::deny_by_default()),
-        test_wiring(budget.clone()).with_delivery_policy(EventDeliveryPolicy::ReliablePrepared(
-            budget.clone(),
-            processing.clone(),
-        )),
-    );
-    let mut events = handle.subscribe().unwrap();
-    let (done, reply) = oneshot::channel();
-    handle.send(SessionCommand::Prompt {
-        prompt_id: "prepaid".into(),
-        text: "start".into(),
-        image_spans: vec![],
-        route: FollowUpRoute::Queue,
-        respond_to: done,
-        accepted_to: None,
-        client_submission: None,
-    });
-    timeout(Duration::from_secs(2), started.notified())
-        .await
-        .unwrap();
-    drop(handle.config_snapshot().await.unwrap());
-    while events.try_recv().is_ok() {
-        events.finish_write();
-    }
-    let state = budget.snapshot();
-    let pressure = budget
-        .try_reserve(if full_items { state.max_items - state.items } else { 0 }, if full_bytes { state.max_bytes - state.bytes } else { 0 })
-        .unwrap();
-    let (ack, cancelled) = oneshot::channel();
-    handle.send(SessionCommand::Cancel {
-        drop_queue: false,
-        quiet_drop: false,
-        respond_to: ack,
-    });
-    timeout(Duration::from_secs(2), cancelled)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        timeout(Duration::from_secs(2), reply)
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(
+                if full_items {
+                    state.max_items - state.items
+                } else {
+                    0
+                },
+                if full_bytes {
+                    state.max_bytes - state.bytes
+                } else {
+                    0
+                },
+            )
+            .unwrap();
+        let (ack, cancelled) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: false,
+            quiet_drop: false,
+            respond_to: ack,
+        });
+        timeout(Duration::from_secs(2), cancelled)
             .await
             .unwrap()
-            .unwrap(),
-        TurnOutcome::Cancelled
-    );
-    let terminal = timeout(Duration::from_millis(300), async {
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), reply)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::Cancelled
+        );
+        let terminal = timeout(Duration::from_millis(300), async {
         while let Some(event) = events.recv().await {
             let done = matches!(event, SessionEvent::TurnEnded { ref prompt_id, outcome: TurnOutcome::Cancelled } if prompt_id == "prepaid");
             events.finish_write();
@@ -2671,17 +2685,18 @@ async fn accepted_prompt_keeps_completion_funding_when_content_is_full() {
         }
         false
     }).await.unwrap_or(false);
-    drop(pressure);
-    handle.shutdown().await.unwrap();
-    drop(events);
-    drop(handle);
-    drop(processing);
-    assert!(
-        terminal,
-        "accepted prompt lost its necessary terminal at full content budget"
-    );
-    assert_eq!(budget.snapshot().bytes, 0);
-    assert_eq!(budget.snapshot().items, 0);
+        drop(pressure);
+        handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        drop(events);
+        drop(handle);
+        drop(processing);
+        assert!(
+            terminal,
+            "accepted prompt lost its necessary terminal at full content budget"
+        );
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
     }
 }
 
@@ -2704,37 +2719,101 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
     for (full_items, full_bytes) in [(false, true), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(4096, 8 * 1024 * 1024);
-        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 0, retained_growth: 0 }).unwrap();
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            shell::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 0,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
         let started = Arc::new(tokio::sync::Notify::new());
         let (sampler, _) = scripted_handle(vec![ScriptedResponse::Gated {
-            started: started.clone(), release: Arc::new(tokio::sync::Notify::new()),
-            events: vec![SamplingEvent::Completed { request_id: String::new(), response: ConversationResponse::assistant("", vec![]) }],
+            started: started.clone(),
+            release: Arc::new(tokio::sync::Notify::new()),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![]),
+            }],
         }]);
-        let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into()).await.unwrap();
-        let handle = AgentHost::new_session_with_handles(dir.path().to_path_buf(), AgentDefinition::builtin(), sampler, chat,
-            Arc::new(AtomicPermission::deny_by_default()), test_wiring(budget.clone()).with_delivery_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing.clone())));
+        let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        let handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat,
+            Arc::new(AtomicPermission::deny_by_default()),
+            test_wiring(budget.clone()).with_delivery_policy(
+                EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing.clone()),
+            ),
+        );
         let mut events = handle.subscribe().unwrap();
         let parent_id = "parent-".to_owned() + &"p".repeat(513);
         let parent = send_prompt(&handle, &parent_id, "start");
-        timeout(Duration::from_secs(2), started.notified()).await.unwrap();
+        timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
         drop(handle.config_snapshot().await.unwrap());
         let target = handle.running_turn().unwrap();
-        let image = protocol::ImageSpan { id: "image-".to_owned() + &"i".repeat(211), start: 0, end: 7, placeholder: "[image]".into(), image: protocol::ImageRef::path("/tmp/queue image.png") };
+        let image = protocol::ImageSpan {
+            id: "image-".to_owned() + &"i".repeat(211),
+            start: 0,
+            end: 7,
+            placeholder: "[image]".into(),
+            image: protocol::ImageRef::path("/tmp/queue image.png"),
+        };
         let first_text = "[image]\n".to_owned() + &"中文 queue body ".repeat(2000);
         let first_id = "queued-".to_owned() + &"q".repeat(381);
         let (first_tx, first) = oneshot::channel();
-        handle.send(SessionCommand::Prompt { prompt_id: first_id.clone(), text: first_text.clone(), image_spans: vec![image.clone()], route: FollowUpRoute::Queue, respond_to: first_tx, accepted_to: None, client_submission: None });
-        handle.send(SessionCommand::QueueSteer { prompt_id: first_id.clone(), expected_target: target.clone() });
+        handle.send(SessionCommand::Prompt {
+            prompt_id: first_id.clone(),
+            text: first_text.clone(),
+            image_spans: vec![image.clone()],
+            route: FollowUpRoute::Queue,
+            respond_to: first_tx,
+            accepted_to: None,
+            client_submission: None,
+        });
+        handle.send(SessionCommand::QueueSteer {
+            prompt_id: first_id.clone(),
+            expected_target: target.clone(),
+        });
         let (second_tx, second) = oneshot::channel();
         let (accepted_tx, accepted_rx) = oneshot::channel();
-        handle.send(SessionCommand::Prompt { prompt_id: "second".into(), text: "second complete body".into(), image_spans: vec![], route: FollowUpRoute::StrictSteer { expected_target: target.clone() }, respond_to: second_tx, accepted_to: Some(accepted_tx), client_submission: None });
-        assert!(timeout(Duration::from_secs(2), accepted_rx).await.unwrap().unwrap().is_ok());
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "second".into(),
+            text: "second complete body".into(),
+            image_spans: vec![],
+            route: FollowUpRoute::StrictSteer {
+                expected_target: target.clone(),
+            },
+            respond_to: second_tx,
+            accepted_to: Some(accepted_tx),
+            client_submission: None,
+        });
+        assert!(timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok());
         // Accepted strict steer has its own before-start terminal even while
         // its edit hold excludes it from the lease granted for the first row.
-        handle.send(SessionCommand::QueueBeginEdit { prompt_id: "second".into() });
+        handle.send(SessionCommand::QueueBeginEdit {
+            prompt_id: "second".into(),
+        });
         let (lease_tx, lease_rx) = oneshot::channel();
-        handle.send(SessionCommand::LeasePendingSteers { target, close_if_empty: false, respond_to: lease_tx });
-        let lease = timeout(Duration::from_secs(2), lease_rx).await.unwrap().unwrap().unwrap();
+        handle.send(SessionCommand::LeasePendingSteers {
+            target,
+            close_if_empty: false,
+            respond_to: lease_tx,
+        });
+        let lease = timeout(Duration::from_secs(2), lease_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(lease.items.len(), 1);
         assert_eq!(lease.items[0].text, first_text);
         let lease_id = lease.lease_id;
@@ -2745,7 +2824,9 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
         drop(handle.config_snapshot().await.unwrap());
         let mut last_queue = None;
         while let Ok(event) = events.try_recv() {
-            if let SessionEvent::PromptQueueState { queued, .. } = event { last_queue = Some(queued); }
+            if let SessionEvent::PromptQueueState { queued, .. } = event {
+                last_queue = Some(queued);
+            }
             events.finish_write();
         }
         let queued = last_queue.unwrap();
@@ -2755,29 +2836,93 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
         assert_eq!(queued[0].image_spans, vec![image.clone()]);
         drop(queued);
         let state = budget.snapshot();
-        let pressure = budget.try_reserve(if full_items { state.max_items - state.items } else { 0 }, if full_bytes { state.max_bytes - state.bytes } else { 0 }).unwrap();
+        let pressure = budget
+            .try_reserve(
+                if full_items {
+                    state.max_items - state.items
+                } else {
+                    0
+                },
+                if full_bytes {
+                    state.max_bytes - state.bytes
+                } else {
+                    0
+                },
+            )
+            .unwrap();
         let full = budget.snapshot();
         let same_previews = handle.queued_previews();
         assert!(Arc::ptr_eq(&retained_previews, &same_previews));
-        assert_eq!(budget.snapshot(), full, "a full-quota reader shares the paid snapshot without a new allocation");
+        assert_eq!(
+            budget.snapshot(),
+            full,
+            "a full-quota reader shares the paid snapshot without a new allocation"
+        );
         drop(same_previews);
         // Ordinary new work must fail before replacing accepted queue state.
         let refused = send_prompt(&handle, "over-quota", &"new work".repeat(10000));
-        assert!(matches!(timeout(Duration::from_secs(2), refused).await.unwrap().unwrap(), TurnOutcome::Error { .. }));
-        assert_eq!(budget.snapshot(), full, "rejected admission leaked a queue obligation");
+        assert!(matches!(
+            timeout(Duration::from_secs(2), refused)
+                .await
+                .unwrap()
+                .unwrap(),
+            TurnOutcome::Error { .. }
+        ));
+        assert_eq!(
+            budget.snapshot(),
+            full,
+            "rejected admission leaked a queue obligation"
+        );
         if abandoned {
             drop(lease.take());
             // The actual actor processes the lease's Drop return before cancel.
             drop(handle.config_snapshot().await.unwrap());
         }
         let (cancel_tx, cancel_rx) = oneshot::channel();
-        handle.send(SessionCommand::Cancel { drop_queue: true, quiet_drop: true, respond_to: cancel_tx });
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+            respond_to: cancel_tx,
+        });
         drop(handle.config_snapshot().await.unwrap());
-        if !abandoned { handle.send(SessionCommand::ResolveSteerLease { lease_id, persisted_prompt_ids: if persisted { vec![first_id.clone()] } else { vec![] }, reason: shell::SteerResolveReason::Cancelled }); }
-        timeout(Duration::from_secs(2), cancel_rx).await.unwrap().unwrap();
-        let first_outcome = timeout(Duration::from_secs(2), first).await.unwrap().unwrap();
-        assert_eq!(first_outcome, if persisted { TurnOutcome::Steered { target_prompt_id: parent_id.clone() } } else { TurnOutcome::Cancelled });
-        for reply in [second, parent] { assert_eq!(timeout(Duration::from_secs(2), reply).await.unwrap().unwrap(), TurnOutcome::Cancelled); }
+        if !abandoned {
+            handle.send(SessionCommand::ResolveSteerLease {
+                lease_id,
+                persisted_prompt_ids: if persisted {
+                    vec![first_id.clone()]
+                } else {
+                    vec![]
+                },
+                reason: shell::SteerResolveReason::Cancelled,
+            });
+        }
+        timeout(Duration::from_secs(2), cancel_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let first_outcome = timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first_outcome,
+            if persisted {
+                TurnOutcome::Steered {
+                    target_prompt_id: parent_id.clone(),
+                }
+            } else {
+                TurnOutcome::Cancelled
+            }
+        );
+        for reply in [second, parent] {
+            assert_eq!(
+                timeout(Duration::from_secs(2), reply)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                TurnOutcome::Cancelled
+            );
+        }
         drop(handle.config_snapshot().await.unwrap());
         let mut states = Vec::new();
         let mut before_start = Vec::new();
@@ -2785,10 +2930,26 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
         let mut steered = false;
         while let Ok(event) = events.try_recv() {
             match event {
-                SessionEvent::PromptQueueState { running_prompt_id, running_key, queued } => states.push((running_prompt_id, running_key, queued)),
-                SessionEvent::PromptSteered { prompt_id, text } => { assert_eq!(prompt_id, first_id); assert_eq!(text, first_text); steered = true; },
-                SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => { assert_eq!(outcome, TurnOutcome::Cancelled); before_start.push(prompt_id); },
-                SessionEvent::TurnEnded { prompt_id, outcome } if prompt_id == parent_id => { assert_eq!(outcome, TurnOutcome::Cancelled); parent_terminal = true; },
+                SessionEvent::PromptQueueState {
+                    running_prompt_id,
+                    running_key,
+                    queued,
+                } => states.push((running_prompt_id, running_key, queued)),
+                SessionEvent::PromptSteered { prompt_id, text } => {
+                    assert_eq!(prompt_id, first_id);
+                    assert_eq!(text, first_text);
+                    steered = true;
+                }
+                SessionEvent::PromptCompletedBeforeStart {
+                    prompt_id, outcome, ..
+                } => {
+                    assert_eq!(outcome, TurnOutcome::Cancelled);
+                    before_start.push(prompt_id);
+                }
+                SessionEvent::TurnEnded { prompt_id, outcome } if prompt_id == parent_id => {
+                    assert_eq!(outcome, TurnOutcome::Cancelled);
+                    parent_terminal = true;
+                }
                 _ => {}
             }
             events.finish_write();
@@ -2800,7 +2961,11 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
             assert_eq!(released.2.len(), 2);
             assert!(!released.2[0].leased && !released.2[0].inject);
         }
-        assert_eq!(states.len(), 3, "close admission, drain lease, retire worker each publish exactly once");
+        assert_eq!(
+            states.len(),
+            3,
+            "close admission, drain lease, retire worker each publish exactly once"
+        );
         assert_eq!(states[0].0.as_deref(), Some(parent_id.as_str()));
         assert!(states[0].1.is_none());
         assert_eq!(states[0].2.len(), 2);
@@ -2810,23 +2975,54 @@ async fn check_queue_lease_full(persisted: bool, abandoned: bool) {
         assert_eq!(states[0].2[0].leased, !abandoned);
         assert!(states[1].2.is_empty());
         assert!(states[2].0.is_none() && states[2].1.is_none() && states[2].2.is_empty());
-        assert_eq!(before_start, if persisted { vec!["second".to_owned()] } else { vec![first_id, "second".to_owned()] });
+        assert_eq!(
+            before_start,
+            if persisted {
+                vec!["second".to_owned()]
+            } else {
+                vec![first_id, "second".to_owned()]
+            }
+        );
         assert_eq!(steered, persisted);
         assert!(parent_terminal);
-        handle.send(SessionCommand::ReleaseTurn { prompt_id: parent_id });
+        handle.send(SessionCommand::ReleaseTurn {
+            prompt_id: parent_id,
+        });
         drop(handle.config_snapshot().await.unwrap());
-        assert!(events.try_recv().is_err(), "release with identical observable state creates no duplicate snapshot");
+        assert!(
+            events.try_recv().is_err(),
+            "release with identical observable state creates no duplicate snapshot"
+        );
         drop(pressure);
         handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
+        let closed_previews = handle.queued_previews();
+        assert!(closed_previews.is_empty());
         drop((states, events, handle, processing));
-        assert!(budget.snapshot().bytes > 0, "external lease DTO still owns its paid payload");
+        assert!(
+            budget.snapshot().bytes > 0,
+            "external lease DTO still owns its paid payload"
+        );
         let with_lease = budget.snapshot().bytes;
         drop(lease);
-        if !abandoned { assert!(budget.snapshot().bytes < with_lease, "the lease has its own paid allocation, independent of shared previews"); }
-        assert!(budget.snapshot().bytes > 0, "external immutable previews retain their actual owner after the hub and lease drop");
+        if !abandoned {
+            assert!(
+                budget.snapshot().bytes < with_lease,
+                "the lease has its own paid allocation, independent of shared previews"
+            );
+        }
+        assert!(
+            budget.snapshot().bytes > 0,
+            "external immutable previews retain their actual owner after the hub and lease drop"
+        );
         drop(retained_previews);
-        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(
+            budget.snapshot().bytes,
+            0,
+            "an empty closed-session preview must not retain a per-session budget reservation"
+        );
         assert_eq!(budget.snapshot().items, 0);
+        drop(closed_previews);
     }
 }
 
@@ -2836,7 +3032,8 @@ async fn completion_summary_preserves_full_body_and_reply_across_delivery_modes(
         let dir = tempfile::tempdir().unwrap();
         let budget = ContentBudget::new(4096, 2 * 1024 * 1024);
         let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
-            shell::EventProcessingEstimate { workspace_items: 0,
+            shell::EventProcessingEstimate {
+                workspace_items: 0,
                 workspace_bytes: 1024,
                 retained_growth: 0,
             }
@@ -2911,6 +3108,7 @@ async fn completion_summary_preserves_full_body_and_reply_across_delivery_modes(
         );
         release_turn(&handle, "unicode-completion");
         handle.shutdown().await.unwrap();
+        handle.shutdown_history().await.unwrap();
         drop(events);
         drop(handle);
         drop(processing);
@@ -2924,35 +3122,93 @@ async fn skill_catalog_budget_rejection_preserves_configuration_and_releases_own
         let dir = tempfile::tempdir().unwrap();
         let skill_dir = dir.path().join(".agents/skills/ship");
         std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: ship\ndescription: Ship a release\n---\nRelease instructions.\n").unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: ship\ndescription: Ship a release\n---\nRelease instructions.\n",
+        )
+        .unwrap();
         let budget = ContentBudget::new(128, 2 * 1024 * 1024);
-        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0,
-            workspace_bytes: 1024, retained_growth: 0,
-        }).unwrap();
+        let processing = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            shell::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 1024,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
         let (sampler, _) = scripted_handle(Vec::new());
-        let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into()).await.unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("history.jsonl"), "sys".into())
+            .await
+            .unwrap();
         let handle = AgentHost::new_session_with_handles(
-            dir.path().to_path_buf(), AgentDefinition::builtin(), sampler, chat,
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            chat,
             Arc::new(AtomicPermission::deny_by_default()),
-            test_wiring(budget.clone()).with_delivery_policy(EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing.clone())),
+            test_wiring(budget.clone()).with_delivery_policy(
+                EventDeliveryPolicy::ReliablePrepared(budget.clone(), processing.clone()),
+            ),
         );
         let mut events = handle.subscribe().unwrap();
-        let roots = skills::DiscoveryRoots { cwd: dir.path().to_path_buf(), ..Default::default() };
+        let roots = skills::DiscoveryRoots {
+            cwd: dir.path().to_path_buf(),
+            ..Default::default()
+        };
         let config = skills::SkillsConfig::default();
         let catalog = skills::discover(&roots, &config).unwrap();
         assert!(catalog.get("ship").unwrap().enabled);
-        handle.extensions().configure_skills(config, roots, Arc::new(catalog));
+        handle
+            .extensions()
+            .configure_skills(config, roots, Arc::new(catalog));
         // ReadConfig is handled after run() has published its initial usage and
         // model windows, so their real owners are drained before pressure.
         drop(handle.config_snapshot().await.unwrap());
-        while events.try_recv().is_ok() { events.finish_write(); }
+        while events.try_recv().is_ok() {
+            events.finish_write();
+        }
         let state = budget.snapshot();
-        let pressure = budget.try_reserve(if full_items { state.max_items - state.items } else { 0 }, if full_bytes { state.max_bytes - state.bytes } else { 0 }).unwrap();
+        let pressure = budget
+            .try_reserve(
+                if full_items {
+                    state.max_items - state.items
+                } else {
+                    0
+                },
+                if full_bytes {
+                    state.max_bytes - state.bytes
+                } else {
+                    0
+                },
+            )
+            .unwrap();
         let full = budget.snapshot();
-        let result = timeout(Duration::from_secs(2), handle.submit_set_skill_enabled("ship".into(), false).completion).await.unwrap().unwrap();
-        assert!(result.is_err(), "a failed catalog admission must not report a committed skill toggle: {result:?}");
-        assert!(handle.skills_status().iter().find(|skill| skill.name == "ship").unwrap().enabled);
-        assert_eq!(budget.snapshot().bytes, full.bytes, "rejected preparation leaves no ghost reservation");
+        let result = timeout(
+            Duration::from_secs(2),
+            handle
+                .submit_set_skill_enabled("ship".into(), false)
+                .completion,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            result.is_err(),
+            "a failed catalog admission must not report a committed skill toggle: {result:?}"
+        );
+        assert!(
+            handle
+                .skills_status()
+                .iter()
+                .find(|skill| skill.name == "ship")
+                .unwrap()
+                .enabled
+        );
+        assert_eq!(
+            budget.snapshot().bytes,
+            full.bytes,
+            "rejected preparation leaves no ghost reservation"
+        );
         assert_eq!(budget.snapshot().items, full.items);
         drop(pressure);
         handle.shutdown().await.unwrap();

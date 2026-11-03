@@ -112,6 +112,11 @@ fn loaded_result(loaded: LoadedSkill, args: &str) -> ToolRunResult {
 }
 
 fn skill_fail(err: SkillError) -> ToolRunResult {
+    let outcome = if matches!(err, SkillError::Cancelled) {
+        protocol::InvocationOutcome::Cancelled
+    } else {
+        protocol::InvocationOutcome::Failed
+    };
     let message = err.to_string();
-    ToolRunResult::new(false, message.clone(), message)
+    ToolRunResult::from_outcome(outcome, message.clone(), message)
 }

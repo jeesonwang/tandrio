@@ -255,6 +255,7 @@ async fn messages_thinking_roundtrips_jsonl_and_encoder() {
     for item in &response.items {
         chat.push_item(item.clone()).await.unwrap();
     }
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();
@@ -305,6 +306,7 @@ async fn foreign_provider_scope_is_not_replayed() {
     chat.push_item(ConversationItem::assistant("done", vec![]))
         .await
         .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();

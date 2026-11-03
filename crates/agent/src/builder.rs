@@ -7,7 +7,7 @@ use crate::agent::Agent;
 use crate::config::AgentDefinition;
 use crate::prompt::{
     nanobuild_user_dir, render_delegation_prompt_with_agents, render_environment_context,
-    DelegationPromptMode,
+    render_remote_environment_context, DelegationPromptMode,
 };
 
 pub struct AgentBuilder {
@@ -18,6 +18,7 @@ pub struct AgentBuilder {
     /// When set, project rules come from this text instead of a local AGENTS.md scan.
     agents_text: Option<String>,
     agent_paths: Option<(Vec<PathBuf>, Option<PathBuf>, Vec<PathBuf>)>,
+    remote_workspace: bool,
 }
 
 impl AgentBuilder {
@@ -29,6 +30,7 @@ impl AgentBuilder {
             delegation: DelegationPromptMode::Disabled,
             agents_text: None,
             agent_paths: None,
+            remote_workspace: false,
         }
     }
 
@@ -45,6 +47,15 @@ impl AgentBuilder {
         chain: Vec<PathBuf>,
     ) -> Self {
         self.agent_paths = Some((paths, git_root, chain));
+        self
+    }
+
+    /// Do not derive remote workspace identity from agent-host files.
+    pub fn with_remote_workspace(mut self) -> Self {
+        self.remote_workspace = true;
+        if self.agents_text.is_none() {
+            self.agents_text = Some(String::new());
+        }
         self
     }
 
@@ -75,7 +86,11 @@ impl AgentBuilder {
             self.delegation,
             self.agents_text.as_deref(),
         );
-        let environment_context = render_environment_context(&self.cwd, now);
+        let environment_context = if self.remote_workspace {
+            render_remote_environment_context(&self.cwd, now)
+        } else {
+            render_environment_context(&self.cwd, now)
+        };
         Agent {
             definition: self.definition,
             system_prompt,

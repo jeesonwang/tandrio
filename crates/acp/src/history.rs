@@ -7,6 +7,23 @@ pub enum ReplayStart {
     Start,
 }
 
+fn user_turn<'a>(
+    user: &'a protocol::UserItem,
+    native_turns: &'a std::collections::HashMap<u64, String>,
+) -> Option<&'a str> {
+    user.client_message
+        .as_ref()
+        .map(|meta| meta.message_id.as_str())
+        .or_else(|| {
+            (!user.interjection)
+                .then(|| {
+                    user.prompt_index
+                        .and_then(|index| native_turns.get(&index).map(String::as_str))
+                })
+                .flatten()
+        })
+}
+
 fn flush_public(
     pending: &mut std::collections::VecDeque<(Value, Option<String>)>,
     updates: &mut Vec<Value>,
@@ -37,17 +54,26 @@ fn flush_public(
     }
 }
 
+struct NativePositions<'a> {
+    positions: &'a std::collections::HashMap<String, usize>,
+    predecessors: &'a std::collections::HashMap<String, usize>,
+    afters: &'a std::collections::HashMap<String, usize>,
+}
+
 fn flush_public_native(
     pending: &mut std::collections::VecDeque<(Value, Option<String>)>,
     updates: &mut Vec<Value>,
     id: Option<&str>,
     last: bool,
-    positions: &std::collections::HashMap<String, usize>,
-    predecessors: &std::collections::HashMap<String, usize>,
-    afters: &std::collections::HashMap<String, usize>,
+    locations: NativePositions<'_>,
     index: usize,
     repair: bool,
 ) -> AcpResult<()> {
+    let NativePositions {
+        positions,
+        predecessors,
+        afters,
+    } = locations;
     let exact = id.is_some_and(|id| {
         pending.iter().any(|record| {
             record.1.as_deref() == Some(id) || record.0["toolCallId"].as_str() == Some(id)
@@ -256,30 +282,17 @@ impl HistoryProjector {
                 }
                 continue;
             }
-            if matches!(
-                record.update["sessionUpdate"].as_str(),
-                Some("agent_message" | "agent_message_chunk")
-            ) {
-                if let Some(id) = record.display_id.as_ref() {
-                    let text = public_text.entry(id.clone()).or_default();
-                    if let Some(content) = record.update["content"].as_array() {
-                        if record.update["sessionUpdate"] == "agent_message" {
-                            text.clear();
-                        }
-                        for block in content {
-                            if let Some(chunk) = block["text"].as_str() {
-                                text.push_str(chunk);
-                            }
-                        }
-                    } else if let Some(chunk) = record.update["content"]["text"].as_str() {
-                        text.push_str(chunk);
-                    }
-                }
-            }
             if let Some(turn) = record.turn_id {
                 if matches!(
                     record.update["sessionUpdate"].as_str(),
-                    Some("agent_thought" | "agent_thought_chunk" | "plan" | "plan_update")
+                    Some(
+                        "agent_message"
+                            | "agent_message_chunk"
+                            | "agent_thought"
+                            | "agent_thought_chunk"
+                            | "plan"
+                            | "plan_update"
+                    )
                 ) {
                     if let (Some(key), Some(ordinal)) =
                         (record.display_id.as_ref(), record.before_assistant)
@@ -297,6 +310,58 @@ impl HistoryProjector {
                 unbound.push(record.update);
             }
         }
+        // Native prompts have a durable prompt-index association but no ACP
+        // client-message metadata. Resolve those IDs in the same history epoch.
+        let native_count = items
+            .iter()
+            .filter(|item| {
+                matches!(item,
+                    ConversationItem::User(user) if user.client_message.is_none()
+                        && !user.interjection && user.prompt_index.is_some()
+                )
+            })
+            .count();
+        let _native_lookup_hold = if native_count == 0 {
+            None
+        } else {
+            let bytes = native_count
+                .saturating_mul(64)
+                .saturating_add(turns.len().saturating_mul(128))
+                .saturating_add(
+                    turns
+                        .keys()
+                        .fold(0usize, |total, turn| total.saturating_add(turn.len())),
+                )
+                .saturating_add(8192);
+            Some(budget.try_reserve(1, bytes).map_err(|_| budget_error())?)
+        };
+        let mut native_turns = std::collections::HashMap::<u64, String>::new();
+        if native_count != 0 {
+            let indexes: std::collections::HashSet<u64> = items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::User(user)
+                        if user.client_message.is_none() && !user.interjection =>
+                    {
+                        user.prompt_index
+                    }
+                    _ => None,
+                })
+                .collect();
+            for turn in turns.keys() {
+                let index = handle
+                    .prompt_index_for_turn(turn, epoch)
+                    .await
+                    .map_err(ProtocolError::internal)?;
+                if let Some(index) = index.filter(|index| indexes.contains(index)) {
+                    if native_turns.insert(index, turn.clone()).is_some() {
+                        return Err(ProtocolError::internal(
+                            "history native turn association is ambiguous",
+                        ));
+                    }
+                }
+            }
+        }
         let mut native_positions = std::collections::HashMap::new();
         let mut predecessor_positions = std::collections::HashMap::new();
         let mut after_positions = std::collections::HashMap::new();
@@ -307,11 +372,9 @@ impl HistoryProjector {
         for (index, item) in items.iter().enumerate() {
             match item {
                 ConversationItem::User(user) => {
-                    bound_turn = user
-                        .client_message
-                        .as_ref()
-                        .map(|meta| meta.message_id.clone())
-                        .unwrap_or_default();
+                    bound_turn = user_turn(user, &native_turns)
+                        .unwrap_or_default()
+                        .to_string();
                     bound_assistant = 0;
                     bound_tool = 0;
                 }
@@ -351,13 +414,11 @@ impl HistoryProjector {
         for ((turn, key), ordinal) in &predecessor_ordinals {
             if let Some(index) = verified_assistants.get(&(turn.clone(), *ordinal)) {
                 predecessor_positions.insert(key.clone(), *index);
-            } else {
-                if let Some(previous) = ordinal
-                    .checked_sub(1)
-                    .and_then(|ordinal| verified_assistants.get(&(turn.clone(), ordinal)))
-                {
-                    after_positions.insert(key.clone(), *previous);
-                }
+            } else if let Some(previous) = ordinal
+                .checked_sub(1)
+                .and_then(|ordinal| verified_assistants.get(&(turn.clone(), ordinal)))
+            {
+                after_positions.insert(key.clone(), *previous);
             }
         }
         let mut updates = Vec::new();
@@ -384,36 +445,60 @@ impl HistoryProjector {
                 flush_public(&mut pending_public, &mut updates, None, true);
                 assistant_ordinal = 0;
                 tool_ordinal = 0;
-                current_turn = user
-                    .client_message
-                    .as_ref()
-                    .map(|meta| meta.message_id.clone())
-                    .unwrap_or_default();
+                current_turn = user_turn(user, &native_turns)
+                    .unwrap_or_default()
+                    .to_string();
                 covered_tools.clear();
                 finished_tools.clear();
-                if let Some(meta) = &user.client_message {
-                    if let Some(records) = turns.remove(&meta.message_id) {
+                if let Some(turn) = user_turn(user, &native_turns) {
+                    if let Some(records) = turns.remove(turn) {
                         let mut emitted_user = false;
                         for (update, display) in records {
                             if matches!(
                                 update["sessionUpdate"].as_str(),
                                 Some("user_message" | "user_message_chunk")
                             ) {
-                                if !emitted_user {
-                                    let (blocks, guards) = store
-                                        .load_budgeted(&meta.content_ref, budget)
-                                        .await
-                                        .map_err(content_error)?;
-                                    reservations.extend(guards);
-                                    updates.extend(crate::projection::message(
-                                        flavor,
-                                        "user",
-                                        &meta.message_id,
-                                        blocks,
-                                    ));
-                                    emitted_user = true;
+                                if let Some(meta) = &user.client_message {
+                                    if !emitted_user {
+                                        let (blocks, guards) = store
+                                            .load_budgeted(&meta.content_ref, budget)
+                                            .await
+                                            .map_err(content_error)?;
+                                        reservations.extend(guards);
+                                        updates.extend(crate::projection::message(
+                                            flavor,
+                                            "user",
+                                            &meta.message_id,
+                                            blocks,
+                                        ));
+                                        emitted_user = true;
+                                    }
                                 }
                             } else {
+                                // Only text actually attached to this native/client
+                                // turn can suppress the matching native body.
+                                if matches!(
+                                    update["sessionUpdate"].as_str(),
+                                    Some("agent_message" | "agent_message_chunk")
+                                ) {
+                                    if let Some(id) = display.as_ref() {
+                                        let text = public_text.entry(id.clone()).or_default();
+                                        if let Some(content) = update["content"].as_array() {
+                                            if update["sessionUpdate"] == "agent_message" {
+                                                text.clear();
+                                            }
+                                            for block in content {
+                                                if let Some(chunk) = block["text"].as_str() {
+                                                    text.push_str(chunk);
+                                                }
+                                            }
+                                        } else if let Some(chunk) =
+                                            update["content"]["text"].as_str()
+                                        {
+                                            text.push_str(chunk);
+                                        }
+                                    }
+                                }
                                 if let Some(id) = update["toolCallId"].as_str() {
                                     if update.get("name").is_some()
                                         && !covered_tools
@@ -458,8 +543,10 @@ impl HistoryProjector {
                                 "user",
                                 protocol::DisplayKind::User,
                                 &source,
-                                budget,
-                                &mut reservations,
+                                HistoryIdentityBudget {
+                                    budget,
+                                    reservations: &mut reservations,
+                                },
                             )?,
                             vec![crate::projection::text(&user.content)],
                         )
@@ -473,7 +560,11 @@ impl HistoryProjector {
                             binding["digest"] == chat::assistant_projection_digest(assistant)
                         });
                     assistant_ordinal += 1;
-                    let display = assistant.display.as_ref().map(|d| d.id.as_str()).or_else(|| binding.and_then(|binding| binding["displayId"].as_str()));
+                    let display = assistant
+                        .display
+                        .as_ref()
+                        .map(|d| d.id.as_str())
+                        .or_else(|| binding.and_then(|binding| binding["displayId"].as_str()));
                     let prefix = display
                         .and_then(|id| public_text.get(id))
                         .map(String::as_str)
@@ -484,9 +575,11 @@ impl HistoryProjector {
                             &mut updates,
                             display,
                             true,
-                            &native_positions,
-                            &predecessor_positions,
-                            &after_positions,
+                            NativePositions {
+                                positions: &native_positions,
+                                predecessors: &predecessor_positions,
+                                afters: &after_positions,
+                            },
                             index,
                             prefix != assistant.content,
                         )?;
@@ -512,8 +605,10 @@ impl HistoryProjector {
                                         "assistant",
                                         protocol::DisplayKind::Assistant,
                                         &source,
-                                        budget,
-                                        &mut reservations,
+                                        HistoryIdentityBudget {
+                                            budget,
+                                            reservations: &mut reservations,
+                                        },
                                     )?
                                 },
                                 vec![crate::projection::text(missing)],
@@ -545,8 +640,10 @@ impl HistoryProjector {
                                 &format!("tool-{ordinal}"),
                                 protocol::DisplayKind::Tool,
                                 &source,
-                                budget,
-                                &mut reservations,
+                                HistoryIdentityBudget {
+                                    budget,
+                                    reservations: &mut reservations,
+                                },
                             )?
                         };
                         tool_ids.insert(call.id.clone(), id.clone());
@@ -570,8 +667,10 @@ impl HistoryProjector {
                             "orphan-tool",
                             protocol::DisplayKind::Tool,
                             &source,
-                            budget,
-                            &mut reservations,
+                            HistoryIdentityBudget {
+                                budget,
+                                reservations: &mut reservations,
+                            },
                         )?
                     };
                     flush_public_native(
@@ -579,9 +678,11 @@ impl HistoryProjector {
                         &mut updates,
                         Some(&id),
                         true,
-                        &native_positions,
-                        &predecessor_positions,
-                        &after_positions,
+                        NativePositions {
+                            positions: &native_positions,
+                            predecessors: &predecessor_positions,
+                            afters: &after_positions,
+                        },
                         index,
                         false,
                     )?;
@@ -630,6 +731,11 @@ fn content_error(error: chat::ChatError) -> ProtocolError {
     }
 }
 
+struct HistoryIdentityBudget<'a> {
+    budget: &'a std::sync::Arc<protocol::ContentBudget>,
+    reservations: &'a mut Vec<protocol::ContentReservation>,
+}
+
 fn legacy_id(
     journal: &chat::ProjectionJournal,
     item: &ConversationItem,
@@ -637,9 +743,12 @@ fn legacy_id(
     role: &str,
     kind: protocol::DisplayKind,
     source: &protocol::DisplaySource,
-    budget: &std::sync::Arc<protocol::ContentBudget>,
-    reservations: &mut Vec<protocol::ContentReservation>,
+    allocation: HistoryIdentityBudget<'_>,
 ) -> AcpResult<String> {
+    let HistoryIdentityBudget {
+        budget,
+        reservations,
+    } = allocation;
     reservations.push(budget.try_reserve(1, 8192).map_err(|_| budget_error())?);
     let encoded = serde_json::to_string(item)
         .map_err(|_| ProtocolError::internal("legacy identity encoding failed"))?;

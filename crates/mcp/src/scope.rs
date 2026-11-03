@@ -152,6 +152,22 @@ impl ScopeBook {
         bind_reverse_scope(origin, &inner.source)
     }
 
+    /// Keep generation and consumer ownership stable until the callback has
+    /// admitted its derived notification. An unassociated shared stream is
+    /// refused rather than guessed to belong to one consumer.
+    pub fn with_bound<T>(
+        &self,
+        origin: ReverseOrigin<'_>,
+        apply: impl FnOnce(ReverseScope) -> T,
+    ) -> Result<T, ReverseBindError> {
+        let mut inner = self.lock();
+        inner.source.consumers = (self.consumer_count)();
+        let scope = bind_reverse_scope(origin, &inner.source)?;
+        let result = apply(scope);
+        drop(inner);
+        Ok(result)
+    }
+
     pub fn generation(&self) -> u64 {
         self.lock().source.generation
     }

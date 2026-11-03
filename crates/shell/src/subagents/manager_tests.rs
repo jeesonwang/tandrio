@@ -29,13 +29,18 @@ struct Fixture {
 }
 
 impl Fixture {
-    async fn new() -> Self { Self::with_script(Vec::new()).await }
+    async fn new() -> Self {
+        Self::with_script(Vec::new()).await
+    }
 
     async fn with_script(responses: Vec<sampler::ScriptedResponse>) -> Self {
         Self::with_script_and_subagents(responses, false).await
     }
 
-    async fn with_script_and_subagents(responses: Vec<sampler::ScriptedResponse>, subagents: bool) -> Self {
+    async fn with_script_and_subagents(
+        responses: Vec<sampler::ScriptedResponse>,
+        subagents: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let chat = ChatStateHandle::spawn(dir.path().join("parent.jsonl"), "sys".into())
             .await
@@ -110,7 +115,10 @@ async fn replayed_start_does_not_resurrect_an_actor_finished_turn() {
     fixture
         .view
         .set_live(SubagentStatus::Running, Some("b".into()));
-    fixture.view.admission.set_queue(None, None, false, false, None);
+    fixture
+        .view
+        .admission
+        .set_queue(None, None, false, false, None);
     let mut partial = "old partial output".to_string();
     apply_child_event(
         &fixture.manager.shared,
@@ -158,7 +166,11 @@ async fn terminal_notice_does_not_clear_actor_admission() {
         "aa",
         "a",
         SubagentNoticeStatus::Completed,
-        None, SettlementFunding { workspace: None, source: None },
+        None,
+        SettlementFunding {
+            workspace: None,
+            source: None,
+        },
     );
 
     let actor_key = fixture.view.admission.running_key();
@@ -192,8 +204,12 @@ async fn terminal_publication_waits_for_snapshot_readers() {
                 "aa",
                 "a",
                 SubagentNoticeStatus::Completed,
-                None, SettlementFunding { workspace: None, source: None },
-    );
+                None,
+                SettlementFunding {
+                    workspace: None,
+                    source: None,
+                },
+            );
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         // lookup/list hold this state lock while reading the live id and status.
@@ -317,7 +333,11 @@ async fn stop_keeps_the_submission_id_of_a_turn_already_queued() {
         "aa",
         "new",
         SubagentNoticeStatus::Completed,
-        None, SettlementFunding { workspace: None, source: None },
+        None,
+        SettlementFunding {
+            workspace: None,
+            source: None,
+        },
     );
     fixture
         .manager
@@ -467,7 +487,8 @@ async fn cancelled_reload_retries_a_rejected_notice_before_the_tombstone() {
             pinned: false,
             checkpoint_id: None,
             accepted: true,
-            accepted_submission: Some("seg".into()), reload_notice_workspace: None,
+            accepted_submission: Some("seg".into()),
+            reload_notice_workspace: None,
             config: None,
             preserve_record: true,
             committed: false,
@@ -590,7 +611,11 @@ async fn terminal_summary_follows_the_current_segment() {
         "aa",
         "seg",
         SubagentNoticeStatus::Completed,
-        Some(("finished segment".into(), false)), SettlementFunding { workspace: None, source: None },
+        Some(("finished segment".into(), false)),
+        SettlementFunding {
+            workspace: None,
+            source: None,
+        },
     );
     let current = fixture.manager.lookup("aa").expect("current");
     assert_eq!(current.message.as_deref(), Some("finished segment"));
@@ -609,7 +634,11 @@ async fn terminal_summary_follows_the_current_segment() {
         "aa",
         "seg",
         SubagentNoticeStatus::Failed,
-        Some(("stale failure".into(), true)), SettlementFunding { workspace: None, source: None },
+        Some(("stale failure".into(), true)),
+        SettlementFunding {
+            workspace: None,
+            source: None,
+        },
     );
     let kept = fixture.manager.lookup("aa").expect("newer segment");
     fixture.stop().await;
@@ -735,7 +764,8 @@ async fn pending_cache_protection_survives_pressure_and_cleanup_releases_the_slo
         pinned: false,
         checkpoint_id: None,
         accepted: false,
-        accepted_submission: None, reload_notice_workspace: None,
+        accepted_submission: None,
+        reload_notice_workspace: None,
         config: Some(config.clone()),
         preserve_record: false,
         committed: false,
@@ -753,7 +783,9 @@ async fn pending_cache_protection_survives_pressure_and_cleanup_releases_the_slo
         for index in 0..64 {
             let historical_id = format!("{index:032x}");
             historical.snapshot.agent_id = historical_id.clone();
-            state.records.insert(historical_id, historical.clone().into());
+            state
+                .records
+                .insert(historical_id, historical.clone().into());
         }
         trim_record_cache(&mut state);
         assert!(
@@ -2282,6 +2314,7 @@ async fn completion_before_start_settles_queued_identity_without_touching_runnin
                 &mut partial,
                 &mut noticed,
                 SessionEvent::PromptCompletedBeforeStart {
+                    report_idle: false,
                     prompt_id: "b".into(),
                     outcome: outcome.clone()
                 },
@@ -2303,7 +2336,10 @@ async fn completion_before_start_settles_queued_identity_without_touching_runnin
         assert!(items.iter().any(|item| matches!(item, protocol::ConversationItem::SubagentNotice(notice) if notice.submission_id == "b" && notice.message != "still running a")));
         // A later accepted queued operation fails before start after A has
         // actually ended. Its terminal status must replace the old live A.
-        fixture.view.admission.set_queue(None, None, false, false, None);
+        fixture
+            .view
+            .admission
+            .set_queue(None, None, false, false, None);
         *fixture.view.shown_segment.lock().unwrap() = Some("c".into());
         assert!(
             apply_child_event(
@@ -2313,6 +2349,7 @@ async fn completion_before_start_settles_queued_identity_without_touching_runnin
                 &mut partial,
                 &mut noticed,
                 SessionEvent::PromptCompletedBeforeStart {
+                    report_idle: false,
                     prompt_id: "c".into(),
                     outcome
                 },
@@ -2337,7 +2374,8 @@ async fn inherited_child_prepares_completion_before_acceptance() {
     let fixture = Fixture::new().await;
     let budget = protocol::ContentBudget::new(64, 512 * 1024);
     let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-        crate::EventProcessingEstimate { workspace_items: 0,
+        crate::EventProcessingEstimate {
+            workspace_items: 0,
             workspace_bytes: 1024,
             retained_growth: 0,
         }
@@ -2355,6 +2393,7 @@ async fn inherited_child_prepares_completion_before_acceptance() {
         fixture.handle.file_op_lock().unwrap(),
     ));
     let inherited = crate::SessionInheritance {
+        authorized_workspace: Some(workspace.clone()),
         workspace,
         backends: crate::ToolBackends {
             files: files.clone(),
@@ -2407,7 +2446,8 @@ async fn child_terminal_reuses_exact_workspace_through_supervisor_receipt() {
         let fixture = Fixture::new().await;
         let budget = protocol::ContentBudget::new(16, 128 * 1024);
         let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-            crate::EventProcessingEstimate { workspace_items: 0,
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
                 workspace_bytes: 1024,
                 retained_growth: 0,
             }
@@ -2423,8 +2463,12 @@ async fn child_terminal_reuses_exact_workspace_through_supervisor_receipt() {
                 budget.clone(),
                 admission.clone(),
             ));
-        parent_sender.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(),
-            &fixture._dir.path().join("parent.jsonl"), 0);
+        parent_sender.bind_identity(
+            &fixture.handle.session_id(),
+            &fixture.handle.session_id(),
+            &fixture._dir.path().join("parent.jsonl"),
+            0,
+        );
         let mut parent_events = fixture.handle.subscribe().unwrap();
         let context =
             crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child-native").unwrap();
@@ -2501,10 +2545,17 @@ async fn child_terminal_reuses_exact_workspace_through_supervisor_receipt() {
                 }
             ));
             let source_owner = parent_events.last_source().expect("root source owner");
-            let presentation = parent_events.processing_presentation(parent_events.last_write_token()).unwrap();
-            assert!(Arc::ptr_eq(&source_owner, presentation.root_source.as_ref().unwrap()),
-                "normal, buffered and stop-drain keep the preaccepted root Arc");
-            assert_eq!(source_owner.display_source().owner.session_id, fixture.handle.session_id());
+            let presentation = parent_events
+                .processing_presentation(parent_events.last_write_token())
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&source_owner, presentation.root_source.as_ref().unwrap()),
+                "normal, buffered and stop-drain keep the preaccepted root Arc"
+            );
+            assert_eq!(
+                source_owner.display_source().owner.session_id,
+                fixture.handle.session_id()
+            );
             let token = parent_events.last_write_token().unwrap();
             let workspace = parent_events
                 .processing_workspace(Some(token))
@@ -2573,19 +2624,50 @@ async fn stale_terminal_does_not_publish_the_new_running_snapshot() {
         install_resident(&fixture, "aa", "new").await;
         let mut events = fixture.handle.subscribe().unwrap();
         while events.try_recv().is_ok() {}
-        fixture.view.admission.set_queue(Some("new".into()), None, false, false, None);
-        fixture.view.set_live(SubagentStatus::Running, Some("new".into()));
+        fixture
+            .view
+            .admission
+            .set_queue(Some("new".into()), None, false, false, None);
+        fixture
+            .view
+            .set_live(SubagentStatus::Running, Some("new".into()));
         *fixture.view.shown_segment.lock().unwrap() = Some("old".into());
-        let settle = if before_start { settle_before_start_status } else { settle_segment_status };
-        settle(&fixture.manager.shared, &fixture.view, "aa", "old",
-            SubagentNoticeStatus::Completed, Some(("old result".into(), false)), SettlementFunding { workspace: None, source: None });
+        let settle = if before_start {
+            settle_before_start_status
+        } else {
+            settle_segment_status
+        };
+        settle(
+            &fixture.manager.shared,
+            &fixture.view,
+            "aa",
+            "old",
+            SubagentNoticeStatus::Completed,
+            Some(("old result".into(), false)),
+            SettlementFunding {
+                workspace: None,
+                source: None,
+            },
+        );
         let mut updates = Vec::new();
         while let Ok(event) = events.try_recv() {
-            if matches!(event, SessionEvent::SubagentUpdated { .. }) { updates.push(event); }
+            if matches!(event, SessionEvent::SubagentUpdated { .. }) {
+                updates.push(event);
+            }
         }
-        fixture.manager.shared.state.lock().unwrap().runtimes.remove("aa");
+        fixture
+            .manager
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .runtimes
+            .remove("aa");
         fixture.stop().await;
-        assert!(updates.is_empty(), "stale terminal must not publish the current full snapshot: {updates:?}");
+        assert!(
+            updates.is_empty(),
+            "stale terminal must not publish the current full snapshot: {updates:?}"
+        );
     }
 }
 
@@ -2593,7 +2675,9 @@ async fn stale_terminal_does_not_publish_the_new_running_snapshot() {
 async fn terminal_notice_fanout_uses_original_workspace_without_copying_large_metadata() {
     let fixture = Fixture::new().await;
     install_resident(&fixture, "aa", "seg").await;
-    fixture.view.set_live(SubagentStatus::Running, Some("seg".into()));
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("seg".into()));
     {
         let mut state = fixture.manager.shared.state.lock().unwrap();
         let record = &mut state.records.get_mut("aa").unwrap().record;
@@ -2602,36 +2686,89 @@ async fn terminal_notice_fanout_uses_original_workspace_without_copying_large_me
     }
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
     let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-        crate::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 0, retained_growth: 0 }
-    }).unwrap();
+        crate::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 0,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
     fixture.handle.items().await.unwrap();
     let mut events = fixture.handle.subscribe().unwrap();
-    while events.try_recv().is_ok() { events.finish_write(); }
-    let sender = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
+    let sender = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
     let workspace = protocol::ContentWorkspace::reserve_with_items(&budget, 4, 32 * 1024).unwrap();
     let snapshot = budget.snapshot();
-    let pressure = budget.try_reserve(snapshot.max_items - snapshot.items, snapshot.max_bytes - snapshot.bytes).unwrap();
-    let result = protocol::with_content_workspace(Some(workspace.clone()), publish_parent_notice_kind(
-        fixture.manager.shared.clone(), fixture.view.clone(),
-        SubagentNoticeDraft { agent_id: "aa".into(), submission_id: "seg".into(),
-            status: SubagentNoticeStatus::Completed, message: "finished".into(), result_truncated: false }.into(), false, Some(workspace.clone())
-    )).await;
+    let pressure = budget
+        .try_reserve(
+            snapshot.max_items - snapshot.items,
+            snapshot.max_bytes - snapshot.bytes,
+        )
+        .unwrap();
+    let result = protocol::with_content_workspace(
+        Some(workspace.clone()),
+        publish_parent_notice_kind(
+            fixture.manager.shared.clone(),
+            fixture.view.clone(),
+            SubagentNoticeDraft {
+                agent_id: "aa".into(),
+                submission_id: "seg".into(),
+                status: SubagentNoticeStatus::Completed,
+                message: "finished".into(),
+                result_truncated: false,
+            }
+            .into(),
+            false,
+            Some(workspace.clone()),
+        ),
+    )
+    .await;
     assert!(result.is_ok());
     let mut delivered = false;
     while let Ok(update) = events.try_recv() {
         if let SessionEvent::SubagentStatusChanged { patch } = &update {
-            delivered |= patch.agent_id == "aa" && patch.submission_id.as_deref() == Some("seg") && patch.status == SubagentStatus::Completed;
+            delivered |= patch.agent_id == "aa"
+                && patch.submission_id.as_deref() == Some("seg")
+                && patch.status == SubagentStatus::Completed;
             assert_eq!(patch.message.as_deref(), Some("finished"));
-            assert!(Arc::ptr_eq(&events.processing_workspace(events.last_write_token()).unwrap(), &workspace));
+            assert!(Arc::ptr_eq(
+                &events
+                    .processing_workspace(events.last_write_token())
+                    .unwrap(),
+                &workspace
+            ));
         }
         events.finish_write();
     }
     drop(pressure);
-    fixture.manager.shared.state.lock().unwrap().runtimes.remove("aa");
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .remove("aa");
     fixture.stop().await;
-    drop(events); drop(sender); drop(admission); drop(workspace);
-    assert!(delivered, "necessary terminal fanout was lost despite prepaid original workspace");
+    drop(events);
+    drop(sender);
+    drop(admission);
+    drop(workspace);
+    assert!(
+        delivered,
+        "necessary terminal fanout was lost despite prepaid original workspace"
+    );
     assert_eq!(budget.snapshot().bytes, 0);
 }
 
@@ -2642,25 +2779,74 @@ async fn targeted_live_association_pays_hidden_activity_without_cloning_other_re
     install_resident(&fixture, "bb", "other").await;
     {
         let mut state = fixture.manager.shared.state.lock().unwrap();
-        state.records.get_mut("bb").unwrap().record.snapshot.task_line = Some("unrelated".repeat(200_000));
+        state
+            .records
+            .get_mut("bb")
+            .unwrap()
+            .record
+            .snapshot
+            .task_line = Some("unrelated".repeat(200_000));
         let snapshot = &mut state.records.get_mut("aa").unwrap().record.snapshot;
         snapshot.task_line = Some("actual title".into());
         snapshot.activity_summary = Some("activity".repeat(2000));
     }
     let budget = protocol::ContentBudget::new(32, 64 * 1024);
-    let tree = fixture.manager.association(&fixture.handle.session_path(), "aa", false, budget.clone()).await.unwrap();
+    let tree = fixture
+        .manager
+        .association(&fixture.handle.session_path(), "aa", false, budget.clone())
+        .await
+        .unwrap();
     assert_eq!(tree.entries.len(), 1);
-    assert_eq!(tree.entries[0].snapshot.task_line.as_deref(), Some("actual title"));
-    assert_eq!(tree.entries[0].snapshot.activity_summary.as_ref().unwrap().len(), 16000);
+    assert_eq!(
+        tree.entries[0].snapshot.task_line.as_deref(),
+        Some("actual title")
+    );
+    assert_eq!(
+        tree.entries[0]
+            .snapshot
+            .activity_summary
+            .as_ref()
+            .unwrap()
+            .len(),
+        16000
+    );
     assert!(budget.snapshot().bytes >= 16000);
-    drop(tree); assert_eq!(budget.snapshot().bytes, 0);
-    fixture.manager.shared.state.lock().unwrap().records.get_mut("aa").unwrap().record.snapshot.activity_summary = Some("huge".repeat(100_000));
-    assert!(fixture.manager.association(&fixture.handle.session_path(), "aa", false, budget.clone()).await.is_err());
+    drop(tree);
     assert_eq!(budget.snapshot().bytes, 0);
-    let tree = fixture.manager.association(&fixture.handle.session_path(), "aa", true, budget.clone()).await.unwrap();
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .records
+        .get_mut("aa")
+        .unwrap()
+        .record
+        .snapshot
+        .activity_summary = Some("huge".repeat(100_000));
+    assert!(fixture
+        .manager
+        .association(&fixture.handle.session_path(), "aa", false, budget.clone())
+        .await
+        .is_err());
+    assert_eq!(budget.snapshot().bytes, 0);
+    let tree = fixture
+        .manager
+        .association(&fixture.handle.session_path(), "aa", true, budget.clone())
+        .await
+        .unwrap();
     assert!(tree.entries[0].snapshot.activity_summary.is_none());
-    drop(tree); assert_eq!(budget.snapshot().bytes, 0);
-    fixture.manager.shared.state.lock().unwrap().runtimes.clear();
+    drop(tree);
+    assert_eq!(budget.snapshot().bytes, 0);
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .clear();
     fixture.stop().await;
 }
 
@@ -2668,7 +2854,12 @@ async fn targeted_live_association_pays_hidden_activity_without_cloning_other_re
 async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
     let fixture = Fixture::new().await;
     install_resident(&fixture, "aa", "seg").await;
-    let path = fixture.manager.shared.store.directory().join(format!("{}.jsonl", uuid::Uuid::now_v7()));
+    let path = fixture
+        .manager
+        .shared
+        .store
+        .directory()
+        .join(format!("{}.jsonl", uuid::Uuid::now_v7()));
     std::fs::write(&path, "").unwrap();
     {
         let mut state = fixture.manager.shared.state.lock().unwrap();
@@ -2679,17 +2870,39 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
     }
     fixture.handle.items().await.unwrap();
     let mut events = fixture.handle.subscribe().unwrap();
-    while events.try_recv().is_ok() { events.finish_write(); }
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
-    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| crate::EventProcessingEstimate { workspace_items: 0,
-        workspace_bytes: 32 * 1024, retained_growth: 0,
-    }).unwrap();
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        crate::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 32 * 1024,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
     let weak = Arc::downgrade(&fixture.manager.shared);
     let provider_budget = budget.clone();
-    admission.set_presentation_provider(move |event, inherited| { let shared = weak.upgrade().ok_or(())?; prepare_presentation(&shared, event, &provider_budget, inherited) });
-    let sender = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
-    sender.send(SessionEvent::SubagentUpdated { snapshot: fixture.manager.lookup("aa").unwrap() }).unwrap();
+    admission.set_presentation_provider(move |event, inherited| {
+        let shared = weak.upgrade().ok_or(())?;
+        prepare_presentation(&shared, event, &provider_budget, inherited)
+    });
+    let sender = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+    sender
+        .send(SessionEvent::SubagentUpdated {
+            snapshot: fixture.manager.lookup("aa").unwrap(),
+        })
+        .unwrap();
     let first = events.recv().await.unwrap();
     let token = events.last_write_token().unwrap();
     let presentation = events.processing_presentation(Some(token)).unwrap();
@@ -2703,34 +2916,81 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
         snapshot.activity_summary = Some("later giant activity".repeat(100_000));
     }
     let usage = budget.snapshot();
-    let pressure = budget.try_reserve(0, usage.max_bytes - usage.bytes).unwrap();
-    assert_eq!(accepted.association.snapshot.task_line.as_deref(), Some("accepted title"));
-    assert_eq!(accepted.association.snapshot.activity_summary.as_deref(), Some("accepted activity"));
-    let terminal = SessionEvent::SubagentStatusChanged { patch: tools::SubagentStatusPatch {
-        agent_id: "aa".into(), submission_id: Some("seg".into()), status: SubagentStatus::Completed,
-        resident: true, reloadable: true, message: Some("done".into()), result_truncated: false, cancellable: false,
-    }};
-    let source = workspace.take(1, crate::session::event_payload_bytes(&terminal)).unwrap();
-    fixture.manager.shared.parent.events.send_prepaid(terminal, workspace.clone(), source, accepted_source).unwrap();
-    assert!(matches!(events.recv().await, Some(SessionEvent::SubagentStatusChanged { .. })));
-    let terminal_presentation = events.processing_presentation(events.last_write_token()).unwrap();
-    assert!(Arc::ptr_eq(&accepted, &terminal_presentation.associations[0]));
+    let pressure = budget
+        .try_reserve(0, usage.max_bytes - usage.bytes)
+        .unwrap();
+    assert_eq!(
+        accepted.association.snapshot.task_line.as_deref(),
+        Some("accepted title")
+    );
+    assert_eq!(
+        accepted.association.snapshot.activity_summary.as_deref(),
+        Some("accepted activity")
+    );
+    let terminal = SessionEvent::SubagentStatusChanged {
+        patch: tools::SubagentStatusPatch {
+            agent_id: "aa".into(),
+            submission_id: Some("seg".into()),
+            status: SubagentStatus::Completed,
+            resident: true,
+            reloadable: true,
+            message: Some("done".into()),
+            result_truncated: false,
+            cancellable: false,
+        },
+    };
+    let source = workspace
+        .take(1, crate::session::event_payload_bytes(&terminal))
+        .unwrap();
+    fixture
+        .manager
+        .shared
+        .parent
+        .events
+        .send_prepaid(terminal, workspace.clone(), source, accepted_source)
+        .unwrap();
+    assert!(matches!(
+        events.recv().await,
+        Some(SessionEvent::SubagentStatusChanged { .. })
+    ));
+    let terminal_presentation = events
+        .processing_presentation(events.last_write_token())
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &accepted,
+        &terminal_presentation.associations[0]
+    ));
     events.finish_write_token(events.last_write_token().unwrap());
     events.finish_write_token(token);
-    drop((first, pressure, presentation, terminal_presentation, accepted, workspace));
-    fixture.manager.shared.state.lock().unwrap().runtimes.clear();
+    drop((
+        first,
+        pressure,
+        presentation,
+        terminal_presentation,
+        accepted,
+        workspace,
+    ));
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .clear();
     fixture.view.presentation.lock().unwrap().take();
     fixture.stop().await;
     drop((events, sender, admission));
     assert_eq!(budget.snapshot().bytes, 0);
 }
 
-
 #[tokio::test]
 async fn manager_snapshot_is_paid_before_presentation_preparation() {
     let fixture = Fixture::new().await;
     install_resident(&fixture, "aa", "seg").await;
-    fixture.view.set_live(SubagentStatus::Running, Some("live-submission".repeat(256)));
+    fixture
+        .view
+        .set_live(SubagentStatus::Running, Some("live-submission".repeat(256)));
     let expected = {
         let mut state = fixture.manager.shared.state.lock().unwrap();
         let snapshot = &mut state.records.get_mut("aa").unwrap().record.snapshot;
@@ -2740,11 +3000,18 @@ async fn manager_snapshot_is_paid_before_presentation_preparation() {
     };
     fixture.handle.items().await.unwrap();
     let mut events = fixture.handle.subscribe().unwrap();
-    while events.try_recv().is_ok() { events.finish_write(); }
+    while events.try_recv().is_ok() {
+        events.finish_write();
+    }
     let budget = protocol::ContentBudget::new(32, 256 * 1024);
-    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| crate::EventProcessingEstimate { workspace_items: 0,
-        workspace_bytes: 0, retained_growth: 0,
-    }).unwrap();
+    let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        crate::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 0,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
     let before = Arc::new(AtomicUsize::new(0));
     let observed = Arc::new(AtomicUsize::new(0));
     let provider_budget = budget.clone();
@@ -2752,30 +3019,108 @@ async fn manager_snapshot_is_paid_before_presentation_preparation() {
     let provider_observed = observed.clone();
     admission.set_presentation_provider(move |event, _| {
         if matches!(event, SessionEvent::SubagentUpdated { .. }) {
-            provider_observed.store(provider_budget.snapshot().bytes.saturating_sub(provider_before.load(Ordering::SeqCst)), Ordering::SeqCst);
+            provider_observed.store(
+                provider_budget
+                    .snapshot()
+                    .bytes
+                    .saturating_sub(provider_before.load(Ordering::SeqCst)),
+                Ordering::SeqCst,
+            );
         }
         Ok(None)
     });
-    let sender = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+    let sender = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
     before.store(budget.snapshot().bytes, Ordering::SeqCst);
     emit_subagent_updated(&fixture.manager.shared, "aa");
     let snapshot = match events.recv().await.unwrap() {
         SessionEvent::SubagentUpdated { snapshot } => snapshot,
         event => panic!("expected actual snapshot source: {event:?}"),
     };
-    assert_eq!(snapshot.submission_id.as_deref(), Some("live-submission".repeat(256).as_str()));
+    assert_eq!(
+        snapshot.submission_id.as_deref(),
+        Some("live-submission".repeat(256).as_str())
+    );
     assert!(observed.load(Ordering::SeqCst) >= expected,
         "independent full snapshot must be paid before provider reads: observed={} required={expected}", observed.load(Ordering::SeqCst));
     drop(snapshot);
     events.finish_write();
     assert_eq!(budget.snapshot().bytes, before.load(Ordering::SeqCst));
-    fixture.manager.shared.state.lock().unwrap().runtimes.clear();
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .clear();
     fixture.stop().await;
     drop((events, sender, admission));
     assert_eq!(budget.snapshot().bytes, 0);
 }
 
+#[tokio::test]
+async fn reloaded_child_path_mode_follows_the_inherited_workspace() {
+    let fixture = Fixture::new().await;
+    for (namespace, expect_remote) in [("remote-workspace", true), ("native", false)] {
+        let workspace = protocol::WorkspaceIdentity::new(
+            namespace.into(),
+            fixture._dir.path().to_owned(),
+            vec![],
+        )
+        .unwrap();
+        let files = Arc::new(tools::NativeFileBackend::new(
+            workspace.clone(),
+            tools::SessionPolicy::default(),
+            fixture.handle.file_op_lock().unwrap(),
+        ));
+        let inherited = crate::SessionInheritance {
+            authorized_workspace: Some(workspace.clone()),
+            workspace,
+            backends: crate::ToolBackends {
+                files: files.clone(),
+                discovery_files: files,
+                commands: Arc::new(tools::NativeCommandBackend::new()),
+            },
+            budget: None,
+            discovery: None,
+            interaction: None,
+        };
+        let factory = ChildSessionFactory::new(
+            fixture.handle.permission(),
+            fixture.handle.file_op_lock().unwrap(),
+            fixture.manager.shared.store.directory().to_owned(),
+        )
+        .with_inherited(inherited)
+        .with_sampler_factory(|_| scripted_handle(Vec::new()).0);
+        let mut saved = fixture.manager.shared.parent.snapshot().await.unwrap();
+        // The inherited workspace, not a persisted policy flag, is authority.
+        saved.policy.policy = saved
+            .policy
+            .policy
+            .clone()
+            .with_workspace_path_mode(!expect_remote);
+        let child = factory.create(saved.clone()).await.unwrap();
+        assert_eq!(child.policy().policy.uses_remote_paths(), expect_remote);
+        let path = child.session_path();
+        child.shutdown().await.unwrap();
+        child.shutdown_history().await.unwrap();
+        drop(child);
+        let child = factory.reload(saved, path).await.unwrap();
+        assert_eq!(child.policy().policy.uses_remote_paths(), expect_remote);
+        child.shutdown().await.unwrap();
+        child.shutdown_history().await.unwrap();
+    }
+    fixture.stop().await;
+}
 
 #[tokio::test]
 async fn native_snapshots_actual_inherited_child_reader_survives_mutation_and_close() {
@@ -2801,6 +3146,7 @@ async fn native_snapshots_actual_inherited_child_reader_survives_mutation_and_cl
         fixture.handle.file_op_lock().unwrap(),
     ));
     let inherited = crate::SessionInheritance {
+        authorized_workspace: Some(workspace.clone()),
         workspace,
         backends: crate::ToolBackends {
             files: files.clone(),
@@ -2824,6 +3170,10 @@ async fn native_snapshots_actual_inherited_child_reader_survives_mutation_and_cl
     .with_sampler_factory(|_| scripted_handle(Vec::new()).0);
     let config = fixture.manager.shared.parent.snapshot().await.unwrap();
     let child = factory.create(config).await.unwrap();
+    assert!(
+        child.policy().policy.uses_remote_paths(),
+        "child policy must derive remote path semantics from the inherited workspace"
+    );
     let body = "actual child reader".repeat(512);
     child
         .push_item(protocol::ConversationItem::system_reminder(&body))
@@ -2869,6 +3219,7 @@ async fn native_request_actual_inherited_child_sampler_uses_same_ledger() {
         fixture.handle.file_op_lock().unwrap(),
     ));
     let inherited = crate::SessionInheritance {
+        authorized_workspace: Some(workspace.clone()),
         workspace,
         backends: crate::ToolBackends {
             files: files.clone(),
@@ -2945,28 +3296,58 @@ async fn native_request_actual_inherited_child_sampler_uses_same_ledger() {
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
 }
 
-
 async fn supervisor_storage_barrier(sender: &crate::SessionEventSender) {
     let (done, received) = oneshot::channel();
-    sender.send(SessionEvent::ForkBarrier { done: Arc::new(Mutex::new(Some(done))) }).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), received).await.unwrap().unwrap();
+    sender
+        .send(SessionEvent::ForkBarrier {
+            done: Arc::new(Mutex::new(Some(done))),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), received)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
 async fn supervisor_storage_survives_source_retirement_and_clear() {
-    for (entry, queued_error) in [("normal", false), ("normal", true), ("buffered", false), ("buffered", true), ("stop-drain", false), ("stop-drain", true)] {
+    for (entry, queued_error) in [
+        ("normal", false),
+        ("normal", true),
+        ("buffered", false),
+        ("buffered", true),
+        ("stop-drain", false),
+        ("stop-drain", true),
+    ] {
         let fixture = Fixture::new().await;
         let budget = protocol::ContentBudget::new(32, 256 * 1024);
         let observed = Arc::new(AtomicUsize::new(0));
         let observed_estimate = observed.clone();
         let admission = crate::EventProcessingAdmission::new(budget.clone(), move |_, retained| {
             observed_estimate.store(retained, Ordering::SeqCst);
-            crate::EventProcessingEstimate { workspace_items: 2, workspace_bytes: 1024, retained_growth: 0 }
-        }).unwrap();
-        let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-            .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
-        parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(),
-            &fixture._dir.path().join("parent.jsonl"), 0);
+            crate::EventProcessingEstimate {
+                workspace_items: 2,
+                workspace_bytes: 1024,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let parent = fixture
+            .handle
+            .event_sender()
+            .unwrap()
+            .frozen_test_sender()
+            .unwrap()
+            .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+                budget.clone(),
+                admission.clone(),
+            ));
+        parent.bind_identity(
+            &fixture.handle.session_id(),
+            &fixture.handle.session_id(),
+            &fixture._dir.path().join("parent.jsonl"),
+            0,
+        );
         let mut parent_events = fixture.handle.subscribe().unwrap();
         let full_text = "界".repeat(4000);
         let expected_full = full_text.clone();
@@ -2974,61 +3355,149 @@ async fn supervisor_storage_survives_source_retirement_and_clear() {
             let mut mirrored = String::new();
             while let Some(event) = parent_events.recv().await {
                 if let SessionEvent::SubagentTranscript { event, written, .. } = event {
-                    if let SessionEvent::TextDelta { text } = *event { mirrored.push_str(&text); }
+                    if let SessionEvent::TextDelta { text } = *event {
+                        mirrored.push_str(&text);
+                    }
                     parent_events.finish_write();
-                    if let Some(written) = written { written.confirm(crate::SubagentWriteStatus::Written); }
-                } else { parent_events.finish_write(); }
+                    if let Some(written) = written {
+                        written.confirm(crate::SubagentWriteStatus::Written);
+                    }
+                } else {
+                    parent_events.finish_write();
+                }
             }
             mirrored
         });
-        let context = crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child").unwrap();
+        let context =
+            crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child").unwrap();
         let (sender, events) = crate::session_event_channel();
-        sender.bind_identity("child", "child", &fixture._dir.path().join("child.jsonl"), 0);
-        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), context.clone()));
-        sender.send(SessionEvent::TextDelta { text: full_text }).unwrap();
+        sender.bind_identity(
+            "child",
+            "child",
+            &fixture._dir.path().join("child.jsonl"),
+            0,
+        );
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(
+            budget.clone(),
+            context.clone(),
+        ));
+        sender
+            .send(SessionEvent::TextDelta { text: full_text })
+            .unwrap();
         sender.prepare_completion("queued").unwrap().commit();
-        sender.send(SessionEvent::PromptCompletedBeforeStart { prompt_id: "queued".into(), outcome: if queued_error {
-            TurnOutcome::Error { message: "queued failed".into() }
-        } else { TurnOutcome::Cancelled } }).unwrap();
+        sender
+            .send(SessionEvent::PromptCompletedBeforeStart {
+                report_idle: false,
+                prompt_id: "queued".into(),
+                outcome: if queued_error {
+                    TurnOutcome::Error {
+                        message: "queued failed".into(),
+                    }
+                } else {
+                    TurnOutcome::Cancelled
+                },
+            })
+            .unwrap();
         sender.prepare_completion("seg").unwrap().commit();
         sender.set_turn_generation("seg", 1);
-        sender.send_turn_ended("seg", &TurnOutcome::Cancelled).unwrap();
-        let hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+        sender
+            .send_turn_ended("seg", &TurnOutcome::Cancelled)
+            .unwrap();
+        let hold = NoticePublishHold {
+            persisted: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
         let persisted = hold.persisted.notified();
-        fixture.manager.shared.parent.set_notice_publish_hold(Some(hold.clone()));
+        fixture
+            .manager
+            .shared
+            .parent
+            .set_notice_publish_hold(Some(hold.clone()));
         let gate = Arc::new(CommitGate::new());
         let stop = CancellationToken::new();
-        if entry != "buffered" { gate.open(); }
-        if entry == "stop-drain" { stop.cancel(); }
-        let accepted = budget.snapshot();
-        let pressure = budget.try_reserve(accepted.max_items - accepted.items, accepted.max_bytes - accepted.bytes).unwrap();
-        let task = tokio::spawn(supervise_child(fixture.manager.shared.clone(), "aa".into(), events,
-            gate.clone(), fixture.view.clone(), stop.clone()));
-        if entry == "buffered" {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while sender.downgrade().pending_content_bytes() != 0 { tokio::task::yield_now().await; }
-            }).await.unwrap();
+        if entry != "buffered" {
             gate.open();
         }
-        tokio::time::timeout(Duration::from_secs(2), persisted).await.unwrap();
+        if entry == "stop-drain" {
+            stop.cancel();
+        }
+        let accepted = budget.snapshot();
+        let pressure = budget
+            .try_reserve(
+                accepted.max_items - accepted.items,
+                accepted.max_bytes - accepted.bytes,
+            )
+            .unwrap();
+        let task = tokio::spawn(supervise_child(
+            fixture.manager.shared.clone(),
+            "aa".into(),
+            events,
+            gate.clone(),
+            fixture.view.clone(),
+            stop.clone(),
+        ));
+        if entry == "buffered" {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while sender.downgrade().pending_content_bytes() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            gate.open();
+        }
+        tokio::time::timeout(Duration::from_secs(2), persisted)
+            .await
+            .unwrap();
         // A queued operation's before-start notice cannot clear the running
         // turn's partial, even when that queued operation failed or cancelled.
-        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
-        assert_eq!(observed.load(Ordering::SeqCst), 8193 + std::mem::size_of::<NoticedPrompt>() + "queued".len()
-            + "aa".len() + 2 * "queued".len() + if queued_error { "queued failed".len() } else { CANCELLED_BODY.len() });
-        let final_hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+            prompt_id: "probe".into(),
+            text: String::new(),
+            skill_name: None,
+        });
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            8193 + std::mem::size_of::<NoticedPrompt>()
+                + "queued".len()
+                + "aa".len()
+                + 2 * "queued".len()
+                + if queued_error {
+                    "queued failed".len()
+                } else {
+                    CANCELLED_BODY.len()
+                }
+        );
+        let final_hold = NoticePublishHold {
+            persisted: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
         let final_persisted = final_hold.persisted.notified();
-        fixture.manager.shared.parent.set_notice_publish_hold(Some(final_hold.clone()));
+        fixture
+            .manager
+            .shared
+            .parent
+            .set_notice_publish_hold(Some(final_hold.clone()));
         hold.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), final_persisted).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), final_persisted)
+            .await
+            .unwrap();
         // Text and before-start sources are retired. The running cancellation
         // has been durably appended, but its independent partial/key storage lives.
-        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+            prompt_id: "probe".into(),
+            text: String::new(),
+            skill_name: None,
+        });
         let retained_before_clear = observed.load(Ordering::SeqCst);
         drop(pressure);
-        let supervisor_storage = 8193 + 2 * std::mem::size_of::<NoticedPrompt>() + "queued".len() + "seg".len();
-        assert_eq!(retained_before_clear, supervisor_storage + "aa".len() + 2 * "seg".len() + 8190,
-            "real String capacity and two actual noticed Boxes/Strings must each remain paid");
+        let supervisor_storage =
+            8193 + 2 * std::mem::size_of::<NoticedPrompt>() + "queued".len() + "seg".len();
+        assert_eq!(
+            retained_before_clear,
+            supervisor_storage + "aa".len() + 2 * "seg".len() + 8190,
+            "real String capacity and two actual noticed Boxes/Strings must each remain paid"
+        );
         eprintln!("storage phase={entry}/queued-error={queued_error}/source-retired-before-callback retained={retained_before_clear} budget_bytes={}", budget.snapshot().bytes);
         assert!(retained_before_clear >= 8193,
             "{entry}: producer omitted actual partial/noticed storage after source retirement: {retained_before_clear}");
@@ -3036,14 +3505,29 @@ async fn supervisor_storage_survives_source_retirement_and_clear() {
         final_hold.release.notify_one();
         if entry != "stop-drain" {
             supervisor_storage_barrier(&sender).await;
-            admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+            admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+                prompt_id: "probe".into(),
+                text: String::new(),
+                skill_name: None,
+            });
             assert_eq!(observed.load(Ordering::SeqCst), supervisor_storage + "seg".len(),
                 "clear keeps partial/key allocations; callback copies retire, actual view ID stays paid");
             stop.cancel();
         }
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
-        assert_eq!(observed.load(Ordering::SeqCst), "seg".len(), "actual supervisor release retires storage while the real view ID remains live");
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+            prompt_id: "probe".into(),
+            text: String::new(),
+            skill_name: None,
+        });
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            "seg".len(),
+            "actual supervisor release retires storage while the real view ID remains live"
+        );
         let items = fixture.handle.items().await.unwrap();
         assert!(items.iter().any(|item| matches!(item, ConversationItem::SubagentNotice(notice)
             if notice.submission_id == "seg" && notice.message == "界".repeat(2730) && notice.result_truncated)));
@@ -3052,8 +3536,14 @@ async fn supervisor_storage_survives_source_retirement_and_clear() {
         drop(items);
         drop((sender, context, parent));
         fixture.stop().await;
-        assert_eq!(tokio::time::timeout(Duration::from_secs(2), pump).await.unwrap().unwrap(), expected_full,
-            "partial notice storage must not truncate the actual child transcript");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), pump)
+                .await
+                .unwrap()
+                .unwrap(),
+            expected_full,
+            "partial notice storage must not truncate the actual child transcript"
+        );
         drop(admission);
         assert_eq!(budget.snapshot().bytes, 0);
         assert_eq!(budget.snapshot().items, 0);
@@ -3065,27 +3555,49 @@ async fn supervisor_storage_duplicate_settled_terminal_does_not_repeat_native_or
     let fixture = Fixture::new().await;
     let mut parent_events = fixture.handle.subscribe().unwrap();
     let (sender, events) = crate::session_event_channel();
-    let gate = Arc::new(CommitGate::new()); gate.open();
+    let gate = Arc::new(CommitGate::new());
+    gate.open();
     let stop = CancellationToken::new();
-    let task = tokio::spawn(supervise_child(fixture.manager.shared.clone(), "aa".into(), events,
-        gate, fixture.view.clone(), stop.clone()));
+    let task = tokio::spawn(supervise_child(
+        fixture.manager.shared.clone(),
+        "aa".into(),
+        events,
+        gate,
+        fixture.view.clone(),
+        stop.clone(),
+    ));
     for _ in 0..2 {
-        sender.send(SessionEvent::TurnEnded { prompt_id: "same".into(), outcome: TurnOutcome::Cancelled }).unwrap();
+        sender
+            .send(SessionEvent::TurnEnded {
+                prompt_id: "same".into(),
+                outcome: TurnOutcome::Cancelled,
+            })
+            .unwrap();
         supervisor_storage_barrier(&sender).await;
     }
     let mut terminal_packets = 0;
     while let Ok(event) = parent_events.try_recv() {
         if matches!(event, SessionEvent::SubagentTranscript { event, .. }
-            if matches!(*event, SessionEvent::TurnEnded { .. })) { terminal_packets += 1; }
+            if matches!(*event, SessionEvent::TurnEnded { .. }))
+        {
+            terminal_packets += 1;
+        }
     }
     let items = fixture.handle.items().await.unwrap();
-    let native_notices = items.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(_))).count();
-    stop.cancel(); task.await.unwrap(); fixture.stop().await;
+    let native_notices = items
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::SubagentNotice(_)))
+        .count();
+    stop.cancel();
+    task.await.unwrap();
+    fixture.stop().await;
     eprintln!("settled duplicate native={native_notices} wire={terminal_packets}");
     assert_eq!(native_notices, 1);
-    assert_eq!(terminal_packets, 1, "an already settled identical terminal must not repeat its real wire projection");
+    assert_eq!(
+        terminal_packets, 1,
+        "an already settled identical terminal must not repeat its real wire projection"
+    );
 }
-
 
 #[tokio::test]
 async fn supervisor_storage_duplicate_key_needs_no_new_storage_credit() {
@@ -3095,93 +3607,197 @@ async fn supervisor_storage_duplicate_key_needs_no_new_storage_credit() {
     let observer = observed.clone();
     let admission = crate::EventProcessingAdmission::new(budget.clone(), move |_, retained| {
         observer.store(retained, Ordering::SeqCst);
-        crate::EventProcessingEstimate { workspace_items: 2, workspace_bytes: 1024, retained_growth: 0 }
-    }).unwrap();
-    let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
-    parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(), &fixture._dir.path().join("parent.jsonl"), 0);
+        crate::EventProcessingEstimate {
+            workspace_items: 2,
+            workspace_bytes: 1024,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let parent = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+    parent.bind_identity(
+        &fixture.handle.session_id(),
+        &fixture.handle.session_id(),
+        &fixture._dir.path().join("parent.jsonl"),
+        0,
+    );
     let mut parent_events = fixture.handle.subscribe().unwrap();
     let pump = tokio::spawn(async move {
         let mut terminals = 0;
         while let Some(event) = parent_events.recv().await {
             if let SessionEvent::SubagentTranscript { event, written, .. } = event {
-                if matches!(*event, SessionEvent::TurnEnded { .. }) { terminals += 1; }
+                if matches!(*event, SessionEvent::TurnEnded { .. }) {
+                    terminals += 1;
+                }
                 parent_events.finish_write();
-                if let Some(written) = written { written.confirm(crate::SubagentWriteStatus::Written); }
-            } else { parent_events.finish_write(); }
+                if let Some(written) = written {
+                    written.confirm(crate::SubagentWriteStatus::Written);
+                }
+            } else {
+                parent_events.finish_write();
+            }
         }
         terminals
     });
     let context = crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child").unwrap();
     let (sender, events) = crate::session_event_channel();
-    sender.bind_identity("child", "child", &fixture._dir.path().join("child.jsonl"), 0);
-    let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), context.clone()));
-    let gate = Arc::new(CommitGate::new()); gate.open();
+    sender.bind_identity(
+        "child",
+        "child",
+        &fixture._dir.path().join("child.jsonl"),
+        0,
+    );
+    let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(
+        budget.clone(),
+        context.clone(),
+    ));
+    let gate = Arc::new(CommitGate::new());
+    gate.open();
     let stop = CancellationToken::new();
-    let task = tokio::spawn(supervise_child(fixture.manager.shared.clone(), "aa".into(), events, gate, fixture.view.clone(), stop.clone()));
+    let task = tokio::spawn(supervise_child(
+        fixture.manager.shared.clone(),
+        "aa".into(),
+        events,
+        gate,
+        fixture.view.clone(),
+        stop.clone(),
+    ));
     let mut resident_bytes = None;
     for generation in [1, 1, 2, 2] {
         sender.prepare_completion("same").unwrap().commit();
         sender.set_turn_generation("same", generation);
-        sender.send_turn_ended("same", &TurnOutcome::Cancelled).unwrap();
+        sender
+            .send_turn_ended("same", &TurnOutcome::Cancelled)
+            .unwrap();
         let state = budget.snapshot();
-        let pressure = budget.try_reserve(state.max_items - state.items, state.max_bytes - state.bytes).unwrap();
+        let pressure = budget
+            .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+            .unwrap();
         supervisor_storage_barrier(&sender).await;
         drop(pressure);
-        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
-        assert_eq!(observed.load(Ordering::SeqCst), std::mem::size_of::<NoticedPrompt>() + 2 * "same".len());
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+            prompt_id: "probe".into(),
+            text: String::new(),
+            skill_name: None,
+        });
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            std::mem::size_of::<NoticedPrompt>() + 2 * "same".len()
+        );
         let bytes = budget.snapshot().bytes;
-        if let Some(previous) = resident_bytes { assert_eq!(bytes, previous, "duplicate source retires without another key allocation"); }
+        if let Some(previous) = resident_bytes {
+            assert_eq!(
+                bytes, previous,
+                "duplicate source retires without another key allocation"
+            );
+        }
         resident_bytes = Some(bytes);
     }
     // Admission rejects a distinct key before allocating/inserting its storage,
     // without consuming the settled key or another operation's terminal credit.
     for (items_full, bytes_full) in [(true, false), (false, true), (true, true)] {
         let state = budget.snapshot();
-        let pressure = budget.try_reserve(if items_full { state.max_items - state.items } else { 0 },
-            if bytes_full { state.max_bytes - state.bytes } else { 0 }).unwrap();
+        let pressure = budget
+            .try_reserve(
+                if items_full {
+                    state.max_items - state.items
+                } else {
+                    0
+                },
+                if bytes_full {
+                    state.max_bytes - state.bytes
+                } else {
+                    0
+                },
+            )
+            .unwrap();
         let occupied = budget.snapshot();
         // Completion metadata uses bytes; an items-only pressure is checked on
         // its prepaid source slot, while bytes-only fails before source copies.
         assert!(sender.prepare_completion("must-not-exist").is_err());
         assert_eq!(budget.snapshot(), occupied);
         drop(pressure);
-        admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
-        assert_eq!(observed.load(Ordering::SeqCst), std::mem::size_of::<NoticedPrompt>() + 2 * "same".len());
+        admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+            prompt_id: "probe".into(),
+            text: String::new(),
+            skill_name: None,
+        });
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            std::mem::size_of::<NoticedPrompt>() + 2 * "same".len()
+        );
     }
     let items = fixture.handle.items().await.unwrap();
-    assert_eq!(items.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(_))).count(), 1);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::SubagentNotice(_)))
+            .count(),
+        1
+    );
     drop(items);
-    stop.cancel(); task.await.unwrap();
-    drop((sender, context, parent)); fixture.stop().await;
-    assert_eq!(pump.await.unwrap(), 2, "each distinct generation gets one confirmed parent mirror; retries do not repeat it");
+    stop.cancel();
+    task.await.unwrap();
+    drop((sender, context, parent));
+    fixture.stop().await;
+    assert_eq!(
+        pump.await.unwrap(),
+        2,
+        "each distinct generation gets one confirmed parent mirror; retries do not repeat it"
+    );
     drop(admission);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
 }
 
-
 #[test]
 fn supervisor_storage_unicode_partial_matches_original_notice_across_chunks() {
     for scalar in ["x", "é", "界", "🦀"] {
-        for count in [0, MAX_NOTICE_BYTES / scalar.len(), MAX_NOTICE_BYTES / scalar.len() + 1, MAX_NOTICE_BYTES * 2] {
+        for count in [
+            0,
+            MAX_NOTICE_BYTES / scalar.len(),
+            MAX_NOTICE_BYTES / scalar.len() + 1,
+            MAX_NOTICE_BYTES * 2,
+        ] {
             let full = scalar.repeat(count);
             for chunk_scalars in [1, 17, 4096] {
                 let mut partial = String::new();
                 let mut owner = crate::EventRetainedOwner::default();
                 for chunk in full.as_bytes().chunks(scalar.len() * chunk_scalars) {
-                    append_partial_notice(&mut partial, std::str::from_utf8(chunk).unwrap(), &mut owner, None).unwrap();
+                    append_partial_notice(
+                        &mut partial,
+                        std::str::from_utf8(chunk).unwrap(),
+                        &mut owner,
+                        None,
+                    )
+                    .unwrap();
                 }
-                assert_eq!(cap_notice(&partial), cap_notice(&full), "scalar={scalar} count={count} chunks={chunk_scalars}");
+                assert_eq!(
+                    cap_notice(&partial),
+                    cap_notice(&full),
+                    "scalar={scalar} count={count} chunks={chunk_scalars}"
+                );
                 assert!(partial.len() <= MAX_NOTICE_BYTES + 4);
             }
         }
     }
 }
 
-
 struct NoticeTestReleases(Vec<Arc<Notify>>);
 impl Drop for NoticeTestReleases {
-    fn drop(&mut self) { for release in &self.0 { release.notify_one(); } }
+    fn drop(&mut self) {
+        for release in &self.0 {
+            release.notify_one();
+        }
+    }
 }
 
 #[tokio::test]
@@ -3193,24 +3809,47 @@ async fn supervisor_notice_callback_keeps_summary_after_publisher_drop() {
         let sampler_started = Arc::new(Notify::new());
         let sampler_release = Arc::new(Notify::new());
         let fixture = Fixture::with_script(vec![sampler::ScriptedResponse::Gated {
-            started: sampler_started.clone(), release: sampler_release.clone(),
-            events: vec![sampler::SamplingEvent::Completed { request_id: String::new(),
-                response: protocol::ConversationResponse::assistant("next done", vec![]) }],
-        }]).await;
+            started: sampler_started.clone(),
+            release: sampler_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("next done", vec![]),
+            }],
+        }])
+        .await;
         let body = if rejections == 0 { "x" } else { "\0" }.repeat(8192);
         install_resident(&fixture, "aa", "seg").await;
-        fixture.view.set_live(SubagentStatus::Running, Some("seg".into()));
+        fixture
+            .view
+            .set_live(SubagentStatus::Running, Some("seg".into()));
         let budget = protocol::ContentBudget::new(64, 512 * 1024);
         let observed = Arc::new(AtomicUsize::new(0));
         let observe = observed.clone();
         let admission = crate::EventProcessingAdmission::new(budget.clone(), move |_, retained| {
             observe.store(retained, Ordering::SeqCst);
-            crate::EventProcessingEstimate { workspace_items: 4, workspace_bytes: 1024, retained_growth: 0 }
-        }).unwrap();
-        let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-            .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
-        parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(),
-            &fixture._dir.path().join("parent.jsonl"), 0);
+            crate::EventProcessingEstimate {
+                workspace_items: 4,
+                workspace_bytes: 1024,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let parent = fixture
+            .handle
+            .event_sender()
+            .unwrap()
+            .frozen_test_sender()
+            .unwrap()
+            .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+                budget.clone(),
+                admission.clone(),
+            ));
+        parent.bind_identity(
+            &fixture.handle.session_id(),
+            &fixture.handle.session_id(),
+            &fixture._dir.path().join("parent.jsonl"),
+            0,
+        );
         let mut parent_events = fixture.handle.subscribe().unwrap();
         let pump = tokio::spawn(async move {
             let mut mirrors = 0;
@@ -3220,54 +3859,119 @@ async fn supervisor_notice_callback_keeps_summary_after_publisher_drop() {
                         assert!(matches!(*event, SessionEvent::TurnEnded { .. }));
                         mirrors += 1;
                         parent_events.finish_write();
-                        if let Some(written) = written { written.confirm(crate::SubagentWriteStatus::Written); }
+                        if let Some(written) = written {
+                            written.confirm(crate::SubagentWriteStatus::Written);
+                        }
                     }
                     SessionEvent::ForkBarrier { done } => {
                         parent_events.finish_write();
-                        if let Some(done) = done.lock().unwrap().take() { let _ = done.send(()); }
+                        if let Some(done) = done.lock().unwrap().take() {
+                            let _ = done.send(());
+                        }
                     }
                     _ => parent_events.finish_write(),
                 }
             }
             mirrors
         });
-        let context = crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child").unwrap();
+        let context =
+            crate::ChildCompletionAdmission::new(admission.clone(), "aa", "child").unwrap();
         let (sender, events) = crate::session_event_channel();
-        sender.bind_identity("child", "child", &fixture._dir.path().join("child.jsonl"), 0);
-        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(budget.clone(), context.clone()));
+        sender.bind_identity(
+            "child",
+            "child",
+            &fixture._dir.path().join("child.jsonl"),
+            0,
+        );
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliableCompletion(
+            budget.clone(),
+            context.clone(),
+        ));
         sender.prepare_completion("seg").unwrap().commit();
         sender.set_turn_generation("seg", 1);
         let accepted = budget.snapshot();
-        let pressure = budget.try_reserve(accepted.max_items - accepted.items, accepted.max_bytes - accepted.bytes).unwrap();
+        let pressure = budget
+            .try_reserve(
+                accepted.max_items - accepted.items,
+                accepted.max_bytes - accepted.bytes,
+            )
+            .unwrap();
         assert!(budget.try_reserve(0, 1).is_err() && budget.try_reserve(1, 0).is_err());
-        sender.send_turn_ended("seg", &TurnOutcome::Completed { final_text: body.clone() }).unwrap();
-        fixture.handle.hub().notice_failures.store(rejections, Ordering::SeqCst);
-        let hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+        sender
+            .send_turn_ended(
+                "seg",
+                &TurnOutcome::Completed {
+                    final_text: body.clone(),
+                },
+            )
+            .unwrap();
+        fixture
+            .handle
+            .hub()
+            .notice_failures
+            .store(rejections, Ordering::SeqCst);
+        let hold = NoticePublishHold {
+            persisted: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
         let persisted = hold.persisted.notified();
-        fixture.manager.shared.parent.set_notice_publish_hold(Some(hold.clone()));
-        let announced = crate::NoticeAnnounceHold { announced: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+        fixture
+            .manager
+            .shared
+            .parent
+            .set_notice_publish_hold(Some(hold.clone()));
+        let announced = crate::NoticeAnnounceHold {
+            announced: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        };
         *fixture.handle.hub().announce_hold.lock().unwrap() = Some(announced.clone());
         let after_callback = announced.announced.notified();
-        let _release_on_failure = NoticeTestReleases(vec![hold.release.clone(), announced.release.clone(), sampler_release.clone()]);
-        let gate = Arc::new(CommitGate::new()); gate.open();
+        let _release_on_failure = NoticeTestReleases(vec![
+            hold.release.clone(),
+            announced.release.clone(),
+            sampler_release.clone(),
+        ]);
+        let gate = Arc::new(CommitGate::new());
+        gate.open();
         let stop = CancellationToken::new();
-        let mut task = Some(tokio::spawn(supervise_child(fixture.manager.shared.clone(), "aa".into(), events, gate,
-            fixture.view.clone(), stop.clone())));
-        tokio::time::timeout(Duration::from_secs(2), persisted).await.unwrap();
-        assert_eq!(fixture.handle.hub().notice_failures.load(Ordering::SeqCst), 0);
+        let mut task = Some(tokio::spawn(supervise_child(
+            fixture.manager.shared.clone(),
+            "aa".into(),
+            events,
+            gate,
+            fixture.view.clone(),
+            stop.clone(),
+        )));
+        tokio::time::timeout(Duration::from_secs(2), persisted)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.handle.hub().notice_failures.load(Ordering::SeqCst),
+            0
+        );
         if drop_publisher {
-            let task = task.take().unwrap(); task.abort();
+            let task = task.take().unwrap();
+            task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
         }
-        let probe = SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None };
+        let probe = SessionEvent::PromptStarted {
+            prompt_id: "probe".into(),
+            text: String::new(),
+            skill_name: None,
+        };
         admission.queue_allocation_bytes(&probe);
         let callback_live = observed.load(Ordering::SeqCst);
-        assert!(callback_live >= 8200, "four independent callback strings remain paid: {callback_live}");
+        assert!(
+            callback_live >= 8200,
+            "four independent callback strings remain paid: {callback_live}"
+        );
         assert!(budget.snapshot().bytes >= callback_live);
         // Successful retries at byte+item saturation prove actual attempts
         // return their claims; accumulating one claim per reject cannot proceed.
         hold.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), after_callback).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), after_callback)
+            .await
+            .unwrap();
         {
             let state = fixture.manager.shared.state.lock().unwrap();
             let record = &state.records.get("aa").unwrap().snapshot;
@@ -3275,273 +3979,720 @@ async fn supervisor_notice_callback_keeps_summary_after_publisher_drop() {
             assert_eq!(record.message.as_deref(), Some(body.as_str()));
         }
         admission.queue_allocation_bytes(&probe);
-        assert!(observed.load(Ordering::SeqCst) >= 8198, "record message and both record/view IDs remain live before reply");
+        assert!(
+            observed.load(Ordering::SeqCst) >= 8198,
+            "record message and both record/view IDs remain live before reply"
+        );
         announced.release.notify_one();
         if let Some(task) = task {
             supervisor_storage_barrier(&sender).await;
             stop.cancel();
-            tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap();
         }
         drop((sender, context));
         supervisor_storage_barrier(&parent).await;
         admission.queue_allocation_bytes(&probe);
-        assert_eq!(observed.load(Ordering::SeqCst), 8198, "only actual record/view text remains after all supervisor sources retire");
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            8198,
+            "only actual record/view text remains after all supervisor sources retire"
+        );
         drop(pressure);
         // Native history owns the moved attempt; snapshots pay their separate
         // deep copy and retain it across the actual writer/actor shutdown.
         let history = fixture.handle.items().await.unwrap();
-        assert_eq!(history.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(n) if n.message == body)).count(), 1);
-        install_child_started_hook(&fixture.handle, fixture.manager.shared.clone(), fixture.view.clone(), "aa".into());
-        let next = fixture.handle.submit_prompt("actual next submission".into()).unwrap();
-        let next_id = tokio::time::timeout(Duration::from_secs(2), next.accepted).await.expect("real next accept").unwrap().unwrap();
-        tokio::time::timeout(Duration::from_secs(2), sampler_started.notified()).await.expect("real next sampler");
+        assert_eq!(
+            history
+                .iter()
+                .filter(
+                    |item| matches!(item, ConversationItem::SubagentNotice(n) if n.message == body)
+                )
+                .count(),
+            1
+        );
+        install_child_started_hook(
+            &fixture.handle,
+            fixture.manager.shared.clone(),
+            fixture.view.clone(),
+            "aa".into(),
+        );
+        let next = fixture
+            .handle
+            .submit_prompt("actual next submission".into())
+            .unwrap();
+        let next_id = tokio::time::timeout(Duration::from_secs(2), next.accepted)
+            .await
+            .expect("real next accept")
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sampler_started.notified())
+            .await
+            .expect("real next sampler");
         sampler_release.notify_one();
-        tokio::time::timeout(Duration::from_secs(2), next.completion).await.expect("real next completion").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), next.completion)
+            .await
+            .expect("real next completion")
+            .unwrap();
         supervisor_storage_barrier(&parent).await;
         *fixture.handle.hub().prompt_started.lock().unwrap() = None;
         admission.queue_allocation_bytes(&probe);
-        assert_eq!(observed.load(Ordering::SeqCst), 8192, "real prompt_started replaces the two old ID allocations, not the retained summary");
+        assert_eq!(
+            observed.load(Ordering::SeqCst),
+            8192,
+            "real prompt_started replaces the two old ID allocations, not the retained summary"
+        );
         let before_clear = budget.snapshot();
         let mut attempt = Attempt {
-            reply: None, shared: fixture.manager.shared.clone(), guard: None, agent_id: Some("aa".into()), handle: None,
-            slot: None, drain: None, events_stop: None, commit_gate: None, child_view: Some(fixture.view.clone()),
-            child_cmd: None, pinned: false, checkpoint_id: None, accepted: false, accepted_submission: None, reload_notice_workspace: None,
-            config: None, preserve_record: true, committed: true, reload_path: None,
+            reply: None,
+            shared: fixture.manager.shared.clone(),
+            guard: None,
+            agent_id: Some("aa".into()),
+            handle: None,
+            slot: None,
+            drain: None,
+            events_stop: None,
+            commit_gate: None,
+            child_view: Some(fixture.view.clone()),
+            child_cmd: None,
+            pinned: false,
+            checkpoint_id: None,
+            accepted: false,
+            accepted_submission: None,
+            reload_notice_workspace: None,
+            config: None,
+            preserve_record: true,
+            committed: true,
+            reload_path: None,
         };
-        attempt.record_accept(next_id, Some("actual next submission".into()), None).unwrap();
+        attempt
+            .record_accept(next_id, Some("actual next submission".into()), None)
+            .unwrap();
         drop(attempt);
         supervisor_storage_barrier(&parent).await;
         let after_clear = budget.snapshot();
-        assert_eq!(before_clear.bytes - after_clear.bytes, 8192, "actual next acceptance drops the old String before returning exactly its own funds");
+        assert_eq!(
+            before_clear.bytes - after_clear.bytes,
+            8192,
+            "actual next acceptance drops the old String before returning exactly its own funds"
+        );
         admission.queue_allocation_bytes(&probe);
         assert_eq!(observed.load(Ordering::SeqCst), 0);
-        assert!(fixture.manager.shared.state.lock().unwrap().records.get("aa").unwrap().snapshot.message.is_none());
-        fixture.manager.shared.state.lock().unwrap().runtimes.remove("aa");
+        assert!(fixture
+            .manager
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get("aa")
+            .unwrap()
+            .snapshot
+            .message
+            .is_none());
+        fixture
+            .manager
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .runtimes
+            .remove("aa");
         drop(parent);
         fixture.stop().await;
-        assert_eq!(tokio::time::timeout(Duration::from_secs(2), pump).await.unwrap().unwrap(), 1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), pump)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
         drop(admission);
-        assert!(budget.snapshot().bytes >= 8192 && budget.snapshot().items >= 1, "last real HistorySnapshot reader keeps its independent native text paid");
+        assert!(
+            budget.snapshot().bytes >= 8192 && budget.snapshot().items >= 1,
+            "last real HistorySnapshot reader keeps its independent native text paid"
+        );
         eprintln!("notice retries={rejections} drop_publisher={drop_publisher} callback_live={callback_live} last_history_bytes={}", budget.snapshot().bytes);
         drop(history);
         assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
     }
 }
 
-
 #[tokio::test]
 async fn supervisor_notice_reload_callback_owns_its_whole_paid_id() {
     let fixture = Fixture::new().await;
     install_resident(&fixture, "aa", "seg").await;
     let budget = protocol::ContentBudget::new(32, 256 * 1024);
-    let observed = Arc::new(AtomicUsize::new(0)); let observe = observed.clone();
+    let observed = Arc::new(AtomicUsize::new(0));
+    let observe = observed.clone();
     let admission = crate::EventProcessingAdmission::new(budget.clone(), move |_, retained| {
         observe.store(retained, Ordering::SeqCst);
-        crate::EventProcessingEstimate { workspace_items: 2, workspace_bytes: 1024, retained_growth: 0 }
-    }).unwrap();
-    let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
-    parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(), &fixture._dir.path().join("parent.jsonl"), 0);
-    let hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+        crate::EventProcessingEstimate {
+            workspace_items: 2,
+            workspace_bytes: 1024,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let parent = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+    parent.bind_identity(
+        &fixture.handle.session_id(),
+        &fixture.handle.session_id(),
+        &fixture._dir.path().join("parent.jsonl"),
+        0,
+    );
+    let hold = NoticePublishHold {
+        persisted: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
     let persisted = hold.persisted.notified();
-    let announced = crate::NoticeAnnounceHold { announced: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+    let announced = crate::NoticeAnnounceHold {
+        announced: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
     let after_callback = announced.announced.notified();
     *fixture.handle.hub().announce_hold.lock().unwrap() = Some(announced.clone());
     let _cleanup = NoticeTestReleases(vec![hold.release.clone(), announced.release.clone()]);
-    fixture.manager.shared.parent.set_notice_publish_hold(Some(hold.clone()));
+    fixture
+        .manager
+        .shared
+        .parent
+        .set_notice_publish_hold(Some(hold.clone()));
     let workspace = admission.notice_workspace("aa", "seg").unwrap();
     let shared = fixture.manager.shared.clone();
     let task = tokio::spawn(async move {
-        let attempt = Attempt { reply: None, shared, guard: None, agent_id: Some("aa".into()), handle: None, slot: None,
-            drain: None, events_stop: None, commit_gate: None, child_view: None, child_cmd: None,
-            pinned: false, checkpoint_id: None, accepted: true, accepted_submission: Some("seg".into()), reload_notice_workspace: Some(workspace),
-            config: None, preserve_record: true, committed: false, reload_path: None };
+        let attempt = Attempt {
+            reply: None,
+            shared,
+            guard: None,
+            agent_id: Some("aa".into()),
+            handle: None,
+            slot: None,
+            drain: None,
+            events_stop: None,
+            commit_gate: None,
+            child_view: None,
+            child_cmd: None,
+            pinned: false,
+            checkpoint_id: None,
+            accepted: true,
+            accepted_submission: Some("seg".into()),
+            reload_notice_workspace: Some(workspace),
+            config: None,
+            preserve_record: true,
+            committed: false,
+            reload_path: None,
+        };
         attempt.record_cancelled_reload().await;
     });
-    tokio::time::timeout(Duration::from_secs(2), persisted).await.unwrap();
-    task.abort(); assert!(task.await.unwrap_err().is_cancelled());
-    admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
-    assert_eq!(observed.load(Ordering::SeqCst), 2, "capturing only the String field must not drop the PaidNoticeText owner before callback");
+    tokio::time::timeout(Duration::from_secs(2), persisted)
+        .await
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+        prompt_id: "probe".into(),
+        text: String::new(),
+        skill_name: None,
+    });
+    assert_eq!(
+        observed.load(Ordering::SeqCst),
+        2,
+        "capturing only the String field must not drop the PaidNoticeText owner before callback"
+    );
     hold.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), after_callback).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), after_callback)
+        .await
+        .unwrap();
     announced.release.notify_one();
     let history = fixture.handle.items().await.unwrap();
     assert_eq!(history.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(n) if n.agent_id == "aa" && n.submission_id == "seg" && n.message == CANCELLED_BODY)).count(), 1);
-    assert_eq!(fixture.manager.shared.state.lock().unwrap().records.get("aa").unwrap().snapshot.status, SubagentStatus::Cancelled);
-    admission.queue_allocation_bytes(&SessionEvent::PromptStarted { prompt_id: "probe".into(), text: String::new(), skill_name: None });
+    assert_eq!(
+        fixture
+            .manager
+            .shared
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get("aa")
+            .unwrap()
+            .snapshot
+            .status,
+        SubagentStatus::Cancelled
+    );
+    admission.queue_allocation_bytes(&SessionEvent::PromptStarted {
+        prompt_id: "probe".into(),
+        text: String::new(),
+        skill_name: None,
+    });
     assert_eq!(observed.load(Ordering::SeqCst), 0);
-    fixture.manager.shared.state.lock().unwrap().runtimes.remove("aa");
-    drop(parent); fixture.stop().await; drop(admission);
-    assert!(budget.snapshot().bytes > 0, "actual native history reader outlives callback");
+    fixture
+        .manager
+        .shared
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .remove("aa");
+    drop(parent);
+    fixture.stop().await;
+    drop(admission);
+    assert!(
+        budget.snapshot().bytes > 0,
+        "actual native history reader outlives callback"
+    );
     drop(history);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadPressureExit {
+    Cancel,
+    CallerDrop,
+    AcceptRace,
+    MetadataFailure,
+    Commit,
+    Unaccepted,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReloadPressureExit { Cancel, CallerDrop, AcceptRace, MetadataFailure, Commit, Unaccepted }
+enum ReloadPressurePolicy {
+    Prepared,
+    Reliable,
+    ReceiverDrop,
+}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReloadPressurePolicy { Prepared, Reliable, ReceiverDrop }
-
-async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit: ReloadPressureExit, policy: ReloadPressurePolicy) {
-    let parent_started = Arc::new(Notify::new()); let parent_release = Arc::new(Notify::new());
-    let fixture = Fixture::with_script_and_subagents(vec![sampler::ScriptedResponse::Gated {
-        started: parent_started.clone(), release: parent_release.clone(),
-        events: vec![sampler::SamplingEvent::Completed { request_id: String::new(), response: protocol::ConversationResponse::assistant("parent done", vec![]) }],
-    }], true).await;
+async fn accepted_reload_pressure_case(
+    items_full: bool,
+    bytes_full: bool,
+    exit: ReloadPressureExit,
+    policy: ReloadPressurePolicy,
+) {
+    let parent_started = Arc::new(Notify::new());
+    let parent_release = Arc::new(Notify::new());
+    let fixture = Fixture::with_script_and_subagents(
+        vec![sampler::ScriptedResponse::Gated {
+            started: parent_started.clone(),
+            release: parent_release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("parent done", vec![]),
+            }],
+        }],
+        true,
+    )
+    .await;
     let _parent_release_on_failure = NoticeTestReleases(vec![parent_release.clone()]);
     let budget = protocol::ContentBudget::new(usize::MAX / 4, 512 * 1024 * 1024);
     let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-        crate::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 1024, retained_growth: 0 }
-    }).unwrap();
+        crate::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 1024,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
     let mut events = fixture.handle.subscribe().unwrap();
-    let drop_events = CancellationToken::new(); let receiver_stop = drop_events.clone();
+    let drop_events = CancellationToken::new();
+    let receiver_stop = drop_events.clone();
     let mut pump = tokio::spawn(async move {
         let mut terminals = 0;
-        while let Some(event) = tokio::select! { _ = receiver_stop.cancelled() => None, event = events.recv() => event } {
+        while let Some(event) =
+            tokio::select! { _ = receiver_stop.cancelled() => None, event = events.recv() => event }
+        {
             if let SessionEvent::SubagentTranscript { event, written, .. } = event {
-                if matches!(*event, SessionEvent::TurnEnded { .. }) { terminals += 1; }
+                if matches!(*event, SessionEvent::TurnEnded { .. }) {
+                    terminals += 1;
+                }
                 events.finish_write();
-                if let Some(written) = written { written.confirm(crate::SubagentWriteStatus::Written); }
+                if let Some(written) = written {
+                    written.confirm(crate::SubagentWriteStatus::Written);
+                }
             } else if let SessionEvent::ForkBarrier { done } = event {
                 events.finish_write();
-                if let Some(done) = done.lock().unwrap().take() { let _ = done.send(()); }
-            } else { events.finish_write(); }
+                if let Some(done) = done.lock().unwrap().take() {
+                    let _ = done.send(());
+                }
+            } else {
+                events.finish_write();
+            }
         }
         terminals
     });
-    let open = fixture.handle.submit_prompt("hold the real parent checkpoint".into()).unwrap();
+    let open = fixture
+        .handle
+        .submit_prompt("hold the real parent checkpoint".into())
+        .unwrap();
     open.accepted.await.unwrap().unwrap();
-    tokio::time::timeout(Duration::from_secs(3), parent_started.notified()).await.unwrap();
-    let delivery = if policy == ReloadPressurePolicy::Reliable { crate::EventDeliveryPolicy::Reliable(budget.clone()) }
-        else { crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()) };
-    let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap().with_policy(delivery.clone());
-    parent.bind_identity(&fixture.handle.session_id(), &fixture.handle.session_id(), &fixture._dir.path().join("parent.jsonl"), 0);
-    let workspace = protocol::WorkspaceIdentity::new("reload-preaccept".into(), fixture._dir.path().to_owned(), vec![]).unwrap();
-    let files = Arc::new(tools::NativeFileBackend::new(workspace.clone(), tools::SessionPolicy::default(), fixture.handle.file_op_lock().unwrap()));
-    let inherited = crate::SessionInheritance { workspace, backends: crate::ToolBackends {
-        files: files.clone(), discovery_files: files, commands: Arc::new(tools::NativeCommandBackend::new()) },
-        budget: Some(budget.clone()), discovery: None, interaction: None };
+    tokio::time::timeout(Duration::from_secs(3), parent_started.notified())
+        .await
+        .unwrap();
+    let delivery = if policy == ReloadPressurePolicy::Reliable {
+        crate::EventDeliveryPolicy::Reliable(budget.clone())
+    } else {
+        crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone())
+    };
+    let parent = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(delivery.clone());
+    parent.bind_identity(
+        &fixture.handle.session_id(),
+        &fixture.handle.session_id(),
+        &fixture._dir.path().join("parent.jsonl"),
+        0,
+    );
+    let workspace = protocol::WorkspaceIdentity::new(
+        "reload-preaccept".into(),
+        fixture._dir.path().to_owned(),
+        vec![],
+    )
+    .unwrap();
+    let files = Arc::new(tools::NativeFileBackend::new(
+        workspace.clone(),
+        tools::SessionPolicy::default(),
+        fixture.handle.file_op_lock().unwrap(),
+    ));
+    let inherited = crate::SessionInheritance {
+        authorized_workspace: Some(workspace.clone()),
+        workspace,
+        backends: crate::ToolBackends {
+            files: files.clone(),
+            discovery_files: files,
+            commands: Arc::new(tools::NativeCommandBackend::new()),
+        },
+        budget: Some(budget.clone()),
+        discovery: None,
+        interaction: None,
+    };
     let resident_budget = protocol::ContentBudget::new(16, 0);
     let child_histories = Arc::new(Mutex::new(Vec::new()));
     let capture_history = child_histories.clone();
     let children = Arc::new(Mutex::new(Vec::new()));
     let capture = children.clone();
-    let child_accept = Arc::new(Mutex::new(None)); let install_accept = child_accept.clone();
-    let factory = ChildSessionFactory::new(fixture.handle.permission(), fixture.handle.file_op_lock().unwrap(),
-        fixture.manager.shared.store.directory().to_owned())
-        .with_delivery(delivery)
-        .with_resident_budget(Some(resident_budget.clone()))
-        .with_inherited(inherited)
-        .with_sampler_factory(|_| scripted_handle(vec![sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
-            request_id: String::new(), response: protocol::ConversationResponse::assistant("first done", vec![]) }])]).0)
-        .on_created(move |handle| {
-            handle.set_subagent_accept_send_hold(install_accept.lock().unwrap().clone());
-            capture.lock().unwrap().push(handle.event_sender().unwrap());
-            capture_history.lock().unwrap().push((handle.fork_handle().unwrap().chat, handle.actor_exit_probe()));
-        });
-    let manager = SubagentManager::new(SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
-        factory.clone(), SubagentBoot::empty(fixture.manager.shared.store.clone()));
-    let first = manager.spawn("first".into(), &CancellationToken::new()).await.unwrap();
+    let child_accept = Arc::new(Mutex::new(None));
+    let install_accept = child_accept.clone();
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_delivery(delivery)
+    .with_resident_budget(Some(resident_budget.clone()))
+    .with_inherited(inherited)
+    .with_sampler_factory(|_| {
+        scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("first done", vec![]),
+            },
+        ])])
+        .0
+    })
+    .on_created(move |handle| {
+        handle.set_subagent_accept_send_hold(install_accept.lock().unwrap().clone());
+        capture.lock().unwrap().push(handle.event_sender().unwrap());
+        capture_history.lock().unwrap().push((
+            handle.fork_handle().unwrap().chat,
+            handle.actor_exit_probe(),
+        ));
+    });
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory.clone(),
+        SubagentBoot::empty(fixture.manager.shared.store.clone()),
+    );
+    let first = manager
+        .spawn("first".into(), &CancellationToken::new())
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while manager.lookup(&first.agent_id).unwrap().status != SubagentStatus::Completed { tokio::task::yield_now().await; }
-    }).await.unwrap_or_else(|e| panic!("initial child status: {:?}, ledger: {:?}, error: {e}", manager.lookup(&first.agent_id), budget.snapshot()));
+        while manager.lookup(&first.agent_id).unwrap().status != SubagentStatus::Completed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "initial child status: {:?}, ledger: {:?}, error: {e}",
+            manager.lookup(&first.agent_id),
+            budget.snapshot()
+        )
+    });
     manager.close_all().await.unwrap();
     supervisor_storage_barrier(&parent).await;
-    assert_eq!(fixture.handle.hub().notices.claim().0.len(), 1, "real first receipt");
+    assert_eq!(
+        fixture.handle.hub().notices.claim().0.len(),
+        1,
+        "real first receipt"
+    );
     children.lock().unwrap().clear();
-    assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear();
-    let child_accepted = Arc::new(Notify::new()); let child_start_release = Arc::new(Notify::new());
-    let accept_hold = crate::SubagentAcceptSendHold { reached: Arc::new(Notify::new()), release: Arc::new(Notify::new()), sent: Arc::new(Notify::new()),
-        after_sent: Some(crate::session::SubagentTaintTestHold { started: child_accepted.clone(), release: child_start_release.clone() }) };
+    assert_eq!(resident_budget.snapshot().items, 0);
+    child_histories.lock().unwrap().clear();
+    let child_accepted = Arc::new(Notify::new());
+    let child_start_release = Arc::new(Notify::new());
+    let accept_hold = crate::SubagentAcceptSendHold {
+        reached: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        sent: Arc::new(Notify::new()),
+        after_sent: Some(crate::session::SubagentTaintTestHold {
+            started: child_accepted.clone(),
+            release: child_start_release.clone(),
+        }),
+    };
     *child_accept.lock().unwrap() = Some(accept_hold.clone());
-    let _child_release = NoticeTestReleases(vec![accept_hold.release.clone(), child_start_release.clone()]);
-    let gate = SpawnTestGate::new(if exit == ReloadPressureExit::Unaccepted { SpawnPause::BeforeInitialSubmit }
-        else if matches!(exit, ReloadPressureExit::AcceptRace | ReloadPressureExit::MetadataFailure) { SpawnPause::BeforeAcceptObserve }
-        else { SpawnPause::AfterAcceptBeforeCommit });
+    let _child_release = NoticeTestReleases(vec![
+        accept_hold.release.clone(),
+        child_start_release.clone(),
+    ]);
+    let gate = SpawnTestGate::new(if exit == ReloadPressureExit::Unaccepted {
+        SpawnPause::BeforeInitialSubmit
+    } else if matches!(
+        exit,
+        ReloadPressureExit::AcceptRace | ReloadPressureExit::MetadataFailure
+    ) {
+        SpawnPause::BeforeAcceptObserve
+    } else {
+        SpawnPause::AfterAcceptBeforeCommit
+    });
     manager.set_spawn_test_gate(Some(gate.clone()));
     let cancel = CancellationToken::new();
-    let task_manager = manager.clone(); let task_id = first.agent_id.clone(); let task_cancel = cancel.clone();
-    let mut task = tokio::spawn(async move { task_manager.send_message(&task_id, "accepted-reload".into(), SubagentDelivery::Queue, &task_cancel).await });
+    let task_manager = manager.clone();
+    let task_id = first.agent_id.clone();
+    let task_cancel = cancel.clone();
+    let mut task = tokio::spawn(async move {
+        task_manager
+            .send_message(
+                &task_id,
+                "accepted-reload".into(),
+                SubagentDelivery::Queue,
+                &task_cancel,
+            )
+            .await
+    });
     if exit == ReloadPressureExit::Unaccepted {
-        tokio::time::timeout(Duration::from_secs(3), gate.entered.notified()).await.expect("real reload before submit");
+        tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+            .await
+            .expect("real reload before submit");
         let usage = budget.snapshot();
-        let pressure = budget.try_reserve(if items_full { usage.max_items - usage.items } else { 0 },
-            if bytes_full { usage.max_bytes - usage.bytes } else { 0 }).unwrap();
+        let pressure = budget
+            .try_reserve(
+                if items_full {
+                    usage.max_items - usage.items
+                } else {
+                    0
+                },
+                if bytes_full {
+                    usage.max_bytes - usage.bytes
+                } else {
+                    0
+                },
+            )
+            .unwrap();
         gate.release.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
-        assert_eq!(result, Err(SubagentError::Runtime("content budget exceeded".into())), "prepay rejects before actual Cmd send");
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result,
+            Err(SubagentError::Runtime("content budget exceeded".into())),
+            "prepay rejects before actual Cmd send"
+        );
         let row = manager.lookup(&first.agent_id).unwrap();
-        assert_eq!(row.submission_id.as_deref(), Some(first.submission_id.as_str()));
-        assert_eq!(row.status, SubagentStatus::Completed); assert!(!row.resident && row.reloadable);
-        assert!(!std::fs::read_to_string(row.session_path.unwrap()).unwrap().contains("accepted-reload"));
+        assert_eq!(
+            row.submission_id.as_deref(),
+            Some(first.submission_id.as_str())
+        );
+        assert_eq!(row.status, SubagentStatus::Completed);
+        assert!(!row.resident && row.reloadable);
+        assert!(!std::fs::read_to_string(row.session_path.unwrap())
+            .unwrap()
+            .contains("accepted-reload"));
         assert!(fixture.handle.hub().notices.claim().0.is_empty());
         assert_eq!(manager.shared.live.load(Ordering::SeqCst), 0);
-        drop(pressure); manager.set_spawn_test_gate(None); manager.shutdown().await.unwrap();
-        assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear();
-        children.lock().unwrap().clear(); parent_release.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
-        drop((manager, factory, parent)); fixture.stop().await;
-        assert_eq!(tokio::time::timeout(Duration::from_secs(3), pump).await.unwrap().unwrap(), 1);
-        drop(admission); assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+        drop(pressure);
+        manager.set_spawn_test_gate(None);
+        manager.shutdown().await.unwrap();
+        assert_eq!(resident_budget.snapshot().items, 0);
+        child_histories.lock().unwrap().clear();
+        children.lock().unwrap().clear();
+        parent_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), open.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        drop((manager, factory, parent));
+        fixture.stop().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), pump)
+                .await
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        drop(admission);
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
         return;
     }
-    tokio::time::timeout(Duration::from_secs(3), accept_hold.reached.notified()).await.expect("real child before acceptance");
+    tokio::time::timeout(Duration::from_secs(3), accept_hold.reached.notified())
+        .await
+        .expect("real child before acceptance");
     accept_hold.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), child_accepted.notified()).await.expect("real child accepted before start");
-    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified()).await.expect("reload observation gate");
+    tokio::time::timeout(Duration::from_secs(3), child_accepted.notified())
+        .await
+        .expect("real child accepted before start");
+    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .expect("reload observation gate");
     let accepted = manager.lookup(&first.agent_id).unwrap();
-    assert!(std::fs::read_to_string(accepted.session_path.unwrap()).unwrap().contains("accepted-reload"));
+    assert!(std::fs::read_to_string(accepted.session_path.unwrap())
+        .unwrap()
+        .contains("accepted-reload"));
     let pump_result = if policy == ReloadPressurePolicy::ReceiverDrop {
         drop_events.cancel();
-        let result = tokio::time::timeout(Duration::from_secs(3), &mut pump).await.unwrap().unwrap();
-        assert!(manager.shared.parent.events.processing_admission().is_none());
-        assert!(Arc::ptr_eq(&manager.shared.parent.events.budget().unwrap(), &budget));
+        let result = tokio::time::timeout(Duration::from_secs(3), &mut pump)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manager
+            .shared
+            .parent
+            .events
+            .processing_admission()
+            .is_none());
+        assert!(Arc::ptr_eq(
+            &manager.shared.parent.events.budget().unwrap(),
+            &budget
+        ));
         Some(result)
-    } else { None };
+    } else {
+        None
+    };
     let usage = budget.snapshot();
-    let pressure = budget.try_reserve(if items_full { usage.max_items - usage.items } else { 0 },
-        if bytes_full { usage.max_bytes - usage.bytes } else { 0 }).unwrap();
-    if items_full { assert!(budget.try_reserve(1, 0).is_err()); }
-    if bytes_full { assert!(budget.try_reserve(0, 1).is_err()); }
+    let pressure = budget
+        .try_reserve(
+            if items_full {
+                usage.max_items - usage.items
+            } else {
+                0
+            },
+            if bytes_full {
+                usage.max_bytes - usage.bytes
+            } else {
+                0
+            },
+        )
+        .unwrap();
+    if items_full {
+        assert!(budget.try_reserve(1, 0).is_err());
+    }
+    if bytes_full {
+        assert!(budget.try_reserve(0, 1).is_err());
+    }
     if exit == ReloadPressureExit::Commit {
-        manager.set_spawn_test_gate(None); gate.release.notify_one();
-        let submission = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap().expect("actual resident commit");
+        manager.set_spawn_test_gate(None);
+        gate.release.notify_one();
+        let submission = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("actual resident commit");
         let row = manager.lookup(&first.agent_id).unwrap();
-        assert!(row.resident && row.reloadable); assert_eq!(row.submission_id.as_deref(), Some(submission.as_str()));
+        assert!(row.resident && row.reloadable);
+        assert_eq!(row.submission_id.as_deref(), Some(submission.as_str()));
         let after = budget.snapshot();
-        assert!(after.max_bytes - after.bytes >= notice_workspace_bound(first.agent_id.len(), submission.len(), 0), "successful resident commit releases the separate reload cancellation workspace");
+        assert!(
+            after.max_bytes - after.bytes
+                >= notice_workspace_bound(first.agent_id.len(), submission.len(), 0),
+            "successful resident commit releases the separate reload cancellation workspace"
+        );
         assert!(after.items < after.max_items);
-        assert!(fixture.handle.hub().notices.claim().0.is_empty(), "no uncommitted cancellation notice on commit");
-        drop(pressure); child_start_release.notify_one(); manager.close_all().await.unwrap();
-        manager.shutdown().await.unwrap(); assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear(); children.lock().unwrap().clear();
-        parent_release.notify_one(); tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
-        drop((manager, factory, parent)); fixture.stop().await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), pump).await.unwrap().unwrap();
-        drop(admission); assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+        assert!(
+            fixture.handle.hub().notices.claim().0.is_empty(),
+            "no uncommitted cancellation notice on commit"
+        );
+        drop(pressure);
+        child_start_release.notify_one();
+        manager.close_all().await.unwrap();
+        manager.shutdown().await.unwrap();
+        assert_eq!(resident_budget.snapshot().items, 0);
+        child_histories.lock().unwrap().clear();
+        children.lock().unwrap().clear();
+        parent_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), open.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        drop((manager, factory, parent));
+        fixture.stop().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(admission);
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
         return;
     }
-    let hold = NoticePublishHold { persisted: Arc::new(Notify::new()), release: Arc::new(Notify::new()) };
+    let hold = NoticePublishHold {
+        persisted: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
     let persisted = hold.persisted.notified();
     let _release = NoticeTestReleases(vec![hold.release.clone(), gate.release.clone()]);
     manager.set_notice_publish_hold(Some(hold.clone()));
-    fixture.handle.hub().notice_failures.store(1, Ordering::SeqCst);
+    fixture
+        .handle
+        .hub()
+        .notice_failures
+        .store(1, Ordering::SeqCst);
     let stopped = SpawnTestGate::new(SpawnPause::ReloadStoppedBeforeCancelledNotice);
     manager.set_spawn_test_gate(Some(stopped.clone()));
     let _stopped_release = NoticeTestReleases(vec![stopped.release.clone()]);
-    let metadata_path = manager.shared.store.directory().join(format!("{}.meta.json", first.agent_id));
+    let metadata_path = manager
+        .shared
+        .store
+        .directory()
+        .join(format!("{}.meta.json", first.agent_id));
     let metadata_backup = metadata_path.with_extension("reload-test-backup");
     if exit == ReloadPressureExit::MetadataFailure {
         std::fs::rename(&metadata_path, &metadata_backup).unwrap();
         std::fs::create_dir(&metadata_path).unwrap();
         gate.release.notify_one();
     } else if exit == ReloadPressureExit::CallerDrop {
-        task.abort(); assert!(tokio::time::timeout(Duration::from_secs(3), &mut task).await.unwrap().unwrap_err().is_cancelled());
-    } else { cancel.cancel(); }
+        task.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(3), &mut task)
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is_cancelled());
+    } else {
+        cancel.cancel();
+    }
     child_start_release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), stopped.entered.notified()).await.expect("actual reload child stopped before original cleanup notice");
-    assert_eq!(resident_budget.snapshot().items, 0, "original cleanup confirms actual child and writer before native terminal publication");
+    tokio::time::timeout(Duration::from_secs(3), stopped.entered.notified())
+        .await
+        .expect("actual reload child stopped before original cleanup notice");
+    assert_eq!(
+        resident_budget.snapshot().items,
+        0,
+        "original cleanup confirms actual child and writer before native terminal publication"
+    );
     {
         let readers = child_histories.lock().unwrap();
         let (reader, actor) = readers.last().unwrap();
@@ -3552,22 +4703,50 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
         );
     }
     let reader = child_histories.lock().unwrap().last().unwrap().0.clone();
-    assert!(reader.items().await.is_err()); drop(reader);
-    let submission = manager.lookup(&first.agent_id).unwrap().submission_id.unwrap();
+    assert!(reader.items().await.is_err());
+    drop(reader);
+    let submission = manager
+        .lookup(&first.agent_id)
+        .unwrap()
+        .submission_id
+        .unwrap();
     assert_ne!(submission, first.submission_id);
     if exit == ReloadPressureExit::MetadataFailure {
-        std::fs::remove_dir(&metadata_path).unwrap(); std::fs::rename(&metadata_backup, &metadata_path).unwrap();
+        std::fs::remove_dir(&metadata_path).unwrap();
+        std::fs::rename(&metadata_backup, &metadata_path).unwrap();
     }
-    assert_eq!(manager.shared.live.load(Ordering::SeqCst), 1, "the original detached owner is still cleaning up");
+    assert_eq!(
+        manager.shared.live.load(Ordering::SeqCst),
+        1,
+        "the original detached owner is still cleaning up"
+    );
     let stopped_usage = budget.snapshot();
-    let competing_pressure = budget.try_reserve(if items_full { stopped_usage.max_items - stopped_usage.items } else { 0 },
-        if bytes_full { stopped_usage.max_bytes - stopped_usage.bytes } else { 0 }).unwrap();
-    if items_full { assert!(budget.try_reserve(1, 0).is_err()); }
-    if bytes_full { assert!(budget.try_reserve(0, 1).is_err()); }
+    let competing_pressure = budget
+        .try_reserve(
+            if items_full {
+                stopped_usage.max_items - stopped_usage.items
+            } else {
+                0
+            },
+            if bytes_full {
+                stopped_usage.max_bytes - stopped_usage.bytes
+            } else {
+                0
+            },
+        )
+        .unwrap();
+    if items_full {
+        assert!(budget.try_reserve(1, 0).is_err());
+    }
+    if bytes_full {
+        assert!(budget.try_reserve(0, 1).is_err());
+    }
     stopped.release.notify_one();
     eprintln!("accepted reload exit={exit:?} pressure items={items_full} bytes={bytes_full} accepted={usage:?} stopped={stopped_usage:?}");
     if exit == ReloadPressureExit::CallerDrop {
-        tokio::time::timeout(Duration::from_secs(3), persisted).await.expect("detached reload must persist original Cancelled notice at full pressure");
+        tokio::time::timeout(Duration::from_secs(3), persisted)
+            .await
+            .expect("detached reload must persist original Cancelled notice at full pressure");
     } else {
         tokio::time::timeout(Duration::from_secs(3), async {
             tokio::select! {
@@ -3576,106 +4755,228 @@ async fn accepted_reload_pressure_case(items_full: bool, bytes_full: bool, exit:
             }
         }).await.expect("accepted reload must reach actual notice persistence within the original deadline");
     }
-    assert_eq!(fixture.handle.hub().notice_failures.load(Ordering::SeqCst), 0, "real rejected first notice was retried");
+    assert_eq!(
+        fixture.handle.hub().notice_failures.load(Ordering::SeqCst),
+        0,
+        "real rejected first notice was retried"
+    );
     if policy != ReloadPressurePolicy::Prepared {
         // At the native publish hold, the retry draft and callback remain
         // independent real allocations. Inspect original workspace credit
         // through actual admission's retained observation is unavailable after
         // receiver EOF; exact field-owner accounting is checked separately.
-        assert!(manager.shared.parent.events.processing_admission().is_none());
+        assert!(manager
+            .shared
+            .parent
+            .events
+            .processing_admission()
+            .is_none());
     }
-    assert_ne!(manager.lookup(&first.agent_id).unwrap().status, SubagentStatus::Cancelled, "receipt has not announced yet");
+    assert_ne!(
+        manager.lookup(&first.agent_id).unwrap().status,
+        SubagentStatus::Cancelled,
+        "receipt has not announced yet"
+    );
     assert!(fixture.handle.hub().notices.claim().0.is_empty());
-    assert_eq!(manager.shared.live.load(Ordering::SeqCst), 1, "native persistence/hold is not detached operation completion");
+    assert_eq!(
+        manager.shared.live.load(Ordering::SeqCst),
+        1,
+        "native persistence/hold is not detached operation completion"
+    );
     hold.release.notify_one();
     if exit != ReloadPressureExit::CallerDrop {
-        let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
-        if exit == ReloadPressureExit::MetadataFailure { assert!(matches!(result, Err(SubagentError::Persistence(_))), "original metadata failure: {result:?}"); }
-        else { assert_eq!(result, Err(SubagentError::Cancelled)); }
+        let result = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+        if exit == ReloadPressureExit::MetadataFailure {
+            assert!(
+                matches!(result, Err(SubagentError::Persistence(_))),
+                "original metadata failure: {result:?}"
+            );
+        } else {
+            assert_eq!(result, Err(SubagentError::Cancelled));
+        }
     }
     tokio::time::timeout(Duration::from_secs(3), async {
-        while manager.shared.live.load(Ordering::SeqCst) != 0 { tokio::task::yield_now().await; }
-    }).await.expect("original detached operation retired after native receipt");
+        while manager.shared.live.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("original detached operation retired after native receipt");
     let row = manager.lookup(&first.agent_id).unwrap();
-    assert_eq!(row.status, SubagentStatus::Cancelled); assert!(!row.resident && !row.reloadable);
+    assert_eq!(row.status, SubagentStatus::Cancelled);
+    assert!(!row.resident && !row.reloadable);
     let receipts = fixture.handle.hub().notices.claim().0;
-    assert_eq!(receipts.len(), 1); assert_eq!(receipts[0].agent_id, first.agent_id);
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].agent_id, first.agent_id);
     assert!(fixture.handle.hub().notices.claim().0.is_empty());
     drop((pressure, competing_pressure));
     let history = fixture.handle.items().await.unwrap();
     assert_eq!(history.iter().filter(|item| matches!(item, ConversationItem::SubagentNotice(n) if n.agent_id == first.agent_id && n.submission_id == submission && n.status == SubagentNoticeStatus::Cancelled && n.message == CANCELLED_BODY)).count(), 1);
-    assert_eq!(receipts[0].seq, history.iter().filter_map(|item| if let ConversationItem::SubagentNotice(n) = item { (n.submission_id == submission).then_some(n.notice_seq) } else { None }).next().unwrap());
-    manager.set_spawn_test_gate(None); manager.shutdown().await.unwrap();
-    assert_eq!(resident_budget.snapshot().items, 0); child_histories.lock().unwrap().clear();
+    assert_eq!(
+        receipts[0].seq,
+        history
+            .iter()
+            .filter_map(|item| if let ConversationItem::SubagentNotice(n) = item {
+                (n.submission_id == submission).then_some(n.notice_seq)
+            } else {
+                None
+            })
+            .next()
+            .unwrap()
+    );
+    manager.set_spawn_test_gate(None);
+    manager.shutdown().await.unwrap();
+    assert_eq!(resident_budget.snapshot().items, 0);
+    child_histories.lock().unwrap().clear();
     children.lock().unwrap().clear();
     parent_release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), open.completion).await.unwrap().unwrap();
-    drop((manager, factory, parent)); fixture.stop().await;
-    let terminals = match pump_result { Some(result) => result, None => tokio::time::timeout(Duration::from_secs(3), pump).await.unwrap().unwrap() };
+    tokio::time::timeout(Duration::from_secs(3), open.completion)
+        .await
+        .unwrap()
+        .unwrap();
+    drop((manager, factory, parent));
+    fixture.stop().await;
+    let terminals = match pump_result {
+        Some(result) => result,
+        None => tokio::time::timeout(Duration::from_secs(3), pump)
+            .await
+            .unwrap()
+            .unwrap(),
+    };
     assert_eq!(terminals, 1, "first committed child mirrored once; uncommitted reload uses its native cancellation receipt");
-    drop(admission); assert!(budget.snapshot().bytes > 0, "actual history snapshot retains its copies");
-    drop(history); assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    drop(admission);
+    assert!(
+        budget.snapshot().bytes > 0,
+        "actual history snapshot retains its copies"
+    );
+    drop(history);
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
 }
 
 #[tokio::test]
 async fn accepted_reload_preaccept_items_pressure() {
-    for exit in [ReloadPressureExit::Cancel, ReloadPressureExit::CallerDrop, ReloadPressureExit::AcceptRace, ReloadPressureExit::MetadataFailure] {
+    for exit in [
+        ReloadPressureExit::Cancel,
+        ReloadPressureExit::CallerDrop,
+        ReloadPressureExit::AcceptRace,
+        ReloadPressureExit::MetadataFailure,
+    ] {
         accepted_reload_pressure_case(true, false, exit, ReloadPressurePolicy::Prepared).await;
     }
 }
 #[tokio::test]
 async fn accepted_reload_preaccept_bytes_pressure() {
-    for exit in [ReloadPressureExit::Cancel, ReloadPressureExit::CallerDrop, ReloadPressureExit::AcceptRace, ReloadPressureExit::MetadataFailure] {
+    for exit in [
+        ReloadPressureExit::Cancel,
+        ReloadPressureExit::CallerDrop,
+        ReloadPressureExit::AcceptRace,
+        ReloadPressureExit::MetadataFailure,
+    ] {
         accepted_reload_pressure_case(false, true, exit, ReloadPressurePolicy::Prepared).await;
     }
 }
 #[tokio::test]
 async fn accepted_reload_preaccept_combined_pressure() {
-    for exit in [ReloadPressureExit::Cancel, ReloadPressureExit::CallerDrop, ReloadPressureExit::AcceptRace, ReloadPressureExit::MetadataFailure] {
+    for exit in [
+        ReloadPressureExit::Cancel,
+        ReloadPressureExit::CallerDrop,
+        ReloadPressureExit::AcceptRace,
+        ReloadPressureExit::MetadataFailure,
+    ] {
         accepted_reload_pressure_case(true, true, exit, ReloadPressurePolicy::Prepared).await;
     }
 }
 
 #[tokio::test]
 async fn accepted_reload_preaccept_bare_reliable() {
-    accepted_reload_pressure_case(true, true, ReloadPressureExit::Cancel, ReloadPressurePolicy::Reliable).await;
+    accepted_reload_pressure_case(
+        true,
+        true,
+        ReloadPressureExit::Cancel,
+        ReloadPressurePolicy::Reliable,
+    )
+    .await;
 }
 #[tokio::test]
 async fn accepted_reload_preaccept_receiver_drop() {
-    accepted_reload_pressure_case(true, true, ReloadPressureExit::CallerDrop, ReloadPressurePolicy::ReceiverDrop).await;
+    accepted_reload_pressure_case(
+        true,
+        true,
+        ReloadPressureExit::CallerDrop,
+        ReloadPressurePolicy::ReceiverDrop,
+    )
+    .await;
 }
-
 
 #[tokio::test]
 async fn reload_notice_text_pays_after_actual_receiver_drop() {
     let fixture = Fixture::new().await;
     let budget = protocol::ContentBudget::new(32, 512 * 1024);
     let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
-        crate::EventProcessingEstimate { workspace_items: 0, workspace_bytes: 1024, retained_growth: 0 }
-    }).unwrap();
-    let parent = fixture.handle.event_sender().unwrap().frozen_test_sender().unwrap()
-        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        crate::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 1024,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let parent = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
     let events = fixture.handle.subscribe().unwrap();
     let bound = notice_workspace_bound(2, 3, 0);
     let workspace = admission.notice_workspace("aa", "seg").unwrap();
     drop(events); // Real receiver Drop downgrades Prepared to Reliable.
     assert!(parent.downgrade().processing_admission().is_none());
     assert!(Arc::ptr_eq(&parent.budget().unwrap(), &budget));
-    let mut paid = PaidNoticeText::copy("aa", parent.downgrade().processing_admission(), Some(&workspace)).unwrap();
+    let mut paid = PaidNoticeText::copy(
+        "aa",
+        parent.downgrade().processing_admission(),
+        Some(&workspace),
+    )
+    .unwrap();
     assert_eq!(paid.as_str(), "aa");
     let foreign_budget = protocol::ContentBudget::new(32, 4096);
     let foreign = protocol::ContentWorkspace::reserve(&foreign_budget, 32).unwrap();
-    let original_bytes = budget.snapshot().bytes; let foreign_bytes = foreign_budget.snapshot().bytes;
-    assert!(paid.owner.prepare_storage_from(1, Some(&foreign)).is_err(), "a sufficient old allocation cannot bypass ledger identity");
-    assert_eq!(budget.snapshot().bytes, original_bytes); assert_eq!(foreign_budget.snapshot().bytes, foreign_bytes);
-    drop(foreign); assert_eq!(foreign_budget.snapshot().bytes, 0);
+    let original_bytes = budget.snapshot().bytes;
+    let foreign_bytes = foreign_budget.snapshot().bytes;
+    assert!(
+        paid.owner.prepare_storage_from(1, Some(&foreign)).is_err(),
+        "a sufficient old allocation cannot bypass ledger identity"
+    );
+    assert_eq!(budget.snapshot().bytes, original_bytes);
+    assert_eq!(foreign_budget.snapshot().bytes, foreign_bytes);
+    drop(foreign);
+    assert_eq!(foreign_budget.snapshot().bytes, 0);
     let available = workspace.take(0, bound - paid.text.capacity()).unwrap();
-    assert!(workspace.take(0, 1).is_err(), "actual callback String must retain its own workspace claim after receiver EOF");
-    drop(available); drop(paid);
-    let restored = workspace.take(0, bound).expect("actual String Drop returns exactly its claim");
+    assert!(
+        workspace.take(0, 1).is_err(),
+        "actual callback String must retain its own workspace claim after receiver EOF"
+    );
+    drop(available);
+    drop(paid);
+    let restored = workspace
+        .take(0, bound)
+        .expect("actual String Drop returns exactly its claim");
     drop(restored);
-    let last = PaidNoticeText::copy("seg", parent.downgrade().processing_admission(), Some(&workspace)).unwrap();
-    drop((parent, workspace, admission)); fixture.stop().await;
+    let last = PaidNoticeText::copy(
+        "seg",
+        parent.downgrade().processing_admission(),
+        Some(&workspace),
+    )
+    .unwrap();
+    drop((parent, workspace, admission));
+    fixture.stop().await;
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, last.text.capacity()), "only the actual final String allocation remains after receiver, estimator, workspace and actor release");
     drop(last);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
@@ -3683,12 +4984,24 @@ async fn reload_notice_text_pays_after_actual_receiver_drop() {
 
 #[tokio::test]
 async fn accepted_reload_preaccept_resident_commit_releases_workspace() {
-    accepted_reload_pressure_case(true, true, ReloadPressureExit::Commit, ReloadPressurePolicy::Prepared).await;
+    accepted_reload_pressure_case(
+        true,
+        true,
+        ReloadPressureExit::Commit,
+        ReloadPressurePolicy::Prepared,
+    )
+    .await;
 }
 #[tokio::test]
 async fn accepted_reload_preaccept_unaccepted_releases_workspace() {
     for (items, bytes) in [(true, false), (false, true), (true, true)] {
-        accepted_reload_pressure_case(items, bytes, ReloadPressureExit::Unaccepted, ReloadPressurePolicy::Prepared).await;
+        accepted_reload_pressure_case(
+            items,
+            bytes,
+            ReloadPressureExit::Unaccepted,
+            ReloadPressurePolicy::Prepared,
+        )
+        .await;
     }
 }
 
@@ -3860,17 +5173,9 @@ async fn uncommitted_writer_case(
     } else {
         cancel.cancel();
     }
-    let early_factory_cancel = late_return && !drop_caller;
-    if early_factory_cancel {
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), &mut task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap_err(),
-            SubagentError::Cancelled
-        );
-    }
+    // BeforeFactoryReturn follows the real handle handoff. Cancellation here
+    // keeps the original reply pending until actual cleanup, unlike a factory
+    // still blocked in HistoryBootstrap with no handle to hand off.
     let mut close = None;
     let mut old_receipt = None;
     let hold_report = if close_failure && !drop_close_waiter {
@@ -3915,7 +5220,7 @@ async fn uncommitted_writer_case(
     tokio::time::timeout(Duration::from_secs(3), async {
         tokio::select! {
             _ = writer.0.wait_entered() => {},
-            result = &mut task, if !close_failure && !drop_caller && !early_factory_cancel => panic!("uncommitted cleanup returned before actual writer close: {result:?}, actor_stopped={}, resident={:?}, writer_still_live={}", actor.exited(), resident.snapshot(), observer.items().await.is_ok()),
+            result = &mut task, if !close_failure && !drop_caller => panic!("uncommitted cleanup returned before actual writer close: {result:?}, actor_stopped={}, resident={:?}, writer_still_live={}", actor.exited(), resident.snapshot(), observer.items().await.is_ok()),
         }
     }).await.expect("original cleanup reaches real writer close");
     assert!(actor.exited());
@@ -3929,7 +5234,7 @@ async fn uncommitted_writer_case(
         assert!(task.await.unwrap_err().is_cancelled());
     }
     writer.0.release();
-    if !close_failure && !drop_caller && !early_factory_cancel {
+    if !close_failure && !drop_caller {
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(3), task)
                 .await
@@ -4817,6 +6122,11 @@ async fn two_uncommitted_failure_case(mode: CloseReportMode) {
         .expect("actual stop replies sent into unconsumed original oneshots");
         assert_eq!(resident.snapshot().items, 0);
         assert_eq!(manager.live_supervisors(), 0);
+        assert_eq!(
+            manager.shared.stop_workers.load(Ordering::SeqCst),
+            count,
+            "sent stop replies still have their actual worker owners"
+        );
         {
             let state = manager.shared.state.lock().unwrap();
             assert_eq!(state.reserved, 0);
@@ -4851,6 +6161,13 @@ async fn two_uncommitted_failure_case(mode: CloseReportMode) {
         }
         sent.release.notify_waiters();
         manager.set_spawn_test_gate(None);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.shared.stop_workers.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("actual sent-reply workers must exit");
         if mode == CloseReportMode::DropUnconsumed {
             reports.push(manager.close_all().await);
         }
@@ -5041,6 +6358,7 @@ async fn cancellable_discovery_does_not_wait_for_unstarted_bootstrap() {
     )
     .unwrap();
     let inherited = crate::SessionInheritance {
+        authorized_workspace: Some(workspace.clone()),
         workspace,
         backends: crate::ToolBackends {
             files: files.clone(),
@@ -5121,4 +6439,357 @@ async fn cancellable_discovery_does_not_wait_for_unstarted_bootstrap() {
         .unwrap()
         .unwrap();
     fixture.stop().await;
+}
+
+async fn native_child_existing_watch_case(
+    failed_before_bind: bool,
+    blocked_bind: bool,
+    slow_waiter: bool,
+) {
+    const FAILURE: &str = "legacy native close failure";
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let _release_parent = NoticeTestReleases(vec![release.clone()]);
+    let fixture = Fixture::with_script_and_subagents(
+        vec![sampler::ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("parent done", vec![]),
+            }],
+        }],
+        true,
+    )
+    .await;
+    let resident = protocol::ContentBudget::new(16, 0);
+    let observed = Arc::new(Mutex::new(None));
+    let capture = observed.clone();
+    let factory = ChildSessionFactory::new(
+        fixture.handle.permission(),
+        fixture.handle.file_op_lock().unwrap(),
+        fixture.manager.shared.store.directory().to_owned(),
+    )
+    .with_resident_budget(Some(resident.clone()))
+    .with_sampler_factory(|_| {
+        scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+            sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("child done", vec![]),
+            },
+        ])])
+        .0
+    })
+    .on_created(move |handle| {
+        *capture.lock().unwrap() = Some((
+            handle.fork_handle().unwrap().chat,
+            handle.actor_exit_probe(),
+            handle.session_path().to_owned(),
+        ));
+    });
+    let manager = SubagentManager::new(
+        SubagentParent::from_session(&fixture.handle, Arc::new(UnusedResolver)).unwrap(),
+        factory,
+        SubagentBoot::empty(fixture.manager.shared.store.clone()),
+    );
+    let mut events = fixture.handle.subscribe().unwrap();
+    let stop = CancellationToken::new();
+    let receiver_stop = stop.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(event) =
+            tokio::select! { _ = receiver_stop.cancelled() => None, event = events.recv() => event }
+        {
+            events.finish_write();
+            if let SessionEvent::SubagentTranscript {
+                written: Some(written),
+                ..
+            } = event
+            {
+                written.confirm(crate::SubagentWriteStatus::Written);
+            }
+        }
+    });
+    let parent = fixture
+        .handle
+        .submit_prompt("hold native parent checkpoint".into())
+        .unwrap();
+    parent.accepted.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    let child = manager
+        .spawn("actual native child".into(), &CancellationToken::new())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.lookup(&child.agent_id).unwrap().status != SubagentStatus::Completed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("real native child completed and its notice persisted");
+    let (chat, actor, path) = observed.lock().unwrap().take().unwrap();
+    let original_watch = {
+        let state = manager.shared.state.lock().unwrap();
+        let funding = state
+            .runtimes
+            .get(&child.agent_id)
+            .unwrap()
+            .handle
+            .as_ref()
+            .unwrap()
+            .stop_funding();
+        assert!(
+            funding.workspace().is_none(),
+            "the original operation really began in legacy Native(None)"
+        );
+        let receiver = funding.channel.lock().unwrap().as_ref().unwrap().1.clone();
+        receiver
+    };
+    assert_eq!(resident.snapshot().items, 1);
+    if failed_before_bind {
+        chat::persist_fault::fail_history_close_with_message_for(path.clone(), FAILURE);
+        let native = manager
+            .close_all()
+            .await
+            .expect_err("a real original native failure precedes binding");
+        assert!(matches!(native, SubagentError::Runtime(_)));
+    }
+    let prior_source = original_watch
+        .borrow()
+        .first_error
+        .as_ref()
+        .and_then(|error| error.error.diagnostic())
+        .cloned();
+    let budget = protocol::ContentBudget::new(usize::MAX / 4, 512 * 1024 * 1024);
+    let sender = fixture
+        .handle
+        .event_sender()
+        .unwrap()
+        .frozen_test_sender()
+        .unwrap()
+        .with_policy(crate::EventDeliveryPolicy::Reliable(budget.clone()));
+    assert!(Arc::ptr_eq(
+        &manager.shared.parent.events.budget().unwrap(),
+        &budget
+    ));
+    if blocked_bind {
+        let gate = SpawnTestGate::new(SpawnPause::AfterStopRuntimeSnapshot);
+        let _release_snapshot = NoticeTestReleases(vec![gate.release.clone()]);
+        manager.set_spawn_test_gate(Some(gate.clone()));
+        let pending_manager = manager.clone();
+        let pending = tokio::spawn(async move { pending_manager.close_all_owned().await });
+        tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+            .await
+            .unwrap();
+        let current = budget.snapshot();
+        // Explicit same-ledger test pressure starts after the actual report
+        // channel/snapshot owners, at the real pre-cleanup handoff.
+        let pressure = budget
+            .try_reserve(
+                current.max_items - current.items,
+                current.max_bytes - current.bytes,
+            )
+            .unwrap();
+        assert_eq!(budget.snapshot().items, current.max_items);
+        assert_eq!(budget.snapshot().bytes, current.max_bytes);
+        gate.release.notify_one();
+        let rejected = tokio::time::timeout(Duration::from_secs(3), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("full actual handoff is rejected");
+        assert!(matches!(rejected, tools::OwnedSubagentError::Quota(_)));
+        assert!(
+            !actor.exited(),
+            "failed handoff did not begin actor shutdown"
+        );
+        assert_eq!(resident.snapshot().items, 1);
+        assert!(chat::SessionWriteLease::acquire(&path).is_err());
+        assert_eq!(
+            original_watch.borrow().first_error.is_some(),
+            failed_before_bind,
+            "admission failure neither consumes an original diagnostic nor invents one"
+        );
+        drop(rejected);
+        drop(pressure);
+        manager.set_spawn_test_gate(None);
+    }
+    chat::persist_fault::fail_history_close_with_message_for(path.clone(), FAILURE);
+    let mut original_ticket = None;
+    let first = if slow_waiter {
+        let (_, ticket) = begin_stop(&manager.shared, child.agent_id.clone()).await;
+        let error = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(Err(error)) = original_watch.borrow().result() {
+                    break error;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the real first close publishes its error before retry");
+        original_ticket = Some(ticket);
+        error.into_native()
+    } else {
+        manager
+            .close_all()
+            .await
+            .expect_err("real first writer close fails after the original policy transition")
+    };
+    assert!(
+        matches!(&first, SubagentError::Runtime(message) if message.contains(&child.agent_id) && message.contains(FAILURE))
+    );
+    drop(first);
+    assert_eq!(resident.snapshot().items, 1);
+    assert!(chat::SessionWriteLease::acquire(&path).is_err());
+    let original_source_paid = original_watch
+        .borrow()
+        .first_error
+        .as_ref()
+        .and_then(|error| error.error.diagnostic())
+        .is_some_and(|source| source.belongs_to(&budget));
+    let original_identity = prior_source.as_ref().is_none_or(|prior| {
+        original_watch
+            .borrow()
+            .first_error
+            .as_ref()
+            .and_then(|error| error.error.diagnostic())
+            .is_some_and(|current| current.same_source(prior))
+    });
+    let actual_failures = {
+        let receipt = original_watch.borrow();
+        match (
+            receipt.first_error.as_ref(),
+            receipt
+                .result
+                .as_ref()
+                .and_then(|result| result.as_ref().err()),
+        ) {
+            (Some(first), Some(last)) if !first.error.same_source(&last.error) => 2,
+            (Some(_), _) => 1,
+            _ => 0,
+        }
+    };
+    // Finish real recovery before asserting the ownership RED, including when
+    // the first original watcher was incorrectly replaced or never funded.
+    let second = manager.close_all().await;
+    assert!(
+        second.is_err(),
+        "the original first failure remains observable on explicit retry"
+    );
+    drop(second);
+    manager.close_all().await.unwrap();
+    assert!(actor.exited());
+    assert_eq!(resident.snapshot().items, 0);
+    assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+    let slow_observed_original_error = match original_ticket {
+        Some(ticket) => wait_ticket(ticket).await.is_err(),
+        None => true,
+    };
+    drop(chat);
+    release.notify_one();
+    parent.completion.await.unwrap();
+    stop.cancel();
+    pump.await.unwrap();
+    drop(sender);
+    drop(manager);
+    drop(prior_source);
+    fixture.stop().await;
+    let held = budget.snapshot();
+    let original_message = original_stop_failure(&original_watch);
+    drop(original_watch);
+    let retired = budget.snapshot();
+    eprintln!("native-existing-source prior_failure={failed_before_bind} paid={original_source_paid} original_identity={original_identity} failures={actual_failures} original_watch_error={} held_items={} held_bytes={} final_items={} final_bytes={}",
+        original_message.is_some(), held.items, held.bytes, retired.items, retired.bytes);
+    assert!(
+        original_message
+            .as_deref()
+            .is_some_and(|message| message.contains(FAILURE)),
+        "the same pretransition watch receives the actual first error"
+    );
+    assert_eq!((retired.items, retired.bytes), (0, 0));
+    assert!(
+        original_identity,
+        "the actual original source node is not replaced during same-ledger admission"
+    );
+    assert!(slow_observed_original_error, "the original slow stop waiter cannot observe a later retry's success instead of its actual first error");
+    assert_eq!(
+        actual_failures,
+        if failed_before_bind { 2 } else { 1 },
+        "distinct real IO failures with identical text are retained separately"
+    );
+    assert!(original_source_paid && held.items >= 2 && held.bytes > 0,
+        "the original source and pre-existing watch remain paid on the actual new parent ledger until their last Drop");
+}
+
+#[tokio::test]
+async fn native_child_existing_watch_binds_first_cleanup_error_to_new_parent_ledger() {
+    native_child_existing_watch_case(false, false, false).await;
+}
+#[tokio::test]
+async fn native_child_failed_existing_watch_binds_first_cleanup_error_to_new_parent_ledger() {
+    native_child_existing_watch_case(true, false, false).await;
+}
+
+#[tokio::test]
+async fn native_child_existing_watch_binds_after_real_full_ledger_rejection() {
+    native_child_existing_watch_case(false, true, false).await;
+}
+
+#[test]
+fn repeating_original_stop_source_keeps_other_unacknowledged_diagnostics() {
+    // This is the native collector's real source identity contract, independent
+    // of the source allocation payer. The integration tests above prove billing.
+    let a = tools::OwnedSubagentError::Runtime(
+        tools::PreparedDiagnostic::prepare(None)
+            .unwrap()
+            .static_error("same actual message"),
+    );
+    let b = tools::OwnedSubagentError::Runtime(
+        tools::PreparedDiagnostic::prepare(None)
+            .unwrap()
+            .static_error("same actual message"),
+    );
+    assert!(!a.same_source(&b));
+    let (sender, receiver) = watch::channel(StopReceipt::default());
+    publish_stop_result(&sender, Err(a.clone()), None);
+    publish_stop_result(&sender, Err(b.clone()), None);
+    publish_stop_result(&sender, Err(a.clone()), None);
+    let receipt = receiver.borrow();
+    assert_eq!(
+        receipt.failures().count(),
+        2,
+        "replaying a cached source must not detach a different actual failure"
+    );
+    assert!(receipt.failures().any(|error| error.error.same_source(&a)));
+    assert!(receipt.failures().any(|error| error.error.same_source(&b)));
+}
+
+#[tokio::test]
+async fn slow_original_stop_waiter_preserves_actual_error_after_successful_retry() {
+    native_child_existing_watch_case(false, false, true).await;
+}
+
+#[tokio::test]
+async fn aborted_supervisor_discards_an_unforwarded_buffered_terminal() {
+    let (written, presentation) = tools::TerminalPresentation::channel(None);
+    let event = SessionEvent::ToolTerminalAvailable {
+        call_id: "buffered-call".into(),
+        terminal_id: "buffered-terminal".into(),
+        written,
+    };
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _owned = UnforwardedChildEvent(Some(event));
+        let _ = ready_tx.send(());
+        std::future::pending::<()>().await;
+    });
+    ready_rx.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        presentation.settled().await,
+        Some(tools::TerminalPresentationStatus::Discarded)
+    );
 }

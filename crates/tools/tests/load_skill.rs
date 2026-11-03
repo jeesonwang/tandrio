@@ -539,3 +539,81 @@ async fn user_prepare_is_not_model_filtered() {
     let loaded = load_prepared(&prepared).unwrap();
     assert!(loaded.content.contains("user body"));
 }
+
+struct FailedRemoteSkillSource {
+    cancel: bool,
+    reads: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+impl skills::DiscoverySource for FailedRemoteSkillSource {
+    fn read(
+        &self,
+        path: PathBuf,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<u8>, skills::SkillSourceError>> + Send>,
+    > {
+        self.reads.lock().unwrap().push(path);
+        let cancel = self.cancel;
+        Box::pin(async move {
+            if cancel {
+                Err(skills::SkillSourceError::cancelled())
+            } else {
+                Err(skills::SkillSourceError::new("cancelled"))
+            }
+        })
+    }
+    fn list(
+        &self,
+        _: PathBuf,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Vec<skills::SkillSourceEntry>, skills::SkillSourceError>,
+                > + Send,
+        >,
+    > {
+        panic!("a prepared skill load does not list directories")
+    }
+}
+
+#[tokio::test]
+async fn remote_skill_load_distinguishes_cancel_from_io_and_never_publishes_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = std::fs::canonicalize(dir.path()).unwrap();
+    let skill_path = write_skill(&cwd, "remote-cancel", "BODY_MUST_NOT_BE_LOADED");
+    let catalog = Arc::new(catalog_at(&cwd, SkillsConfig::default()));
+    let mut failures = Vec::new();
+    for cancel in [true, false] {
+        let prepared = prepare_skill_call(
+            catalog.clone(),
+            "remote-cancel",
+            "",
+            InvocationSource::Model,
+        )
+        .unwrap();
+        let source = Arc::new(FailedRemoteSkillSource {
+            cancel,
+            reads: std::sync::Mutex::new(Vec::new()),
+        });
+        let context = test_ctx(&cwd).with_discovery(source.clone());
+        let result = LoadSkillTool::run_prepared(&context, prepared).await;
+        let expected = if cancel {
+            protocol::InvocationOutcome::Cancelled
+        } else {
+            protocol::InvocationOutcome::Failed
+        };
+        let paths = source.reads.lock().unwrap().clone();
+        if result.ok
+            || result.outcome != expected
+            || result.prompt_text.contains("BODY_MUST_NOT_BE_LOADED")
+            || result.display.is_some()
+            || paths != [skill_path.clone()]
+        {
+            failures.push((cancel, result, paths));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "skill load must preserve outcome and withhold body: {failures:?}"
+    );
+}

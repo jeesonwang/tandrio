@@ -21,6 +21,16 @@ use crate::rules::{ReadGuardPhase, ReadPathGuard, WritePathGuard};
 #[derive(Clone, Debug)]
 pub struct ToolOutputDelta {
     pub text: String,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Maximum raw block accepted by a reliable command output observer.
+pub const RELIABLE_OUTPUT_BLOCK_BYTES: usize = 64 * 1024;
+
+/// Reliable output may wait for the session's bounded event budget.
+#[async_trait]
+pub trait ToolOutputObserver: Send + Sync {
+    async fn send(&self, delta: ToolOutputDelta) -> bool;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,8 +92,12 @@ pub fn mutation_intent_for(
 #[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
+    /// Session-authorized namespace and roots. None means no scope proof.
+    pub workspace: Option<protocol::WorkspaceIdentity>,
     pub cancel: CancellationToken,
     pub output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
+    /// Synchronous reliable delivery for output that must not use the preview queue.
+    pub output_observer: Option<Arc<dyn ToolOutputObserver>>,
     pub read_guard: Option<ReadPathGuard>,
     pub read_phase: ReadGuardPhase,
     pub write_guard: Option<WritePathGuard>,
@@ -99,6 +113,8 @@ pub struct ToolContext {
     pub files: Option<Arc<dyn FileBackend>>,
     /// Already-authorized AGENTS and skill reads. Not the workspace editor.
     pub discovery: Option<Arc<dyn skills::DiscoverySource>>,
+    /// Optional owner for publishing a client terminal before release.
+    pub terminal_observer: Option<Arc<dyn crate::TerminalObserver>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -122,8 +138,10 @@ impl ToolContext {
     pub fn new(cwd: PathBuf, cancel: CancellationToken) -> Self {
         Self {
             cwd,
+            workspace: None,
             cancel,
             output: None,
+            output_observer: None,
             read_guard: None,
             read_phase: ReadGuardPhase::Preview,
             write_guard: None,
@@ -140,11 +158,28 @@ impl ToolContext {
             acp_confirmed: false,
             files: None,
             discovery: None,
+            terminal_observer: None,
         }
+    }
+
+    pub fn with_terminal_observer(mut self, observer: Arc<dyn crate::TerminalObserver>) -> Self {
+        self.terminal_observer = Some(observer);
+        self
+    }
+
+    /// Deliver reliable command output directly into the session event budget.
+    pub fn with_output_observer(mut self, observer: Arc<dyn ToolOutputObserver>) -> Self {
+        self.output_observer = Some(observer);
+        self
     }
 
     pub fn with_files(mut self, files: Arc<dyn FileBackend>) -> Self {
         self.files = Some(files);
+        self
+    }
+
+    pub fn with_workspace(mut self, workspace: protocol::WorkspaceIdentity) -> Self {
+        self.workspace = Some(workspace);
         self
     }
 
@@ -228,15 +263,11 @@ impl ToolContext {
     }
 
     pub(crate) async fn observe_change_before(&self, path: &Path) -> Option<FileChangeToken> {
-        let Some(observer) = self.changes.clone() else {
-            return None;
-        };
+        let observer = self.changes.clone()?;
         let ctx = self.clone();
         let path = path.to_path_buf();
-        match tokio::spawn(async move { observer.before_write(&ctx, &path).await }).await {
-            Ok(token) => token,
-            Err(_) => None,
-        }
+        (tokio::spawn(async move { observer.before_write(&ctx, &path).await }).await)
+            .unwrap_or_default()
     }
 
     pub(crate) async fn observe_change_after(
@@ -296,19 +327,114 @@ impl ToolContext {
         None
     }
 
+    fn policy_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.cwd.join(path)
+        }
+    }
+
+    fn check_read_path(&self, path: &Path) -> Result<(), BackendError> {
+        if self.cancel.is_cancelled() {
+            return Err(BackendError::cancelled());
+        }
+        if self
+            .read_guard
+            .as_ref()
+            .is_some_and(|guard| guard.blocks_read(path, &self.read_phase))
+        {
+            return Err(BackendError::denied("read denied by permission policy"));
+        }
+        Ok(())
+    }
+
+    fn check_write_path(&self, path: &Path) -> Result<(), BackendError> {
+        if self.cancel.is_cancelled() {
+            return Err(BackendError::cancelled_before_start());
+        }
+        if let Some(guard) = &self.write_guard {
+            guard.check(path).map_err(BackendError::denied)?;
+        }
+        Ok(())
+    }
+
+    fn check_remote_workspace_path(
+        &self,
+        path: &Path,
+        authority: &str,
+    ) -> Result<(), BackendError> {
+        if matches!(authority, "local" | "native") {
+            return Ok(());
+        }
+        if let Some(workspace) = &self.workspace {
+            let logical = crate::paths::logical_workspace_path(&self.cwd, path);
+            if !logical.is_absolute()
+                || !workspace
+                    .roots()
+                    .iter()
+                    .any(|root| logical.starts_with(root))
+            {
+                return Err(BackendError::denied("path is outside authorized workspace"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Remote logical identities must identify the path that was authorized.
+    /// Do not rewrite a returned identity: its verifier may bind the exact path.
+    fn check_resolved_path(
+        &self,
+        requested: &Path,
+        identity: &PathIdentity,
+        authority: &str,
+    ) -> Result<(), BackendError> {
+        if identity.authority != authority {
+            return Err(BackendError::denied("workspace backend authority mismatch"));
+        }
+        if let Some(workspace) = &self.workspace {
+            let local_alias = matches!(authority, "local" | "native")
+                && matches!(workspace.namespace(), "local" | "native")
+                && matches!(identity.namespace.as_str(), "local" | "native");
+            if !local_alias && identity.namespace != workspace.namespace() {
+                return Err(BackendError::denied("workspace backend namespace mismatch"));
+            }
+        }
+        if authority != "local" && authority != "native" {
+            let expected = crate::paths::logical_workspace_path(&self.cwd, requested);
+            if !expected.is_absolute() || identity.logical_path.as_os_str() != expected.as_os_str()
+            {
+                return Err(BackendError::denied(
+                    "remote workspace path identity mismatch",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn read_text_snapshot(&self, path: &Path) -> Result<TextSnapshot, BackendError> {
+        self.check_read_path(&self.policy_path(path))?;
         let backend = self.file_backend();
+        let authority = backend.authority();
+        self.check_remote_workspace_path(path, &authority)?;
         let op = self.backend_operation();
         let identity =
             select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
+        self.check_resolved_path(path, &identity, &authority)?;
+        self.check_read_path(&identity.logical_path)?;
         select_backend(&self.cancel, backend.read_text(&identity, &op)).await
     }
 
     pub async fn read_binary_snapshot(&self, path: &Path) -> Result<Vec<u8>, BackendError> {
+        self.check_read_path(&self.policy_path(path))?;
         let backend = self.file_backend();
+        let authority = backend.authority();
+        self.check_remote_workspace_path(path, &authority)?;
         let op = self.backend_operation();
         let identity =
             select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
+        self.check_resolved_path(path, &identity, &authority)?;
+        self.check_read_path(&identity.logical_path)?;
         select_backend(&self.cancel, backend.read_binary(&identity, &op)).await
     }
 
@@ -316,10 +442,15 @@ impl ToolContext {
         &self,
         path: &Path,
     ) -> Result<Vec<crate::DirectoryEntry>, BackendError> {
+        self.check_read_path(&self.policy_path(path))?;
         let backend = self.file_backend();
+        let authority = backend.authority();
+        self.check_remote_workspace_path(path, &authority)?;
         let op = self.backend_operation();
         let identity =
             select_backend(&self.cancel, backend.resolve(path, FileIntent::Read, &op)).await?;
+        self.check_resolved_path(path, &identity, &authority)?;
+        self.check_read_path(&identity.logical_path)?;
         select_backend(&self.cancel, backend.list_dir(&identity, &op)).await
     }
 
@@ -330,11 +461,22 @@ impl ToolContext {
         text: &str,
         precondition: WritePrecondition,
     ) -> Result<WriteReceipt, BackendError> {
+        self.check_write_path(&self.policy_path(path))?;
         let backend = self.file_backend();
         let authority = backend.authority();
+        self.check_remote_workspace_path(path, &authority)?;
         let op = self.backend_operation();
-        let identity =
-            select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op)).await?;
+        let identity = select_backend(&self.cancel, backend.resolve(path, FileIntent::Write, &op))
+            .await
+            .map_err(|error| {
+                if error.kind() == BackendErrorKind::Cancelled {
+                    BackendError::cancelled_before_start()
+                } else {
+                    error
+                }
+            })?;
+        self.check_resolved_path(path, &identity, &authority)?;
+        self.check_write_path(&identity.logical_path)?;
         let quarantine_path = identity.logical_path.clone();
         if workspace_mutations().is_quarantined(&authority, &quarantine_path) {
             return Err(BackendError::conflict(
@@ -345,38 +487,34 @@ impl ToolContext {
         // must not drop the future or invent a cancelled error with no operation id.
         let result = backend.write_text(&identity, text, precondition, &op).await;
         match result {
-            Ok(receipt) => {
-                workspace_mutations().clear_receipt(&authority, &quarantine_path, &receipt);
-                Ok(receipt)
-            }
+            // A successful receipt belongs to this operation only. An unknown
+            // registered concurrently may belong to a different operation.
+            Ok(receipt) => Ok(receipt),
             Err(error) if error.kind() == BackendErrorKind::CommitUnknown => {
-                let operation_id = error.operation_id.clone().unwrap_or_default();
-                workspace_mutations().note_unconfirmed(
-                    &authority,
-                    &quarantine_path,
-                    &operation_id,
-                    &self.execution_owner,
-                );
+                if !error.quarantine_recorded() {
+                    let operation_id = error.operation_id.clone().unwrap_or_default();
+                    workspace_mutations().note_unconfirmed(
+                        &authority,
+                        &quarantine_path,
+                        &operation_id,
+                        &self.execution_owner,
+                    );
+                }
                 Err(error)
             }
-            Err(error) if error.proved_unstarted() => {
-                let operation_id = error.operation_id.clone().unwrap_or_default();
-                workspace_mutations().clear_proved_stop(
-                    &authority,
-                    &quarantine_path,
-                    &operation_id,
-                    &self.cancel,
-                );
-                Err(error)
-            }
+            // Proving this operation did not start does not prove that a
+            // different operation on the same path has stopped.
+            Err(error) if error.proved_unstarted() => Err(error),
             Err(error) if error.kind() == BackendErrorKind::Cancelled => {
-                let operation_id = error.operation_id.clone().unwrap_or_default();
-                workspace_mutations().note_unconfirmed(
-                    &authority,
-                    &quarantine_path,
-                    &operation_id,
-                    &self.execution_owner,
-                );
+                if !error.quarantine_recorded() {
+                    let operation_id = error.operation_id.clone().unwrap_or_default();
+                    workspace_mutations().note_unconfirmed(
+                        &authority,
+                        &quarantine_path,
+                        &operation_id,
+                        &self.execution_owner,
+                    );
+                }
                 Err(error)
             }
             Err(error) => Err(error),

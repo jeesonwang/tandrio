@@ -217,6 +217,7 @@ async fn turn_ctx(
     let (events, rx) = session_event_channel();
     *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
     let ctx = TurnCtx {
+        workspace: None,
         sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
         sampler,
         current_request_id: Arc::new(std::sync::Mutex::new(None)),
@@ -603,8 +604,9 @@ async fn grants_are_scoped_to_server_and_fingerprint() {
             )],
         )
         .unwrap();
+    let rotated_dir = tempfile::tempdir().unwrap();
     let (ctx, chat_rotated, _rx) = turn_ctx(
-        dir.path().to_path_buf(),
+        rotated_dir.path().to_path_buf(),
         permission.clone(),
         empty_policy(),
         bridge,
@@ -704,7 +706,7 @@ async fn non_interactive_ask_ends_without_rpc() {
     .await
     .expect("non-interactive ask must not hang");
     assert!(
-        matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)),
+        matches!(batch, ToolBatch::Stop(TurnOutcome::PermissionDenied)),
         "{batch:?}"
     );
     assert_eq!(results[0].0, Some(false));

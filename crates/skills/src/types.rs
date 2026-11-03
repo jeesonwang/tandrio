@@ -70,6 +70,8 @@ pub enum SkillError {
     InvalidName(String),
     #[error("skill io error: {0}")]
     Io(String),
+    #[error("cancelled")]
+    Cancelled,
     #[error("skill catalog limit: {0}")]
     Limit(String),
     #[error("skill not found: {0}")]

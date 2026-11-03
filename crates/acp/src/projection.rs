@@ -63,18 +63,32 @@ fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, (usize, usize)>> 
 }
 
 pub(crate) fn consume_neutral_journal_fault(session: &Path) -> bool {
-    let mut faults = neutral_journal_faults().lock().expect("neutral journal faults");
-    let Some((skip, left)) = faults.get_mut(session) else { return false; };
-    if *skip > 0 { *skip -= 1; return false; }
-    if *left == 0 { faults.remove(session); return false; }
+    let mut faults = neutral_journal_faults()
+        .lock()
+        .expect("neutral journal faults");
+    let Some((skip, left)) = faults.get_mut(session) else {
+        return false;
+    };
+    if *skip > 0 {
+        *skip -= 1;
+        return false;
+    }
+    if *left == 0 {
+        faults.remove(session);
+        return false;
+    }
     *left -= 1;
-    if *left == 0 { faults.remove(session); }
+    if *left == 0 {
+        faults.remove(session);
+    }
     true
 }
 
 #[cfg(test)]
 pub(crate) fn fail_neutral_append_after(session: &Path, successful: usize) {
-    neutral_journal_faults().lock().expect("neutral journal faults")
+    neutral_journal_faults()
+        .lock()
+        .expect("neutral journal faults")
         .insert(session.to_path_buf(), (successful, 1));
 }
 
@@ -128,6 +142,7 @@ pub(crate) struct JournalQueue {
     budget: std::sync::Arc<protocol::ContentBudget>,
     rows: Mutex<std::collections::VecDeque<PreparedRow>>,
     workspace: Mutex<std::sync::Weak<Mutex<chat::ProjectionAppendWorkspace>>>,
+    damaged: std::sync::atomic::AtomicBool,
 }
 
 impl JournalQueue {
@@ -136,6 +151,7 @@ impl JournalQueue {
             budget,
             rows: Mutex::new(std::collections::VecDeque::new()),
             workspace: Mutex::new(std::sync::Weak::new()),
+            damaged: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -221,13 +237,23 @@ impl JournalQueue {
         let kind = protocol::DisplayKind::Compaction;
         let source = protocol::DisplaySource {
             owner: crate::factory::execution_owner(
-                session.file_stem().and_then(|s| s.to_str()).unwrap_or_default(),
+                session
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default(),
             ),
             history_epoch: epoch,
         };
         let payload = json!({"neutralCompaction": body});
         let workspace = self.prepare_workspace(session, &id, kind, &source, &payload)?;
-        Ok(PreparedRow { id, kind, source, payload, _hold: hold, workspace })
+        Ok(PreparedRow {
+            id,
+            kind,
+            source,
+            payload,
+            _hold: hold,
+            workspace,
+        })
     }
 
     pub(crate) fn prepare_public(
@@ -269,9 +295,17 @@ impl JournalQueue {
             _ => protocol::DisplayKind::Tool,
         };
         let source = frozen_source.cloned().unwrap_or_else(|| {
-            let mut owner = crate::factory::execution_owner(session.file_stem().and_then(|n| n.to_str()).unwrap_or_default());
+            let mut owner = crate::factory::execution_owner(
+                session
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default(),
+            );
             owner.turn_id = (!turn_id.is_empty()).then(|| turn_id.to_string());
-            protocol::DisplaySource { owner, history_epoch: epoch }
+            protocol::DisplaySource {
+                owner,
+                history_epoch: epoch,
+            }
         });
         let mut public_update = update.clone();
         if kind == "user_message" {
@@ -316,7 +350,25 @@ impl JournalQueue {
                     &row.workspace,
                 )
             })
-            .map_err(|_| crate::ProtocolError::internal("history projection persistence failed"))
+            .map_err(|error| {
+                let damaged = match &error {
+                    chat::ChatError::Json(error) => !error.is_io(),
+                    chat::ChatError::UnsupportedSchema { .. } => true,
+                    chat::ChatError::PersistenceFailed(message) => {
+                        message == "projection journal damaged"
+                    }
+                    _ => false,
+                };
+                if damaged {
+                    self.damaged
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                crate::ProtocolError::internal("history projection persistence failed")
+            })
+    }
+
+    pub(crate) fn is_damaged(&self) -> bool {
+        self.damaged.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Never consume a failed row or refund its retained content.
@@ -994,7 +1046,7 @@ mod tests {
                     items
                         .iter()
                         .filter_map(|item| item["content"]["text"].as_str())
-                        .last()
+                        .next_back()
                         .unwrap_or_default()
                         .to_string()
                 })

@@ -591,3 +591,76 @@ async fn prepare_login_preserves_source_errors_after_discovery() {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
+
+struct GatedTerminalHandoff {
+    entered: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl acp::TerminalAuthHandoff for GatedTerminalHandoff {
+    fn issue(&self, _: &str, _: acp::ProtocolFlavor) -> Option<Vec<String>> {
+        Some(vec![])
+    }
+    fn claim(
+        &self,
+        _: &str,
+        _: acp::ProtocolFlavor,
+    ) -> Result<bool, acp::TerminalAuthHandoffError> {
+        self.entered.send(()).unwrap();
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        Ok(true)
+    }
+    fn revoke(&self) -> Result<(), acp::TerminalAuthHandoffError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_handoff_cannot_restore_a_concurrent_logout() {
+    for flavor in [acp::ProtocolFlavor::V1, acp::ProtocolFlavor::V2] {
+        let mut rig = AcpTestRig::start(flavor).await;
+        let source = Arc::new(Source(Mutex::new(BTreeMap::from([(
+            "named".into(),
+            CredentialState::new("named", vec![config("named")]).unwrap(),
+        )]))));
+        let gateway = rig.gateway();
+        let auth = gateway.install_auth(source, "named").unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        gateway.set_terminal_login_handoff(Arc::new(GatedTerminalHandoff {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
+        }));
+        gateway.set_terminal_login_ready(true);
+        let params = match flavor {
+            acp::ProtocolFlavor::V1 => {
+                serde_json::json!({"protocolVersion":1,"clientCapabilities":{"auth":{"terminal":true}}})
+            }
+            acp::ProtocolFlavor::V2 => {
+                serde_json::json!({"protocolVersion":2,"info":{"name":"race","version":"1"},"capabilities":{"auth":{"terminal":{}}}})
+            }
+        };
+        let initialize = rig.begin_call("initialize", params).await;
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(3))
+        })
+        .await
+        .unwrap()
+        .expect("handoff claim must pause before logout");
+        // Exercise the same connection authority directly: the SDK may serialize
+        // wire dispatch while initialize is still waiting for the handoff.
+        auth.logout().unwrap();
+        release_tx.send(()).unwrap();
+        let initialized = rig.wait_id(&initialize).await;
+        assert!(initialized.get("result").is_some(), "{initialized}");
+        assert!(
+            !auth.has_grant("named"),
+            "a late handoff restored a revoked connection for {flavor:?}"
+        );
+        let listed = rig.call("session/list", serde_json::json!({})).await;
+        assert_eq!(listed["error"]["code"], -32000, "{listed}");
+    }
+}

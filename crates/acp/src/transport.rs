@@ -286,7 +286,7 @@ impl TransportBudgetHook for OutboxState {
         let token = self
             .control
             .admit_with_ticket(kind.clone(), bytes, matched_ticket)
-            .map_err(|error| {
+            .inspect_err(|_| {
                 let mut items = self.items.lock().expect("outbox items");
                 if let Some(ticket) = matched_ticket {
                     if let Some(reservation) = items
@@ -299,7 +299,6 @@ impl TransportBudgetHook for OutboxState {
                 } else {
                     items.admitted_items = items.admitted_items.saturating_sub(1);
                 }
-                error
             })?;
         {
             let mut items = self.items.lock().expect("outbox items");
@@ -482,6 +481,17 @@ impl OrderedOutbox {
 
     pub fn bind_content_budget(&self, budget: Arc<protocol::ContentBudget>) {
         self.state.control.bind_content_budget(budget);
+    }
+
+    /// Exact remaining data-item admission capacity, including reservations.
+    #[doc(hidden)]
+    pub fn notification_slots_for_test(&self) -> usize {
+        let items = self.state.items.lock().expect("outbox items");
+        self.state
+            .limits
+            .outbound_items
+            .saturating_sub(self.state.limits.outbound_reserved_items)
+            .saturating_sub(items.reserved_items.saturating_add(items.admitted_items))
     }
 
     pub fn queued_bytes(&self) -> usize {

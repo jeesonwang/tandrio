@@ -40,6 +40,7 @@ async fn turn_ctx(
     let (events, rx) = session_event_channel();
     *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
     let ctx = TurnCtx {
+        workspace: None,
         sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
         sampler,
         current_request_id: Arc::new(std::sync::Mutex::new(None)),

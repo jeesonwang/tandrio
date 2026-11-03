@@ -1,8 +1,14 @@
+#[path = "manager_test_observer.rs"]
+mod test_observer;
+pub use test_observer::{
+    observe_managers_for_test, ManagerTestAccess, ManagerTestObserver, StopDiagnosticTestWatch,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -457,72 +463,438 @@ impl ChildView {
             .live_submission
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(submission_id);
-        *self.notice_submission_owner.lock().unwrap_or_else(|e| e.into_inner()) = crate::EventRetainedOwner::default();
+        *self
+            .notice_submission_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = crate::EventRetainedOwner::default();
     }
 
     fn set_notice_submission(&self, submission: PaidNoticeText) {
         let PaidNoticeText { text, owner } = submission;
-        let mut live = self.live_submission.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = self
+            .live_submission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *live = Some(text);
-        *self.notice_submission_owner.lock().unwrap_or_else(|e| e.into_inner()) = owner;
+        *self
+            .notice_submission_owner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = owner;
     }
 }
 
-#[derive(Debug)]
 struct StopDiagnostic {
-    message: String,
+    error: tools::OwnedSubagentError,
     acknowledged: AtomicBool,
+    previous: Mutex<Option<Arc<StopDiagnostic>>>,
+    _storage: OnceLock<protocol::ContentReservation>,
+}
+struct StopOutcome {
+    // Published exactly once by this actual stop worker. A later retry owns a
+    // different outcome while old callers retain their original source.
+    result: OnceLock<tools::OwnedSubagentResult<()>>,
+    _storage: OnceLock<protocol::ContentReservation>,
+}
+fn stop_outcome_bytes() -> usize {
+    std::mem::size_of::<StopOutcome>() + 2 * std::mem::size_of::<usize>()
+}
+struct StopMetadata {
+    context: tools::DiagnosticContext,
+    _storage: OnceLock<protocol::ContentReservation>,
 }
 #[derive(Clone, Default)]
-struct StopReceipt {
+pub(crate) struct StopReceipt {
+    attempt: Option<Arc<StopOutcome>>,
     result: Option<Result<(), Arc<StopDiagnostic>>>,
     first_error: Option<Arc<StopDiagnostic>>,
-    diagnostics: Vec<Arc<StopDiagnostic>>,
+    diagnostics: Option<Arc<StopDiagnostic>>,
+    _metadata: Option<Arc<StopMetadata>>,
 }
 impl StopReceipt {
-    fn result(&self) -> Option<Result<(), String>> {
+    fn result(&self) -> Option<tools::OwnedSubagentResult<()>> {
         self.result.as_ref().map(|result| {
             result
                 .as_ref()
                 .map(|_| ())
-                .map_err(|error| error.message.clone())
+                .map_err(|error| error.error.clone())
         })
     }
+    fn failures(&self) -> impl Iterator<Item = Arc<StopDiagnostic>> {
+        std::iter::successors(self.diagnostics.clone(), |error| {
+            error
+                .previous
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+    fn retained(&self) -> impl Iterator<Item = Arc<StopDiagnostic>> {
+        self.first_error
+            .clone()
+            .into_iter()
+            .chain(
+                self.result
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err())
+                    .cloned(),
+            )
+            .chain(self.failures())
+    }
     fn pending(&self) -> bool {
-        self.diagnostics
-            .iter()
+        self.failures()
             .any(|error| !error.acknowledged.load(Ordering::SeqCst))
     }
 }
-fn publish_stop_result(sender: &watch::Sender<StopReceipt>, result: Result<(), String>) {
-    sender.send_modify(|receipt| match result {
-        Ok(()) => receipt.result = Some(Ok(())),
-        Err(message) => {
-            receipt
-                .diagnostics
-                .retain(|error| !error.acknowledged.load(Ordering::SeqCst));
-            let existing = receipt
-                .diagnostics
-                .iter()
-                .find(|error| error.message == message)
-                .cloned();
-            let error = match existing {
-                Some(error) => error,
-                None => {
-                    let error = Arc::new(StopDiagnostic {
-                        message,
-                        acknowledged: AtomicBool::new(false),
-                    });
-                    receipt.diagnostics.push(error.clone());
-                    error
-                }
-            };
-            if receipt.first_error.is_none() {
-                receipt.first_error = Some(error.clone());
+
+/// Prepaid before factory bootstrap. One retained failure can coexist with the
+/// next actual close and its unwind source; two diagnostic and operation
+/// receipts cover that same peak. Further operations must admit their exact
+/// nodes before attempting IO.
+pub(crate) struct StopFunding {
+    context: tools::DiagnosticContext,
+    workspace: Option<Arc<protocol::ContentWorkspace>>,
+    channel: Mutex<Option<(watch::Sender<StopReceipt>, watch::Receiver<StopReceipt>)>>,
+    _storage: Option<protocol::ContentReservation>,
+}
+impl StopFunding {
+    fn metadata_bytes() -> usize {
+        // Original channel-slot Mutex and ContentWorkspace's available Mutex.
+        // Rust 1.88's Darwin implementation lazily allocates each pal mutex.
+        std::mem::size_of::<Self>() + 2 * tools::diagnostic_mutex_heap_metadata_bytes()
+    }
+    pub(crate) fn prepare(
+        id: &str,
+        budget: Option<&Arc<protocol::ContentBudget>>,
+    ) -> Result<Self, protocol::BudgetExceeded> {
+        let context = tools::DiagnosticContext::prepare(id, budget)?;
+        let node_bytes = stop_node_bytes();
+        let watch_bytes = tools::diagnostic_raw_watch_metadata_bytes::<StopReceipt>()
+            + std::mem::size_of::<StopMetadata>()
+            + 2 * std::mem::size_of::<usize>();
+        let bytes = 3 * tools::PreparedDiagnostic::allocation_bytes()
+            + 2 * node_bytes
+            + tools::diagnostic_oneshot_metadata_bytes::<
+                Result<tools::PreparedDiagnostic, tools::Diagnostic>,
+            >()
+            + watch_bytes
+            + 2 * stop_outcome_bytes()
+            + Self::metadata_bytes();
+        let workspace = budget
+            .map(|budget| protocol::ContentWorkspace::reserve_with_items(budget, 5, bytes))
+            .transpose()?;
+        let storage = workspace
+            .as_ref()
+            .map(|space| space.take(0, Self::metadata_bytes()))
+            .transpose()?;
+        let metadata = workspace
+            .as_ref()
+            .map(|space| space.take(0, watch_bytes))
+            .transpose()?;
+        let (sender, receiver) = watch::channel(StopReceipt {
+            _metadata: Some(Arc::new(StopMetadata {
+                context: context.clone(),
+                _storage: metadata
+                    .map(protocol::ContentReservation::into_storage)
+                    .map_or_else(OnceLock::new, OnceLock::from),
+            })),
+            ..StopReceipt::default()
+        });
+        Ok(Self {
+            context,
+            workspace,
+            channel: Mutex::new(Some((sender, receiver))),
+            _storage: storage,
+        })
+    }
+    pub(crate) fn ensure_budget(
+        &mut self,
+        budget: &Arc<protocol::ContentBudget>,
+        recorded: Option<&watch::Sender<StopReceipt>>,
+    ) -> Result<(), protocol::BudgetExceeded> {
+        self.context.validate_budget(budget)?;
+        if self
+            .workspace
+            .as_ref()
+            .is_some_and(|space| !space.belongs_to(budget))
+        {
+            return Err(stop_budget_mismatch(budget, 0, 0));
+        }
+        let sender = recorded
+            .cloned()
+            .or_else(|| {
+                self.channel
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|(sender, _)| sender.clone())
+            })
+            .expect("the original stop channel stays with its handle or runtime");
+        let receipt = sender.borrow();
+        if let Some(metadata) = &receipt._metadata {
+            check_stop_storage(&metadata._storage, budget)?;
+            metadata.context.validate_budget(budget)?;
+        }
+        if let Some(attempt) = &receipt.attempt {
+            check_stop_storage(&attempt._storage, budget)?;
+            if let Some(Err(error)) = attempt.result.get() {
+                error.validate_budget(budget)?;
             }
-            receipt.result = Some(Err(error));
+        }
+        for failure in receipt.retained() {
+            check_stop_storage(&failure._storage, budget)?;
+            failure.error.validate_budget(budget)?;
+        }
+        if self.workspace.is_none() {
+            let node = stop_node_bytes();
+            let watch = tools::diagnostic_raw_watch_metadata_bytes::<StopReceipt>()
+                + std::mem::size_of::<StopMetadata>()
+                + 2 * std::mem::size_of::<usize>();
+            let context_unpaid = !self.context.belongs_to(budget);
+            let bytes = 3 * tools::PreparedDiagnostic::allocation_bytes()
+                + 2 * node
+                + tools::diagnostic_oneshot_metadata_bytes::<
+                    Result<tools::PreparedDiagnostic, tools::Diagnostic>,
+                >()
+                + watch
+                + 2 * stop_outcome_bytes()
+                + Self::metadata_bytes()
+                + if context_unpaid {
+                    self.context.allocation_bytes()
+                } else {
+                    0
+                };
+            self.workspace = Some(protocol::ContentWorkspace::reserve_with_items(
+                budget,
+                5 + usize::from(context_unpaid),
+                bytes,
+            )?);
+        }
+        let space = self.workspace.as_ref().expect("admitted original scope");
+        self.context.admit_native_in(space, budget)?;
+        if self._storage.is_none() {
+            self._storage = Some(space.take(0, Self::metadata_bytes())?);
+        }
+        if let Some(metadata) = &receipt._metadata {
+            let bytes = tools::diagnostic_raw_watch_metadata_bytes::<StopReceipt>()
+                + std::mem::size_of::<StopMetadata>()
+                + 2 * std::mem::size_of::<usize>();
+            attach_stop_storage(&metadata._storage, space, budget, 0, bytes)?;
+        }
+        if let Some(attempt) = &receipt.attempt {
+            attach_stop_storage(&attempt._storage, space, budget, 0, stop_outcome_bytes())?;
+            if let Some(Err(error)) = attempt.result.get() {
+                error.admit_native_in(space, budget)?;
+            }
+        }
+        for failure in receipt.retained() {
+            failure.error.admit_native_in(space, budget)?;
+            attach_stop_storage(&failure._storage, space, budget, 1, stop_node_bytes())?;
+        }
+        // All existing diagnostics are still the original objects. Admit the
+        // next exact history operation before taking the handle or doing IO.
+        let bytes = 2 * tools::PreparedDiagnostic::allocation_bytes()
+            + stop_node_bytes()
+            + tools::diagnostic_oneshot_metadata_bytes::<
+                Result<tools::PreparedDiagnostic, tools::Diagnostic>,
+            >();
+        let extra = space.prepare_capacity(3, bytes)?;
+        space.supply(extra);
+        Ok(())
+    }
+    fn prepare_outcome(&self) -> Result<Arc<StopOutcome>, protocol::BudgetExceeded> {
+        let storage = self
+            .workspace
+            .as_ref()
+            .map(|space| {
+                let extra = space.prepare_capacity(0, stop_outcome_bytes())?;
+                space.supply(extra);
+                space.take(0, stop_outcome_bytes())
+            })
+            .transpose()?;
+        Ok(Arc::new(StopOutcome {
+            result: OnceLock::new(),
+            _storage: storage
+                .map(protocol::ContentReservation::into_storage)
+                .map_or_else(OnceLock::new, OnceLock::from),
+        }))
+    }
+    fn reserve_node(
+        &self,
+    ) -> Result<Option<protocol::ContentReservation>, protocol::BudgetExceeded> {
+        let bytes = stop_node_bytes();
+        self.workspace
+            .as_ref()
+            .map(|space| {
+                let extra = space.prepare_capacity(1, bytes)?;
+                space.supply(extra);
+                space.take(1, bytes)
+            })
+            .transpose()
+    }
+    pub(crate) fn source(&self) -> Result<tools::PreparedDiagnostic, protocol::BudgetExceeded> {
+        let prepared = match &self.workspace {
+            Some(space) => {
+                let extra =
+                    space.prepare_capacity(1, tools::PreparedDiagnostic::allocation_bytes())?;
+                space.supply(extra);
+                tools::PreparedDiagnostic::prepare_in(space)?
+            }
+            None => tools::PreparedDiagnostic::prepare(None)?,
+        };
+        Ok(prepared
+            .with_context(self.context.clone())
+            .unwrap_or_else(|_| unreachable!("factory diagnostic context uses the same ledger")))
+    }
+    fn channel(&self) -> (watch::Sender<StopReceipt>, watch::Receiver<StopReceipt>) {
+        self.channel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("one original stop channel per child")
+    }
+    pub(crate) fn workspace(&self) -> Option<&Arc<protocol::ContentWorkspace>> {
+        self.workspace.as_ref()
+    }
+}
+fn stop_node_bytes() -> usize {
+    std::mem::size_of::<StopDiagnostic>()
+        + 2 * std::mem::size_of::<usize>()
+        + tools::diagnostic_mutex_heap_metadata_bytes()
+}
+fn prune_acknowledged_stop_sources(sender: &watch::Sender<StopReceipt>) {
+    sender.send_modify(|receipt| {
+        // Links only move toward older entries. Every removed node was actually
+        // acknowledged by a consumed report; original first_error is untouched.
+        let mut current = receipt.diagnostics.clone();
+        while let Some(node) = current {
+            let mut link = node.previous.lock().unwrap_or_else(|e| e.into_inner());
+            while link
+                .as_ref()
+                .is_some_and(|previous| previous.acknowledged.load(Ordering::SeqCst))
+            {
+                let older = link
+                    .as_ref()
+                    .unwrap()
+                    .previous
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                *link = older;
+            }
+            current = link.clone();
+        }
+        while receipt
+            .diagnostics
+            .as_ref()
+            .is_some_and(|node| node.acknowledged.load(Ordering::SeqCst))
+        {
+            let older = receipt
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .previous
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            receipt.diagnostics = older;
         }
     });
+}
+fn stop_budget_mismatch(
+    budget: &Arc<protocol::ContentBudget>,
+    items: usize,
+    bytes: usize,
+) -> protocol::BudgetExceeded {
+    let state = budget.snapshot();
+    protocol::BudgetExceeded {
+        requested_items: items,
+        requested_bytes: bytes,
+        items: state.items,
+        bytes: state.bytes,
+        max_items: state.max_items,
+        max_bytes: state.max_bytes,
+    }
+}
+fn check_stop_storage(
+    slot: &OnceLock<protocol::ContentReservation>,
+    budget: &Arc<protocol::ContentBudget>,
+) -> Result<(), protocol::BudgetExceeded> {
+    if slot
+        .get()
+        .is_some_and(|guard| !Arc::ptr_eq(guard.budget(), budget))
+    {
+        return Err(stop_budget_mismatch(budget, 0, 0));
+    }
+    Ok(())
+}
+fn attach_stop_storage(
+    slot: &OnceLock<protocol::ContentReservation>,
+    space: &Arc<protocol::ContentWorkspace>,
+    budget: &Arc<protocol::ContentBudget>,
+    items: usize,
+    bytes: usize,
+) -> Result<(), protocol::BudgetExceeded> {
+    check_stop_storage(slot, budget)?;
+    if !space.belongs_to(budget) {
+        return Err(stop_budget_mismatch(budget, items, bytes));
+    }
+    if slot.get().is_some() {
+        return Ok(());
+    }
+    let extra = space.prepare_capacity(items, bytes)?;
+    space.supply(extra);
+    if let Err(guard) = slot.set(space.take(items, bytes)?.into_storage()) {
+        drop(guard);
+        check_stop_storage(slot, budget)?;
+    }
+    Ok(())
+}
+fn publish_stop_result(
+    sender: &watch::Sender<StopReceipt>,
+    result: tools::OwnedSubagentResult<()>,
+    storage: Option<protocol::ContentReservation>,
+) {
+    sender.send_modify(|receipt| {
+        if let Some(attempt) = &receipt.attempt {
+            assert!(
+                attempt.result.set(result.clone()).is_ok(),
+                "one terminal outcome per actual stop worker"
+            );
+        }
+        match result {
+            Ok(()) => receipt.result = Some(Ok(())),
+            Err(error) => {
+                let existing = receipt
+                    .retained()
+                    .find(|failure| failure.error.same_source(&error));
+                let error = existing.unwrap_or_else(|| {
+                    let error = Arc::new(StopDiagnostic {
+                        error,
+                        acknowledged: AtomicBool::new(false),
+                        previous: Mutex::new(receipt.diagnostics.clone()),
+                        _storage: storage
+                            .map(protocol::ContentReservation::into_storage)
+                            .map_or_else(OnceLock::new, OnceLock::from),
+                    });
+                    receipt.diagnostics = Some(error.clone());
+                    error
+                });
+                if receipt.first_error.is_none() {
+                    receipt.first_error = Some(error.clone());
+                }
+                receipt.result = Some(Err(error));
+            }
+        }
+    });
+}
+#[cfg(test)]
+fn native_stop_message(error: tools::OwnedSubagentError) -> String {
+    match error.into_native() {
+        SubagentError::Runtime(message)
+        | SubagentError::Persistence(message)
+        | SubagentError::InvalidArguments(message) => message,
+        error => error.to_string(),
+    }
 }
 
 struct Resident {
@@ -536,7 +908,7 @@ struct Resident {
     stop_rx: Option<watch::Receiver<StopReceipt>>,
     /// The same receipt survives explicit retries, including original cleanup waiters.
     stop_tx: Option<watch::Sender<StopReceipt>>,
-    stop_failed: Option<String>,
+    stop_failed: Option<tools::OwnedSubagentError>,
     /// Initial uncommitted records retire after their diagnostic is consumed.
     discard_record: bool,
 }
@@ -560,12 +932,18 @@ struct ManagedRecord {
 }
 impl From<SubagentRecord> for ManagedRecord {
     fn from(record: SubagentRecord) -> Self {
-        Self { record, message_owner: Default::default(), submission_owner: Default::default() }
+        Self {
+            record,
+            message_owner: Default::default(),
+            submission_owner: Default::default(),
+        }
     }
 }
 impl std::ops::Deref for ManagedRecord {
     type Target = SubagentRecord;
-    fn deref(&self) -> &Self::Target { &self.record }
+    fn deref(&self) -> &Self::Target {
+        &self.record
+    }
 }
 impl serde::Serialize for ManagedRecord {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -573,9 +951,20 @@ impl serde::Serialize for ManagedRecord {
     }
 }
 impl ManagedRecord {
-    fn set_notice_fields(&mut self, prompt: PaidNoticeText, summary: PaidNoticeText, truncated: bool) {
-        let PaidNoticeText { text: prompt, owner: prompt_owner } = prompt;
-        let PaidNoticeText { text: summary, owner: message_owner } = summary;
+    fn set_notice_fields(
+        &mut self,
+        prompt: PaidNoticeText,
+        summary: PaidNoticeText,
+        truncated: bool,
+    ) {
+        let PaidNoticeText {
+            text: prompt,
+            owner: prompt_owner,
+        } = prompt;
+        let PaidNoticeText {
+            text: summary,
+            owner: message_owner,
+        } = summary;
         self.record.snapshot.submission_id = Some(prompt);
         self.submission_owner = prompt_owner;
         self.record.snapshot.message = Some(summary);
@@ -597,7 +986,6 @@ impl ManagedRecord {
         self.message_owner = Default::default();
         self.record.snapshot.result_truncated = truncated;
     }
-
 }
 
 struct ManagerState {
@@ -641,9 +1029,37 @@ enum SendRoute {
     Reload,
 }
 
+struct StopTicket {
+    receipt: watch::Receiver<StopReceipt>,
+    outcome: Arc<StopOutcome>,
+}
+impl StopTicket {
+    fn new(receipt: watch::Receiver<StopReceipt>) -> Self {
+        let outcome = receipt
+            .borrow()
+            .attempt
+            .clone()
+            .expect("each actual stop admits its outcome before publication");
+        Self { receipt, outcome }
+    }
+    fn result(&self) -> Option<tools::OwnedSubagentResult<()>> {
+        self.outcome.result.get().cloned()
+    }
+}
+impl std::ops::Deref for StopTicket {
+    type Target = watch::Receiver<StopReceipt>;
+    fn deref(&self) -> &Self::Target {
+        &self.receipt
+    }
+}
+impl std::ops::DerefMut for StopTicket {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.receipt
+    }
+}
 enum StopWait {
-    Ready(Result<(), String>),
-    Watch(watch::Receiver<StopReceipt>),
+    Ready(tools::OwnedSubagentResult<()>),
+    Watch(StopTicket),
 }
 
 struct Shared {
@@ -654,6 +1070,7 @@ struct Shared {
     gate: Mutex<Option<SpawnTestGate>>,
     live: Arc<AtomicUsize>,
     live_zero: Arc<Notify>,
+    stop_workers: AtomicUsize,
     lifetime: CancellationToken,
     taint_lock: tokio::sync::Mutex<()>,
     stop_lock: tokio::sync::Mutex<()>,
@@ -753,6 +1170,16 @@ pub struct SubagentManager {
     _lifetime: Arc<ManagerLifetime>,
 }
 
+#[derive(Clone, Copy)]
+struct ResidentFollowup<'a> {
+    id: &'a str,
+    message: &'a str,
+    delivery: SubagentDelivery,
+    captured_submission: Option<&'a str>,
+    captured_live: Option<&'a str>,
+    view: &'a ChildView,
+}
+
 impl SubagentManager {
     pub fn new(parent: SubagentParent, factory: ChildSessionFactory, boot: SubagentBoot) -> Self {
         let factory = factory.with_changes_if_absent(parent.changes());
@@ -782,6 +1209,7 @@ impl SubagentManager {
             gate: Mutex::new(None),
             live: Arc::new(AtomicUsize::new(0)),
             live_zero: Arc::new(Notify::new()),
+            stop_workers: AtomicUsize::new(0),
             lifetime: lifetime.clone(),
             taint_lock: tokio::sync::Mutex::new(()),
             stop_lock: tokio::sync::Mutex::new(()),
@@ -794,19 +1222,34 @@ impl SubagentManager {
         });
         if shared.parent.events.has_processing() {
             let weak = Arc::downgrade(&shared);
-            let budget = shared.parent.events.budget().expect("prepared delivery budget");
-            let identity_ready = shared.parent.events.set_presentation_root(&shared.parent.parent_path, &shared.parent.session_id).is_ok();
-            shared.parent.events.set_presentation_provider(move |event, inherited| {
-                if !identity_ready { return Err(()); }
-                let shared = weak.upgrade().ok_or(())?;
-                prepare_presentation(&shared, event, &budget, inherited)
-            });
+            let budget = shared
+                .parent
+                .events
+                .budget()
+                .expect("prepared delivery budget");
+            let identity_ready = shared
+                .parent
+                .events
+                .set_presentation_root(&shared.parent.parent_path, &shared.parent.session_id)
+                .is_ok();
+            shared
+                .parent
+                .events
+                .set_presentation_provider(move |event, inherited| {
+                    if !identity_ready {
+                        return Err(());
+                    }
+                    let shared = weak.upgrade().ok_or(())?;
+                    prepare_presentation(&shared, event, &budget, inherited)
+                });
         }
         install_parent_hooks(&shared);
-        Self {
+        let manager = Self {
             shared,
             _lifetime: Arc::new(ManagerLifetime { token: lifetime }),
-        }
+        };
+        test_observer::observe(&manager);
+        manager
     }
 
     pub fn set_spawn_test_gate(&self, gate: Option<SpawnTestGate>) {
@@ -977,16 +1420,29 @@ impl SubagentManager {
         message: String,
         cancel: &CancellationToken,
     ) -> Result<SubagentSpawnResult, SubagentError> {
+        self.spawn_owned(message, cancel)
+            .await
+            .map_err(tools::OwnedSubagentError::into_native)
+    }
+
+    pub async fn spawn_owned(
+        &self,
+        message: String,
+        cancel: &CancellationToken,
+    ) -> tools::OwnedSubagentResult<SubagentSpawnResult> {
         if !self.shared.parent.subagents_enabled {
-            return Err(SubagentError::Runtime("subagents cannot spawn".into()));
+            return Err(tools::OwnedSubagentError::StaticRuntime(
+                "subagents cannot spawn",
+            ));
         }
-        ensure_admitting(&self.shared)?;
+        ensure_admitting(&self.shared).map_err(tools::OwnedSubagentError::from_native)?;
         let call = CancellationToken::new();
         let abort = CallAbort(call.clone());
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = tools::diagnostic_channel(self.shared.parent.events.budget().as_ref(), None)
+            .map_err(tools::OwnedSubagentError::Quota)?;
         let live = LiveGuard::acquire(&self.shared);
         if self.shared.lifetime.is_cancelled() || !admission_is_open(&self.shared) {
-            return Err(SubagentError::ShuttingDown);
+            return Err(SubagentError::ShuttingDown.into());
         }
         let shared = Arc::clone(&self.shared);
         let caller = cancel.clone();
@@ -997,7 +1453,7 @@ impl SubagentManager {
         });
         let result = match rx.await {
             Ok(result) => result,
-            Err(_) => Err(SubagentError::Cancelled),
+            Err(_) => Err(SubagentError::Cancelled.into()),
         };
         drop(abort);
         result
@@ -1056,38 +1512,56 @@ impl SubagentManager {
         delivery: SubagentDelivery,
         cancel: &CancellationToken,
     ) -> Result<String, SubagentError> {
+        self.send_message_owned(id, message, delivery, cancel)
+            .await
+            .map_err(tools::OwnedSubagentError::into_native)
+    }
+
+    pub async fn send_message_owned(
+        &self,
+        id: &str,
+        message: String,
+        delivery: SubagentDelivery,
+        cancel: &CancellationToken,
+    ) -> tools::OwnedSubagentResult<String> {
         if self.shared.lifetime.is_cancelled() {
-            return Err(SubagentError::ShuttingDown);
+            return Err(SubagentError::ShuttingDown.into());
         }
         if message.trim().is_empty() {
-            return Err(SubagentError::InvalidArguments(
-                "Message must not be blank.".into(),
+            return Err(tools::OwnedSubagentError::StaticInvalidArguments(
+                "Message must not be blank.",
             ));
         }
         if message.len() > MAX_MESSAGE_BYTES {
-            return Err(SubagentError::InvalidArguments(
-                "Message exceeds 64 KiB.".into(),
+            return Err(tools::OwnedSubagentError::StaticInvalidArguments(
+                "Message exceeds 64 KiB.",
             ));
         }
         if cancel.is_cancelled() {
-            return Err(SubagentError::Cancelled);
+            return Err(SubagentError::Cancelled.into());
         }
         if !valid_agent_id(id) {
-            return Err(SubagentError::NotFound);
+            return Err(SubagentError::NotFound.into());
         }
         let agent_lock = agent_mutex(&self.shared, id);
         let _guard = agent_lock.lock_owned().await;
         if self.shared.lifetime.is_cancelled() {
-            return Err(SubagentError::ShuttingDown);
+            return Err(SubagentError::ShuttingDown.into());
         }
         if cancel.is_cancelled() {
-            return Err(SubagentError::Cancelled);
+            return Err(SubagentError::Cancelled.into());
         }
-        ensure_admitting(&self.shared)?;
-        match self.route_send(id)? {
-            SendRoute::Resident => self.submit_resident(id, message, delivery, cancel).await,
+        ensure_admitting(&self.shared).map_err(tools::OwnedSubagentError::from_native)?;
+        match self
+            .route_send(id)
+            .map_err(tools::OwnedSubagentError::from_native)?
+        {
+            SendRoute::Resident => self
+                .submit_resident(id, message, delivery, cancel)
+                .await
+                .map_err(tools::OwnedSubagentError::from_native),
             SendRoute::Reload => {
-                self.detach_reload(id, message, delivery, cancel, _guard)
+                self.detach_reload_owned(id, message, delivery, cancel, _guard)
                     .await
             }
         }
@@ -1206,22 +1680,20 @@ impl SubagentManager {
             drop(done_rx);
             return Err(SubagentError::Runtime("session actor closed".into()));
         }
+        let followup = ResidentFollowup {
+            id,
+            message: &message,
+            delivery,
+            captured_submission: captured_submission.as_deref(),
+            captured_live: captured_live.as_deref(),
+            view: &view,
+        };
         if let Err(err) = self
             .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
             .await
         {
-            self.keep_landed_followup(
-                id,
-                &message,
-                delivery,
-                &mut accept_rx,
-                kept_id,
-                charged,
-                captured_submission.as_deref(),
-                captured_live.as_deref(),
-                &view,
-            )
-            .await?;
+            self.keep_landed_followup(&followup, &mut accept_rx, kept_id, charged)
+                .await?;
             drop(done_rx);
             return Err(err);
         }
@@ -1244,32 +1716,14 @@ impl SubagentManager {
                 return Err(SubagentError::Runtime("session actor closed".into()));
             }
             Err(err) => {
-                self.keep_landed_followup(
-                    id,
-                    &message,
-                    delivery,
-                    &mut accept_rx,
-                    kept_id,
-                    charged,
-                    captured_submission.as_deref(),
-                    captured_live.as_deref(),
-                    &view,
-                )
-                .await?;
+                self.keep_landed_followup(&followup, &mut accept_rx, kept_id, charged)
+                    .await?;
                 drop(done_rx);
                 return Err(err);
             }
         };
         drop(done_rx);
-        self.record_resident_segment(
-            id,
-            &message,
-            delivery,
-            &submission,
-            captured_submission.as_deref(),
-            captured_live.as_deref(),
-            &view,
-        )?;
+        self.record_resident_segment(&followup, &submission)?;
         Ok(submission)
     }
 
@@ -1277,26 +1731,13 @@ impl SubagentManager {
     /// that text, so the shown segment has to move with it.
     async fn keep_landed_followup(
         &self,
-        id: &str,
-        message: &str,
-        delivery: SubagentDelivery,
+        followup: &ResidentFollowup<'_>,
         accept_rx: &mut oneshot::Receiver<Result<String, String>>,
         kept_id: Option<u64>,
         charged: bool,
-        captured_submission: Option<&str>,
-        captured_live: Option<&str>,
-        view: &ChildView,
     ) -> Result<(), SubagentError> {
         if let Some(submission) = note_followup_cancelled(accept_rx, &self.shared).await {
-            self.record_resident_segment(
-                id,
-                message,
-                delivery,
-                &submission,
-                captured_submission,
-                captured_live,
-                view,
-            )?;
+            self.record_resident_segment(followup, &submission)?;
         } else {
             self.release_followup_pin(kept_id, charged).await;
         }
@@ -1305,14 +1746,17 @@ impl SubagentManager {
 
     fn record_resident_segment(
         &self,
-        id: &str,
-        message: &str,
-        delivery: SubagentDelivery,
+        followup: &ResidentFollowup<'_>,
         returned_id: &str,
-        captured_submission: Option<&str>,
-        captured_live: Option<&str>,
-        view: &ChildView,
     ) -> Result<(), SubagentError> {
+        let ResidentFollowup {
+            id,
+            message,
+            delivery,
+            captured_submission,
+            captured_live,
+            view,
+        } = *followup;
         let _transition = view
             .transition
             .lock()
@@ -1381,20 +1825,21 @@ impl SubagentManager {
         Ok(())
     }
 
-    async fn detach_reload(
+    async fn detach_reload_owned(
         &self,
         id: &str,
         message: String,
         delivery: SubagentDelivery,
         cancel: &CancellationToken,
         guard: tokio::sync::OwnedMutexGuard<()>,
-    ) -> Result<String, SubagentError> {
+    ) -> tools::OwnedSubagentResult<String> {
         let call = CancellationToken::new();
         let abort = CallAbort(call.clone());
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = tools::diagnostic_channel(self.shared.parent.events.budget().as_ref(), None)
+            .map_err(tools::OwnedSubagentError::Quota)?;
         let live = LiveGuard::acquire(&self.shared);
         if self.shared.lifetime.is_cancelled() || !admission_is_open(&self.shared) {
-            return Err(SubagentError::ShuttingDown);
+            return Err(SubagentError::ShuttingDown.into());
         }
         let shared = Arc::clone(&self.shared);
         let caller = cancel.clone();
@@ -1407,7 +1852,7 @@ impl SubagentManager {
         });
         let result = match rx.await {
             Ok(result) => result,
-            Err(_) => Err(SubagentError::Cancelled),
+            Err(_) => Err(SubagentError::Cancelled.into()),
         };
         drop(abort);
         result
@@ -1568,6 +2013,11 @@ impl SubagentManager {
                     status: previous,
                 });
             };
+            if previous == SubagentStatus::Running {
+                if let Some(handle) = &resident.handle {
+                    handle.cancel_immediate_turn();
+                }
+            }
             (resident.cmd.clone(), Arc::clone(&resident.view))
         };
         if previous != SubagentStatus::Running {
@@ -1771,11 +2221,15 @@ impl SubagentManager {
     }
 
     pub async fn close_all(&self) -> Result<(), SubagentError> {
-        dispatch_stop(Arc::clone(&self.shared), StopKind::Close).await
+        dispatch_stop(Arc::clone(&self.shared), StopKind::Close)
+            .await
+            .map_err(tools::OwnedSubagentError::into_native)
     }
 
     pub async fn shutdown(&self) -> Result<(), SubagentError> {
-        dispatch_stop(Arc::clone(&self.shared), StopKind::Shutdown).await
+        dispatch_stop(Arc::clone(&self.shared), StopKind::Shutdown)
+            .await
+            .map_err(tools::OwnedSubagentError::into_native)
     }
 
     fn lookup_disk(&self, id: &str) -> Result<SubagentSnapshot, SubagentError> {
@@ -1814,74 +2268,164 @@ impl SubagentManager {
     }
 }
 
-fn targeted_association(shared: &Shared, parent: &Path, id: &str, minimal: bool,
-    budget: Arc<protocol::ContentBudget>) -> Result<tools::SubagentAssociations, SubagentError> {
-        if !valid_agent_id(id) { return Err(SubagentError::NotFound); }
-        let root = &shared.parent.parent_path;
-        if parent != root && !parent.starts_with(child_history_dir(root).map_err(SubagentError::Persistence)?) {
-            return Err(SubagentError::NotFound);
-        }
-        let mut reservations = Vec::new();
-        let record = if parent == root {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(record) = state.records.get(id) {
-                let live = state.runtimes.get(id).filter(|runtime| !runtime.physically_stopped());
-                let live_id = live.map(|r| r.view.live_submission.lock().unwrap_or_else(|e| e.into_inner()));
-                let bytes = record.snapshot.projection_bytes(minimal)
-                    + record.parent_session_id.len()
-                    + live_id.as_ref().and_then(|s| s.as_ref()).map_or(0, String::len);
-                reservations.push(budget.try_reserve(0, bytes).map_err(|e| SubagentError::Runtime(e.to_string()))?);
-                let mut snapshot = record.snapshot.clone_for_projection(minimal);
-                if let Some(id) = live_id.as_ref().and_then(|s| s.as_ref()) { snapshot.submission_id = Some(id.clone()); }
-                if let Some(live) = live {
-                    if let Some(status) = *live.view.live_status.lock().unwrap_or_else(|e| e.into_inner()) { snapshot.status = status; }
-                }
-                Some(super::live_metadata::LiveRecord { version: record.version,
-                    parent_session_id: record.parent_session_id.clone(), history_only: record.history_only, snapshot })
-            } else { None }
-        } else { None };
-        let record = match record {
-            Some(record) => record,
-            None => {
-                let dir = child_history_dir(parent).map_err(SubagentError::Persistence)?;
-                for path in [dir.parent().ok_or(SubagentError::NotFound)?, dir.as_path()] {
-                    let metadata = std::fs::symlink_metadata(path).map_err(|_| SubagentError::NotFound)?;
-                    if !metadata.is_dir() || metadata.file_type().is_symlink() { return Err(SubagentError::NotFound); }
-                }
-                let (record, hold) = super::live_metadata::read(&dir.join(format!("{id}.meta.json")), minimal, &budget)
-                    .map_err(SubagentError::Persistence)?;
-                reservations.push(hold); record
-            }
-        };
-        if record.version != 1 || record.snapshot.agent_id != id
-            || parent.file_stem().and_then(|s| s.to_str()) != Some(record.parent_session_id.as_str()) {
-            return Err(SubagentError::NotFound);
-        }
-        let bytes = std::mem::size_of::<tools::SubagentAssociation>() + id.len()
-            + parent.as_os_str().len() + record.snapshot.session_path.as_ref().map_or(0, |p| p.len().saturating_mul(2));
-        reservations.push(budget.try_reserve(0, bytes).map_err(|e| SubagentError::Runtime(e.to_string()))?);
-        let history_path = record.snapshot.session_path.as_deref()
-            .map(|path| checked_child_snapshot_path(parent, path)).transpose().map_err(SubagentError::Persistence)?;
-        let native_id = history_path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str()).map(str::to_owned);
-        let (cancellable, active_turn_id) = if parent == root {
-            let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let live = state.runtimes.get(id).filter(|runtime| !runtime.physically_stopped());
-            let active = if let Some(live) = live {
-                live.view.admission.inspect_running_prompt_id(|active| {
-                    reservations.push(budget.try_reserve(0, active.map_or(0, str::len))
-                        .map_err(|e| SubagentError::Runtime(e.to_string()))?);
-                    Ok::<_, SubagentError>(active.map(str::to_owned))
-                })?
-            } else { None };
-            let cancellable = !record.history_only && live.is_some_and(|r| r.handle.is_some()
-                && r.stop_rx.is_none() && r.stop_failed.is_none()) && active.is_some();
-            (cancellable, active)
-        } else { (false, None) };
-        Ok(tools::SubagentAssociations { entries: vec![tools::SubagentAssociation {
-            parent_history_path: parent.to_path_buf(), parent_native_id: record.parent_session_id,
-            agent_id: id.to_owned(), native_id, history_path, history_only: record.history_only,
-            cancellable, active_turn_id, snapshot: record.snapshot }], reservations })
+fn targeted_association(
+    shared: &Shared,
+    parent: &Path,
+    id: &str,
+    minimal: bool,
+    budget: Arc<protocol::ContentBudget>,
+) -> Result<tools::SubagentAssociations, SubagentError> {
+    if !valid_agent_id(id) {
+        return Err(SubagentError::NotFound);
     }
+    let root = &shared.parent.parent_path;
+    if parent != root
+        && !parent.starts_with(child_history_dir(root).map_err(SubagentError::Persistence)?)
+    {
+        return Err(SubagentError::NotFound);
+    }
+    let mut reservations = Vec::new();
+    let record = if parent == root {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(record) = state.records.get(id) {
+            let live = state
+                .runtimes
+                .get(id)
+                .filter(|runtime| !runtime.physically_stopped());
+            let live_id = live.map(|r| {
+                r.view
+                    .live_submission
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+            });
+            let bytes = record.snapshot.projection_bytes(minimal)
+                + record.parent_session_id.len()
+                + live_id
+                    .as_ref()
+                    .and_then(|s| s.as_ref())
+                    .map_or(0, String::len);
+            reservations.push(
+                budget
+                    .try_reserve(0, bytes)
+                    .map_err(|e| SubagentError::Runtime(e.to_string()))?,
+            );
+            let mut snapshot = record.snapshot.clone_for_projection(minimal);
+            if let Some(id) = live_id.as_ref().and_then(|s| s.as_ref()) {
+                snapshot.submission_id = Some(id.clone());
+            }
+            if let Some(live) = live {
+                if let Some(status) = *live
+                    .view
+                    .live_status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
+                    snapshot.status = status;
+                }
+            }
+            Some(super::live_metadata::LiveRecord {
+                version: record.version,
+                parent_session_id: record.parent_session_id.clone(),
+                history_only: record.history_only,
+                snapshot,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let record = match record {
+        Some(record) => record,
+        None => {
+            let dir = child_history_dir(parent).map_err(SubagentError::Persistence)?;
+            for path in [dir.parent().ok_or(SubagentError::NotFound)?, dir.as_path()] {
+                let metadata =
+                    std::fs::symlink_metadata(path).map_err(|_| SubagentError::NotFound)?;
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(SubagentError::NotFound);
+                }
+            }
+            let (record, hold) =
+                super::live_metadata::read(&dir.join(format!("{id}.meta.json")), minimal, &budget)
+                    .map_err(SubagentError::Persistence)?;
+            reservations.push(hold);
+            record
+        }
+    };
+    if record.version != 1
+        || record.snapshot.agent_id != id
+        || parent.file_stem().and_then(|s| s.to_str()) != Some(record.parent_session_id.as_str())
+    {
+        return Err(SubagentError::NotFound);
+    }
+    let bytes = std::mem::size_of::<tools::SubagentAssociation>()
+        + id.len()
+        + parent.as_os_str().len()
+        + record
+            .snapshot
+            .session_path
+            .as_ref()
+            .map_or(0, |p| p.len().saturating_mul(2));
+    reservations.push(
+        budget
+            .try_reserve(0, bytes)
+            .map_err(|e| SubagentError::Runtime(e.to_string()))?,
+    );
+    let history_path = record
+        .snapshot
+        .session_path
+        .as_deref()
+        .map(|path| checked_child_snapshot_path(parent, path))
+        .transpose()
+        .map_err(SubagentError::Persistence)?;
+    let native_id = history_path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
+    let (cancellable, active_turn_id) = if parent == root {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let live = state
+            .runtimes
+            .get(id)
+            .filter(|runtime| !runtime.physically_stopped());
+        let active = if let Some(live) = live {
+            live.view.admission.inspect_running_prompt_id(|active| {
+                reservations.push(
+                    budget
+                        .try_reserve(0, active.map_or(0, str::len))
+                        .map_err(|e| SubagentError::Runtime(e.to_string()))?,
+                );
+                Ok::<_, SubagentError>(active.map(str::to_owned))
+            })?
+        } else {
+            None
+        };
+        let cancellable = !record.history_only
+            && live.is_some_and(|r| {
+                r.handle.is_some() && r.stop_rx.is_none() && r.stop_failed.is_none()
+            })
+            && active.is_some();
+        (cancellable, active)
+    } else {
+        (false, None)
+    };
+    Ok(tools::SubagentAssociations {
+        entries: vec![tools::SubagentAssociation {
+            parent_history_path: parent.to_path_buf(),
+            parent_native_id: record.parent_session_id,
+            agent_id: id.to_owned(),
+            native_id,
+            history_path,
+            history_only: record.history_only,
+            cancellable,
+            active_turn_id,
+            snapshot: record.snapshot,
+        }],
+        reservations,
+    })
+}
 
 #[derive(Clone)]
 pub(crate) struct PreparedPresentationCache {
@@ -1892,138 +2436,339 @@ pub(crate) struct PreparedPresentationCache {
 }
 impl PreparedPresentationCache {
     pub(crate) fn commit(&self) {
-        let (Some(shared), Some(cache)) = (self.shared.upgrade(), self.cache.upgrade()) else { return; };
+        let (Some(shared), Some(cache)) = (self.shared.upgrade(), self.cache.upgrade()) else {
+            return;
+        };
         // Publication runs outside delivery locks. State -> cache is the sole
         // combined order, and neither path awaits or performs disk I/O here.
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.records.get(&self.entry.association.agent_id)
-            .is_some_and(|record| record.snapshot == self.entry.association.snapshot) { return; }
+        if !state
+            .records
+            .get(&self.entry.association.agent_id)
+            .is_some_and(|record| record.snapshot == self.entry.association.snapshot)
+        {
+            return;
+        }
         let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         let unchanged = match (&*cache, &self.expected) {
             (Some(current), Some(expected)) => Arc::ptr_eq(current, expected),
             (None, None) => true,
             _ => false,
         };
-        if unchanged { *cache = Some(self.entry.clone()); }
+        if unchanged {
+            *cache = Some(self.entry.clone());
+        }
     }
 }
 
-fn prepare_presentation(shared: &Arc<Shared>, event: &SessionEvent, budget: &Arc<protocol::ContentBudget>, inherited: Option<&crate::EventPresentation>)
-    -> Result<Option<Arc<crate::EventPresentation>>, ()> {
-    if !matches!(event, SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentStatusChanged { .. } | SessionEvent::SubagentTranscript { .. }) {
+fn prepare_presentation(
+    shared: &Arc<Shared>,
+    event: &SessionEvent,
+    budget: &Arc<protocol::ContentBudget>,
+    inherited: Option<&crate::EventPresentation>,
+) -> Result<Option<Arc<crate::EventPresentation>>, ()> {
+    if !matches!(
+        event,
+        SessionEvent::SubagentUpdated { .. }
+            | SessionEvent::SubagentStatusChanged { .. }
+            | SessionEvent::SubagentTranscript { .. }
+    ) {
         return Ok(None);
     }
     let mut count = 1usize;
     let mut inner = event;
-    while let SessionEvent::SubagentTranscript { event, .. } = inner { count = count.checked_add(1).ok_or(())?; inner = event; }
-    if count > 128 { return Err(()); }
-    let metadata = budget.try_reserve(0, std::mem::size_of::<crate::EventPresentation>()
-        + count * (std::mem::size_of::<Arc<crate::PresentationAssociation>>() + std::mem::size_of::<Arc<()>>() + std::mem::size_of::<bool>() + std::mem::size_of::<PreparedPresentationCache>()) + 2 * std::mem::size_of::<usize>()).map_err(|_| ())?;
+    while let SessionEvent::SubagentTranscript { event, .. } = inner {
+        count = count.checked_add(1).ok_or(())?;
+        inner = event;
+    }
+    if count > 128 {
+        return Err(());
+    }
+    let metadata = budget
+        .try_reserve(
+            0,
+            std::mem::size_of::<crate::EventPresentation>()
+                + count
+                    * (std::mem::size_of::<Arc<crate::PresentationAssociation>>()
+                        + std::mem::size_of::<Arc<()>>()
+                        + std::mem::size_of::<bool>()
+                        + std::mem::size_of::<PreparedPresentationCache>())
+                + 2 * std::mem::size_of::<usize>(),
+        )
+        .map_err(|_| ())?;
     let mut associations = Vec::with_capacity(count);
     let mut metadata_changed = Vec::with_capacity(count);
     let mut pending_caches = Vec::with_capacity(count);
-    if let Some(inherited) = inherited { pending_caches.extend(inherited.pending_caches.iter().cloned()); }
-    collect_presentation(shared, &shared.parent.parent_path, event, budget, inherited, &mut associations, &mut metadata_changed, &mut pending_caches)?;
-    Ok(Some(Arc::new(crate::EventPresentation { associations, sources: Vec::new(), root_source: None, metadata_changed, pending_caches, _metadata: metadata })))
+    if let Some(inherited) = inherited {
+        pending_caches.extend(inherited.pending_caches.iter().cloned());
+    }
+    collect_presentation(
+        shared,
+        &shared.parent.parent_path,
+        event,
+        budget,
+        inherited,
+        &mut PresentationCollection {
+            output: &mut associations,
+            changed: &mut metadata_changed,
+            pending: &mut pending_caches,
+        },
+    )?;
+    Ok(Some(Arc::new(crate::EventPresentation {
+        associations,
+        sources: Vec::new(),
+        root_source: None,
+        metadata_changed,
+        pending_caches,
+        _metadata: metadata,
+    })))
 }
 
-fn collect_presentation(shared: &Arc<Shared>, parent: &Path, event: &SessionEvent,
-    budget: &Arc<protocol::ContentBudget>, inherited: Option<&crate::EventPresentation>, output: &mut Vec<Arc<crate::PresentationAssociation>>,
-    changed: &mut Vec<bool>, pending: &mut Vec<PreparedPresentationCache>) -> Result<(), ()> {
+struct PresentationCollection<'a> {
+    output: &'a mut Vec<Arc<crate::PresentationAssociation>>,
+    changed: &'a mut Vec<bool>,
+    pending: &'a mut Vec<PreparedPresentationCache>,
+}
+
+fn collect_presentation(
+    shared: &Arc<Shared>,
+    parent: &Path,
+    event: &SessionEvent,
+    budget: &Arc<protocol::ContentBudget>,
+    inherited: Option<&crate::EventPresentation>,
+    collection: &mut PresentationCollection<'_>,
+) -> Result<(), ()> {
     let (id, minimal, refresh, inner) = match event {
-        SessionEvent::SubagentUpdated { snapshot } => (snapshot.agent_id.as_str(), false, true, None),
-        SessionEvent::SubagentStatusChanged { patch } => (patch.agent_id.as_str(), true, false, None),
-        SessionEvent::SubagentTranscript { agent_id, event, .. } => {
+        SessionEvent::SubagentUpdated { snapshot } => {
+            (snapshot.agent_id.as_str(), false, true, None)
+        }
+        SessionEvent::SubagentStatusChanged { patch } => {
+            (patch.agent_id.as_str(), true, false, None)
+        }
+        SessionEvent::SubagentTranscript {
+            agent_id, event, ..
+        } => {
             let mut leaf = event.as_ref();
-            while let SessionEvent::SubagentTranscript { event, .. } = leaf { leaf = event; }
-            let terminal = matches!(leaf, SessionEvent::TurnEnded { .. } | SessionEvent::PromptCompletedBeforeStart { .. } | SessionEvent::SubagentStatusChanged { .. });
+            while let SessionEvent::SubagentTranscript { event, .. } = leaf {
+                leaf = event;
+            }
+            let terminal = matches!(
+                leaf,
+                SessionEvent::TurnEnded { .. }
+                    | SessionEvent::PromptCompletedBeforeStart { .. }
+                    | SessionEvent::SubagentStatusChanged { .. }
+            );
             (agent_id.as_str(), terminal, false, Some(event.as_ref()))
-        },
+        }
         _ => return Ok(()),
     };
-    if let Some((index, entry)) = inherited.and_then(|p| p.associations.iter().enumerate()
-        .find(|(_, entry)| entry.association.parent_history_path == parent && entry.association.agent_id == id)) {
+    if let Some((index, entry)) = inherited.and_then(|p| {
+        p.associations.iter().enumerate().find(|(_, entry)| {
+            entry.association.parent_history_path == parent && entry.association.agent_id == id
+        })
+    }) {
         // The ancestor selected above supplies the parent path; the nested
         // snapshot was paid and validated by that child's own manager.
-        if let SessionEvent::SubagentTranscript { source: Some(source), .. } = event {
-            if entry.association.native_id.as_deref() != Some(source.owner.session_id.as_str()) { return Err(()); }
+        if let SessionEvent::SubagentTranscript {
+            source: Some(source),
+            ..
+        } = event
+        {
+            if entry.association.native_id.as_deref() != Some(source.owner.session_id.as_str()) {
+                return Err(());
+            }
         }
-        output.push(entry.clone());
-        changed.push(inherited.and_then(|p| p.metadata_changed.get(index)).copied().unwrap_or(false));
-        if let Some(inner) = inner { collect_presentation(shared, entry.association.history_path.as_deref().ok_or(())?, inner, budget, inherited, output, changed, pending)?; }
+        collection.output.push(entry.clone());
+        collection.changed.push(
+            inherited
+                .and_then(|p| p.metadata_changed.get(index))
+                .copied()
+                .unwrap_or(false),
+        );
+        if let Some(inner) = inner {
+            collect_presentation(
+                shared,
+                entry.association.history_path.as_deref().ok_or(())?,
+                inner,
+                budget,
+                inherited,
+                collection,
+            )?;
+        }
         return Ok(());
     }
     // Provider reads release state before cache. Publication alone uses the
     // state -> cache order; neither path reacquires the transition lock.
     let view = if parent == shared.parent.parent_path {
-        shared.state.lock().unwrap_or_else(|e| e.into_inner()).runtimes.get(id).filter(|runtime| !runtime.physically_stopped()).map(|r| r.view.clone())
-    } else { None };
-    let cached = view.as_ref().and_then(|view| view.presentation.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    let reusable = !refresh && cached.as_ref().is_some_and(|entry| minimal || entry.complete);
-    let entry = if reusable { cached.as_ref().expect("reusable presentation").clone() } else {
-        let snapshot = match event { SessionEvent::SubagentUpdated { snapshot } => Some(snapshot), _ => None };
-        let entry = prepare_association(shared, parent, id, minimal, snapshot, budget,
-            cached.as_ref().map(|entry| entry.projection_id.as_str()))?;
+        shared
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .runtimes
+            .get(id)
+            .filter(|runtime| !runtime.physically_stopped())
+            .map(|r| r.view.clone())
+    } else {
+        None
+    };
+    let cached = view.as_ref().and_then(|view| {
+        view.presentation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    });
+    let reusable = !refresh
+        && cached
+            .as_ref()
+            .is_some_and(|entry| minimal || entry.complete);
+    let entry = if reusable {
+        cached.as_ref().expect("reusable presentation").clone()
+    } else {
+        let snapshot = match event {
+            SessionEvent::SubagentUpdated { snapshot } => Some(snapshot),
+            _ => None,
+        };
+        let entry = prepare_association(
+            shared,
+            parent,
+            id,
+            minimal,
+            snapshot,
+            budget,
+            cached.as_ref().map(|entry| entry.projection_id.as_str()),
+        )?;
         entry
     };
-    changed.push(!reusable && !minimal);
+    collection.changed.push(!reusable && !minimal);
     if !reusable && entry.association.history_path.is_some() {
         if let Some(view) = &view {
-            pending.push(PreparedPresentationCache { shared: Arc::downgrade(shared),
-                cache: Arc::downgrade(&view.presentation), entry: entry.clone(), expected: cached });
+            collection.pending.push(PreparedPresentationCache {
+                shared: Arc::downgrade(shared),
+                cache: Arc::downgrade(&view.presentation),
+                entry: entry.clone(),
+                expected: cached,
+            });
         }
     }
-    output.push(entry.clone());
+    collection.output.push(entry.clone());
     if let Some(inner) = inner {
-        if matches!(inner, SessionEvent::SubagentUpdated { .. } | SessionEvent::SubagentStatusChanged { .. } | SessionEvent::SubagentTranscript { .. }) {
-            collect_presentation(shared, entry.association.history_path.as_deref().ok_or(())?, inner, budget, inherited, output, changed, pending)?;
+        if matches!(
+            inner,
+            SessionEvent::SubagentUpdated { .. }
+                | SessionEvent::SubagentStatusChanged { .. }
+                | SessionEvent::SubagentTranscript { .. }
+        ) {
+            collect_presentation(
+                shared,
+                entry.association.history_path.as_deref().ok_or(())?,
+                inner,
+                budget,
+                inherited,
+                collection,
+            )?;
         }
     }
     Ok(())
 }
 
-fn prepare_association(shared: &Shared, parent: &Path, id: &str, minimal: bool,
-    snapshot: Option<&tools::SubagentSnapshot>, budget: &Arc<protocol::ContentBudget>,
-    frozen_identity: Option<&str>) -> Result<Arc<crate::PresentationAssociation>, ()> {
-    let metadata = budget.try_reserve(0, std::mem::size_of::<crate::PresentationAssociation>()
-        + 2 * std::mem::size_of::<usize>()).map_err(|_| ())?;
-    let mut tree = targeted_association(shared, parent, id, minimal, budget.clone()).map_err(|_| ())?;
+fn prepare_association(
+    shared: &Shared,
+    parent: &Path,
+    id: &str,
+    minimal: bool,
+    snapshot: Option<&tools::SubagentSnapshot>,
+    budget: &Arc<protocol::ContentBudget>,
+    frozen_identity: Option<&str>,
+) -> Result<Arc<crate::PresentationAssociation>, ()> {
+    let metadata = budget
+        .try_reserve(
+            0,
+            std::mem::size_of::<crate::PresentationAssociation>()
+                + 2 * std::mem::size_of::<usize>(),
+        )
+        .map_err(|_| ())?;
+    let mut tree =
+        targeted_association(shared, parent, id, minimal, budget.clone()).map_err(|_| ())?;
     let mut association = tree.entries.pop().ok_or(())?;
     tree.reservations.push(metadata);
     if let Some(snapshot) = snapshot {
-        tree.reservations.push(budget.try_reserve(0, snapshot.projection_bytes(false)).map_err(|_| ())?);
+        tree.reservations.push(
+            budget
+                .try_reserve(0, snapshot.projection_bytes(false))
+                .map_err(|_| ())?,
+        );
         association.snapshot = snapshot.clone();
     }
     let root_identity = shared.parent.events.presentation_root();
-    let journal_path = root_identity.as_ref().map_or(shared.parent.parent_path.as_path(), |root| root.path.as_path());
-    let root_native = root_identity.as_ref().map_or(shared.parent.session_id.as_str(), |root| root.native.as_str());
+    let journal_path = root_identity
+        .as_ref()
+        .map_or(shared.parent.parent_path.as_path(), |root| {
+            root.path.as_path()
+        });
+    let root_native = root_identity
+        .as_ref()
+        .map_or(shared.parent.session_id.as_str(), |root| {
+            root.native.as_str()
+        });
     let projection_id = if let Some(identity) = frozen_identity {
-        tree.reservations.push(budget.try_reserve(0, identity.len()).map_err(|_| ())?);
+        tree.reservations
+            .push(budget.try_reserve(0, identity.len()).map_err(|_| ())?);
         identity.to_owned()
     } else {
-        let (identity, guard) = chat::ProjectionJournal::association_identity(
-            journal_path, parent, id, budget).map_err(|_| ())?;
+        let (identity, guard) =
+            chat::ProjectionJournal::association_identity(journal_path, parent, id, budget)
+                .map_err(|_| ())?;
         tree.reservations.push(guard);
         match identity {
             Some(identity) => identity,
             None => {
-                let key_guard = budget.try_reserve(0, chat::projection_allocation_bound(&(parent, id), budget.snapshot().max_bytes)).map_err(|_| ())?;
-                let bytes = "child-".len().saturating_add(root_native.len()).saturating_add(1 + 64);
-                tree.reservations.push(budget.try_reserve(0, bytes).map_err(|_| ())?);
+                let key_guard = budget
+                    .try_reserve(
+                        0,
+                        chat::projection_allocation_bound(
+                            &(parent, id),
+                            budget.snapshot().max_bytes,
+                        ),
+                    )
+                    .map_err(|_| ())?;
+                let bytes = "child-"
+                    .len()
+                    .saturating_add(root_native.len())
+                    .saturating_add(1 + 64);
+                tree.reservations
+                    .push(budget.try_reserve(0, bytes).map_err(|_| ())?);
                 let key = serde_json::to_string(&(parent, id)).map_err(|_| ())?;
-                let identity = format!("child-{}-{}", root_native, chat::ProjectionJournal::public_association_id(&key));
+                let identity = format!(
+                    "child-{}-{}",
+                    root_native,
+                    chat::ProjectionJournal::public_association_id(&key)
+                );
                 drop(key_guard);
                 identity
             }
         }
     };
-    Ok(Arc::new(crate::PresentationAssociation { association, projection_id, complete: !minimal, _holds: tree.reservations }))
+    Ok(Arc::new(crate::PresentationAssociation {
+        association,
+        projection_id,
+        complete: !minimal,
+        _holds: tree.reservations,
+    }))
 }
 
 #[async_trait]
 impl SubagentControl for SubagentManager {
-    async fn association(&self, parent: &Path, id: &str, minimal: bool,
-        budget: Arc<protocol::ContentBudget>) -> Result<tools::SubagentAssociations, SubagentError> {
+    fn stop_workers_for_test(&self) -> usize {
+        self.shared.stop_workers.load(Ordering::SeqCst)
+    }
+
+    async fn association(
+        &self,
+        parent: &Path,
+        id: &str,
+        minimal: bool,
+        budget: Arc<protocol::ContentBudget>,
+    ) -> Result<tools::SubagentAssociations, SubagentError> {
         targeted_association(&self.shared, parent, id, minimal, budget)
     }
     async fn associations(
@@ -2044,7 +2789,13 @@ impl SubagentControl for SubagentManager {
             reservations.extend(holds);
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if &parent == root {
-                records.extend(state.records.iter().map(|(id, entry)| (id.clone(), entry.record.clone())).collect::<BTreeMap<_, _>>());
+                records.extend(
+                    state
+                        .records
+                        .iter()
+                        .map(|(id, entry)| (id.clone(), entry.record.clone()))
+                        .collect::<BTreeMap<_, _>>(),
+                );
             }
             for (id, record) in records {
                 let mut snapshot = record.snapshot.clone();
@@ -2074,7 +2825,9 @@ impl SubagentControl for SubagentManager {
                         r.handle.is_some()
                             && r.stop_rx.is_none()
                             && r.stop_failed.is_none()
-                            && r.view.admission.inspect_running_prompt_id(|id| id.is_some())
+                            && r.view
+                                .admission
+                                .inspect_running_prompt_id(|id| id.is_some())
                     });
                 if let Some(path) = &history_path {
                     queue.push_back(path.clone());
@@ -2186,7 +2939,15 @@ impl SubagentControl for SubagentManager {
                 ),
                 None => None,
             };
-            (state.records.iter().map(|(id, entry)| (id.clone(), entry.record.clone())).collect::<BTreeMap<_, _>>(), owners, memory_content)
+            (
+                state
+                    .records
+                    .iter()
+                    .map(|(id, entry)| (id.clone(), entry.record.clone()))
+                    .collect::<BTreeMap<_, _>>(),
+                owners,
+                memory_content,
+            )
         };
         let (mut records, metadata_holds) =
             read_fork_records(&self.shared.parent.parent_path, &budget)
@@ -2258,6 +3019,24 @@ impl SubagentControl for SubagentManager {
         SubagentManager::spawn(self, message, cancel).await
     }
 
+    async fn send_message_owned(
+        &self,
+        id: &str,
+        message: String,
+        delivery: SubagentDelivery,
+        cancel: &CancellationToken,
+    ) -> tools::OwnedSubagentResult<String> {
+        SubagentManager::send_message_owned(self, id, message, delivery, cancel).await
+    }
+
+    async fn spawn_owned(
+        &self,
+        message: String,
+        cancel: &CancellationToken,
+    ) -> tools::OwnedSubagentResult<SubagentSpawnResult> {
+        SubagentManager::spawn_owned(self, message, cancel).await
+    }
+
     async fn send_message(
         &self,
         id: &str,
@@ -2290,6 +3069,13 @@ impl SubagentControl for SubagentManager {
 
     async fn shutdown(&self) -> Result<(), SubagentError> {
         SubagentManager::shutdown(self).await
+    }
+
+    async fn close_all_owned(&self) -> tools::OwnedSubagentResult<()> {
+        dispatch_stop(Arc::clone(&self.shared), StopKind::Close).await
+    }
+    async fn shutdown_owned(&self) -> tools::OwnedSubagentResult<()> {
+        dispatch_stop(Arc::clone(&self.shared), StopKind::Shutdown).await
     }
 
     async fn snapshots(&self) -> Result<Vec<SubagentSnapshot>, SubagentError> {
@@ -2330,11 +3116,11 @@ fn try_reserve(shared: &Shared) -> Result<(SlotGuard, u64), SubagentError> {
 }
 
 enum AttemptReply {
-    Spawn(oneshot::Sender<Result<SubagentSpawnResult, SubagentError>>),
-    Reload(oneshot::Sender<Result<String, SubagentError>>),
+    Spawn(tools::DiagnosticSender<tools::OwnedSubagentResult<SubagentSpawnResult>>),
+    Reload(tools::DiagnosticSender<tools::OwnedSubagentResult<String>>),
 }
 impl AttemptReply {
-    fn error(self, error: SubagentError) {
+    fn error(self, error: tools::OwnedSubagentError) {
         match self {
             Self::Spawn(reply) => {
                 let _ = reply.send(Err(error));
@@ -2379,7 +3165,7 @@ async fn run_spawn(
     caller: CancellationToken,
     call: CancellationToken,
     message: String,
-    reply: oneshot::Sender<Result<SubagentSpawnResult, SubagentError>>,
+    reply: tools::DiagnosticSender<tools::OwnedSubagentResult<SubagentSpawnResult>>,
 ) {
     let mut attempt = Attempt {
         reply: Some(AttemptReply::Spawn(reply)),
@@ -2409,7 +3195,7 @@ async fn run_spawn(
         attempt.cleanup(rollback).await;
     }
     if let Some(AttemptReply::Spawn(reply)) = attempt.reply.take() {
-        let _ = reply.send(result);
+        let _ = reply.send(result.map_err(tools::OwnedSubagentError::from_native));
     }
 }
 
@@ -2420,7 +3206,7 @@ async fn run_reload(
     id: String,
     message: String,
     delivery: SubagentDelivery,
-    reply: oneshot::Sender<Result<String, SubagentError>>,
+    reply: tools::DiagnosticSender<tools::OwnedSubagentResult<String>>,
 ) {
     let mut attempt = Attempt {
         reply: Some(AttemptReply::Reload(reply)),
@@ -2452,14 +3238,14 @@ async fn run_reload(
         attempt.cleanup(rollback).await;
     }
     if let Some(AttemptReply::Reload(reply)) = attempt.reply.take() {
-        let _ = reply.send(result);
+        let _ = reply.send(result.map_err(tools::OwnedSubagentError::from_native));
     }
 }
 
 impl Attempt {
-    fn report_cleanup_failure(&mut self, error: SubagentError) {
+    fn report_cleanup_failure(&mut self, error: impl Into<tools::OwnedSubagentError>) {
         if let Some(reply) = self.reply.take() {
-            reply.error(error);
+            reply.error(error.into());
         }
     }
 
@@ -2634,7 +3420,11 @@ impl Attempt {
         self.slot = Some(slot.clone());
         let started = Arc::new(AtomicBool::new(false));
         let (ready, handoff) = oneshot::channel();
-        let factory = self.shared.factory.clone();
+        let factory = self
+            .shared
+            .factory
+            .clone()
+            .with_diagnostic_budget(self.shared.parent.events.budget());
         let agent_id = self.agent_id.clone();
         let result = self
             .await_factory_handoff(
@@ -2872,7 +3662,11 @@ impl Attempt {
     ) -> Result<(), SubagentError> {
         let slot = Arc::new(Mutex::new(None));
         self.slot = Some(Arc::clone(&slot));
-        let factory = self.shared.factory.clone();
+        let factory = self
+            .shared
+            .factory
+            .clone()
+            .with_diagnostic_budget(self.shared.parent.events.budget());
         let agent_id = self.agent_id.clone();
         let started = Arc::new(AtomicBool::new(false));
         let (ready, handoff) = oneshot::channel();
@@ -2916,6 +3710,9 @@ impl Attempt {
         let events = handle
             .subscribe()
             .map_err(|_| SubagentError::Runtime("child events unavailable".into()))?;
+        // The child sampler may run before commit. Its permission request must
+        // wait until the corresponding resident identity is actually published.
+        handle.permission().hold_child_permissions();
         let gate = Arc::new(CommitGate::new());
         let view = Arc::new(ChildView::new(Arc::clone(&handle.hub().admission)));
         let agent_id = self
@@ -2923,15 +3720,32 @@ impl Attempt {
             .clone()
             .ok_or_else(|| SubagentError::Runtime("subagent id missing".into()))?;
         if self.shared.parent.events.has_processing() {
-            let budget = self.shared.parent.events.budget().expect("prepared delivery budget");
+            let budget = self
+                .shared
+                .parent
+                .events
+                .budget()
+                .expect("prepared delivery budget");
             // Before any prompt is accepted, freeze the small necessary mapping.
             // Full metadata replaces this Arc at the ordinary source update.
-            let minimal = prepare_association(&self.shared, &self.shared.parent.parent_path,
-                &agent_id, true, None, &budget, None)
-                .map_err(|_| SubagentError::Runtime("child presentation budget exhausted".into()))?;
+            let minimal = prepare_association(
+                &self.shared,
+                &self.shared.parent.parent_path,
+                &agent_id,
+                true,
+                None,
+                &budget,
+                None,
+            )
+            .map_err(|_| SubagentError::Runtime("child presentation budget exhausted".into()))?;
             *view.presentation.lock().unwrap_or_else(|e| e.into_inner()) = Some(minimal);
         }
-        install_child_started_hook(handle, Arc::clone(&self.shared), Arc::clone(&view), agent_id.clone());
+        install_child_started_hook(
+            handle,
+            Arc::clone(&self.shared),
+            Arc::clone(&view),
+            agent_id.clone(),
+        );
         let shared = Arc::clone(&self.shared);
         let gate_for_task = Arc::clone(&gate);
         let view_for_task = Arc::clone(&view);
@@ -2974,9 +3788,19 @@ impl Attempt {
         let prompt_id = uuid::Uuid::now_v7().to_string();
         if self.preserve_record {
             let id = self.agent_id.as_deref().ok_or(SubagentError::NotFound)?;
-            self.reload_notice_workspace = self.shared.parent.events.budget()
-                .map(|budget| protocol::ContentWorkspace::reserve_with_items(&budget, 1,
-                    notice_workspace_bound(id.len(), prompt_id.len(), 0))).transpose()
+            self.reload_notice_workspace = self
+                .shared
+                .parent
+                .events
+                .budget()
+                .map(|budget| {
+                    protocol::ContentWorkspace::reserve_with_items(
+                        &budget,
+                        1,
+                        notice_workspace_bound(id.len(), prompt_id.len(), 0),
+                    )
+                })
+                .transpose()
                 .map_err(|_| SubagentError::Runtime("content budget exceeded".into()))?;
         }
         let submitted = handle
@@ -3038,7 +3862,9 @@ impl Attempt {
         });
         {
             let mut state = self.lock_state();
-            let record = state.records.get_mut(self.agent_id.as_ref().ok_or(SubagentError::NotFound)?)
+            let record = state
+                .records
+                .get_mut(self.agent_id.as_ref().ok_or(SubagentError::NotFound)?)
                 .ok_or(SubagentError::NotFound)?;
             record.replace_legacy_submission(submission_id.clone());
             record.clear_notice_summary();
@@ -3167,6 +3993,7 @@ impl Attempt {
             .take()
             .ok_or_else(|| SubagentError::Runtime("child runtime view missing".into()))?;
         let commit_gate = self.commit_gate.take();
+        let child_permission = handle.permission();
         {
             let mut state = self
                 .shared
@@ -3226,6 +4053,7 @@ impl Attempt {
         if let Some(gate) = commit_gate {
             gate.open();
         }
+        child_permission.release_child_permissions();
         Ok(SubagentSpawnResult {
             agent_id: id,
             submission_id: running.snapshot.submission_id.clone().unwrap_or_default(),
@@ -3321,7 +4149,8 @@ impl Attempt {
         // Accept already wrote the prompt into the child log. Dropping the
         // uncommitted runtime must not leave the previous Completed row.
         if self.preserve_record && self.accepted && !self.committed {
-            self.park_spawn_gate(SpawnPause::ReloadStoppedBeforeCancelledNotice).await;
+            self.park_spawn_gate(SpawnPause::ReloadStoppedBeforeCancelledNotice)
+                .await;
             self.record_cancelled_reload().await;
         }
         if let Some(id) = self.agent_id.clone() {
@@ -3393,10 +4222,12 @@ impl Attempt {
 
     async fn wait_cleanup_receipt(&mut self, id: &str, receipt: StopWait) {
         let mut receipt = match receipt {
-            StopWait::Watch(receipt) => receipt,
+            // This detached cleanup owner follows actual subsequent retries; it
+            // separately reports first_error before allowing its physical exit.
+            StopWait::Watch(ticket) => ticket.receipt,
             StopWait::Ready(Ok(())) => return,
             StopWait::Ready(Err(error)) => {
-                self.report_cleanup_failure(SubagentError::Runtime(error));
+                self.report_cleanup_failure(error);
                 // An unconfirmed owner cannot be retired merely because no
                 // receipt can be observed. Keep it for bounded parent diagnosis.
                 std::future::pending::<()>().await;
@@ -3407,18 +4238,12 @@ impl Attempt {
         loop {
             let snapshot = receipt.borrow_and_update().clone();
             if let Some(error) = &snapshot.first_error {
-                self.report_cleanup_failure(SubagentError::Runtime(format!(
-                    "{id} {}",
-                    error.message
-                )));
+                self.report_cleanup_failure(error.error.clone());
             }
             match snapshot.result {
                 Some(Ok(())) => return,
                 Some(Err(error)) => {
-                    self.report_cleanup_failure(SubagentError::Runtime(format!(
-                        "{id} {}",
-                        error.message
-                    )));
+                    self.report_cleanup_failure(error.error.clone());
                     if self.shared.lifetime.is_cancelled() && !retried_on_exit {
                         retried_on_exit = true;
                         let _ = begin_stop(&self.shared, id.to_owned()).await;
@@ -3446,36 +4271,69 @@ impl Attempt {
     /// The accepted reload never became resident. Record the cancelled segment
     /// and keep the row, but do not offer it for another reload.
     async fn record_cancelled_reload(&self) {
-        let Some(id) = self.agent_id.as_deref() else { return; };
+        let Some(id) = self.agent_id.as_deref() else {
+            return;
+        };
         let shared = Arc::clone(&self.shared);
         let workspace = self.reload_notice_workspace.clone();
         let prepared = {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            let submission = self.accepted_submission.as_deref()
-                .or_else(|| state.records.get(id).and_then(|record| record.snapshot.submission_id.as_deref()));
-            let Some(submission) = submission else { return; };
-            RetryNoticeDraft::prepare(id, submission, CANCELLED_BODY, SubagentNoticeStatus::Cancelled, workspace.as_ref())
-                .map(|draft| (workspace, draft))
+            let submission = self.accepted_submission.as_deref().or_else(|| {
+                state
+                    .records
+                    .get(id)
+                    .and_then(|record| record.snapshot.submission_id.as_deref())
+            });
+            let Some(submission) = submission else {
+                return;
+            };
+            RetryNoticeDraft::prepare(
+                id,
+                submission,
+                CANCELLED_BODY,
+                SubagentNoticeStatus::Cancelled,
+                workspace.as_ref(),
+            )
+            .map(|draft| (workspace, draft))
         };
         let (workspace, draft) = match prepared {
             Ok(prepared) => prepared,
-            Err(_) => { fail_child_content_budget(&shared, id); return; }
+            Err(_) => {
+                fail_child_content_budget(&shared, id);
+                return;
+            }
         };
         loop {
             let notify_shared = Arc::clone(&shared);
-            let notify_id = match PaidNoticeText::copy(&id, shared.parent.events.processing_admission(), workspace.as_ref()) {
+            let notify_id = match PaidNoticeText::copy(
+                id,
+                shared.parent.events.processing_admission(),
+                workspace.as_ref(),
+            ) {
                 Ok(id) => id,
-                Err(_) => { fail_child_content_budget(&shared, &id); return; }
+                Err(_) => {
+                    fail_child_content_budget(&shared, id);
+                    return;
+                }
             };
             let notice = match draft.attempt(workspace.as_ref()) {
                 Ok(notice) => notice,
-                Err(_) => { fail_child_content_budget(&shared, &id); return; }
+                Err(_) => {
+                    fail_child_content_budget(&shared, id);
+                    return;
+                }
             };
-            let callback = match crate::session::NoticeCallback::prepare(move || {
-                mark_uncommitted_reload_cancelled(&notify_shared, notify_id.as_str());
-            }, workspace.as_ref()) {
+            let callback = match crate::session::NoticeCallback::prepare(
+                move || {
+                    mark_uncommitted_reload_cancelled(&notify_shared, notify_id.as_str());
+                },
+                workspace.as_ref(),
+            ) {
                 Ok(callback) => callback,
-                Err(_) => { fail_child_content_budget(&shared, &id); return; }
+                Err(_) => {
+                    fail_child_content_budget(&shared, id);
+                    return;
+                }
             };
             let (tx, rx) = oneshot::channel();
             let sent = shared
@@ -3487,7 +4345,7 @@ impl Attempt {
                     respond_to: tx,
                 });
             if sent.is_err() {
-                mark_uncommitted_reload_cancelled(&shared, &id);
+                mark_uncommitted_reload_cancelled(&shared, id);
                 return;
             }
             match rx.await {
@@ -3498,10 +4356,26 @@ impl Attempt {
     }
 }
 
-fn install_child_started_hook(handle: &SessionHandle, shared: Arc<Shared>, view: Arc<ChildView>, agent: String) {
-    *handle.hub().prompt_started.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |prompt_id| {
+fn install_child_started_hook(
+    handle: &SessionHandle,
+    shared: Arc<Shared>,
+    view: Arc<ChildView>,
+    agent: String,
+) {
+    *handle
+        .hub()
+        .prompt_started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(move |prompt_id| {
         let _transition = view.transition.lock().unwrap_or_else(|e| e.into_inner());
-        write_child_status(&shared, &view, &agent, SubagentStatus::Running, Some(prompt_id.to_owned()), None);
+        write_child_status(
+            &shared,
+            &view,
+            &agent,
+            SubagentStatus::Running,
+            Some(prompt_id.to_owned()),
+            None,
+        );
         emit_subagent_updated(&shared, &agent);
         view.status_notify.notify_waiters();
     }));
@@ -3510,7 +4384,9 @@ fn install_child_started_hook(handle: &SessionHandle, shared: Arc<Shared>, view:
 fn mark_uncommitted_reload_cancelled(shared: &Shared, id: &str) {
     {
         let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = state.records.get_mut(id) else { return; };
+        let Some(entry) = state.records.get_mut(id) else {
+            return;
+        };
         let record = &mut entry.record;
         record.snapshot.status = SubagentStatus::Cancelled;
         record.snapshot.follow_up = None;
@@ -3571,7 +4447,7 @@ fn clear_child_activity(shared: &Shared, agent_id: &str) {
     let Some(record) = state.records.get_mut(agent_id) else {
         return;
     };
-        let record = &mut record.record;
+    let record = &mut record.record;
     record.snapshot.activity_name = None;
     record.snapshot.activity_summary = None;
 }
@@ -3584,7 +4460,7 @@ fn record_child_activity(shared: &Shared, agent_id: &str, name: String, summary:
     let Some(record) = state.records.get_mut(agent_id) else {
         return;
     };
-        let record = &mut record.record;
+    let record = &mut record.record;
     record.snapshot.activity_name = Some(name);
     record.snapshot.activity_summary = Some(summary);
 }
@@ -3706,31 +4582,40 @@ fn notice_from_outcome<'a>(
             SubagentNoticeStatus::Failed,
             "The model returned an empty response.".into(),
         )),
+        TurnOutcome::PermissionDenied => {
+            Some((SubagentNoticeStatus::Failed, "Permission denied.".into()))
+        }
         TurnOutcome::StationarityEnded => Some((
             SubagentNoticeStatus::Failed,
             "The turn ended after repeated identical steps.".into(),
         )),
-        TurnOutcome::MaxTurnsReached { limit } => Some((
-            SubagentNoticeStatus::Failed,
-            {
-                use std::fmt::Write;
-                let mut text = String::with_capacity("The turn reached the maximum of 4294967295 steps.".len());
-                write!(&mut text, "The turn reached the maximum of {limit} steps.").expect("String write");
-                text.into()
-            },
-        )),
+        TurnOutcome::MaxTurnsReached { limit } => Some((SubagentNoticeStatus::Failed, {
+            use std::fmt::Write;
+            let mut text =
+                String::with_capacity("The turn reached the maximum of 4294967295 steps.".len());
+            write!(&mut text, "The turn reached the maximum of {limit} steps.")
+                .expect("String write");
+            text.into()
+        })),
         TurnOutcome::Steered { .. } => None,
         TurnOutcome::WaitingUser { message, .. } => {
             const PREFIX: &str = "waiting for your reply: ";
             // Keep precisely the prefix cap_notice can retain, plus one scalar
             // to preserve its truncation flag, before allocating the wrapper.
-            let mut end = message.len().min(MAX_NOTICE_BYTES.saturating_sub(PREFIX.len()));
-            while !message.is_char_boundary(end) { end -= 1; }
-            if end < message.len() { end += message[end..].chars().next().expect("suffix").len_utf8(); }
+            let mut end = message
+                .len()
+                .min(MAX_NOTICE_BYTES.saturating_sub(PREFIX.len()));
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end < message.len() {
+                end += message[end..].chars().next().expect("suffix").len_utf8();
+            }
             let mut text = String::with_capacity(PREFIX.len() + end);
-            text.push_str(PREFIX); text.push_str(&message[..end]);
+            text.push_str(PREFIX);
+            text.push_str(&message[..end]);
             Some((SubagentNoticeStatus::Completed, text.into()))
-        },
+        }
         TurnOutcome::RejectedInteraction { message, .. } => Some((
             SubagentNoticeStatus::Failed,
             std::borrow::Cow::Borrowed(message),
@@ -3751,22 +4636,53 @@ struct RetryNoticeDraft {
     _content: Option<protocol::ContentReservation>,
 }
 impl RetryNoticeDraft {
-    fn prepare(agent: &str, prompt: &str, message: &str, status: SubagentNoticeStatus,
-        workspace: Option<&Arc<protocol::ContentWorkspace>>) -> Result<Self, protocol::BudgetExceeded> {
-        let bytes = agent.len().saturating_add(prompt.len()).saturating_add(message.len().min(MAX_NOTICE_BYTES));
+    fn prepare(
+        agent: &str,
+        prompt: &str,
+        message: &str,
+        status: SubagentNoticeStatus,
+        workspace: Option<&Arc<protocol::ContentWorkspace>>,
+    ) -> Result<Self, protocol::BudgetExceeded> {
+        let bytes = agent
+            .len()
+            .saturating_add(prompt.len())
+            .saturating_add(message.len().min(MAX_NOTICE_BYTES));
         let mut content = workspace.map(|space| space.take(0, bytes)).transpose()?;
         let (message, result_truncated) = cap_notice(message);
-        let draft = SubagentNoticeDraft { agent_id: agent.to_owned(), submission_id: prompt.to_owned(),
-            status, message, result_truncated };
-        let actual = draft.agent_id.capacity() + draft.submission_id.capacity() + draft.message.capacity();
-        let content = content.as_mut().map(|guard| guard.split(0, actual)).transpose()?;
-        Ok(Self { draft, _content: content })
+        let draft = SubagentNoticeDraft {
+            agent_id: agent.to_owned(),
+            submission_id: prompt.to_owned(),
+            status,
+            message,
+            result_truncated,
+        };
+        let actual =
+            draft.agent_id.capacity() + draft.submission_id.capacity() + draft.message.capacity();
+        let content = content
+            .as_mut()
+            .map(|guard| guard.split(0, actual))
+            .transpose()?;
+        Ok(Self {
+            draft,
+            _content: content,
+        })
     }
-    fn attempt(&self, workspace: Option<&Arc<protocol::ContentWorkspace>>)
-        -> Result<protocol::SubagentNoticePayload, protocol::BudgetExceeded> {
-        let bytes = self.draft.agent_id.len().saturating_add(self.draft.submission_id.len()).saturating_add(self.draft.message.len());
+    fn attempt(
+        &self,
+        workspace: Option<&Arc<protocol::ContentWorkspace>>,
+    ) -> Result<protocol::SubagentNoticePayload, protocol::BudgetExceeded> {
+        let bytes = self
+            .draft
+            .agent_id
+            .len()
+            .saturating_add(self.draft.submission_id.len())
+            .saturating_add(self.draft.message.len());
         let content = workspace.map(|space| space.take(1, bytes)).transpose()?;
-        Ok(protocol::SubagentNoticePayload { draft: self.draft.clone(), content, workspace: workspace.cloned() })
+        Ok(protocol::SubagentNoticePayload {
+            draft: self.draft.clone(),
+            content,
+            workspace: workspace.cloned(),
+        })
     }
 }
 
@@ -3775,8 +4691,12 @@ const NOTICE_JSON_FIXED_BYTES: usize = b"{\"type\":\"subagent_notice\",\"notice_
 
 fn notice_wrapper_bound(outcome: &TurnOutcome) -> usize {
     match outcome {
-        TurnOutcome::WaitingUser { message, .. } => ("waiting for your reply: ".len() + message.len()).min(MAX_NOTICE_BYTES + 4),
-        TurnOutcome::MaxTurnsReached { .. } => "The turn reached the maximum of 4294967295 steps.".len(),
+        TurnOutcome::WaitingUser { message, .. } => {
+            ("waiting for your reply: ".len() + message.len()).min(MAX_NOTICE_BYTES + 4)
+        }
+        TurnOutcome::MaxTurnsReached { .. } => {
+            "The turn reached the maximum of 4294967295 steps.".len()
+        }
         _ => 0,
     }
 }
@@ -3788,10 +4708,15 @@ struct PaidNoticeText {
 impl PaidNoticeText {
     // A method call captures this entire owner together with its actual String,
     // rather than Rust's disjoint capture of only the `text` field.
-    fn as_str(&self) -> &str { &self.text }
+    fn as_str(&self) -> &str {
+        &self.text
+    }
 
-    fn copy(text: &str, admission: Option<Arc<crate::EventProcessingAdmission>>,
-        workspace: Option<&Arc<protocol::ContentWorkspace>>) -> Result<Self, protocol::BudgetExceeded> {
+    fn copy(
+        text: &str,
+        admission: Option<Arc<crate::EventProcessingAdmission>>,
+        workspace: Option<&Arc<protocol::ContentWorkspace>>,
+    ) -> Result<Self, protocol::BudgetExceeded> {
         let mut owner = crate::EventRetainedOwner::new(admission);
         owner.prepare_storage_from(text.len(), workspace)?;
         let text = text.to_owned();
@@ -3819,32 +4744,72 @@ struct NoticeSettlement {
 }
 impl NoticeSettlement {
     fn settle(self) {
-        settle_paid_notice(&self.shared, &self.view, self.fields, self.status, self.before_start,
-            SettlementFunding { workspace: self.workspace.as_ref(), source: self.source.as_ref() });
+        settle_paid_notice(
+            &self.shared,
+            &self.view,
+            self.fields,
+            self.status,
+            self.before_start,
+            SettlementFunding {
+                workspace: self.workspace.as_ref(),
+                source: self.source.as_ref(),
+            },
+        );
     }
 }
 
-fn settle_paid_notice(shared: &Shared, view: &ChildView, fields: NoticeCallbackFields,
-    status: SubagentNoticeStatus, before_start: bool, funding: SettlementFunding<'_>) {
+fn settle_paid_notice(
+    shared: &Shared,
+    view: &ChildView,
+    fields: NoticeCallbackFields,
+    status: SubagentNoticeStatus,
+    before_start: bool,
+    funding: SettlementFunding<'_>,
+) {
     let _transition = view.transition.lock().unwrap_or_else(|e| e.into_inner());
     let current = if before_start {
         view.admission.inspect_running_prompt_id(|id| id.is_none())
-            && view.shown_segment.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(fields.prompt.text.as_str())
-    } else { segment_still_current(view, &fields.prompt.text) };
+            && view
+                .shown_segment
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(fields.prompt.text.as_str())
+    } else {
+        segment_still_current(view, &fields.prompt.text)
+    };
     if current {
-        let status = if view.admission.queued_pending() { SubagentStatus::Running } else { aggregate_status(status) };
-        let NoticeCallbackFields { agent, prompt, live_prompt, summary, truncated } = fields;
+        let status = if view.admission.queued_pending() {
+            SubagentStatus::Running
+        } else {
+            aggregate_status(status)
+        };
+        let NoticeCallbackFields {
+            agent,
+            prompt,
+            live_prompt,
+            summary,
+            truncated,
+        } = fields;
         {
             let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             view.set_notice_submission(live_prompt);
             *view.live_status.lock().unwrap_or_else(|e| e.into_inner()) = Some(status);
-            if let Some(entry) = state.records.get_mut(&agent.text).filter(|entry| entry.resident) {
+            if let Some(entry) = state
+                .records
+                .get_mut(&agent.text)
+                .filter(|entry| entry.resident)
+            {
                 entry.set_notice_fields(prompt, summary, truncated);
                 let record = &mut entry.record;
                 record.snapshot.status = status;
-                if status_is_terminal(status) { record.snapshot.follow_up = None; }
-                record.resident = true; record.reloadable = true;
-                record.snapshot.resident = true; record.snapshot.reloadable = true;
+                if status_is_terminal(status) {
+                    record.snapshot.follow_up = None;
+                }
+                record.resident = true;
+                record.reloadable = true;
+                record.snapshot.resident = true;
+                record.snapshot.reloadable = true;
                 record.updated_at = utc_now();
                 // Persist by borrow: no full-record deep copy in this chain.
                 let _ = shared.store.write_record(record);
@@ -3898,9 +4863,19 @@ fn settle_segment_status(
 }
 
 fn segment_still_current(view: &ChildView, prompt_id: &str) -> bool {
-    if view.admission.inspect_running_prompt_id(|id| id.is_some_and(|id| id != prompt_id)) { return false; }
-    let published = view.live_submission.lock().unwrap_or_else(|e| e.into_inner());
-    !published.as_deref().is_some_and(|current| current != prompt_id)
+    if view
+        .admission
+        .inspect_running_prompt_id(|id| id.is_some_and(|id| id != prompt_id))
+    {
+        return false;
+    }
+    let published = view
+        .live_submission
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    published
+        .as_deref()
+        .is_none_or(|current| current == prompt_id)
 }
 
 fn overlay_live(snapshot: &mut SubagentSnapshot, view: &ChildView) {
@@ -3930,34 +4905,58 @@ fn status_is_terminal(status: SubagentStatus) -> bool {
 
 /// Caller holds `view.transition`, including while the metadata is persisted.
 fn write_child_status(
-    shared: &Shared, view: &ChildView, agent_id: &str, status: SubagentStatus,
-    submission_id: Option<String>, summary: Option<(String, bool)>,
+    shared: &Shared,
+    view: &ChildView,
+    agent_id: &str,
+    status: SubagentStatus,
+    submission_id: Option<String>,
+    summary: Option<(String, bool)>,
 ) {
     let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     if state.stopping.contains(agent_id) && !status_is_terminal(status) {
-        let Some(submission_id) = submission_id else { return; };
+        let Some(submission_id) = submission_id else {
+            return;
+        };
         view.set_submission(submission_id.clone());
-        let Some(entry) = state.records.get_mut(agent_id).filter(|entry| entry.resident) else { return; };
+        let Some(entry) = state
+            .records
+            .get_mut(agent_id)
+            .filter(|entry| entry.resident)
+        else {
+            return;
+        };
         entry.replace_legacy_submission(submission_id);
         entry.record.updated_at = utc_now();
         let _ = shared.store.write_record(&entry.record);
     } else {
-        let Some(entry) = state.records.get_mut(agent_id).filter(|entry| entry.resident) else {
-            view.set_live(status, submission_id); return;
+        let Some(entry) = state
+            .records
+            .get_mut(agent_id)
+            .filter(|entry| entry.resident)
+        else {
+            view.set_live(status, submission_id);
+            return;
         };
         view.set_live(status, submission_id.clone());
-        if let Some(submission_id) = submission_id { entry.replace_legacy_submission(submission_id); }
-        if let Some((message, truncated)) = summary { entry.replace_legacy_summary(message, truncated); }
+        if let Some(submission_id) = submission_id {
+            entry.replace_legacy_submission(submission_id);
+        }
+        if let Some((message, truncated)) = summary {
+            entry.replace_legacy_summary(message, truncated);
+        }
         let record = &mut entry.record;
         record.snapshot.status = status;
-        if status_is_terminal(status) { record.snapshot.follow_up = None; }
-        record.resident = true; record.reloadable = true;
-        record.snapshot.resident = true; record.snapshot.reloadable = true;
+        if status_is_terminal(status) {
+            record.snapshot.follow_up = None;
+        }
+        record.resident = true;
+        record.reloadable = true;
+        record.snapshot.resident = true;
+        record.snapshot.reloadable = true;
         record.updated_at = utc_now();
         let _ = shared.store.write_record(record);
     }
 }
-
 
 #[cfg(test)]
 fn settle_before_start_status(
@@ -3999,7 +4998,6 @@ fn settle_before_start_status(
     view.status_notify.notify_waiters();
 }
 
-
 async fn publish_parent_notice_kind(
     shared: Arc<Shared>,
     view: Arc<ChildView>,
@@ -4007,25 +5005,53 @@ async fn publish_parent_notice_kind(
     before_start: bool,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
 ) -> Result<(), NoticeSend> {
-    let source = shared.parent.events.prepare_notice_source(workspace.as_ref())
+    let source = shared
+        .parent
+        .events
+        .prepare_notice_source(workspace.as_ref())
         .map_err(|_| NoticeSend::Rejected)?;
     let admission = shared.parent.events.processing_admission();
-    let copy = |text: &str| PaidNoticeText::copy(text, admission.clone(), workspace.as_ref()).map_err(|_| NoticeSend::Rejected);
+    let copy = |text: &str| {
+        PaidNoticeText::copy(text, admission.clone(), workspace.as_ref())
+            .map_err(|_| NoticeSend::Rejected)
+    };
     let draft = &payload.draft;
     let status = draft.status;
-    let fields = NoticeCallbackFields { agent: copy(&draft.agent_id)?, prompt: copy(&draft.submission_id)?,
-        live_prompt: copy(&draft.submission_id)?, summary: copy(&draft.message)?, truncated: draft.result_truncated };
-    let settlement = NoticeSettlement { shared: shared.clone(), view, fields, status, before_start,
-        workspace: workspace.clone(), source };
+    let fields = NoticeCallbackFields {
+        agent: copy(&draft.agent_id)?,
+        prompt: copy(&draft.submission_id)?,
+        live_prompt: copy(&draft.submission_id)?,
+        summary: copy(&draft.message)?,
+        truncated: draft.result_truncated,
+    };
+    let settlement = NoticeSettlement {
+        shared: shared.clone(),
+        view,
+        fields,
+        status,
+        before_start,
+        workspace: workspace.clone(),
+        source,
+    };
     let callback = move || settlement.settle();
     // One whole settlement is the sole capture, including alignment. This is
     // the exact fixed-toolchain Box allocation prepaid by the source bound.
-    assert_eq!(std::mem::size_of_val(&callback), std::mem::size_of::<NoticeSettlement>());
-    let callback = crate::session::NoticeCallback::prepare(callback, workspace.as_ref()).map_err(|_| NoticeSend::Rejected)?;
+    assert_eq!(
+        std::mem::size_of_val(&callback),
+        std::mem::size_of::<NoticeSettlement>()
+    );
+    let callback = crate::session::NoticeCallback::prepare(callback, workspace.as_ref())
+        .map_err(|_| NoticeSend::Rejected)?;
     let (tx, rx) = oneshot::channel();
-    shared.parent.cmd_tx.send(SessionCommand::AppendSubagentNotice {
-        notice: payload, before_announce: Some(callback), respond_to: tx,
-    }).map_err(|_| NoticeSend::Closed)?;
+    shared
+        .parent
+        .cmd_tx
+        .send(SessionCommand::AppendSubagentNotice {
+            notice: payload,
+            before_announce: Some(callback),
+            respond_to: tx,
+        })
+        .map_err(|_| NoticeSend::Closed)?;
     match rx.await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(_)) | Err(_) => Err(NoticeSend::Rejected),
@@ -4062,10 +5088,13 @@ struct NoticeProjection {
 }
 impl NoticeProjection {
     fn matches(&self, other: &Self) -> bool {
-        self.before_start == other.before_start && self.outcome == other.outcome
+        self.before_start == other.before_start
+            && self.outcome == other.outcome
             && match (&self.source, &other.source) {
-                (Some(left), Some(right)) => left.display_source() == right.display_source()
-                    && left.generation() == right.generation(),
+                (Some(left), Some(right)) => {
+                    left.display_source() == right.display_source()
+                        && left.generation() == right.generation()
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -4075,28 +5104,47 @@ impl NoticedPrompts {
     fn find(&self, id: &str) -> Option<&NoticedPrompt> {
         let mut node = self.head.as_deref();
         while let Some(entry) = node {
-            if entry.id == id { return Some(entry); }
+            if entry.id == id {
+                return Some(entry);
+            }
             node = entry.next.as_deref();
         }
         None
     }
-    fn insert(&mut self, id: &str, workspace: Option<&Arc<protocol::ContentWorkspace>>)
-        -> Result<bool, protocol::BudgetExceeded> {
-        if self.find(id).is_some() { return Ok(false); }
+    fn insert(
+        &mut self,
+        id: &str,
+        workspace: Option<&Arc<protocol::ContentWorkspace>>,
+    ) -> Result<bool, protocol::BudgetExceeded> {
+        if self.find(id).is_some() {
+            return Ok(false);
+        }
         let bytes = std::mem::size_of::<NoticedPrompt>().saturating_add(id.len());
         let mut owner = crate::EventRetainedOwner::new(self.admission.clone());
         owner.prepare_storage_from(bytes, workspace)?;
         let id = id.to_owned();
         let bytes = std::mem::size_of::<NoticedPrompt>().saturating_add(id.capacity());
-        let entry = Box::new(NoticedPrompt { id, settled: None, next: self.head.take(), _owner: owner });
+        let entry = Box::new(NoticedPrompt {
+            id,
+            settled: None,
+            next: self.head.take(),
+            _owner: owner,
+        });
         self.head = Some(entry);
-        self.head.as_mut().expect("inserted notice")._owner.replace(bytes);
+        self.head
+            .as_mut()
+            .expect("inserted notice")
+            ._owner
+            .replace(bytes);
         Ok(true)
     }
     fn mark_settled(&mut self, id: &str, projection: NoticeProjection) {
         let mut node = self.head.as_deref_mut();
         while let Some(entry) = node {
-            if entry.id == id { entry.settled = Some(projection); return; }
+            if entry.id == id {
+                entry.settled = Some(projection);
+                return;
+            }
             node = entry.next.as_deref_mut();
         }
     }
@@ -4118,23 +5166,31 @@ impl Drop for NoticedPrompts {
 pub(crate) fn supervisor_storage_bound(event: &SessionEvent) -> usize {
     match event {
         SessionEvent::TextDelta { text } if !text.is_empty() => MAX_NOTICE_BYTES + 4,
-        SessionEvent::TurnEnded { prompt_id, .. } | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } =>
-            std::mem::size_of::<NoticedPrompt>().saturating_add(prompt_id.len()),
+        SessionEvent::TurnEnded { prompt_id, .. }
+        | SessionEvent::PromptCompletedBeforeStart { prompt_id, .. } => {
+            std::mem::size_of::<NoticedPrompt>().saturating_add(prompt_id.len())
+        }
         _ => 0,
     }
 }
 
 pub(crate) fn supervisor_notice_bound(event: &SessionEvent, agent: &str) -> usize {
     let (prompt, outcome) = match event {
-        SessionEvent::TurnEnded { prompt_id, outcome } | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => (prompt_id, outcome),
+        SessionEvent::TurnEnded { prompt_id, outcome }
+        | SessionEvent::PromptCompletedBeforeStart {
+            prompt_id, outcome, ..
+        } => (prompt_id, outcome),
         _ => return 0,
     };
     notice_workspace_bound(agent.len(), prompt.len(), notice_wrapper_bound(outcome))
 }
 
 pub(crate) fn notice_workspace_bound(agent: usize, prompt: usize, wrapper: usize) -> usize {
-    let draft = agent.saturating_add(prompt).saturating_add(MAX_NOTICE_BYTES);
-    wrapper.saturating_add(2 * draft) // original retry copy + actual native attempt
+    let draft = agent
+        .saturating_add(prompt)
+        .saturating_add(MAX_NOTICE_BYTES);
+    wrapper
+        .saturating_add(2 * draft) // original retry copy + actual native attempt
         .saturating_add(agent + 2 * prompt + MAX_NOTICE_BYTES) // four callback String copies
         .saturating_add(std::mem::size_of::<NoticeSettlement>()) // actual callback Box
         .saturating_add(agent) // parent actor announcement key
@@ -4150,10 +5206,18 @@ fn append_partial_notice(
 ) -> Result<(), protocol::BudgetExceeded> {
     // Retain the exact visible prefix and at most one complete scalar past the
     // cap. Full text has already been mirrored, with its real receipt above.
-    if partial.len() > MAX_NOTICE_BYTES || text.is_empty() { return Ok(()); }
-    let mut end = text.len().min(MAX_NOTICE_BYTES.saturating_sub(partial.len()));
-    while !text.is_char_boundary(end) { end -= 1; }
-    if end < text.len() { end += text[end..].chars().next().expect("suffix").len_utf8(); }
+    if partial.len() > MAX_NOTICE_BYTES || text.is_empty() {
+        return Ok(());
+    }
+    let mut end = text
+        .len()
+        .min(MAX_NOTICE_BYTES.saturating_sub(partial.len()));
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end < text.len() {
+        end += text[end..].chars().next().expect("suffix").len_utf8();
+    }
     let target = partial.len().saturating_add(end);
     if target > partial.capacity() {
         // Both old and replacement storage are live until this swap completes.
@@ -4163,8 +5227,21 @@ fn append_partial_notice(
         replacement.push_str(&text[..end]);
         *partial = replacement;
         owner.replace(partial.capacity());
-    } else { partial.push_str(&text[..end]); }
+    } else {
+        partial.push_str(&text[..end]);
+    }
     Ok(())
+}
+
+// Buffered child events have not yet been forwarded. If supervision ends
+// before consuming one, settle only its definitely unforwarded terminal.
+struct UnforwardedChildEvent(Option<SessionEvent>);
+impl Drop for UnforwardedChildEvent {
+    fn drop(&mut self) {
+        if let Some(event) = &self.0 {
+            crate::session::discard_unforwarded_terminal(event);
+        }
+    }
 }
 
 async fn supervise_child(
@@ -4175,6 +5252,7 @@ async fn supervise_child(
     view: Arc<ChildView>,
     stop: CancellationToken,
 ) {
+    events.discard_unforwarded_child_terminals_on_drop();
     let mut buffered = Vec::new();
     loop {
         let notified = gate.notify.notified();
@@ -4187,7 +5265,7 @@ async fn supervise_child(
             _ = stop.cancelled() => break,
             event = events.recv() => {
                 match event {
-                    Some(event) => buffered.push((event, events.last_source(), events.processing_workspace(events.last_write_token()), events.processing_presentation(events.last_write_token()))),
+                    Some(event) => buffered.push((UnforwardedChildEvent(Some(event)), events.last_source(), events.processing_workspace(events.last_write_token()), events.processing_presentation(events.last_write_token()))),
                     None => return,
                 }
             }
@@ -4197,8 +5275,21 @@ async fn supervise_child(
     let admission = events.processing_admission();
     let mut partial_owner = crate::EventRetainedOwner::new(admission.clone());
     let mut partial = String::new();
-    let mut noticed = NoticedPrompts { admission, head: None };
-    for (event, source, workspace, presentation) in buffered {
+    let mut noticed = NoticedPrompts {
+        admission,
+        head: None,
+    };
+    for (mut queued, source, workspace, presentation) in buffered {
+        let event = queued.0.take().expect("buffered event");
+        let event = match event {
+            SessionEvent::OutputBarrier { receipt } => {
+                drop((source, workspace, presentation));
+                events.finish_write();
+                receipt.confirm();
+                continue;
+            }
+            event => event,
+        };
         if !apply_child_event_with_workspace(
             &shared,
             &agent_id,
@@ -4206,10 +5297,12 @@ async fn supervise_child(
             &mut partial,
             &mut noticed,
             &mut partial_owner,
-            event,
-            source,
-            workspace,
-            presentation,
+            ChildEventPacket {
+                event,
+                source,
+                workspace,
+                presentation,
+            },
         )
         .await
         {
@@ -4222,13 +5315,32 @@ async fn supervise_child(
             biased;
             _ = stop.cancelled() => {
                 while let Ok(event) = events.try_recv() {
-                    if !apply_child_event_with_workspace(&shared, &agent_id, &view, &mut partial, &mut noticed, &mut partial_owner, event, events.last_source(), events.processing_workspace(events.last_write_token()), events.processing_presentation(events.last_write_token())).await { return; } events.finish_write();
+                    let event = match event {
+                        SessionEvent::OutputBarrier { receipt } => {
+                            events.finish_write();
+                            receipt.confirm();
+                            continue;
+                        }
+                        event => event,
+                    };
+                    let packet = ChildEventPacket { event, source: events.last_source(),
+                        workspace: events.processing_workspace(events.last_write_token()),
+                        presentation: events.processing_presentation(events.last_write_token()) };
+                    if !apply_child_event_with_workspace(&shared, &agent_id, &view, &mut partial, &mut noticed, &mut partial_owner, packet).await { return; } events.finish_write();
                 }
                 return;
             }
             event = events.recv() => {
                 match event {
                     Some(event) => {
+                        let event = match event {
+                            SessionEvent::OutputBarrier { receipt } => {
+                                events.finish_write();
+                                receipt.confirm();
+                                continue;
+                            }
+                            event => event,
+                        };
                         let written=apply_child_event_with_workspace(
                             &shared,
                             &agent_id,
@@ -4236,10 +5348,9 @@ async fn supervise_child(
                             &mut partial,
                             &mut noticed,
                             &mut partial_owner,
-                            event,
-                            events.last_source(),
-                            events.processing_workspace(events.last_write_token()),
-                            events.processing_presentation(events.last_write_token()),
+                            ChildEventPacket { event, source: events.last_source(),
+                                workspace: events.processing_workspace(events.last_write_token()),
+                                presentation: events.processing_presentation(events.last_write_token()) },
                         )
                         .await;
                         if !written{return}events.finish_write();
@@ -4262,9 +5373,27 @@ async fn apply_child_event(
     source: Option<Arc<crate::PresentationSource>>,
 ) -> bool {
     apply_child_event_with_workspace(
-        shared, agent_id, view, partial, noticed, &mut crate::EventRetainedOwner::default(), event, source, None, None,
+        shared,
+        agent_id,
+        view,
+        partial,
+        noticed,
+        &mut crate::EventRetainedOwner::default(),
+        ChildEventPacket {
+            event,
+            source,
+            workspace: None,
+            presentation: None,
+        },
     )
     .await
+}
+
+struct ChildEventPacket {
+    event: SessionEvent,
+    source: Option<Arc<crate::PresentationSource>>,
+    workspace: Option<Arc<protocol::ContentWorkspace>>,
+    presentation: Option<Arc<crate::EventPresentation>>,
 }
 
 async fn apply_child_event_with_workspace(
@@ -4274,11 +5403,14 @@ async fn apply_child_event_with_workspace(
     partial: &mut String,
     noticed: &mut NoticedPrompts,
     partial_owner: &mut crate::EventRetainedOwner,
-    event: SessionEvent,
-    source: Option<Arc<crate::PresentationSource>>,
-    workspace: Option<Arc<protocol::ContentWorkspace>>,
-    presentation: Option<Arc<crate::EventPresentation>>,
+    packet: ChildEventPacket,
 ) -> bool {
+    let ChildEventPacket {
+        event,
+        source,
+        workspace,
+        presentation,
+    } = packet;
     if let SessionEvent::ForkBarrier { done } = &event {
         if let Some(done) = done.lock().expect("fork barrier").take() {
             let _ = done.send(());
@@ -4288,12 +5420,20 @@ async fn apply_child_event_with_workspace(
     // Only an already settled terminal may skip another wire projection. The
     // current receiver still retires this duplicate's own source token.
     let projection = match &event {
-        SessionEvent::TurnEnded { prompt_id, outcome } | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => {
-            let projection = NoticeProjection { source: source.clone(),
+        SessionEvent::TurnEnded { prompt_id, outcome }
+        | SessionEvent::PromptCompletedBeforeStart {
+            prompt_id, outcome, ..
+        } => {
+            let projection = NoticeProjection {
+                source: source.clone(),
                 before_start: matches!(&event, SessionEvent::PromptCompletedBeforeStart { .. }),
-                outcome: std::mem::discriminant(outcome) };
-            if noticed.find(prompt_id).and_then(|entry| entry.settled.as_ref())
-                .is_some_and(|settled| settled.matches(&projection)) {
+                outcome: std::mem::discriminant(outcome),
+            };
+            if noticed
+                .find(prompt_id)
+                .and_then(|entry| entry.settled.as_ref())
+                .is_some_and(|settled| settled.matches(&projection))
+            {
                 // A separately accepted duplicate can carry a fresh, already
                 // paid Arc with the same immutable identity. Replace the old
                 // marker so it cannot keep a second obsolete source alive.
@@ -4305,7 +5445,16 @@ async fn apply_child_event_with_workspace(
         _ => None,
     };
     // The snapshot gate below can drop a tool. The mirror is the child stream.
-    if !mirror_child_display(shared, agent_id, &event, source.as_ref(), workspace.clone(), presentation).await {
+    if !mirror_child_display(
+        shared,
+        agent_id,
+        &event,
+        source.as_ref(),
+        workspace.clone(),
+        presentation,
+    )
+    .await
+    {
         return false;
     }
     let before_start = matches!(&event, SessionEvent::PromptCompletedBeforeStart { .. });
@@ -4346,7 +5495,9 @@ async fn apply_child_event_with_workspace(
             }
         }
         SessionEvent::TurnEnded { prompt_id, outcome }
-        | SessionEvent::PromptCompletedBeforeStart { prompt_id, outcome } => {
+        | SessionEvent::PromptCompletedBeforeStart {
+            prompt_id, outcome, ..
+        } => {
             if matches!(
                 &outcome,
                 TurnOutcome::Error { message } if message == crate::session::SHUTDOWN_TURN_ERROR
@@ -4354,9 +5505,16 @@ async fn apply_child_event_with_workspace(
                 mark_unfinished_stop(shared, view, agent_id);
                 return true;
             }
-            let wrapper_owner = match workspace.as_ref().map(|space| space.take(0, notice_wrapper_bound(&outcome))).transpose() {
+            let wrapper_owner = match workspace
+                .as_ref()
+                .map(|space| space.take(0, notice_wrapper_bound(&outcome)))
+                .transpose()
+            {
                 Ok(owner) => owner,
-                Err(_) => { fail_child_content_budget(shared, agent_id); return false; }
+                Err(_) => {
+                    fail_child_content_budget(shared, agent_id);
+                    return false;
+                }
             };
             let Some((status, message)) =
                 notice_from_outcome(&outcome, if before_start { "" } else { partial })
@@ -4369,23 +5527,41 @@ async fn apply_child_event_with_workspace(
                     // Native notices remain unique by prompt, as before. A new
                     // source still gets its own confirmed mirror, then becomes
                     // the existing node's latest settled projection marker.
-                    if noticed.find(&prompt_id).is_some_and(|entry| entry.settled.is_some()) {
+                    if noticed
+                        .find(&prompt_id)
+                        .is_some_and(|entry| entry.settled.is_some())
+                    {
                         noticed.mark_settled(&prompt_id, projection.expect("terminal projection"));
                     }
                     return true;
                 }
-                Err(_) => { fail_child_content_budget(shared, agent_id); return false; }
+                Err(_) => {
+                    fail_child_content_budget(shared, agent_id);
+                    return false;
+                }
             }
-            let draft = match RetryNoticeDraft::prepare(agent_id, &prompt_id, &message, status, workspace.as_ref()) {
+            let draft = match RetryNoticeDraft::prepare(
+                agent_id,
+                &prompt_id,
+                &message,
+                status,
+                workspace.as_ref(),
+            ) {
                 Ok(draft) => draft,
-                Err(_) => { fail_child_content_budget(shared, agent_id); return false; }
+                Err(_) => {
+                    fail_child_content_budget(shared, agent_id);
+                    return false;
+                }
             };
             drop(message);
             drop(wrapper_owner);
             loop {
                 let attempt = match draft.attempt(workspace.as_ref()) {
                     Ok(attempt) => attempt,
-                    Err(_) => { fail_child_content_budget(shared, agent_id); return false; }
+                    Err(_) => {
+                        fail_child_content_budget(shared, agent_id);
+                        return false;
+                    }
                 };
                 match publish_parent_notice_kind(
                     Arc::clone(shared),
@@ -4492,9 +5668,13 @@ async fn mirror_child_display(
         event: Box::new(event.clone()),
     };
     let sent = match (workspace, outer_charge) {
-        (Some(workspace), Some(guard)) => {
-            shared.parent.events.send_prepaid_with_presentation(outer, workspace, guard, presentation, None)
-        }
+        (Some(workspace), Some(guard)) => shared.parent.events.send_prepaid_with_presentation(
+            outer,
+            workspace,
+            guard,
+            presentation,
+            None,
+        ),
         _ => shared.parent.events.send(outer),
     };
     match sent {
@@ -4526,6 +5706,7 @@ fn fail_child_content_budget(shared: &Shared, agent_id: &str) {
             return;
         };
         if let Some(handle) = resident.handle.as_ref() {
+            handle.cancel_immediate_turn();
             if let Some(events) = handle.event_sender() {
                 events.note_budget_failure();
             }
@@ -4545,6 +5726,7 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
         event,
         SessionEvent::DisplayStarted { .. }
             | SessionEvent::ToolOutputDelta { .. }
+            | SessionEvent::ToolOutputBytes { .. }
             | SessionEvent::ToolPhaseChanged { .. }
             | SessionEvent::SubagentUpdated { .. }
             | SessionEvent::SubagentStatusChanged { .. }
@@ -4554,6 +5736,7 @@ pub(crate) fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::ReasoningDelta { .. }
             | SessionEvent::ToolCallPrepared { .. }
             | SessionEvent::ToolStarted { .. }
+            | SessionEvent::ToolTerminalAvailable { .. }
             | SessionEvent::ToolFinished { .. }
             | SessionEvent::TurnEnded { .. }
     )
@@ -4790,7 +5973,7 @@ fn agent_mutex(shared: &Shared, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-async fn wait_live_drained(shared: &Shared, started: Instant) -> Result<(), String> {
+async fn wait_live_drained(shared: &Shared, started: Instant) -> Result<(), &'static str> {
     loop {
         if shared.live.load(Ordering::SeqCst) == 0 {
             return Ok(());
@@ -4806,7 +5989,7 @@ async fn wait_live_drained(shared: &Shared, started: Instant) -> Result<(), Stri
             if shared.live.load(Ordering::SeqCst) == 0 {
                 return Ok(());
             }
-            return Err("in-flight subagent attempt did not finish".into());
+            return Err("in-flight subagent attempt did not finish");
         }
         tokio::select! {
             _ = &mut notified => {}
@@ -4814,7 +5997,7 @@ async fn wait_live_drained(shared: &Shared, started: Instant) -> Result<(), Stri
                 if shared.live.load(Ordering::SeqCst) == 0 {
                     return Ok(());
                 }
-                return Err("in-flight subagent attempt did not finish".into());
+                return Err("in-flight subagent attempt did not finish");
             }
         }
     }
@@ -5123,7 +6306,7 @@ async fn unload_if_still_idle(
             untrack(shared, id);
             Ok(true)
         }
-        StopBudget::Ready(Err(message)) => Err(SubagentError::Runtime(format!("{id} {message}"))),
+        StopBudget::Ready(Err(error)) => Err(error.into_native()),
         StopBudget::TimedOut(rx) => {
             spawn_late_untrack(Arc::clone(shared), id.to_string(), rx);
             Err(SubagentError::Runtime(format!("{id} unload timed out")))
@@ -5136,9 +6319,9 @@ async fn unload_if_still_idle(
 }
 
 enum StopBudget {
-    Ready(Result<(), String>),
-    TimedOut(watch::Receiver<StopReceipt>),
-    Cancelled(watch::Receiver<StopReceipt>),
+    Ready(tools::OwnedSubagentResult<()>),
+    TimedOut(StopTicket),
+    Cancelled(StopTicket),
 }
 
 async fn wait_stop_budget(
@@ -5154,7 +6337,7 @@ async fn wait_stop_budget(
     let sleep = tokio::time::sleep(STOP_BUDGET);
     tokio::pin!(sleep);
     loop {
-        if let Some(result) = rx.borrow().result() {
+        if let Some(result) = rx.result() {
             return StopBudget::Ready(result);
         }
         tokio::select! {
@@ -5163,30 +6346,24 @@ async fn wait_stop_budget(
             _ = caller.cancelled() => return StopBudget::Cancelled(rx),
             _ = lifetime.cancelled() => return StopBudget::Cancelled(rx),
             _ = &mut sleep => {
-                if let Some(result) = rx.borrow().result() {
+                if let Some(result) = rx.result() {
                     return StopBudget::Ready(result);
                 }
                 return StopBudget::TimedOut(rx);
             }
             changed = rx.changed() => {
                 if changed.is_err() {
-                    return StopBudget::Ready(Err(
-                        "child stop ended before publishing a result".into(),
-                    ));
+                    return StopBudget::Ready(Err(tools::OwnedSubagentError::StaticRuntime("child stop ended before publishing a result")));
                 }
             }
         }
     }
 }
 
-fn spawn_late_untrack(
-    shared: Arc<Shared>,
-    id: String,
-    mut rx: watch::Receiver<StopReceipt>,
-) {
+fn spawn_late_untrack(shared: Arc<Shared>, id: String, mut rx: StopTicket) {
     tokio::spawn(async move {
         loop {
-            if let Some(result) = rx.borrow().result() {
+            if let Some(result) = rx.result() {
                 if result.is_ok() {
                     untrack(&shared, &id);
                 }
@@ -5216,15 +6393,27 @@ async fn park_manager_gate(shared: &Shared, phase: SpawnPause) {
 }
 
 struct StopReport {
-    result: Result<(), SubagentError>,
+    result: tools::OwnedSubagentResult<()>,
     shared: Arc<Shared>,
     diagnostics: Vec<(String, Vec<Arc<StopDiagnostic>>)>,
+    _storage: Option<protocol::ContentReservation>,
 }
 impl StopReport {
-    fn into_result(self) -> Result<(), SubagentError> {
+    fn into_result(self) -> tools::OwnedSubagentResult<()> {
         for (id, diagnostics) in &self.diagnostics {
             for error in diagnostics {
                 error.acknowledged.store(true, Ordering::SeqCst);
+            }
+            let sender = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .runtimes
+                .get(id)
+                .and_then(|runtime| runtime.stop_tx.clone());
+            if let Some(sender) = sender {
+                prune_acknowledged_stop_sources(&sender);
             }
             let stopped = self
                 .shared
@@ -5242,18 +6431,31 @@ impl StopReport {
     }
 }
 
-async fn dispatch_stop(shared: Arc<Shared>, kind: StopKind) -> Result<(), SubagentError> {
-    let (tx, rx) = oneshot::channel();
+async fn dispatch_stop(shared: Arc<Shared>, kind: StopKind) -> tools::OwnedSubagentResult<()> {
+    let (tx, rx) = tools::diagnostic_channel(shared.parent.events.budget().as_ref(), None)
+        .map_err(tools::OwnedSubagentError::Quota)?;
+    struct StopWorker(Arc<Shared>);
+    impl Drop for StopWorker {
+        fn drop(&mut self) {
+            self.0.stop_workers.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    shared.stop_workers.fetch_add(1, Ordering::SeqCst);
+    let owner = StopWorker(shared.clone());
     let worker = shared.clone();
     tokio::spawn(async move {
         let report = stop_batch(worker.clone(), kind).await;
         let _ = tx.send(report);
         park_manager_gate(&worker, SpawnPause::AfterStopReplySent).await;
+        drop(worker);
+        drop(owner);
     });
     park_manager_gate(&shared, SpawnPause::BeforeStopReplyConsume).await;
     match rx.await {
         Ok(report) => report.into_result(),
-        Err(_) => Err(SubagentError::Cancelled),
+        Err(_) => Err(tools::OwnedSubagentError::from_native(
+            SubagentError::Cancelled,
+        )),
     }
 }
 
@@ -5263,19 +6465,41 @@ async fn stop_batch(shared: Arc<Shared>, kind: StopKind) -> StopReport {
     if matches!(kind, StopKind::Shutdown) {
         shared.lifetime.cancel();
     }
-    let mut prior_errors = Vec::new();
-    let ids: Vec<String> = {
-        let state = shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        prior_errors.extend(
-            state
-                .runtimes
-                .values()
-                .filter_map(|runtime| runtime.stop_failed.clone()),
-        );
-        state.runtimes.keys().cloned().collect()
+    let quota_report = |error, storage| StopReport {
+        result: Err(tools::OwnedSubagentError::Quota(error)),
+        shared: shared.clone(),
+        diagnostics: Vec::new(),
+        _storage: storage,
+    };
+    let budget = shared.parent.events.budget();
+    // Reserve actual snapshot arrays and ID clones before allocation. Errors
+    // remain shared paid sources; no intermediate diagnostic String is built.
+    let (prior_errors, ids, mut storage) = {
+        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let count = state.runtimes.len();
+        let bytes = std::mem::size_of::<tools::OwnedSubagentError>()
+            + count
+                * (2 * std::mem::size_of::<tools::OwnedSubagentError>()
+                    + std::mem::size_of::<String>()
+                    + std::mem::size_of::<(String, StopWait)>())
+            + state.runtimes.keys().map(String::len).sum::<usize>();
+        let storage = match budget
+            .as_ref()
+            .map(|budget| budget.try_reserve(0, bytes))
+            .transpose()
+        {
+            Ok(storage) => storage,
+            Err(error) => return quota_report(error, None),
+        };
+        let mut prior = Vec::with_capacity(2 * count + 1);
+        let mut ids = Vec::with_capacity(count);
+        for (id, runtime) in &state.runtimes {
+            if let Some(error) = &runtime.stop_failed {
+                prior.push(error.clone());
+            }
+            ids.push(id.clone());
+        }
+        (prior, ids, storage)
     };
     park_manager_gate(&shared, SpawnPause::AfterStopRuntimeSnapshot).await;
     let mut tickets = Vec::with_capacity(ids.len());
@@ -5283,56 +6507,129 @@ async fn stop_batch(shared: Arc<Shared>, kind: StopKind) -> StopReport {
         tickets.push(begin_stop(&shared, id).await);
     }
     let started = Instant::now();
+    // The original snapshot array moves into this collector, retaining its fee.
     let mut errors = prior_errors;
     for (id, ticket) in tickets {
+        let timeout_context = match &ticket {
+            StopWait::Watch(receiver) => receiver
+                .borrow()
+                ._metadata
+                .as_ref()
+                .map(|metadata| metadata.context.clone()),
+            StopWait::Ready(_) => None,
+        };
         let remaining = STOP_BUDGET.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            match poll_stop_receipt(&ticket) {
-                Some(Ok(())) => untrack(&shared, &id),
-                Some(Err(message)) => errors.push(format!("{id} {message}")),
-                None => errors.push(id),
+        let result = if remaining.is_zero() {
+            poll_stop_receipt(&ticket)
+        } else {
+            tokio::time::timeout(remaining, wait_ticket(ticket))
+                .await
+                .ok()
+        };
+        match result {
+            Some(Ok(())) => untrack(&shared, &id),
+            Some(Err(error)) => {
+                if !errors.iter().any(|old| old.same_source(&error)) {
+                    errors.push(error);
+                }
             }
-            continue;
-        }
-        match tokio::time::timeout(remaining, wait_ticket(ticket)).await {
-            Ok(Ok(())) => untrack(&shared, &id),
-            Ok(Err(message)) => errors.push(format!("{id} {message}")),
-            Err(_) => errors.push(id),
+            None => {
+                // Timeout is unconfirmed, never a successful release. Native
+                // timeout wording is retained by its explicit compatibility edge.
+                errors.push(match timeout_context {
+                    Some(context) => tools::OwnedSubagentError::Unconfirmed(context),
+                    None => tools::OwnedSubagentError::StaticRuntime(
+                        "child stop ended without a receipt",
+                    ),
+                });
+            }
         }
     }
-    if let Err(message) = wait_live_drained(&shared, started).await {
-        errors.push(message);
-    }
+    let live_result = wait_live_drained(&shared, started).await;
+    // Late bootstrap owners can publish after the original runtime snapshot.
+    // Measure this exact second snapshot before cloning any original node or ID.
     let diagnostics = {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
+        let count = state.runtimes.len();
+        let failures = state
             .runtimes
-            .iter()
-            .filter_map(|(id, runtime)| {
-                let receipt = runtime.stop_rx.as_ref()?.borrow();
-                let pending = receipt
-                    .diagnostics
-                    .iter()
+            .values()
+            .filter_map(|runtime| runtime.stop_rx.as_ref())
+            .map(|receiver| {
+                receiver
+                    .borrow()
+                    .failures()
                     .filter(|error| !error.acknowledged.load(Ordering::SeqCst))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                (!pending.is_empty()).then(|| (id.clone(), pending))
+                    .count()
             })
-            .collect::<Vec<_>>()
+            .sum::<usize>();
+        let bytes = count * std::mem::size_of::<(String, Vec<Arc<StopDiagnostic>>)>()
+            + state.runtimes.keys().map(String::len).sum::<usize>()
+            + failures
+                * (std::mem::size_of::<Arc<StopDiagnostic>>()
+                    + std::mem::size_of::<tools::OwnedSubagentError>());
+        if let Some(budget) = &budget {
+            let mut extra = match budget.try_reserve(0, bytes) {
+                Ok(extra) => extra,
+                Err(error) => return quota_report(error, storage),
+            };
+            if let Some(storage) = storage.as_mut() {
+                storage
+                    .merge_owned(&mut extra)
+                    .expect("same collector ledger");
+            } else {
+                storage = Some(extra);
+            }
+        }
+        // Reserve exact capacities: no implicit minimum Vec allocation is used.
+        let mut diagnostics = Vec::with_capacity(count);
+        for (id, runtime) in &state.runtimes {
+            let Some(receiver) = &runtime.stop_rx else {
+                continue;
+            };
+            let receipt = receiver.borrow();
+            let count = receipt
+                .failures()
+                .filter(|error| !error.acknowledged.load(Ordering::SeqCst))
+                .count();
+            if count == 0 {
+                continue;
+            }
+            let mut pending = Vec::with_capacity(count);
+            for error in receipt
+                .failures()
+                .filter(|error| !error.acknowledged.load(Ordering::SeqCst))
+            {
+                pending.push(error.clone());
+            }
+            diagnostics.push((id.clone(), pending));
+        }
+        // Retain the admitted array across the following actual source clones.
+        if errors.capacity() < errors.len() + failures {
+            errors.reserve_exact(failures);
+        }
+        diagnostics
     };
-    for (id, failures) in &diagnostics {
+    for (_, failures) in &diagnostics {
         for failure in failures {
-            let message = format!("{id} {}", failure.message);
-            if !errors.contains(&message) {
-                errors.push(message);
+            if !errors.iter().any(|old| old.same_source(&failure.error)) {
+                errors.push(failure.error.clone());
             }
         }
     }
+    if let Err(message) = live_result {
+        errors.push(tools::OwnedSubagentError::StaticRuntime(message));
+    }
     if !errors.is_empty() {
-        return StopReport {
-            result: Err(SubagentError::Runtime(errors.join(" "))),
-            shared,
-            diagnostics,
+        return match tools::OwnedSubagentError::aggregate(&errors, budget.as_ref()) {
+            Ok(error) => StopReport {
+                result: Err(error),
+                shared,
+                diagnostics,
+                _storage: storage,
+            },
+            // Never acknowledge errors that could not enter the paid result.
+            Err(error) => quota_report(error, storage),
         };
     }
     if matches!(kind, StopKind::Close) {
@@ -5345,6 +6642,7 @@ async fn stop_batch(shared: Arc<Shared>, kind: StopKind) -> StopReport {
         result: Ok(()),
         shared,
         diagnostics,
+        _storage: storage,
     }
 }
 
@@ -5395,7 +6693,9 @@ fn emit_subagent_terminal(
     // reserve before cloning, then transfer their actual source owner.
     let prepared = {
         let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(record) = state.records.get(agent_id) else { return; };
+        let Some(record) = state.records.get(agent_id) else {
+            return;
+        };
         let snapshot = &record.snapshot;
         let bytes = std::mem::size_of::<SessionEvent>()
             + snapshot.agent_id.len()
@@ -5410,17 +6710,30 @@ fn emit_subagent_terminal(
                 reloadable: snapshot.reloadable,
                 message: snapshot.message.clone(),
                 result_truncated: snapshot.result_truncated,
-                cancellable: !record.history_only && state.runtimes.get(agent_id).is_some_and(|r| {
-                    r.handle.is_some() && r.stop_rx.is_none() && r.stop_failed.is_none()
-                        && r.view.admission.inspect_running_prompt_id(|id| id.is_some())
-                }),
+                cancellable: !record.history_only
+                    && state.runtimes.get(agent_id).is_some_and(|r| {
+                        r.handle.is_some()
+                            && r.stop_rx.is_none()
+                            && r.stop_failed.is_none()
+                            && r.view
+                                .admission
+                                .inspect_running_prompt_id(|id| id.is_some())
+                    }),
             };
             (SessionEvent::SubagentStatusChanged { patch }, guard)
         })
     };
     let result = match prepared {
-        Ok((event, guard)) => shared.parent.events.send_prepaid(event, workspace.clone(), guard, source.cloned()),
-        Err(_) => { fail_child_content_budget(shared, agent_id); return; }
+        Ok((event, guard)) => {
+            shared
+                .parent
+                .events
+                .send_prepaid(event, workspace.clone(), guard, source.cloned())
+        }
+        Err(_) => {
+            fail_child_content_budget(shared, agent_id);
+            return;
+        }
     };
     if matches!(result, Err(SessionSendError::Budget(_))) {
         fail_child_content_budget(shared, agent_id);
@@ -5436,17 +6749,37 @@ fn emit_subagent_updated(shared: &Shared, agent_id: &str) {
         let Some(record) = state.records.get(agent_id) else {
             return Ok(None);
         };
-        let resident = state.runtimes.get(agent_id).filter(|runtime| !runtime.physically_stopped());
-        let live_submission = resident.map(|r| r.view.live_submission.lock().unwrap_or_else(|e| e.into_inner()));
+        let resident = state
+            .runtimes
+            .get(agent_id)
+            .filter(|runtime| !runtime.physically_stopped());
+        let live_submission = resident.map(|r| {
+            r.view
+                .live_submission
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
         let live_submission = live_submission.as_ref().and_then(|id| id.as_ref());
         // The original snapshot and its replacement submission coexist during
         // clone/overlay. Pay both before constructing this independent source.
         let source = if shared.parent.events.has_processing() {
             let bytes = std::mem::size_of::<SessionEvent>()
-                .saturating_add(record.snapshot.projection_bytes(false).saturating_sub(std::mem::size_of::<SubagentSnapshot>()))
+                .saturating_add(
+                    record
+                        .snapshot
+                        .projection_bytes(false)
+                        .saturating_sub(std::mem::size_of::<SubagentSnapshot>()),
+                )
                 .saturating_add(live_submission.map_or(0, String::len));
-            Some(shared.parent.events.budget().expect("prepared delivery budget")
-                .try_reserve(1, bytes).map_err(|_| ())?)
+            Some(
+                shared
+                    .parent
+                    .events
+                    .budget()
+                    .expect("prepared delivery budget")
+                    .try_reserve(1, bytes)
+                    .map_err(|_| ())?,
+            )
         } else {
             None
         };
@@ -5455,19 +6788,31 @@ fn emit_subagent_updated(shared: &Shared, agent_id: &str) {
             snapshot.submission_id = Some(submission.clone());
         }
         if let Some(resident) = resident {
-            if let Some(status) = *resident.view.live_status.lock().unwrap_or_else(|e| e.into_inner()) {
+            if let Some(status) = *resident
+                .view
+                .live_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+            {
                 snapshot.status = status;
             }
         }
         Ok(Some((snapshot, source)))
     })();
     let sent = match prepared {
-        Ok(Some((snapshot, source))) => shared.parent.events.send_reserved(
-            SessionEvent::SubagentUpdated { snapshot }, source),
+        Ok(Some((snapshot, source))) => shared
+            .parent
+            .events
+            .send_reserved(SessionEvent::SubagentUpdated { snapshot }, source),
         Ok(None) => return,
-        Err(()) => { fail_child_content_budget(shared, agent_id); return; }
+        Err(()) => {
+            fail_child_content_budget(shared, agent_id);
+            return;
+        }
     };
-    if sent.is_err_and(|error| error.is_budget()) { fail_child_content_budget(shared, agent_id); }
+    if sent.is_err_and(|error| error.is_budget()) {
+        fail_child_content_budget(shared, agent_id);
+    }
 }
 
 async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
@@ -5479,23 +6824,73 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
     let Some(resident) = state.runtimes.get_mut(&id) else {
         return (id, StopWait::Ready(Ok(())));
     };
+    if let Some(budget) = shared.parent.events.budget() {
+        let sender = resident.stop_tx.clone();
+        if let Some(handle) = resident.handle.as_mut() {
+            if let Err(error) = handle.bind_stop_funding(&id, &budget, sender.as_ref()) {
+                return (
+                    id,
+                    StopWait::Ready(Err(tools::OwnedSubagentError::Quota(error))),
+                );
+            }
+        }
+    }
+    if let Some(handle) = resident.handle.as_mut() {
+        handle.bind_native_stop_funding(&id);
+    }
     // Only the worker that owns the handle may retry cleanup. An outstanding
     // receipt remains shared; a failed worker restores ownership before it
     // publishes the error, allowing the next request to continue cleanup.
     if let Some(rx) = resident.stop_rx.clone() {
         let published = rx.borrow().result();
         match published {
-            Some(Ok(())) => return (id, StopWait::Watch(rx)),
-            Some(Err(_)) if resident.handle.is_some() => {
-                resident.stop_failed = None;
-            }
-            _ => return (id, StopWait::Watch(rx)),
+            Some(Ok(())) => return (id, StopWait::Watch(StopTicket::new(rx))),
+            Some(Err(_)) if resident.handle.is_some() => {}
+            _ => return (id, StopWait::Watch(StopTicket::new(rx))),
         }
     }
+    let storage = match resident
+        .handle
+        .as_ref()
+        .map(|handle| handle.stop_funding().reserve_node())
+    {
+        Some(Ok(storage)) => storage,
+        Some(Err(error)) => {
+            return (
+                id,
+                StopWait::Ready(Err(tools::OwnedSubagentError::Quota(error))),
+            )
+        }
+        None => None,
+    };
+    let outcome = match resident
+        .handle
+        .as_ref()
+        .map(|handle| handle.stop_funding().prepare_outcome())
+    {
+        Some(Ok(outcome)) => outcome,
+        Some(Err(error)) => {
+            return (
+                id,
+                StopWait::Ready(Err(tools::OwnedSubagentError::Quota(error))),
+            )
+        }
+        None => {
+            return (
+                id,
+                StopWait::Ready(Err(tools::OwnedSubagentError::StaticRuntime(
+                    "child stop has no physical handle",
+                ))),
+            )
+        }
+    };
+    resident.stop_failed = None;
     let Some(handle) = resident.handle.take() else {
         return (
             id.clone(),
-            StopWait::Ready(Err(format!("child handle missing for {id}"))),
+            StopWait::Ready(Err(tools::OwnedSubagentError::from_native(
+                SubagentError::Runtime(format!("child handle missing for {id}")),
+            ))),
         );
     };
     // Leave the event supervisor running so a turn that already finished can
@@ -5504,12 +6899,13 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
     let events_task = resident.events.take();
     let events_stop = resident.events_stop.clone();
     let (tx, rx) = match (&resident.stop_tx, &resident.stop_rx) {
-        (Some(tx), Some(rx)) => {
-            tx.send_modify(|receipt| receipt.result = None);
-            (tx.clone(), rx.clone())
-        }
-        _ => watch::channel(StopReceipt::default()),
+        (Some(tx), Some(rx)) => (tx.clone(), rx.clone()),
+        _ => handle.stop_funding().channel(),
     };
+    tx.send_modify(|receipt| {
+        receipt.result = None;
+        receipt.attempt = Some(outcome.clone());
+    });
     resident.stop_tx = Some(tx.clone());
     resident.stop_rx = Some(rx.clone());
     state.stopping.insert(id.clone());
@@ -5518,53 +6914,67 @@ async fn begin_stop(shared: &Arc<Shared>, id: String) -> (String, StopWait) {
     let shared_for_task = Arc::clone(shared);
     let id_for_task = id.clone();
     tokio::spawn(async move {
-        let result = match handle.shutdown_subagents().await {
-            Ok(()) => handle.shutdown().await,
-            Err(error) => Err(error.to_string()),
+        let result = match handle.shutdown_subagents_owned().await {
+            Ok(()) => handle.shutdown().await.map_err(|message| {
+                tools::OwnedSubagentError::from_native(SubagentError::Runtime(message))
+                    .with_context(handle.stop_funding().context.clone())
+            }),
+            Err(error) => Err(error),
         };
-        if let Err(message) = result {
+        if let Err(error) = result {
             restore_after_stop_failure(
                 &shared_for_task,
                 &id_for_task,
                 handle,
                 events_task,
-                message.clone(),
+                error.clone(),
             );
-            publish_stop_result(&tx, Err(message));
+            publish_stop_result(&tx, Err(error), storage);
             return;
         }
         events_stop.cancel();
         if let Some(task) = events_task {
             if let Err(error) = task.await {
-                let message = format!("child event consumer did not complete: {error}");
+                let error = tools::OwnedSubagentError::from_native(SubagentError::Runtime(
+                    format!("child event consumer did not complete: {error}"),
+                ))
+                .with_context(handle.stop_funding().context.clone());
                 restore_after_stop_failure(
                     &shared_for_task,
                     &id_for_task,
                     handle,
                     None,
-                    message.clone(),
+                    error.clone(),
                 );
-                publish_stop_result(&tx, Err(message));
+                publish_stop_result(&tx, Err(error), storage);
                 return;
             }
         }
         // Dropping SessionHandle is insufficient: external chat clones can
         // retain the real writer lease. Close and join its owner explicitly.
-        if let Err(message) = handle.shutdown_history().await {
-            restore_after_stop_failure(
-                &shared_for_task,
-                &id_for_task,
-                handle,
-                None,
-                message.clone(),
-            );
-            publish_stop_result(&tx, Err(message));
+        if let Err(error) = handle.shutdown_history_owned().await {
+            let error = match error {
+                tools::OwnedSubagentError::Persistence(source) => {
+                    tools::OwnedSubagentError::Runtime(source)
+                }
+                error => error,
+            };
+            restore_after_stop_failure(&shared_for_task, &id_for_task, handle, None, error.clone());
+            publish_stop_result(&tx, Err(error), storage);
             return;
         }
         drop(handle);
-        publish_stop_result(&tx, Ok(()));
+        publish_stop_result(&tx, Ok(()), storage);
     });
-    (id, StopWait::Watch(rx))
+    // Capture this operation before releasing the outer locks. A fast retry
+    // may already have replaced the global latest receipt before we return.
+    (
+        id,
+        StopWait::Watch(StopTicket {
+            receipt: rx,
+            outcome,
+        }),
+    )
 }
 
 fn restore_after_stop_failure(
@@ -5572,7 +6982,7 @@ fn restore_after_stop_failure(
     id: &str,
     handle: SessionHandle,
     events: Option<JoinHandle<()>>,
-    message: String,
+    error: tools::OwnedSubagentError,
 ) {
     let mut state = shared
         .state
@@ -5585,7 +6995,7 @@ fn restore_after_stop_failure(
         } else if let Some(task) = events {
             task.abort();
         }
-        resident.stop_failed = Some(format!("{id} {message}"));
+        resident.stop_failed = Some(error);
     } else if let Some(task) = events {
         task.abort();
     }
@@ -5610,25 +7020,27 @@ fn original_stop_failure(receipt: &watch::Receiver<StopReceipt>) -> Option<Strin
         .borrow()
         .first_error
         .as_ref()
-        .map(|error| error.message.clone())
+        .map(|error| native_stop_message(error.error.clone()))
 }
 
-fn poll_stop_receipt(ticket: &StopWait) -> Option<Result<(), String>> {
+fn poll_stop_receipt(ticket: &StopWait) -> Option<tools::OwnedSubagentResult<()>> {
     match ticket {
         StopWait::Ready(result) => Some(result.clone()),
-        StopWait::Watch(rx) => rx.borrow().result(),
+        StopWait::Watch(rx) => rx.result(),
     }
 }
 
-async fn wait_ticket(ticket: StopWait) -> Result<(), String> {
+async fn wait_ticket(ticket: StopWait) -> tools::OwnedSubagentResult<()> {
     match ticket {
         StopWait::Ready(result) => result,
         StopWait::Watch(mut rx) => loop {
-            if let Some(result) = rx.borrow().result() {
+            if let Some(result) = rx.result() {
                 return result;
             }
             if rx.changed().await.is_err() {
-                return Err("child stop ended before publishing a result".into());
+                return Err(tools::OwnedSubagentError::StaticRuntime(
+                    "child stop ended before publishing a result",
+                ));
             }
         },
     }
@@ -5890,8 +7302,14 @@ fn read_fork_records(
     Ok((records, holds))
 }
 fn checked_child_path(parent: &Path, record: &SubagentRecord) -> Result<PathBuf, String> {
-    checked_child_snapshot_path(parent, record.snapshot.session_path.as_deref()
-        .ok_or_else(|| "child has no committed history".to_owned())?)
+    checked_child_snapshot_path(
+        parent,
+        record
+            .snapshot
+            .session_path
+            .as_deref()
+            .ok_or_else(|| "child has no committed history".to_owned())?,
+    )
 }
 fn checked_child_snapshot_path(parent: &Path, path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(path);

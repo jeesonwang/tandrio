@@ -245,8 +245,8 @@ async fn permission_cap_is_exact() {
     .await;
     let done = rig.wait_id(&id).await;
     assert_eq!(
-        done["result"]["stopReason"], "cancelled",
-        "an unknown option denies the call: {done}"
+        done["result"]["stopReason"], "end_turn",
+        "an unknown option denies the call without cancelling the prompt: {done}"
     );
     let permissions = rig
         .trace()

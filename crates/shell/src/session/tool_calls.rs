@@ -9,20 +9,113 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    format_agents_md_discovery_reminder, grant_for_registered, history_summary, is_auto_allow,
+    format_agents_md_discovery_reminder, grant_for_registered_mode, history_summary, is_auto_allow,
     is_edit_tool, mcp_display_from_origin, mcp_header_summary, mcp_status_label, normalize_path,
     parse_agents_md_discovery_reminder, permission::approval_scope, permission_preview_for,
     resolve_path, skill_header_summary, skill_status_label, started_display, started_display_for,
-    truncate_head_tail, within_write_boundary, ApprovedAccessSet, ExecutionOwner, LoadSkillTool,
-    McpResultPreview, PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation,
-    ReadGuardPhase, ReadPathGuard, RegisteredTool, SandboxRequirement, TaskRegistry, ToolAccess,
-    ToolContext, ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard,
-    MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
+    truncate_head_tail, ApprovedAccessSet, ExecutionOwner, LoadSkillTool, McpResultPreview,
+    PermissionDecision, PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase,
+    ReadPathGuard, RegisteredTool, SandboxRequirement, TaskRegistry, ToolAccess, ToolContext,
+    ToolDisplayData, ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES,
+    MCP_STATUS_RUNNING,
 };
 
 use super::events::SessionSendError;
 use super::turn::{fail_content_budget, persistence_outcome};
 use super::{SessionEvent, TurnCtx, TurnOutcome};
+
+struct ReliableToolOutput {
+    events: super::events::SessionEventSender,
+    cancel: CancellationToken,
+    call_id: String,
+    name: String,
+    _hold: Option<protocol::ContentReservation>,
+    stop_on_unfit: bool,
+}
+
+#[async_trait::async_trait]
+impl tools::ToolOutputObserver for ReliableToolOutput {
+    async fn send(&self, delta: ToolOutputDelta) -> bool {
+        if delta
+            .bytes
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > tools::RELIABLE_OUTPUT_BLOCK_BYTES)
+            || delta.text.len() > 3 * tools::RELIABLE_OUTPUT_BLOCK_BYTES + 4
+        {
+            self.events.note_budget_failure();
+            self.cancel.cancel();
+            return false;
+        }
+        let mut event = match delta.bytes {
+            Some(bytes) => SessionEvent::ToolOutputBytes {
+                call_id: self.call_id.clone(),
+                name: self.name.clone(),
+                text: delta.text,
+                bytes,
+            },
+            None => SessionEvent::ToolOutputDelta {
+                call_id: self.call_id.clone(),
+                name: self.name.clone(),
+                text: delta.text,
+            },
+        };
+        loop {
+            let pinned = self.stop_on_unfit.then_some(self._hold.as_ref()).flatten();
+            let (result, cannot_fit) = self.events.send_reliable_output(event, pinned);
+            match result {
+                Ok(()) => return true,
+                Err(SessionSendError::Budget(returned)) => {
+                    if cannot_fit {
+                        self.events.note_budget_failure();
+                        self.cancel.cancel();
+                        return false;
+                    }
+                    // Keep this exact, prepaid block while the consumer frees
+                    // capacity. The backend can cancel this future separately.
+                    event = returned;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(SessionSendError::Closed(_)) => {
+                    self.cancel.cancel();
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+struct TerminalEventObserver {
+    events: super::events::SessionEventSender,
+    call_id: String,
+    _hold: Option<protocol::ContentReservation>,
+}
+
+impl tools::TerminalObserver for TerminalEventObserver {
+    fn created(&self, terminal_id: &str) -> tools::BackendResult<tools::TerminalPresentation> {
+        // The receipt and watch state outlive both the tool future and a
+        // temporarily blocked consumer, so reserve their metadata up front.
+        let bytes = tools::diagnostic_raw_watch_metadata_bytes::<
+            Option<tools::TerminalPresentationStatus>,
+        >()
+        .saturating_add(std::mem::size_of::<protocol::ContentReservation>())
+        .saturating_add(2 * std::mem::size_of::<usize>());
+        let hold = self
+            .events
+            .budget()
+            .map(|budget| budget.try_reserve(0, bytes))
+            .transpose()
+            .map_err(|_| tools::BackendError::io("terminal receipt budget exhausted"))?;
+        let (written, receipt) = tools::TerminalPresentation::channel(hold);
+        self.events
+            .send(SessionEvent::ToolTerminalAvailable {
+                call_id: self.call_id.clone(),
+                terminal_id: terminal_id.to_owned(),
+                written,
+            })
+            .map_err(|_| tools::BackendError::io("terminal reference was not admitted"))?;
+        Ok(receipt)
+    }
+}
 
 // Slow UI consumers may lose preview deltas; the capped final ToolResult remains available.
 const TOOL_OUTPUT_CHANNEL_CAPACITY: usize = 64;
@@ -269,13 +362,14 @@ fn mutation_lock_key(
     tool: &RegisteredTool,
     cwd: &std::path::Path,
     args: &serde_json::Value,
+    remote: bool,
 ) -> MutationLockKey {
     match &tool.origin {
         ToolOrigin::Mcp { .. } => MutationLockKey::Exclusive,
         ToolOrigin::Builtin | ToolOrigin::SkillLoader => match tool.tool.id() {
             "bash" | "kill_task" => MutationLockKey::Exclusive,
-            "write_file" => lock_path_key(cwd, args, &["path"]),
-            "search_replace" => lock_path_key(cwd, args, &["file_path", "path"]),
+            "write_file" => lock_path_key(cwd, args, &["path"], remote),
+            "search_replace" => lock_path_key(cwd, args, &["file_path", "path"], remote),
             _ => MutationLockKey::None,
         },
     }
@@ -285,14 +379,17 @@ fn lock_path_key(
     cwd: &std::path::Path,
     args: &serde_json::Value,
     keys: &[&str],
+    remote: bool,
 ) -> MutationLockKey {
     for key in keys {
         if let Some(raw) = args.get(*key).and_then(serde_json::Value::as_str) {
-            return MutationLockKey::Path(
-                normalize_path(resolve_path(cwd, raw))
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+            let path = resolve_path(cwd, raw);
+            let path = if remote {
+                protocol::workspace::normalize_lexically(&path)
+            } else {
+                normalize_path(path)
+            };
+            return MutationLockKey::Path(path.to_string_lossy().into_owned());
         }
     }
     MutationLockKey::Exclusive
@@ -343,8 +440,10 @@ pub async fn fail_truncated_tool_calls(
             executed.content,
             Vec::new(),
             executed.display.as_ref(),
-            false,
-            InvocationOutcome::Failed,
+            ToolResultStatus {
+                ok: false,
+                outcome: InvocationOutcome::Failed,
+            },
             None,
         )
         .await
@@ -490,12 +589,7 @@ pub async fn execute_tool_calls(
     }
     drop(done_tx);
     coord.wait_remaining(cancel, force_cancel).await;
-    persist_slots(
-        coord.slots,
-        ctx,
-        force_cancel || stop || cancel.is_cancelled(),
-    )
-    .await
+    persist_slots(coord.slots, ctx, cancel, force_cancel, stop).await
 }
 
 fn emit_prepared(
@@ -754,6 +848,14 @@ async fn preflight_one(
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> Preflight {
+    let published = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        published = ctx.permission.wait_child_publication() => published,
+    };
+    if !published {
+        return Preflight::Cancelled;
+    }
     let args: serde_json::Value = match parse_tool_arguments(&call.arguments) {
         Ok(args) => args,
         Err(message) => {
@@ -795,7 +897,7 @@ async fn preflight_one(
     let outside_boundary = is_edit_tool(&call.name)
         && ctx.policy.enforce_workspace_boundary
         && accesses.iter().any(|a| {
-            matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, &ctx.cwd, &ctx.policy.writable_roots))
+            matches!(a, ToolAccess::Edit(p) if !ctx.policy.policy.contains_write_path(p, &ctx.cwd, &ctx.policy.writable_roots))
         });
     if let Some(PolicyVerdict::Deny(reason)) = &verdict {
         return Preflight::Ready(
@@ -818,10 +920,17 @@ async fn preflight_one(
         );
     }
 
-    let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
+    let standalone_read =
+        call.name == "read_file" && matches!(registered.origin, ToolOrigin::Builtin);
+    let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview, standalone_read);
     let preview = permission_preview_for(&tool_ctx, display_id, &registered, &args).await;
     let summary = preview.summary.clone();
-    let grant = grant_for_registered(&ctx.cwd, &registered, &args);
+    let grant = grant_for_registered_mode(
+        &ctx.cwd,
+        &registered,
+        &args,
+        ctx.policy.policy.uses_remote_paths(),
+    );
     let remembered = grant.as_ref().map(|grant| {
         let scope = approval_scope(
             &ctx.executor_session_id,
@@ -879,7 +988,12 @@ async fn preflight_one(
     match decision {
         PermissionDecision::Allow => Preflight::Run(Box::new(PreparedCall {
             display_id: display_id.to_string(),
-            lock_key: mutation_lock_key(&registered, &ctx.cwd, &args),
+            lock_key: mutation_lock_key(
+                &registered,
+                &ctx.cwd,
+                &args,
+                ctx.policy.policy.uses_remote_paths(),
+            ),
             call: call.clone(),
             args,
             accesses,
@@ -966,13 +1080,20 @@ async fn execute_prepared(
     let mut pump = UnattachedPump {
         handle: Some(tokio::spawn(async move {
             while let Some(delta) = out_rx.recv().await {
-                if let Err(SessionSendError::Budget(_)) =
-                    events.send(SessionEvent::ToolOutputDelta {
+                let event = match delta.bytes {
+                    Some(bytes) => SessionEvent::ToolOutputBytes {
                         call_id: pump_call_id.clone(),
                         name: pump_name.clone(),
                         text: delta.text,
-                    })
-                {
+                        bytes,
+                    },
+                    None => SessionEvent::ToolOutputDelta {
+                        call_id: pump_call_id.clone(),
+                        name: pump_name.clone(),
+                        text: delta.text,
+                    },
+                };
+                if let Err(SessionSendError::Budget(_)) = events.send(event) {
                     fail_content_budget(&pump_ctx, &pump_cancel);
                     break;
                 }
@@ -989,12 +1110,79 @@ async fn execute_prepared(
         &cancel,
         Some(out_tx.clone()),
         ReadGuardPhase::Execute(approved),
+        prepared.call.name == "read_file" && matches!(prepared.origin, ToolOrigin::Builtin),
     )
     .with_change_call(tools::FileChangeCall {
         executor_session_id: ctx.executor_session_id.clone(),
         turn_id,
         call_id: call_id.clone(),
     });
+    let tool_ctx = if ctx.events.is_reliable() && name == "bash" {
+        // The command backend retains two stream callbacks until its actual
+        // readers finish, including after a command enters the background.
+        let output_bytes = std::mem::size_of::<ReliableToolOutput>()
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            // Each physical reader can own one blocked raw block, its decoded
+            // text and the future that retries admission. The helper bounds a
+            // raw block at 64 KiB; reserve the simultaneous scratch owners.
+            .saturating_add(2 * (8 * tools::RELIABLE_OUTPUT_BLOCK_BYTES + 4096))
+            .saturating_add(call_id.len())
+            .saturating_add(name.len());
+        let output_hold = match ctx
+            .events
+            .budget()
+            .map(|budget| budget.try_reserve(0, output_bytes))
+            .transpose()
+        {
+            Ok(hold) => hold,
+            Err(_) => {
+                fail_content_budget(&ctx, &cancel);
+                return cancelled_execution(&name, &prepared.origin, &prepared.args);
+            }
+        };
+        let output = ReliableToolOutput {
+            events: ctx.events.clone(),
+            cancel: cancel.clone(),
+            call_id: call_id.clone(),
+            name: name.clone(),
+            _hold: output_hold,
+            // A detached command's output outlives this turn. Its failure
+            // needs task-specific attribution, not the current turn's flag.
+            stop_on_unfit: matches!(prepared.origin, ToolOrigin::Builtin)
+                && prepared
+                    .args
+                    .get("background")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+                && prepared
+                    .args
+                    .get("block_until_ms")
+                    .is_none_or(serde_json::Value::is_null),
+        };
+        let tool_ctx = tool_ctx.with_output_observer(Arc::new(output));
+        let bytes = std::mem::size_of::<TerminalEventObserver>()
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(call_id.len());
+        let hold = match ctx
+            .events
+            .budget()
+            .map(|budget| budget.try_reserve(0, bytes))
+            .transpose()
+        {
+            Ok(hold) => hold,
+            Err(_) => {
+                fail_content_budget(&ctx, &cancel);
+                return cancelled_execution(&name, &prepared.origin, &prepared.args);
+            }
+        };
+        tool_ctx.with_terminal_observer(Arc::new(TerminalEventObserver {
+            events: ctx.events.clone(),
+            call_id: call_id.clone(),
+            _hold: hold,
+        }))
+    } else {
+        tool_ctx
+    };
     let result = match prepared.invocation {
         PreparedInvocation::ToolArgs(args) => tools.call(tool_ctx, &prepared.call.name, args).await,
         PreparedInvocation::Skill(skill) => {
@@ -1021,7 +1209,13 @@ async fn execute_prepared(
     executed
 }
 
-async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> ToolBatch {
+async fn persist_slots(
+    mut slots: Vec<Slot>,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    force_cancel: bool,
+    rejected: bool,
+) -> ToolBatch {
     let mut discovered = Vec::new();
     for slot in &mut slots {
         if let Some(handle) = slot.handle.take() {
@@ -1064,13 +1258,12 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
             content.to_string(),
             images,
             display,
-            ok,
-            outcome,
+            ToolResultStatus { ok, outcome },
             control,
         )
         .await
         {
-            if cancelled {
+            if force_cancel || cancel.is_cancelled() {
                 let message = format!("failed to persist cancellation: {error}");
                 let _ = ctx.events.send(SessionEvent::Error {
                     message: message.clone(),
@@ -1088,8 +1281,13 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
             message: "content budget exceeded".into(),
         });
     }
-    if cancelled {
+    // Recheck after asynchronous persistence: a real cancellation may arrive
+    // while a denied or skipped result is being committed.
+    if force_cancel || cancel.is_cancelled() {
         return ToolBatch::Stop(TurnOutcome::Cancelled);
+    }
+    if rejected {
+        return ToolBatch::Stop(TurnOutcome::PermissionDenied);
     }
     for slot in &slots {
         let Some(control) = slot
@@ -1144,6 +1342,7 @@ fn guarded_context(
     cancel: &CancellationToken,
     output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     phase: ReadGuardPhase,
+    standalone_read: bool,
 ) -> ToolContext {
     let turn_id = ctx.change_turn.lock().expect("change turn").clone();
     let mut context = ToolContext::new(ctx.cwd.clone(), cancel.clone())
@@ -1161,10 +1360,18 @@ fn guarded_context(
             Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
             Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
         );
+    if let Some(workspace) = &ctx.workspace {
+        context = context.with_workspace(workspace.clone());
+    }
     if let Some(ledger) = &ctx.changes {
         context = context.with_changes(Arc::clone(ledger) as Arc<dyn tools::FileChangeObserver>);
     }
     if let Some(files) = ctx.bridge.files() {
+        let files = if standalone_read {
+            files.standalone_reader().unwrap_or(files)
+        } else {
+            files
+        };
         context = context.with_files(files);
     }
     if let Some(discovery) = ctx.extensions.discovery_source() {
@@ -1270,16 +1477,21 @@ fn discovery_targets(
     paths
 }
 
+struct ToolResultStatus {
+    ok: bool,
+    outcome: InvocationOutcome,
+}
+
 async fn push_tool_result(
     ctx: &TurnCtx,
     tool_call_id: &str,
     content: String,
     images: Vec<ImageRef>,
     display: Option<&ToolDisplayData>,
-    ok: bool,
-    outcome: InvocationOutcome,
+    status: ToolResultStatus,
     control: Option<WaitingUserControl>,
 ) -> chat::ChatResult<()> {
+    let ToolResultStatus { ok, outcome } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let display = display.map(serde_json::to_value).transpose()?;
     ctx.chat
@@ -1534,6 +1746,7 @@ mod tests {
         let bridge = Arc::new(ToolBridge::mvp());
         *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
         let ctx = TurnCtx {
+            workspace: None,
             sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
             sampler,
             current_request_id: Arc::new(std::sync::Mutex::new(None)),
@@ -1589,8 +1802,8 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)),
-            "user deny must end the turn: {batch:?}"
+            matches!(batch, ToolBatch::Stop(TurnOutcome::PermissionDenied)),
+            "user deny must end the turn without reporting cancellation: {batch:?}"
         );
         assert_eq!(
             permission.seen.lock().unwrap().len(),

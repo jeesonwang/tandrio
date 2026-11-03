@@ -242,7 +242,11 @@ async fn exercise(version: ProtocolFlavor) {
     assert_eq!(bad["error"]["code"], -32602, "{bad}");
     assert_eq!(gateway.session_count(), 0);
 
-    assert_eq!(gateway.content_bytes(), 0, "initial RPCs leave no content owner");
+    assert_eq!(
+        gateway.content_bytes(),
+        0,
+        "initial RPCs leave no content owner"
+    );
     let session = gateway.open_session().await;
     assert!(!session.is_empty(), "{session}");
     assert_eq!(gateway.session_count(), 1);
@@ -267,7 +271,22 @@ async fn exercise(version: ProtocolFlavor) {
     assert_eq!(gateway.pending_reverse_requests(), pending);
 
     if version == ProtocolFlavor::V2 {
+        let cell = gateway.gateway().lifecycle().session(&session).unwrap();
         same_id_and_batch(&mut gateway, &session).await;
+        assert!(
+            gateway.gateway().control().termination().is_none(),
+            "closing one session must not close its connection"
+        );
+        assert!(
+            cell.consumer_failure().is_none(),
+            "stopping the pump must not invent a failed write"
+        );
+        assert!(!cell.consumer_connection_cleanup_pending());
+        assert_eq!(
+            gateway.session_count(),
+            0,
+            "successful batch close removes the session"
+        );
     }
 
     let written_before = init_ticket;
@@ -336,9 +355,20 @@ async fn exercise(version: ProtocolFlavor) {
         gateway.queued_bytes() < queued_while_paused,
         "flush returns the outbox reservation"
     );
-    gateway.gateway().lifecycle().session(&session).unwrap().close().await.unwrap();
+    if version == ProtocolFlavor::V1 {
+        gateway.gateway().lifecycle().close(&session).await.unwrap();
+    }
+    assert_eq!(
+        gateway.session_count(),
+        0,
+        "the closed root leaves the lifecycle table"
+    );
     gateway.collect().await;
-    assert_eq!(gateway.content_bytes(), 0, "actual closed root releases its scanner");
+    assert_eq!(
+        gateway.content_bytes(),
+        0,
+        "actual closed root releases its scanner"
+    );
 }
 
 async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {
@@ -471,13 +501,18 @@ async fn same_id_and_batch(gateway: &mut AcpTestRig, session: &str) {
     let batch = timeout(Duration::from_secs(5), async {
         loop {
             if let Some(frame) = gateway.take_matching("prompt-b") {
-                saw_prompt = frame.get("result").is_some();
+                assert!(frame.get("result").is_some(), "prompt-b returned error code {}", frame["error"]["code"]);
+                saw_prompt = true;
             }
             if let Some(frame) = gateway.take_matching("config-b") {
-                saw_config = frame.get("result").is_some();
+                assert!(frame.get("result").is_some(), "config-b returned error code {}", frame["error"]["code"]);
+                saw_config = true;
             }
             if let Some(frame) = gateway.take_matching("close-b") {
-                saw_close = frame.get("result").is_some();
+                let message = frame["error"]["message"].as_str().unwrap_or("");
+                assert!(frame.get("result").is_some(), "close-b returned code={}, same_batch_unconfirmed={}, shutdown_unconfirmed={}, close_receipt_unconfirmed={}",
+                    frame["error"]["code"], message == "response write unconfirmed; retry close", message == "session shutdown unconfirmed; retry close", message == "session close receipt unconfirmed; retry close");
+                saw_close = true;
             }
             if saw_prompt && saw_config && saw_close {
                 return;
@@ -959,7 +994,11 @@ async fn placeholder_lookup_does_not_free_resident_slot() {
         prompted.get("result").is_none(),
         "prompting the resident placeholder must not see an in-flight slot: {prompted}"
     );
-    assert_eq!(prompted["error"]["code"], -32602, "{prompted}");
+    assert_eq!(
+        prompted["error"]["code"],
+        ProtocolError::RESOURCE_NOT_FOUND,
+        "{prompted}"
+    );
     let configured = gateway
         .call(
             "session/set_config_option",

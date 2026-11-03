@@ -74,7 +74,9 @@ fn push_matching<'a>(frame: &'a Value, id: &str, found: &mut Vec<&'a Value>) {
         }
         return;
     }
-    if frame["id"].as_str() == Some(id) || frame["id"].to_string() == id {
+    if frame["id"].as_str() == Some(id)
+        || serde_json::to_vec(&frame["id"]).is_ok_and(|encoded| encoded == id.as_bytes())
+    {
         found.push(frame);
     }
 }

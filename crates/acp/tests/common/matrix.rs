@@ -65,7 +65,7 @@ impl MethodMatrix {
             .into_iter()
             .filter(|row| row.version == version)
             .collect::<Vec<_>>();
-        rows.sort_by(|left, right| left.key().cmp(&right.key()));
+        rows.sort_by_key(MatrixRow::key);
         let protocol_rows = rows.iter().filter(|row| row.side == "protocol").count();
         MatrixReport {
             rows,

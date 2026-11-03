@@ -7,10 +7,11 @@ use base64::Engine;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    BackendError, BackendResult, CommandSpec, HeartbeatReport, HelperJobId, HelperOutput,
-    JobParams, OutputCursor, OutputParams, OutputWire, PrepareParams, PreparedShellJob,
-    SandboxWire, ShellStateSnapshot, StateWire, HEARTBEAT_INTERVAL, TOOL_HEARTBEAT, TOOL_KILL,
-    TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_STATE,
+    BackendError, BackendResult, CommandSpec, HeartbeatReport, HelperJobId, HelperJobStatus,
+    HelperOutput, JobParams, OutputCursor, OutputParams, OutputWire, PrepareParams,
+    PreparedShellJob, SandboxWire, ShellStateSnapshot, StateWire, HEARTBEAT_INTERVAL,
+    TOOL_HEARTBEAT, TOOL_KILL, TOOL_OUTPUT, TOOL_PREPARE, TOOL_RELEASE, TOOL_START, TOOL_STATE,
+    TOOL_STATUS,
 };
 
 use crate::client::McpClient;
@@ -97,6 +98,15 @@ impl HelperClient {
         let value = serde_json::to_value(&params)
             .map_err(|_| BackendError::io("helper prepare could not be encoded"))?;
         let text = self.call(TOOL_PREPARE, value).await?;
+        decode(&text)
+    }
+
+    pub async fn start(&self, job: &HelperJobId) -> BackendResult<()> {
+        self.job_call(TOOL_START, job).await.map(|_| ())
+    }
+
+    pub async fn status(&self, job: &HelperJobId) -> BackendResult<HelperJobStatus> {
+        let text = self.job_call(TOOL_STATUS, job).await?;
         decode(&text)
     }
 
@@ -263,9 +273,15 @@ fn decode_snapshot(wire: tools::StreamSnapshotWire) -> BackendResult<tools::Help
 }
 
 fn map_mcp(err: McpError) -> BackendError {
+    // Private helper RPC errors can contain command env and shell exports.
     match err {
         McpError::Cancelled => BackendError::cancelled(),
-        other => BackendError::io(other.to_string()),
+        McpError::Timeout => BackendError::io("helper RPC timed out"),
+        McpError::AuthRequired(_) => BackendError::io("helper authentication required"),
+        McpError::Config(_) => BackendError::io("helper RPC configuration failed"),
+        McpError::CatalogLimit(_) => BackendError::io("helper RPC message limit exceeded"),
+        McpError::InvalidCatalog(_) => BackendError::io("helper RPC protocol failed"),
+        McpError::Transport(_) => BackendError::io("helper RPC transport failed"),
     }
 }
 
@@ -385,7 +401,7 @@ mod helper_error_tests {
         let err = helper_tool_error(&wire);
         assert_eq!(err.kind(), K::CommitUnknown);
         assert_eq!(err.operation_id.as_deref(), Some("operation-1"));
-        assert_eq!(err.owner, Some(owner));
+        assert_eq!(err.owner.as_ref(), Some(&owner));
         assert!(!err.proved_unstarted());
         for wire in [
             "denied",

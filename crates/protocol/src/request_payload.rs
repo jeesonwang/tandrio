@@ -346,7 +346,7 @@ impl RequestBuilder {
         self.admit(0, bytes)?;
         let mut url = String::with_capacity(bytes);
         url.push_str("data:");
-        url.push_str(&fitted.mime);
+        url.push_str(fitted.mime);
         url.push_str(";base64,");
         base64::engine::general_purpose::STANDARD.encode_string(&fitted.bytes, &mut url);
         let images = match &mut self.allocation.request.items[item] {

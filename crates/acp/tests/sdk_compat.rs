@@ -265,8 +265,7 @@ async fn sdk_admission_and_write_barrier() {
     let paused_ticket_is_written = barrier
         .snapshot
         .written_tickets
-        .iter()
-        .any(|ticket| *ticket == barrier.paused_ticket);
+        .contains(&barrier.paused_ticket);
     assert!(!paused_ticket_is_written);
     assert!(barrier.snapshot.internal_queued_bytes > 0);
     assert!(barrier.snapshot.internal_queued_items >= 1);

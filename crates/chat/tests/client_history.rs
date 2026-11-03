@@ -55,6 +55,102 @@ async fn reload(path: &std::path::Path) -> ChatStateHandle {
 }
 
 #[tokio::test]
+async fn insufficient_prompt_command_budget_reclaims_uncommitted_sidecar() {
+    let (_dir, path, chat) = spawn().await;
+    let store = ClientContentStore::open(&path).unwrap();
+    let staged = store.stage(blocks("budgeted")).await.unwrap();
+    let budget = protocol::ContentBudget::new(1, 0);
+    let reservation = budget.try_reserve(0, 0).unwrap();
+    let prepared = store
+        .publish_ready(staged)
+        .await
+        .unwrap()
+        .with_content_reservation(reservation);
+    let content_path = store.resolve(prepared.content_ref()).unwrap();
+    let meta = protocol::ClientMessageMeta {
+        message_id: "msg-budget".into(),
+        content_ref: prepared.content_ref().clone(),
+        history_epoch: 0,
+    };
+    let result = chat
+        .append_client_user(user_item("budgeted"), prepared, meta)
+        .await;
+    assert_eq!(result.unwrap_err(), chat::PromptInsertError::NotInserted);
+    assert!(!content_path.exists());
+    assert!(user_message_id(&chat.items().await.unwrap()).is_none());
+    assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_prompt_keeps_its_budget_after_waiter_is_aborted() {
+    struct ReleaseOnDrop(chat::client_insert_fault::PrefixPause);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    let (_dir, path, chat) = spawn().await;
+    let store = ClientContentStore::open(&path).unwrap();
+    let first = store
+        .publish_ready(store.stage(blocks("first")).await.unwrap())
+        .await
+        .unwrap();
+    let first_meta = protocol::ClientMessageMeta {
+        message_id: "msg-first".into(),
+        content_ref: first.content_ref().clone(),
+        history_epoch: 0,
+    };
+    let budget = protocol::ContentBudget::new(1, std::mem::size_of::<UserItem>());
+    let second = store
+        .publish_ready(store.stage(blocks("second")).await.unwrap())
+        .await
+        .unwrap()
+        .with_content_reservation(budget.try_reserve(0, 0).unwrap());
+    let second_meta = protocol::ClientMessageMeta {
+        message_id: "msg-second".into(),
+        content_ref: second.content_ref().clone(),
+        history_epoch: 0,
+    };
+    let pause = ReleaseOnDrop(chat::client_insert_fault::arm_prefix_pause(&path));
+    let first_writer = chat.clone();
+    let first_task = tokio::spawn(async move {
+        first_writer
+            .append_client_user(user_item("first"), first, first_meta)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), pause.0.wait_entered())
+        .await
+        .unwrap();
+    let second_writer = chat.clone();
+    let second_task = tokio::spawn(async move {
+        second_writer
+            .append_client_user(user_item("second"), second, second_meta)
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while budget.snapshot().bytes != std::mem::size_of::<UserItem>() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    second_task.abort();
+    assert!(second_task.await.unwrap_err().is_cancelled());
+    assert_eq!(budget.snapshot().bytes, std::mem::size_of::<UserItem>());
+    pause.0.release();
+    first_task.await.unwrap().unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::User(user)
+        if user.client_message.as_ref().is_some_and(|meta| meta.message_id == "msg-second"))));
+    assert_eq!(budget.snapshot().bytes, 0);
+    chat.shutdown_history().await.unwrap();
+}
+
+#[tokio::test]
 async fn accepted_only_after_durable_user() {
     let (_dir, path, chat) = spawn().await;
     let store = ClientContentStore::open(&path).unwrap();

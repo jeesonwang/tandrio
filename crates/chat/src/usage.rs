@@ -162,7 +162,10 @@ pub fn estimate_items_tokens_with_extension_context(
 ) -> u64 {
     let mut bytes = estimate_items_bytes(items);
     if !extension_context.is_empty() {
-        if matches!(items.first(), Some(ConversationItem::System(system)) if !system.content.is_empty()) { bytes += 2; }
+        if matches!(items.first(), Some(ConversationItem::System(system)) if !system.content.is_empty())
+        {
+            bytes += 2;
+        }
         bytes += extension_context.len();
     }
     bytes.div_ceil(4) as u64

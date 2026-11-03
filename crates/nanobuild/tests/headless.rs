@@ -319,7 +319,7 @@ async fn default_cancels_write_and_bash_without_yes() {
     assert_eq!(code, 1);
     assert!(String::from_utf8_lossy(&stdout).is_empty());
     assert!(!cwd.join("created.txt").exists());
-    assert!(String::from_utf8_lossy(&stderr).contains("cancelled"));
+    assert!(String::from_utf8_lossy(&stderr).contains("permission denied"));
 }
 
 #[tokio::test]

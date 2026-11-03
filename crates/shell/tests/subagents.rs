@@ -1714,6 +1714,7 @@ fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
 
 struct CountingPermission {
     inner: AtomicPermission,
+    requests: AtomicUsize,
     bypass_sets: AtomicUsize,
     accept_sets: AtomicUsize,
 }
@@ -1722,6 +1723,7 @@ impl CountingPermission {
     fn new() -> Self {
         Self {
             inner: AtomicPermission::deny_by_default(),
+            requests: AtomicUsize::new(0),
             bypass_sets: AtomicUsize::new(0),
             accept_sets: AtomicUsize::new(0),
         }
@@ -1744,6 +1746,7 @@ impl PermissionHandle for CountingPermission {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
+        self.requests.fetch_add(1, Ordering::SeqCst);
         self.inner.request(name, summary, grant).await
     }
 
@@ -1846,6 +1849,7 @@ struct ObservedChild {
     tool_names: Vec<String>,
     subagents_enabled: bool,
     probe: ActorExitProbe,
+    permission: Arc<dyn PermissionHandle>,
     parent: SubagentParent,
     session_path: PathBuf,
 }
@@ -2047,6 +2051,7 @@ impl ParentFixture {
                 tool_names: child.tool_names(),
                 subagents_enabled: child.subagents_enabled(),
                 probe: child.actor_exit_probe(),
+                permission: child.permission(),
                 parent: SubagentParent::from_session(child, Arc::clone(&resolver_for_hook))
                     .expect("child parent"),
                 session_path: child.session_path(),
@@ -2533,20 +2538,27 @@ async fn capacity_admits_four_and_rolls_back() {
 async fn admitted_child_is_owned_and_cannot_spawn() {
     let child_started = Arc::new(Notify::new());
     let release_child = Arc::new(Notify::new());
-    let fixture = ParentFixture::boot_with(1, vec![ScriptedResponse::Gated {
-        started: child_started.clone(), release: release_child.clone(),
-        events: vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::assistant("child-ok", Vec::<ToolCall>::new()),
+    let fixture = ParentFixture::boot_with(
+        1,
+        vec![ScriptedResponse::Gated {
+            started: child_started.clone(),
+            release: release_child.clone(),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("child-ok", Vec::<ToolCall>::new()),
+            }],
         }],
-    }]).await;
+    )
+    .await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
     let spawned = manager
         .spawn("owned child".into(), &CancellationToken::new())
         .await
         .expect("spawn");
-    timeout(Duration::from_secs(3), child_started.notified()).await.expect("child sampler is gated");
+    timeout(Duration::from_secs(3), child_started.notified())
+        .await
+        .expect("child sampler is gated");
     assert_eq!(spawned.status, SubagentStatus::Running);
     assert!(spawned.resident);
     assert!(spawned.reloadable);
@@ -2946,3 +2958,264 @@ mod task5;
 mod task6;
 #[path = "subagent_modules/subagent_task8.rs"]
 mod task8;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_permission_waits_for_resident_publication_or_cancel() {
+    for cancel_before_commit in [false, true] {
+        let child_response = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "real-child-permission".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command":"touch permission-must-not-run"})
+                        .to_string(),
+                }],
+            ),
+        }]);
+        let fixture = ParentFixture::boot_with(1, vec![child_response]).await;
+        fixture.open_checkpoint().await;
+        let manager = fixture.manager();
+        let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+        struct Release(Arc<Notify>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+        let _release = Release(gate.release.clone());
+        manager.set_spawn_test_gate(Some(gate.clone()));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let manager = manager.clone();
+            let cancel = cancel.clone();
+            async move { manager.spawn("fast child permission".into(), &cancel).await }
+        });
+        timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("actual child accepted before resident publication");
+        let permission = fixture
+            .observed
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap()
+            .permission
+            .clone();
+        wait_until(|| permission.child_permission_waiters_for_test() == 1).await;
+        assert_eq!(
+            fixture.counting.requests.load(Ordering::SeqCst),
+            0,
+            "the actual child permission is held until its identity is resident"
+        );
+        assert!(!fixture
+            .handle
+            .cwd()
+            .join("permission-must-not-run")
+            .exists());
+        if cancel_before_commit {
+            cancel.cancel();
+            let result = timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(result, Err(SubagentError::Cancelled)),
+                "{result:?}"
+            );
+            wait_until(|| permission.child_permission_waiters_for_test() == 0).await;
+            assert_eq!(
+                fixture.counting.requests.load(Ordering::SeqCst),
+                0,
+                "cancelling the actual pending child cannot emit a late permission request"
+            );
+        } else {
+            gate.release.notify_one();
+            let result = timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(result.resident);
+            wait_until(|| fixture.counting.requests.load(Ordering::SeqCst) == 1).await;
+            assert!(
+                !fixture
+                    .handle
+                    .cwd()
+                    .join("permission-must-not-run")
+                    .exists(),
+                "the real parent denial must prevent execution"
+            );
+        }
+        manager.set_spawn_test_gate(None);
+        manager.close_all().await.unwrap();
+        fixture.finish_turn().await;
+    }
+}
+
+struct CountChildReads {
+    inner: Arc<dyn tools::FileBackend>,
+    reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl tools::FileBackend for CountChildReads {
+    fn authority(&self) -> tools::BackendAuthorityId {
+        self.inner.authority()
+    }
+    async fn resolve(
+        &self,
+        path: &Path,
+        intent: tools::FileIntent,
+        op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<tools::PathIdentity> {
+        self.inner.resolve(path, intent, op).await
+    }
+    async fn read_text(
+        &self,
+        path: &tools::PathIdentity,
+        op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<tools::TextSnapshot> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_text(path, op).await
+    }
+    async fn write_text(
+        &self,
+        path: &tools::PathIdentity,
+        text: &str,
+        precondition: tools::WritePrecondition,
+        op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<tools::WriteReceipt> {
+        self.inner.write_text(path, text, precondition, op).await
+    }
+    async fn read_binary(
+        &self,
+        path: &tools::PathIdentity,
+        op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_binary(path, op).await
+    }
+    async fn list_dir(
+        &self,
+        path: &tools::PathIdentity,
+        op: &tools::BackendOperationContext,
+    ) -> tools::BackendResult<Vec<tools::DirectoryEntry>> {
+        self.inner.list_dir(path, op).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_file_read_waits_for_publication_and_cannot_run_after_cancel() {
+    for cancel_before_commit in [false, true] {
+        let child_response = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "child-early-read".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"target_file":"child-read.txt"}).to_string(),
+                }],
+            ),
+        }]);
+        let fixture = ParentFixture::boot_with(1, vec![child_response, completed("done")]).await;
+        std::fs::write(fixture.handle.cwd().join("child-read.txt"), "CHILD_READ").unwrap();
+        fixture.open_checkpoint().await;
+        let workspace = protocol::WorkspaceIdentity::new(
+            "native".into(),
+            fixture.handle.cwd().to_path_buf(),
+            vec![],
+        )
+        .unwrap();
+        let native: Arc<dyn tools::FileBackend> = Arc::new(tools::NativeFileBackend::new(
+            workspace.clone(),
+            tools::SessionPolicy::default(),
+            fixture.lock.clone(),
+        ));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let inherited = shell::SessionInheritance {
+            authorized_workspace: Some(workspace.clone()),
+            workspace,
+            backends: shell::ToolBackends {
+                files: Arc::new(CountChildReads {
+                    inner: native.clone(),
+                    reads: reads.clone(),
+                }),
+                discovery_files: native,
+                commands: Arc::new(tools::NativeCommandBackend::new()),
+            },
+            budget: None,
+            discovery: None,
+            interaction: None,
+        };
+        let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+        let manager = SubagentManager::new(
+            SubagentParent::from_session(&fixture.handle, Arc::clone(&fixture.resolver)).unwrap(),
+            fixture.factory.clone().with_inherited(inherited),
+            SubagentBoot::empty(store),
+        );
+        let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+        struct Release(Arc<Notify>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                self.0.notify_waiters();
+            }
+        }
+        let _release = Release(gate.release.clone());
+        manager.set_spawn_test_gate(Some(gate.clone()));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let manager = manager.clone();
+            let cancel = cancel.clone();
+            async move { manager.spawn("early child file read".into(), &cancel).await }
+        });
+        timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("child accepted before manager publication");
+        let permission = fixture
+            .observed
+            .lock()
+            .unwrap()
+            .first()
+            .unwrap()
+            .permission
+            .clone();
+        wait_until(|| permission.child_permission_waiters_for_test() == 1).await;
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "no backend read before publication"
+        );
+        if cancel_before_commit {
+            cancel.cancel();
+            let result = timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(result, Err(SubagentError::Cancelled)),
+                "{result:?}"
+            );
+            wait_until(|| permission.child_permission_waiters_for_test() == 0).await;
+            assert_eq!(
+                reads.load(Ordering::SeqCst),
+                0,
+                "cancelled waiter cannot read late"
+            );
+        } else {
+            gate.release.notify_one();
+            let result = timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(result.resident);
+            wait_until(|| reads.load(Ordering::SeqCst) > 0).await;
+        }
+        manager.set_spawn_test_gate(None);
+        manager.close_all().await.unwrap();
+        fixture.finish_turn().await;
+    }
+}

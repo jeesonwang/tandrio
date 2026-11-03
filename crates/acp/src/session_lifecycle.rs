@@ -18,6 +18,20 @@ use crate::resources::{CleanupReport, ResourceLease, ResourceRegistry};
 use crate::session::{SessionCell, SessionLinks};
 use crate::transport::ResourceOwner;
 
+/// A factory can observe private MCP environment values and endpoint data.
+/// Preserve the protocol category, but never publish its arbitrary diagnostics.
+fn public_factory_error(error: ProtocolError) -> ProtocolError {
+    let message = match error.code {
+        ProtocolError::INVALID_REQUEST => "session setup is unavailable in this state",
+        ProtocolError::INVALID_PARAMS => "session setup parameters were rejected",
+        ProtocolError::REQUEST_CANCELLED => "session setup was cancelled",
+        ProtocolError::AUTH_REQUIRED => "session authentication is required",
+        ProtocolError::RESOURCE_NOT_FOUND => "session setup resource was not found",
+        _ => "session setup failed",
+    };
+    ProtocolError::new(error.code, message)
+}
+
 struct LiveSession {
     owner: ResourceOwner,
     _leases: Vec<ResourceLease>,
@@ -165,6 +179,10 @@ impl SessionLifecycleService {
         self.inner.origins.lock().expect("origins").get(id).cloned()
     }
 
+    pub(crate) fn has_origin(&self, id: &str) -> bool {
+        self.inner.origins.lock().expect("origins").contains_key(id)
+    }
+
     pub(crate) fn set_recreator(&self, recreator: SessionRecreator) {
         *self.inner.recreator.lock().expect("recreator") = Some(recreator);
     }
@@ -186,7 +204,11 @@ impl SessionLifecycleService {
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
         self.recover_once().await?;
-        self.inner.factory.prepare(&start, &bindings).await?;
+        self.inner
+            .factory
+            .prepare(&start, &bindings)
+            .await
+            .map_err(public_factory_error)?;
         self.create_prepared(start, bindings).await
     }
 
@@ -197,8 +219,13 @@ impl SessionLifecycleService {
         response: &SetupResponse,
     ) -> AcpResult<SessionSetup> {
         self.recover_once().await?;
-        self.inner.factory.prepare(&start, &bindings).await?;
-        self.create_prepared_with_response(start, bindings, Some(response)).await
+        self.inner
+            .factory
+            .prepare(&start, &bindings)
+            .await
+            .map_err(public_factory_error)?;
+        self.create_prepared_with_response(start, bindings, Some(response))
+            .await
     }
 
     pub(crate) async fn fork_for_response(
@@ -217,7 +244,8 @@ impl SessionLifecycleService {
         start: SessionStart,
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
-        self.create_prepared_with_response(start, bindings, None).await
+        self.create_prepared_with_response(start, bindings, None)
+            .await
     }
 
     async fn create_prepared_with_response(
@@ -233,8 +261,9 @@ impl SessionLifecycleService {
         if response.is_some() {
             // Take authority before publishing a new identity to other handlers.
             // The registry must contain the cell before its receipt watcher starts.
-            setup.lifecycle_guard = Some(Arc::new(self.operation(&id).try_lock_owned()
-                .map_err(|_| ProtocolError::invalid_request("session lifecycle operation in progress"))?));
+            setup.lifecycle_guard = Some(Arc::new(self.operation(&id).try_lock_owned().map_err(
+                |_| ProtocolError::invalid_request("session lifecycle operation in progress"),
+            )?));
         }
         slot.publish(id, live);
         match response {
@@ -308,7 +337,12 @@ impl SessionLifecycleService {
         // Do not drop a factory future after it may have spawned an actor. Its
         // cancellation token is already signalled; reclaim its eventual result.
         bindings.resident_budget = Some(self.inner.resident_budget.clone());
-        let created = self.inner.factory.create(start, bindings).await;
+        let created = self
+            .inner
+            .factory
+            .create(start, bindings)
+            .await
+            .map_err(public_factory_error);
         let runtime = match created {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -384,6 +418,9 @@ impl SessionLifecycleService {
             cancel.child_token(),
             self.inner.links.clone(),
         );
+        if let Some(permit) = permission_slot.as_ref() {
+            cell.bind_interaction_permit(Arc::clone(permit));
+        }
         if let Some(projection) =
             permission_slot.and_then(|p| p.subagents.lock().expect("subagents").clone())
         {
@@ -584,7 +621,11 @@ impl SessionLifecycleService {
             if cancel.is_cancelled() {
                 return Err(crate::session_transactions::cancelled());
             }
-            self.inner.factory.prepare(&start, &bindings).await?;
+            self.inner
+                .factory
+                .prepare(&start, &bindings)
+                .await
+                .map_err(public_factory_error)?;
             if cancel.is_cancelled() {
                 return Err(crate::session_transactions::cancelled());
             }
@@ -727,16 +768,21 @@ impl SessionLifecycleService {
             })?),
         };
         self.retain_close_authority(id, _operation.clone());
-        let report = tokio::time::timeout(self.inner.limits.cleanup_hard, self.close_locked(id))
-            .await
-            .map_err(|_| {
-                ProtocolError::internal("session close receipt unconfirmed; retry close")
-            })??;
-        self.finish_receipt_cleanup(id);
+        let report =
+            tokio::time::timeout(self.inner.limits.cleanup_hard, self.close_locked(id, batch))
+                .await
+                .map_err(|_| {
+                    ProtocolError::internal("session close receipt unconfirmed; retry close")
+                })??;
+        self.finish_receipt_cleanup(id, batch);
         Ok(report)
     }
 
-    async fn close_locked(&self, id: &str) -> AcpResult<CleanupReport> {
+    async fn close_locked(
+        &self,
+        id: &str,
+        batch: Option<agent_client_protocol::ResponseBatchId>,
+    ) -> AcpResult<CleanupReport> {
         let report = match self.receipt_close_report(id) {
             Some(report) => report,
             None => {
@@ -745,7 +791,7 @@ impl SessionLifecycleService {
                 report
             }
         };
-        self.wait_close_receipts(id).await;
+        self.wait_close_receipts(id, batch).await;
         let live = self
             .inner
             .sessions
@@ -869,12 +915,17 @@ impl SessionLifecycleService {
         bindings: SessionBindings,
     ) -> AcpResult<SessionSetup> {
         self.recover_once().await?;
+        self.settle_written_receipts(id);
         let operation = self.operation(id);
         let operation = operation.try_lock_owned().map_err(|_| {
             ProtocolError::invalid_request("session lifecycle operation in progress")
         })?;
         let (_, path) = self.catalog()?.resolve_workspace(id, &start.workspace)?;
-        self.inner.factory.prepare(&start, &bindings).await?;
+        self.inner
+            .factory
+            .prepare(&start, &bindings)
+            .await
+            .map_err(public_factory_error)?;
         let mut replacement = None;
         if let Some(cell) = self.session(id) {
             if cell.is_busy() {

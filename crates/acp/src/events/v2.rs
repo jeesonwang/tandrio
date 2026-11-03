@@ -132,7 +132,6 @@ impl V2ForegroundState {
     }
 }
 
-
 /// New owned allocations in the translator, excluding output SDK objects.
 /// The current retained footprint separately covers capacity growth of old data.
 pub(crate) fn retained_growth(event: &SessionEvent) -> Option<usize> {
@@ -142,19 +141,40 @@ pub(crate) fn retained_growth(event: &SessionEvent) -> Option<usize> {
         SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. } => local_id,
         SessionEvent::DisplayStarted { id, .. } => id.len(),
         SessionEvent::ToolPhaseChanged { call_id, .. } => hash_entry.saturating_add(call_id.len()),
-        SessionEvent::InteractionOpened { key } => hash_entry.saturating_add("elicitation:".len()).saturating_add(key.len()),
-        SessionEvent::ToolCallPrepared { call_id, display: Some(ToolDisplayData::Execute(_)), .. }
-        | SessionEvent::ToolStarted { call_id, display: Some(ToolDisplayData::Execute(_)), .. } => hash_entry.saturating_add(call_id.len().saturating_mul(2)).saturating_add("agent-owned:".len()),
-        SessionEvent::ToolOutputDelta { call_id, text, .. } => {
+        SessionEvent::InteractionOpened { key } => hash_entry
+            .saturating_add("elicitation:".len())
+            .saturating_add(key.len()),
+        SessionEvent::ToolCallPrepared {
+            call_id,
+            display: Some(ToolDisplayData::Execute(_)),
+            ..
+        }
+        | SessionEvent::ToolStarted {
+            call_id,
+            display: Some(ToolDisplayData::Execute(_)),
+            ..
+        } => hash_entry
+            .saturating_add(call_id.len().saturating_mul(2))
+            .saturating_add("agent-owned:".len()),
+        SessionEvent::ToolOutputDelta { call_id, text, .. }
+        | SessionEvent::ToolOutputBytes { call_id, text, .. } => {
+            let terminal_bytes = match event {
+                SessionEvent::ToolOutputBytes { bytes, .. } => bytes.len(),
+                _ => text.len(),
+            };
             // terminals key/value, logs key/display id; private log and chunk
             // each own the new text, with a new Vec slot for the chunk.
-            hash_entry.saturating_mul(2).saturating_add(call_id.len().saturating_mul(4))
+            hash_entry
+                .saturating_mul(2)
+                .saturating_add(call_id.len().saturating_mul(4))
                 .saturating_add("agent-owned:".len().saturating_mul(2))
-                .saturating_add(text.len().max(8).saturating_mul(2))
+                .saturating_add(terminal_bytes.max(8).saturating_mul(2))
                 .saturating_add(4 * std::mem::size_of::<Vec<u8>>())
                 .saturating_add(std::mem::size_of::<crate::client_terminal::TerminalDisplay>())
         }
-        SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => hash_entry.saturating_add(id.len()),
+        SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => {
+            hash_entry.saturating_add(id.len())
+        }
         _ => return None,
     })
 }
@@ -214,10 +234,19 @@ impl V2Events {
             .saturating_add(self.thought.as_ref().map_or(0, |s| s.id.capacity()))
             .saturating_add(strings)
             .saturating_add(self.compaction.retained_bytes())
-            .saturating_add(crate::observability::hash_storage::<String, ()>(self.foreground.pending.capacity()))
-            .saturating_add(crate::observability::hash_storage::<String, ()>(self.foreground.elicitations.capacity()))
-            .saturating_add(crate::observability::hash_storage::<String, String>(self.terminals.capacity()))
-            .saturating_add(crate::observability::hash_storage::<String, crate::client_terminal::TerminalDisplay>(self.logs.capacity()))
+            .saturating_add(crate::observability::hash_storage::<String, ()>(
+                self.foreground.pending.capacity(),
+            ))
+            .saturating_add(crate::observability::hash_storage::<String, ()>(
+                self.foreground.elicitations.capacity(),
+            ))
+            .saturating_add(crate::observability::hash_storage::<String, String>(
+                self.terminals.capacity(),
+            ))
+            .saturating_add(crate::observability::hash_storage::<
+                String,
+                crate::client_terminal::TerminalDisplay,
+            >(self.logs.capacity()))
             .saturating_add(
                 self.logs
                     .iter()
@@ -230,13 +259,21 @@ impl V2Events {
     /// turn or a tool never repeats the terminal log.
     pub(crate) fn retained_output_bound(&self, event: &SessionEvent) -> usize {
         match event {
-            SessionEvent::TextDelta { .. } => self.assistant.as_ref().map_or(0,
-                |open| crate::processing::retained_json_bound(open.id.len())),
-            SessionEvent::ReasoningDelta { .. } => self.thought.as_ref().map_or(0,
-                |open| crate::processing::retained_json_bound(open.id.len())),
-            SessionEvent::ToolOutputDelta { call_id, .. } => self.logs.get(call_id)
-                .map_or(0, |log| crate::processing::retained_json_bound(log.snapshot_bytes().len())),
-            SessionEvent::CompactionFinished { .. } => crate::processing::retained_json_bound(self.compaction.retained_bytes()),
+            SessionEvent::TextDelta { .. } => self.assistant.as_ref().map_or(0, |open| {
+                crate::processing::retained_json_bound(open.id.len())
+            }),
+            SessionEvent::ReasoningDelta { .. } => self.thought.as_ref().map_or(0, |open| {
+                crate::processing::retained_json_bound(open.id.len())
+            }),
+            SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolOutputBytes { call_id, .. } => {
+                self.logs.get(call_id).map_or(0, |log| {
+                    crate::processing::retained_json_bound(log.snapshot_bytes().len())
+                })
+            }
+            SessionEvent::CompactionFinished { .. } => {
+                crate::processing::retained_json_bound(self.compaction.retained_bytes())
+            }
             _ => 0,
         }
     }
@@ -261,8 +298,12 @@ impl V2Events {
         if let Some(growth) = retained_growth(event) {
             // Existing hash/vector capacity can double once for this insertion;
             // strings/chunks and initial three hash slots are counted below.
-            let bound = self.retained_bytes().saturating_mul(2).saturating_add(growth);
-            self.processing_retained.prepare_storage(bound)
+            let bound = self
+                .retained_bytes()
+                .saturating_mul(2)
+                .saturating_add(growth);
+            self.processing_retained
+                .prepare_storage(bound)
                 .map_err(|_| ProtocolError::internal("retained projection budget exhausted"))?;
         }
         Ok(())
@@ -272,7 +313,10 @@ impl V2Events {
         self.translate_prepared(event)
     }
     /// The successful preflight above is the only fallible step before mutation.
-    pub(crate) fn translate_prepared(&mut self, event: &SessionEvent) -> AcpResult<Vec<v2::SessionUpdate>> {
+    pub(crate) fn translate_prepared(
+        &mut self,
+        event: &SessionEvent,
+    ) -> AcpResult<Vec<v2::SessionUpdate>> {
         let translated = self.translate_inner(event);
         // Publish even on a partially applied translation error. The source
         // growth claim is retired only after this actual owner was updated.
@@ -366,7 +410,17 @@ impl V2Events {
                 call_id,
                 name,
                 text,
+            }
+            | SessionEvent::ToolOutputBytes {
+                call_id,
+                name,
+                text,
+                ..
             } => {
+                let terminal_bytes = match event {
+                    SessionEvent::ToolOutputBytes { bytes, .. } => bytes.as_slice(),
+                    _ => text.as_bytes(),
+                };
                 if self.terminals.contains_key(call_id) || is_terminal_tool(name) {
                     let terminal_id = self
                         .terminals
@@ -376,13 +430,14 @@ impl V2Events {
                     let display = self.logs.entry(call_id.clone()).or_insert_with(|| {
                         crate::client_terminal::TerminalDisplay::agent_owned(terminal_id.clone())
                     });
-                    if let Some(chunk) = display.append_private(text.as_bytes()) {
+                    if let Some(chunk) = display.append_private(terminal_bytes) {
                         updates.push(v2::SessionUpdate::TerminalOutputChunk(
                             v2::TerminalOutputChunk::new(terminal_id.clone(), encode_bytes(&chunk)),
                         ));
                         updates.push(v2::SessionUpdate::TerminalUpdate(
-                            v2::TerminalUpdate::new(terminal_id)
-                                .output(v2::TerminalOutput::new(encode_bytes(display.snapshot_bytes()))),
+                            v2::TerminalUpdate::new(terminal_id).output(v2::TerminalOutput::new(
+                                encode_bytes(display.snapshot_bytes()),
+                            )),
                         ));
                     }
                 }
@@ -403,11 +458,7 @@ impl V2Events {
                     updates.push(state);
                 }
                 let reason = failure_reason(*outcome, summary, preview);
-                let status = if reason.is_some() {
-                    v2::ToolCallStatus::Failed
-                } else {
-                    v2::ToolCallStatus::Completed
-                };
+                let status = outcome_status(*outcome);
                 updates.push(self.tool_update(
                     call_id,
                     name,
@@ -456,7 +507,10 @@ impl V2Events {
             }
             SessionEvent::CommandsChanged { commands } => {
                 updates.push(v2::SessionUpdate::AvailableCommandsUpdate(
-                    v2::AvailableCommandsUpdate::new(crate::commands::v2_catalog_commands(commands))));
+                    v2::AvailableCommandsUpdate::new(crate::commands::v2_catalog_commands(
+                        commands,
+                    )),
+                ));
             }
             SessionEvent::Notice { text } => {
                 updates.extend(notice(v2::NoticeSeverity::Info, text, None))
@@ -490,6 +544,30 @@ impl V2Events {
                 {
                     updates.push(state);
                 }
+            }
+            SessionEvent::PromptCompletedBeforeStart {
+                prompt_id,
+                outcome,
+                report_idle: true,
+            } => {
+                if self.foreground.turn_open
+                    || !self.foreground.pending.is_empty()
+                    || !self.foreground.elicitations.is_empty()
+                {
+                    return Err(ProtocolError::internal(
+                        "cannot report an idle failure while another turn is active",
+                    ));
+                }
+                // The accepted message ID is sufficient for the ACP upsert;
+                // the client already owns the original submitted content.
+                updates.push(v2::SessionUpdate::UserMessage(v2::UserMessage::new(
+                    prompt_id.clone(),
+                )));
+                self.foreground.phase = Phase::Idle;
+                self.foreground.idle_sent = true;
+                updates.push(v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(
+                    v2::IdleStateUpdate::new().stop_reason(stop_reason(outcome, None)),
+                )));
             }
             SessionEvent::TurnEnded { outcome, .. } => {
                 let reason = stop_reason(outcome, self.cause.as_ref());
@@ -529,8 +607,7 @@ impl V2Events {
                     .map(|skill| skill.name.clone())
                     .unwrap_or_else(|| "skill".into());
                 let status = match outcome {
-                    Some(InvocationOutcome::Succeeded) => v2::ToolCallStatus::Completed,
-                    Some(_) => v2::ToolCallStatus::Failed,
+                    Some(outcome) => outcome_status(*outcome),
                     None => phase_status(phase.unwrap_or(InvocationPhase::Preparing)),
                 };
                 updates.push(self.tool_update(
@@ -577,8 +654,12 @@ impl V2Events {
             | SessionEvent::McpServersUpdated { .. }
             | SessionEvent::SubagentUpdated { .. }
             | SessionEvent::SubagentStatusChanged { .. }
-            | SessionEvent::PromptCompletedBeforeStart { .. }
+            | SessionEvent::PromptCompletedBeforeStart {
+                report_idle: false, ..
+            }
+            | SessionEvent::ToolTerminalAvailable { .. }
             | SessionEvent::ForkBarrier { .. }
+            | SessionEvent::OutputBarrier { .. }
             | SessionEvent::HistoryPosition { .. }
             | SessionEvent::SubagentTranscript { .. } => {}
         }
@@ -798,6 +879,17 @@ fn notice(
         notice = notice.description(description.to_string());
     }
     vec![v2::SessionUpdate::Notice(notice)]
+}
+
+fn outcome_status(outcome: InvocationOutcome) -> v2::ToolCallStatus {
+    match outcome {
+        InvocationOutcome::Succeeded => v2::ToolCallStatus::Completed,
+        InvocationOutcome::Cancelled => v2::ToolCallStatus::Cancelled,
+        InvocationOutcome::Denied
+        | InvocationOutcome::Failed
+        | InvocationOutcome::TimedOut
+        | InvocationOutcome::Skipped => v2::ToolCallStatus::Failed,
+    }
 }
 
 fn phase_status(phase: InvocationPhase) -> v2::ToolCallStatus {
@@ -1037,7 +1129,10 @@ fn patch_text(path: &str, old_text: &str, new_text: &str) -> String {
 }
 
 fn stop_reason(outcome: &TurnOutcome, cause: Option<&StopCause>) -> v2::StopReason {
-    let finished_normally = matches!(outcome, TurnOutcome::Completed { .. } | TurnOutcome::Empty);
+    let finished_normally = matches!(
+        outcome,
+        TurnOutcome::Completed { .. } | TurnOutcome::Empty | TurnOutcome::PermissionDenied
+    );
     let cancelled =
         matches!(outcome, TurnOutcome::Cancelled) || matches!(cause, Some(StopCause::Cancel));
     if cancelled && !finished_normally {
@@ -1081,35 +1176,99 @@ fn error_stop(message: &str) -> v2::StopReason {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reported_unstarted_failure_never_closes_an_active_turn() {
+        use super::*;
+        let mut events = V2Events::default();
+        events
+            .translate(&SessionEvent::PromptStarted {
+                prompt_id: "running".into(),
+                text: "running".into(),
+                skill_name: None,
+            })
+            .unwrap();
+        let outcome = TurnOutcome::Error {
+            message: "answer failed".into(),
+        };
+        let neutral = events
+            .translate(&SessionEvent::PromptCompletedBeforeStart {
+                prompt_id: "queued".into(),
+                outcome: outcome.clone(),
+                report_idle: false,
+            })
+            .unwrap();
+        assert!(neutral.is_empty());
+        assert!(events
+            .translate(&SessionEvent::PromptCompletedBeforeStart {
+                prompt_id: "queued".into(),
+                outcome,
+                report_idle: true,
+            })
+            .is_err());
+        let end = events
+            .translate(&SessionEvent::TurnEnded {
+                prompt_id: "running".into(),
+                outcome: TurnOutcome::Cancelled,
+            })
+            .unwrap();
+        assert!(end.iter().any(|update| matches!(
+            update,
+            v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(_))
+        )));
+    }
+
     #[tokio::test]
     async fn retained_terminal_storage_outlives_source_and_releases_with_translator() {
         use std::sync::Arc;
         let budget = protocol::ContentBudget::new(64, 256 * 1024);
-        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0,
-            workspace_bytes: 64 * 1024, retained_growth: 16 * 1024,
-        }).unwrap();
+        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            shell::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 64 * 1024,
+                retained_growth: 16 * 1024,
+            }
+        })
+        .unwrap();
         let (sender, mut receiver) = shell::session_event_channel();
-        let sender = sender.with_policy(shell::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
+        let sender = sender.with_policy(shell::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
         let mut translator = V2Events::default();
         translator.bind_processing(Some(admission.clone()));
         let baseline = budget.snapshot().bytes;
         for _ in 0..2 {
-            sender.send(SessionEvent::ToolOutputDelta { call_id: "call".into(), name: "bash".into(), text: "x".repeat(1024) }).unwrap();
+            sender
+                .send(SessionEvent::ToolOutputBytes {
+                    call_id: "call".into(),
+                    name: "bash".into(),
+                    text: "�".repeat(1024),
+                    bytes: vec![0xff; 1024],
+                })
+                .unwrap();
             let event = receiver.recv().await.unwrap();
             let token = receiver.last_write_token().unwrap();
             let workspace = receiver.processing_workspace(Some(token)).unwrap();
             let before = budget.snapshot();
-            let pressure = budget.try_reserve(0, before.max_bytes - before.bytes).unwrap();
+            let pressure = budget
+                .try_reserve(0, before.max_bytes - before.bytes)
+                .unwrap();
             protocol::with_content_workspace(Some(Arc::clone(&workspace)), async {
                 let updates = translator.translate(&event).unwrap();
                 assert_eq!(updates.len(), 3);
-            }).await;
+            })
+            .await;
             drop(pressure);
             receiver.finish_write_token(token);
             drop((workspace, event));
-            assert!(budget.snapshot().bytes >= baseline + translator.retained_bytes(), "actual retained logs remain paid after source retirement");
+            assert!(
+                budget.snapshot().bytes >= baseline + translator.retained_bytes(),
+                "actual retained logs remain paid after source retirement"
+            );
         }
-        assert_eq!(translator.logs["call"].v2_replay().snapshot.len(), 2048);
+        let replay = translator.logs["call"].v2_replay();
+        assert_eq!(replay.snapshot, vec![0xff; 2048]);
+        assert_eq!(replay.chunks.concat(), replay.snapshot);
         drop(translator);
         assert_eq!(budget.snapshot().bytes, baseline);
         drop((receiver, sender, admission));

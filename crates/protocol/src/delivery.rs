@@ -155,7 +155,9 @@ pub struct ContentReservation {
 
 impl ContentReservation {
     /// The existing ledger carried by this owner. No new budget is created.
-    pub fn budget(&self) -> &Arc<ContentBudget> { &self.budget }
+    pub fn budget(&self) -> &Arc<ContentBudget> {
+        &self.budget
+    }
 
     /// Identity check for transferring an already paid owner between consumers.
     pub fn belongs_to(&self, budget: &Arc<ContentBudget>) -> bool {
@@ -178,7 +180,9 @@ impl ContentReservation {
         let items = self.items.checked_add(other.items);
         let bytes = self.bytes.checked_add(other.bytes);
         if !Arc::ptr_eq(&self.budget, &other.budget) || items.is_none() || bytes.is_none() {
-            return Err(self.budget.exceeded(other.items, other.bytes, self.items, self.bytes));
+            return Err(self
+                .budget
+                .exceeded(other.items, other.bytes, self.items, self.bytes));
         }
         self.items = items.expect("checked above");
         self.bytes = bytes.expect("checked above");
@@ -187,6 +191,14 @@ impl ContentReservation {
         self.return_to = None;
         other.return_to = None;
         Ok(())
+    }
+
+    /// Transfer a reservation into the actual long-lived allocation owner.
+    /// Its final Drop releases to this same ledger, rather than retaining old
+    /// storage capacity in a still-live processing workspace. No balance moves.
+    pub fn into_storage(mut self) -> Self {
+        self.return_to = None;
+        self
     }
 
     /// Move the guard. The source is empty, so its drop does not refund twice.
@@ -291,7 +303,10 @@ mod storage_owner_tests {
         let before = (first.snapshot(), second.snapshot());
         assert!(a.merge_owned(&mut foreign).is_err());
         assert_eq!((first.snapshot(), second.snapshot()), before);
-        assert_eq!((a.items(), a.bytes(), foreign.items(), foreign.bytes()), (1, 100, 1, 300));
+        assert_eq!(
+            (a.items(), a.bytes(), foreign.items(), foreign.bytes()),
+            (1, 100, 1, 300)
+        );
         a.merge_owned(&mut b).unwrap();
         assert_eq!((a.items(), a.bytes(), b.items(), b.bytes()), (3, 300, 0, 0));
         drop(b);
@@ -312,10 +327,19 @@ mod storage_owner_tests {
         storage.merge_owned(&mut growth).unwrap();
         drop(growth);
         let state = budget.snapshot();
-        let pressure = budget.try_reserve(state.max_items-state.items, state.max_bytes-state.bytes).unwrap();
-        assert!(workspace.take(0, 1).is_err(), "merged actual storage is not available to its live source");
+        let pressure = budget
+            .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+            .unwrap();
+        assert!(
+            workspace.take(0, 1).is_err(),
+            "merged actual storage is not available to its live source"
+        );
         drop(storage);
-        assert_eq!(budget.snapshot().bytes, state.max_bytes - 1024, "final actual owner returns its quota directly to the shared ledger");
+        assert_eq!(
+            budget.snapshot().bytes,
+            state.max_bytes - 1024,
+            "final actual owner returns its quota directly to the shared ledger"
+        );
         assert!(workspace.take(0, 1).is_err(), "released actual storage is not silently recycled into an unrelated later source operation");
         drop((pressure, workspace));
         assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));

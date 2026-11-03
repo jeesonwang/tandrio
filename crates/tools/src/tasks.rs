@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::backends::{command_model_text, CommandExit, CommandHandle};
+use crate::backends::{CommandCompletion, CommandHandle};
 use crate::presentation::ToolDisplayStatus;
 
 const REAP_TIMEOUT: Duration = Duration::from_millis(500);
@@ -15,50 +15,236 @@ const MAX_COMPLETED_TASKS: usize = 64;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
     Running,
+    Terminating,
+    Unconfirmed,
+    CleanupPending {
+        code: Option<i32>,
+        signal: Option<i32>,
+        timed_out: bool,
+        cancelled: bool,
+        output_failed: bool,
+    },
+    CleanupUnconfirmed {
+        code: Option<i32>,
+        signal: Option<i32>,
+        timed_out: bool,
+        cancelled: bool,
+        output_failed: bool,
+    },
     Exited(i32),
     Signaled(i32),
     Killed,
+    OutputFailed {
+        code: Option<i32>,
+        signal: Option<i32>,
+        timed_out: bool,
+        cancelled: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KillOutcome {
     Killed,
     AlreadyExited,
+    Unconfirmed,
     NotFound,
+}
+
+struct KillTarget {
+    handle: Arc<dyn CommandHandle>,
+    status: Arc<Mutex<TaskStatus>>,
+    output: Arc<Mutex<String>>,
+    completed_seq: Arc<AtomicU64>,
+    notify: Arc<Notify>,
+    has_waiter: bool,
+    cleanup: Option<TaskStatus>,
 }
 
 struct KillTargets {
     running: bool,
-    handles: Vec<Arc<dyn CommandHandle>>,
-    waiters: Vec<JoinHandle<()>>,
+    handles: Vec<KillTarget>,
     pumps: Vec<JoinHandle<()>>,
     notifies: Vec<Arc<Notify>>,
 }
 
+struct CleanupAttempt {
+    status: Arc<Mutex<TaskStatus>>,
+    notify: Arc<Notify>,
+    pending: TaskStatus,
+    unconfirmed: TaskStatus,
+    armed: bool,
+}
+
+impl Drop for CleanupAttempt {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut status = self.status.lock().expect("task status");
+            if *status == self.pending {
+                *status = self.unconfirmed;
+            }
+            drop(status);
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+fn cleanup_states(status: TaskStatus) -> Option<(TaskStatus, TaskStatus, TaskStatus)> {
+    let (code, signal, timed_out, cancelled, output_failed) = match status {
+        TaskStatus::CleanupPending {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        }
+        | TaskStatus::CleanupUnconfirmed {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        } => (code, signal, timed_out, cancelled, output_failed),
+        _ => return None,
+    };
+    Some((
+        TaskStatus::CleanupPending {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        },
+        TaskStatus::CleanupUnconfirmed {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+            output_failed,
+        },
+        finished_status(code, signal, timed_out, cancelled, output_failed),
+    ))
+}
+
+fn completion_cleanup(completion: &CommandCompletion) -> TaskStatus {
+    TaskStatus::CleanupUnconfirmed {
+        code: completion.exit.code,
+        signal: completion.exit.signal,
+        timed_out: completion.exit.timed_out,
+        cancelled: completion.exit.cancelled,
+        output_failed: completion.output_failed,
+    }
+}
+
+async fn wait_for_settled(target: &KillTarget, deadline: tokio::time::Instant) -> bool {
+    tokio::time::timeout_at(deadline, async {
+        loop {
+            let notified = target.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let status = *target.status.lock().expect("task status");
+            if !matches!(
+                status,
+                TaskStatus::Running | TaskStatus::Terminating | TaskStatus::CleanupPending { .. }
+            ) {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 impl TaskStatus {
     pub fn is_running(self) -> bool {
-        matches!(self, TaskStatus::Running)
+        matches!(
+            self,
+            TaskStatus::Running
+                | TaskStatus::Terminating
+                | TaskStatus::Unconfirmed
+                | TaskStatus::CleanupPending { .. }
+                | TaskStatus::CleanupUnconfirmed { .. }
+        )
     }
 
     pub fn as_line(&self) -> String {
         match self {
             TaskStatus::Running => "running".into(),
+            TaskStatus::Terminating => "terminating".into(),
+            TaskStatus::Unconfirmed => "completion unconfirmed".into(),
+            TaskStatus::CleanupPending { .. } => "cleaning up".into(),
+            TaskStatus::CleanupUnconfirmed { .. } => "cleanup unconfirmed".into(),
             TaskStatus::Exited(code) => format!("exit: {code}"),
             TaskStatus::Signaled(sig) => format!("signal: {sig}"),
             TaskStatus::Killed => "killed".into(),
+            TaskStatus::OutputFailed {
+                code,
+                signal,
+                timed_out,
+                cancelled,
+            } => {
+                let mut detail = Vec::new();
+                if let Some(code) = code {
+                    detail.push(format!("exit: {code}"));
+                }
+                if let Some(signal) = signal {
+                    detail.push(format!("signal: {signal}"));
+                }
+                if *timed_out {
+                    detail.push("timeout".into());
+                }
+                if *cancelled {
+                    detail.push("cancelled".into());
+                }
+                if detail.is_empty() {
+                    "output delivery failed".into()
+                } else {
+                    format!("output delivery failed ({})", detail.join(", "))
+                }
+            }
         }
     }
 }
 
 pub(crate) fn display_status(status: TaskStatus) -> ToolDisplayStatus {
     match status {
-        TaskStatus::Running => ToolDisplayStatus::Running,
+        TaskStatus::Running
+        | TaskStatus::Terminating
+        | TaskStatus::Unconfirmed
+        | TaskStatus::CleanupPending { .. }
+        | TaskStatus::CleanupUnconfirmed { .. } => ToolDisplayStatus::Running,
         TaskStatus::Exited(0) => ToolDisplayStatus::Completed { exit_code: Some(0) },
         TaskStatus::Exited(code) => ToolDisplayStatus::Failed {
             exit_code: Some(code),
         },
         TaskStatus::Signaled(signal) => ToolDisplayStatus::Signaled { signal },
         TaskStatus::Killed => ToolDisplayStatus::Killed,
+        TaskStatus::OutputFailed { code, .. } => ToolDisplayStatus::Failed { exit_code: code },
+    }
+}
+
+pub(crate) fn finished_status(
+    code: Option<i32>,
+    signal: Option<i32>,
+    timed_out: bool,
+    cancelled: bool,
+    output_failed: bool,
+) -> TaskStatus {
+    if output_failed {
+        TaskStatus::OutputFailed {
+            code,
+            signal,
+            timed_out,
+            cancelled,
+        }
+    } else if timed_out || cancelled {
+        TaskStatus::Killed
+    } else if let Some(signal) = signal {
+        TaskStatus::Signaled(signal)
+    } else if let Some(code) = code {
+        TaskStatus::Exited(code)
+    } else {
+        TaskStatus::Signaled(0)
     }
 }
 
@@ -75,23 +261,6 @@ pub struct TaskSnapshot {
 pub struct RunningTaskSnapshot {
     pub id: String,
     pub command: String,
-}
-
-/// Read the finished command and cache its model text. Callers release after
-/// this returns so a background task is not released while it is still running.
-pub async fn cached_output(handle: &Arc<dyn CommandHandle>) -> (CommandExit, String) {
-    let exit = handle.wait().await.unwrap_or(CommandExit {
-        code: None,
-        signal: None,
-        timed_out: false,
-        cancelled: false,
-        shell: None,
-    });
-    let text = match handle.output(None).await {
-        Ok(output) => command_model_text(&output),
-        Err(_) => String::new(),
-    };
-    (exit, text)
 }
 
 pub struct BackgroundTask {
@@ -268,8 +437,10 @@ impl TaskRegistry {
             return KillOutcome::NotFound;
         };
         let running = targets.running;
-        terminate_groups(targets).await;
-        if running {
+        let confirmed = terminate_groups(targets, self).await;
+        if !confirmed {
+            KillOutcome::Unconfirmed
+        } else if running {
             KillOutcome::Killed
         } else {
             KillOutcome::AlreadyExited
@@ -280,7 +451,7 @@ impl TaskRegistry {
         let Some(targets) = self.take_for_kill(None) else {
             return;
         };
-        terminate_groups(targets).await;
+        let _ = terminate_groups(targets, self).await;
     }
 
     fn take_for_kill(&self, id: Option<&str>) -> Option<KillTargets> {
@@ -291,7 +462,6 @@ impl TaskRegistry {
             }
         }
         let mut command_handles = Vec::new();
-        let mut handles = Vec::new();
         let mut pumps = Vec::new();
         let mut notifies = Vec::new();
         let mut running = false;
@@ -303,15 +473,27 @@ impl TaskRegistry {
             {
                 let mut status = task.status.lock().expect("task status");
                 if status.is_running() {
-                    *status = TaskStatus::Killed;
-                    command_handles.push(Arc::clone(&task.handle));
-                    running = true;
+                    let cleanup = matches!(
+                        *status,
+                        TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. }
+                    )
+                    .then_some(*status);
+                    if cleanup.is_none() {
+                        *status = TaskStatus::Terminating;
+                        running = true;
+                    }
+                    command_handles.push(KillTarget {
+                        handle: Arc::clone(&task.handle),
+                        status: Arc::clone(&task.status),
+                        output: Arc::clone(&task.output),
+                        completed_seq: Arc::clone(&task.completed_seq),
+                        notify: Arc::clone(&task.notify),
+                        has_waiter: task.waiter.lock().expect("task waiter").is_some(),
+                        cleanup,
+                    });
                 }
             }
             notifies.push(task.notify.clone());
-            if let Some(handle) = task.waiter.lock().expect("task waiter").take() {
-                handles.push(handle);
-            }
             if let Some(handle) = task.pump.lock().expect("task pump").take() {
                 pumps.push(handle);
             }
@@ -319,43 +501,132 @@ impl TaskRegistry {
         Some(KillTargets {
             running,
             handles: command_handles,
-            waiters: handles,
             pumps,
             notifies,
         })
     }
 }
 
-async fn terminate_groups(targets: KillTargets) {
+async fn terminate_groups(targets: KillTargets, registry: &TaskRegistry) -> bool {
     let KillTargets {
         handles,
-        waiters,
         pumps,
         notifies,
         ..
     } = targets;
     // Cancel every kill token before joining waits so SIGTERM grace periods overlap.
-    for handle in &handles {
-        handle.request_kill();
+    for target in &handles {
+        if target.cleanup.is_none() {
+            target.handle.request_kill();
+        }
     }
-    for handle in &handles {
-        let _ = handle.wait().await;
+    let mut exits = Vec::with_capacity(handles.len());
+    for target in &handles {
+        exits.push(if target.cleanup.is_some() {
+            Ok(None)
+        } else {
+            target.handle.wait_completion().await.map(Some)
+        });
     }
-    if !waiters.is_empty() || !pumps.is_empty() {
-        let _ = tokio::time::timeout(REAP_TIMEOUT, async {
-            for handle in waiters {
-                let _ = handle.await;
-            }
+    let deadline = tokio::time::Instant::now() + REAP_TIMEOUT;
+    let mut settled = Vec::with_capacity(handles.len());
+    for target in &handles {
+        let done = if target.has_waiter {
+            wait_for_settled(target, deadline).await
+        } else {
+            true
+        };
+        settled.push(done);
+    }
+    let pumps_joined = if !pumps.is_empty() {
+        tokio::time::timeout(REAP_TIMEOUT, async {
             for handle in pumps {
                 let _ = handle.await;
             }
         })
-        .await;
+        .await
+        .is_ok()
+    } else {
+        true
+    };
+    let mut confirmed = true;
+    for ((target, exit), waiter_settled) in handles.iter().zip(exits).zip(settled) {
+        let current = *target.status.lock().expect("task status");
+        let pending = current.is_running();
+        if !pending {
+            continue;
+        }
+        let cleanup = match current {
+            TaskStatus::CleanupPending { .. } | TaskStatus::CleanupUnconfirmed { .. } => {
+                Some(current)
+            }
+            _ => target.cleanup,
+        }
+        .or_else(|| {
+            exit.as_ref()
+                .ok()
+                .and_then(|completion| completion.as_ref())
+                .map(completion_cleanup)
+        });
+        if cleanup.is_none() || !waiter_settled || !pumps_joined {
+            if cleanup.is_none() {
+                let mut status = target.status.lock().expect("task status");
+                if matches!(
+                    *status,
+                    TaskStatus::Running | TaskStatus::Terminating | TaskStatus::Unconfirmed
+                ) {
+                    *status = TaskStatus::Unconfirmed;
+                }
+            }
+            confirmed = false;
+            continue;
+        }
+        let (pending_cleanup, unconfirmed_cleanup, resolved) =
+            cleanup_states(cleanup.unwrap()).unwrap();
+        let owner = {
+            let mut status = target.status.lock().expect("task status");
+            if matches!(*status, TaskStatus::CleanupPending { .. }) || !status.is_running() {
+                false
+            } else {
+                *status = pending_cleanup;
+                true
+            }
+        };
+        if !owner {
+            if !wait_for_settled(target, deadline).await
+                || target.status.lock().expect("task status").is_running()
+            {
+                confirmed = false;
+            }
+            continue;
+        }
+        let mut attempt = CleanupAttempt {
+            status: target.status.clone(),
+            notify: target.notify.clone(),
+            pending: pending_cleanup,
+            unconfirmed: unconfirmed_cleanup,
+            armed: true,
+        };
+        if target.handle.release().await.is_ok() {
+            let mut output = target.output.lock().expect("task output");
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str("command cleanup confirmed");
+            drop(output);
+            *target.status.lock().expect("task status") = resolved;
+            attempt.armed = false;
+            target.notify.notify_waiters();
+            registry.mark_completed(&target.completed_seq);
+        } else {
+            confirmed = false;
+        }
     }
     // Notify after reap so blocked waiters do not return during SIGTERM grace.
     for notify in notifies {
         notify.notify_waiters();
     }
+    confirmed
 }
 
 struct ActiveWaiter {

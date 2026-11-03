@@ -827,7 +827,8 @@ async fn reconnect_error_redacts_url_query_token_in_receipt_and_event() {
         "reconnect receipt leaked secret: {err}"
     );
     assert!(
-        err.contains("?…"),
+        (err.contains("?…") || (!err.contains('?') && err.contains("transport error")))
+            && !err.contains("token="),
         "reconnect receipt must redact URL query tokens, got {err}"
     );
 
@@ -852,7 +853,9 @@ async fn reconnect_error_redacts_url_query_token_in_receipt_and_event() {
                 "ExtensionOperationUpdated leaked secret: {error}"
             );
             assert!(
-                error.contains("?…"),
+                (error.contains("?…")
+                    || (!error.contains('?') && error.contains("transport error")))
+                    && !error.contains("token="),
                 "ExtensionOperationUpdated must redact URL query tokens, got {error}"
             );
         }

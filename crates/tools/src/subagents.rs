@@ -110,19 +110,41 @@ impl SubagentSnapshot {
     /// Actual in-memory clone footprint, including non-serialized live fields.
     pub fn projection_bytes(&self, minimal: bool) -> usize {
         let bytes = |s: &Option<String>| s.as_ref().map_or(0, String::len);
-        std::mem::size_of::<Self>() + self.agent_id.len() + bytes(&self.submission_id)
-            + bytes(&self.message) + bytes(&self.session_path) + bytes(&self.reload_failure)
-            + if minimal { 0 } else { bytes(&self.task_line) + bytes(&self.activity_name)
-                + bytes(&self.activity_summary) + bytes(&self.segment_started_at) }
+        std::mem::size_of::<Self>()
+            + self.agent_id.len()
+            + bytes(&self.submission_id)
+            + bytes(&self.message)
+            + bytes(&self.session_path)
+            + bytes(&self.reload_failure)
+            + if minimal {
+                0
+            } else {
+                bytes(&self.task_line)
+                    + bytes(&self.activity_name)
+                    + bytes(&self.activity_summary)
+                    + bytes(&self.segment_started_at)
+            }
     }
     pub fn clone_for_projection(&self, minimal: bool) -> Self {
-        if !minimal { return self.clone(); }
-        Self { agent_id: self.agent_id.clone(), submission_id: self.submission_id.clone(),
-            status: self.status, resident: self.resident, reloadable: self.reloadable,
-            message: self.message.clone(), result_truncated: self.result_truncated,
-            session_path: self.session_path.clone(), reload_failure: self.reload_failure.clone(),
-            task_line: None, activity_name: None, activity_summary: None,
-            segment_started_at: None, follow_up: None }
+        if !minimal {
+            return self.clone();
+        }
+        Self {
+            agent_id: self.agent_id.clone(),
+            submission_id: self.submission_id.clone(),
+            status: self.status,
+            resident: self.resident,
+            reloadable: self.reloadable,
+            message: self.message.clone(),
+            result_truncated: self.result_truncated,
+            session_path: self.session_path.clone(),
+            reload_failure: self.reload_failure.clone(),
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+            follow_up: None,
+        }
     }
 }
 
@@ -142,7 +164,8 @@ pub struct SubagentStatusPatch {
 
 impl SubagentStatusPatch {
     pub fn allocation_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.agent_id.len()
+        std::mem::size_of::<Self>()
+            + self.agent_id.len()
             + self.submission_id.as_ref().map_or(0, String::len)
             + self.message.as_ref().map_or(0, String::len)
     }
@@ -192,6 +215,12 @@ pub enum SubagentError {
 
 #[async_trait]
 pub trait SubagentControl: Send + Sync {
+    /// Actual detached stop workers still owning their result/diagnostic state.
+    #[doc(hidden)]
+    fn stop_workers_for_test(&self) -> usize {
+        0
+    }
+
     /// The parent is the root or an already verified ancestor history. This
     /// returns only the target; it must never fall back to a complete tree read.
     async fn association(
@@ -251,6 +280,39 @@ pub trait SubagentControl: Send + Sync {
     async fn list(&self) -> Result<SubagentListResult, SubagentError>;
     async fn close_all(&self) -> Result<(), SubagentError>;
     async fn shutdown(&self) -> Result<(), SubagentError>;
+    /// Connected callers preserve the original paid cleanup receipt. Defaults
+    /// keep source compatibility for existing native/third-party controls.
+    async fn send_message_owned(
+        &self,
+        id: &str,
+        message: String,
+        delivery: SubagentDelivery,
+        cancel: &CancellationToken,
+    ) -> crate::OwnedSubagentResult<String> {
+        self.send_message(id, message, delivery, cancel)
+            .await
+            .map_err(crate::OwnedSubagentError::from_native)
+    }
+    async fn spawn_owned(
+        &self,
+        message: String,
+        cancel: &CancellationToken,
+    ) -> crate::OwnedSubagentResult<SubagentSpawnResult> {
+        self.spawn(message, cancel)
+            .await
+            .map_err(crate::OwnedSubagentError::from_native)
+    }
+    async fn close_all_owned(&self) -> crate::OwnedSubagentResult<()> {
+        self.close_all()
+            .await
+            .map_err(crate::OwnedSubagentError::from_native)
+    }
+    async fn shutdown_owned(&self) -> crate::OwnedSubagentResult<()> {
+        self.shutdown()
+            .await
+            .map_err(crate::OwnedSubagentError::from_native)
+    }
+
     async fn snapshots(&self) -> Result<Vec<SubagentSnapshot>, SubagentError>;
     fn has_open_agents(&self) -> bool;
     /// Child JSONL for a closed view. A symlink at any path component, a missing
@@ -352,9 +414,9 @@ impl Tool for SpawnSubagentTool {
         if let Err(rejected) = validate_message(&args.message) {
             return invalid_arguments(rejected);
         }
-        match self.control.spawn(args.message, &ctx.cancel).await {
+        match self.control.spawn_owned(args.message, &ctx.cancel).await {
             Ok(result) => success_json(&result, "spawn_subagent"),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_owned(err),
         }
     }
 }
@@ -384,14 +446,14 @@ impl Tool for SendSubagentMessageTool {
         }
         match self
             .control
-            .send_message(&args.id, args.message, args.delivery, &ctx.cancel)
+            .send_message_owned(&args.id, args.message, args.delivery, &ctx.cancel)
             .await
         {
             Ok(submission_id) => success_json(
                 &AcceptedSubmission { submission_id },
                 "send_subagent_message",
             ),
-            Err(err) => tool_error(err),
+            Err(err) => tool_error_owned(err),
         }
     }
 }
@@ -503,6 +565,30 @@ fn validate_timeout(timeout_ms: i64) -> Result<u64, &'static str> {
 fn invalid_arguments(message: &str) -> ToolRunResult {
     let text = error_json("invalid_arguments", message);
     ToolRunResult::new(false, text, "invalid_arguments")
+}
+
+fn tool_error_owned(error: crate::OwnedSubagentError) -> ToolRunResult {
+    let (category, message) = match &error {
+        crate::OwnedSubagentError::Known(_)
+        | crate::OwnedSubagentError::StaticInvalidArguments(_) => {
+            return tool_error(error.into_native())
+        }
+        crate::OwnedSubagentError::Persistence(_) => {
+            ("persistence", "Subagent state could not be saved.")
+        }
+        crate::OwnedSubagentError::Native(error) => match &error.error {
+            SubagentError::InvalidArguments(_) => {
+                ("invalid_arguments", "Invalid subagent arguments.")
+            }
+            SubagentError::Persistence(_) => ("persistence", "Subagent state could not be saved."),
+            _ => ("runtime", "The subagent runtime failed."),
+        },
+        _ => ("runtime", "The subagent runtime failed."),
+    };
+    let result = ToolRunResult::new(false, error_json(category, message), category);
+    // The original paid source remains alive through the safe output conversion.
+    drop(error);
+    result
 }
 
 fn tool_error(err: SubagentError) -> ToolRunResult {

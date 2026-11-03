@@ -150,7 +150,7 @@ async fn actual_file_writer_does_not_retain_an_independent_content_chunk() {
         bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
-            .last()
+            .next_back()
             .unwrap()
             .len(),
         MAX

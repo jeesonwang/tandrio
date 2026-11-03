@@ -95,7 +95,9 @@ pub(crate) struct NativeAppendState {
 pub(crate) struct NativeOccurrenceProof(NativeAppendReceipt, [u8; 32]);
 impl NativeOccurrenceProof {
     pub(crate) fn proves(self, epoch: u64, index: usize, item: &ConversationItem) -> bool {
-        self.0.history_epoch == epoch && self.0.item_index == index && native_item_digest(item) == self.1
+        self.0.history_epoch == epoch
+            && self.0.item_index == index
+            && native_item_digest(item) == self.1
     }
 }
 pub(crate) struct NativeHistoryOwner {
@@ -103,7 +105,9 @@ pub(crate) struct NativeHistoryOwner {
     occurrence: Option<NativeOccurrenceProof>,
 }
 impl NativeHistoryOwner {
-    pub(crate) fn into_slot(self) -> (ContentReservation, Option<NativeOccurrenceProof>) { (self._content, self.occurrence) }
+    pub(crate) fn into_slot(self) -> (ContentReservation, Option<NativeOccurrenceProof>) {
+        (self._content, self.occurrence)
+    }
 }
 
 pub fn native_display_bytes(display: &protocol::NativeAssistantDisplay) -> usize {
@@ -232,7 +236,9 @@ impl NativeAppendRequest {
                     .saturating_add(display.map_or(0, native_assistant_display_bound)),
             )
             .map_err(|_| ChatError::ContentBudgetExceeded)?;
-        let history_credit = content.split(0, crate::native_history_growth_bytes()).expect("native growth credit was prepaid");
+        let history_credit = content
+            .split(0, crate::native_history_growth_bytes())
+            .expect("native growth credit was prepaid");
         let phase = Arc::new(AtomicU8::new(NativeAppendPhase::Prepared as u8));
         let mut item = ConversationItem::assistant(text.to_owned(), vec![]);
         if let ConversationItem::Assistant(a) = &mut item {
@@ -299,8 +305,12 @@ impl NativeAppendRequest {
 }
 
 impl NativeAppendState {
-    pub(crate) fn budget(&self) -> &Arc<ContentBudget> { self._content.budget() }
-    pub(crate) fn take_history_credit(&mut self) -> Option<ContentReservation> { self.history_credit.take() }
+    pub(crate) fn budget(&self) -> &Arc<ContentBudget> {
+        self._content.budget()
+    }
+    pub(crate) fn take_history_credit(&mut self) -> Option<ContentReservation> {
+        self.history_credit.take()
+    }
 
     fn phase(&self, phase: NativeAppendPhase) {
         self.phase.store(phase as u8, Ordering::Release);
@@ -491,12 +501,17 @@ impl NativeAppendState {
         self.phase(NativeAppendPhase::Committed);
         let item = self.item.take().expect("native item published once");
         let bytes = crate::history_items::heap_bytes(&item, false);
-        let mut content = self._content.split(1, bytes).expect("native item was prepaid");
+        let mut content = self
+            ._content
+            .split(1, bytes)
+            .expect("native item was prepaid");
         // Ordinary None/TUI histories keep their legacy capacity behavior. A
         // native item's original credit stays with its actual slot, never gets
         // silently refunded by a later budget-less historical clone.
         if let Some(mut credit) = self.history_credit.take() {
-            content.merge_owned(&mut credit).expect("same native ledger");
+            content
+                .merge_owned(&mut credit)
+                .expect("same native ledger");
         }
         let owner = NativeHistoryOwner {
             occurrence: Some(NativeOccurrenceProof(receipt, native_item_digest(&item))),

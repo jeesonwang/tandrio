@@ -568,7 +568,763 @@ async fn review_fix_foreign_identity_is_rejected_before_rpc() {
 }
 
 #[tokio::test]
-async fn review_fix_sent_write_is_commit_unknown_unless_server_rejects() {
+async fn workspace_rpc_errors_do_not_leak_into_tools_or_preview() {
+    use tools::Tool;
+    const CANARY: &str = "WORKSPACE_RPC_SECRET_CANARY_5517";
+    let mut leaks = Vec::new();
+    for (failed_method, action) in [
+        ("workspace/metadata", "read_file"),
+        ("workspace/metadata", "preview"),
+        ("workspace/binary", "read_file"),
+        ("workspace/read", "search_replace"),
+        ("workspace/list", "list_dir"),
+        ("workspace/list", "grep"),
+        ("workspace/write", "write_file"),
+        ("workspace/write", "search_replace"),
+    ] {
+        let transport = Arc::new(ResultTransport::new(move |method, params| {
+            if method == failed_method {
+                return Err(McpRpcError::new(
+                    -32603,
+                    format!("request timeout after 30s: {CANARY}"),
+                    Some(json!({"private":[CANARY]})),
+                ));
+            }
+            Ok(match method {
+                "workspace/metadata" => {
+                    json!({"verified":"verified", "logicalPath":params["path"]})
+                }
+                "workspace/read" if failed_method == "workspace/list" => json!({"missing":true}),
+                "workspace/read" => json!({"text":"before", "revision":"r1"}),
+                "workspace/revision" => json!({"revision":"r1"}),
+                _ => json!({}),
+            })
+        }));
+        let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport.clone()));
+        let context =
+            tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+                .with_files(backend)
+                .with_execution(operation(CancellationToken::new()).owner);
+        let path = format!("/workspace/{failed_method}-{action}").replace('/', "_");
+        let logical = PathBuf::from("/workspace").join(&path);
+        let shown = match action {
+            "read_file" => {
+                let result = tools::implementations::read_file::ReadFileTool
+                    .run(
+                        &context,
+                        tools::implementations::read_file::ReadFileArgs {
+                            target_file: path.clone(),
+                            offset: None,
+                            limit: None,
+                        },
+                    )
+                    .await;
+                assert!(!result.ok);
+                result.prompt_text
+            }
+            "write_file" => {
+                let result = tools::implementations::write_file::WriteFileTool
+                    .run(
+                        &context,
+                        tools::implementations::write_file::WriteFileArgs {
+                            path: path.clone(),
+                            content: "after".into(),
+                        },
+                    )
+                    .await;
+                assert!(!result.ok);
+                result.prompt_text
+            }
+            "search_replace" => {
+                let result = tools::implementations::search_replace::SearchReplaceTool
+                    .run(
+                        &context,
+                        tools::implementations::search_replace::SearchReplaceArgs {
+                            file_path: path.clone(),
+                            old_string: "before".into(),
+                            new_string: "after".into(),
+                            replace_all: false,
+                        },
+                    )
+                    .await;
+                assert!(!result.ok);
+                result.prompt_text
+            }
+            "preview" => format!(
+                "{:?}",
+                tools::permission_preview(
+                    &context,
+                    "redact",
+                    "search_replace",
+                    &json!({"file_path":path,"old_string":"before","new_string":"after"})
+                )
+                .await
+            ),
+            "list_dir" => {
+                let result = tools::implementations::list_dir::ListDirTool
+                    .run(
+                        &context,
+                        tools::implementations::list_dir::ListDirArgs {
+                            target_directory: path.clone(),
+                        },
+                    )
+                    .await;
+                assert!(!result.ok);
+                result.prompt_text
+            }
+            "grep" => {
+                let result = tools::implementations::grep::GrepTool
+                    .run(
+                        &context,
+                        serde_json::from_value(json!({"pattern":"before", "path":path})).unwrap(),
+                    )
+                    .await;
+                assert!(!result.ok);
+                result.prompt_text
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            transport
+                .methods()
+                .iter()
+                .any(|method| method == failed_method),
+            "{action} did not reach {failed_method}"
+        );
+        if failed_method == "workspace/write" {
+            assert!(
+                shown.contains("commit unknown")
+                    && shown.contains("write outcome is unconfirmed")
+                    && shown.contains("mcp-write-")
+                    && shown.contains("owned by sess-9"),
+                "uncertain write identity must remain explicit: {shown}"
+            );
+            assert!(tools::workspace_mutations().is_quarantined(&"mcp:ns-1".to_string(), &logical));
+            let retry = context
+                .commit_text(&logical, "again", WritePrecondition::None)
+                .await;
+            assert!(matches!(retry, Err(ref error) if error.kind() == BackendErrorKind::Conflict));
+            assert_eq!(
+                transport
+                    .methods()
+                    .iter()
+                    .filter(|method| method.as_str() == "workspace/write")
+                    .count(),
+                1,
+                "quarantined write must not be sent again"
+            );
+        } else {
+            assert!(
+                shown.contains("file request failed"),
+                "{action} must report the actual RPC error: {shown}"
+            );
+        }
+        if shown.contains(CANARY) {
+            leaks.push((failed_method, action));
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "workspace RPC secret reached model output or preview: {leaks:?}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_grep_does_not_hide_failed_or_missing_files() {
+    use tools::Tool;
+    const CANARY: &str = "WORKSPACE_GREP_SECRET_CANARY_1037";
+    let mut false_successes = Vec::new();
+    for missing in [false, true] {
+        let transport = Arc::new(ResultTransport::new(move |method, params| {
+            let path = params["path"].as_str().unwrap_or("");
+            Ok(match method {
+                "workspace/metadata" => json!({"verified":"verified", "logicalPath":path}),
+                "workspace/list" => json!({"entries":[
+                    {"path":"/workspace/a.txt","kind":"file"},
+                    {"path":"/workspace/b.txt","kind":"file"}]}),
+                "workspace/read" if path.ends_with("/a.txt") => {
+                    json!({"text":"unmatched", "revision":"r1"})
+                }
+                "workspace/read" if path.ends_with("/b.txt") && missing => json!({"missing":true}),
+                "workspace/read" if path.ends_with("/b.txt") => {
+                    return Err(McpRpcError::new(-32603, format!("private {CANARY}"), None))
+                }
+                "workspace/read" => json!({"missing":true}),
+                _ => json!({}),
+            })
+        }));
+        let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport.clone()));
+        let context =
+            tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+                .with_files(backend);
+        let result = tools::implementations::grep::GrepTool
+            .run(
+                &context,
+                serde_json::from_value(json!({"pattern":"target", "path":"/workspace"})).unwrap(),
+            )
+            .await;
+        assert!(
+            transport
+                .methods()
+                .iter()
+                .filter(|method| method.as_str() == "workspace/read")
+                .count()
+                >= 3,
+            "the listed files must actually be read"
+        );
+        if result.ok {
+            false_successes.push(missing);
+        }
+        assert!(!result.prompt_text.contains(CANARY));
+    }
+    assert!(
+        false_successes.is_empty(),
+        "grep falsely succeeded after read error/missing: {false_successes:?}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_list_rpc_error_does_not_claim_not_a_directory() {
+    use tools::Tool;
+    let transport = Arc::new(ResultTransport::new(|method, params| match method {
+        "workspace/metadata" => Ok(json!({"verified":"verified", "logicalPath":params["path"]})),
+        "workspace/list" => Err(McpRpcError::new(-32603, "private transport failure", None)),
+        _ => Ok(json!({})),
+    }));
+    let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport.clone()));
+    let context = tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+        .with_files(backend);
+    let result = tools::implementations::list_dir::ListDirTool
+        .run(
+            &context,
+            tools::implementations::list_dir::ListDirArgs {
+                target_directory: "/workspace".into(),
+            },
+        )
+        .await;
+    assert!(transport
+        .methods()
+        .iter()
+        .any(|method| method == "workspace/list"));
+    assert!(!result.ok);
+    assert!(
+        result.prompt_text.contains("failed to list")
+            && !result.prompt_text.contains("not a directory"),
+        "an RPC failure does not establish path type: {}",
+        result.prompt_text
+    );
+}
+
+#[tokio::test]
+async fn workspace_malformed_write_receipts_remain_unknown() {
+    let cases = [
+        json!(null),
+        json!({}),
+        json!({"error":{"message":"internal failure"}}),
+        json!({"operationId":""}),
+        json!({"operationId":7}),
+        json!({"operationId":"op", "error":{"message":"internal failure"}}),
+        json!({"operationId":"op", "isError":true}),
+        json!({"operationId":"op1", "operation_id":"op2"}),
+    ];
+    for (index, response) in cases.into_iter().enumerate() {
+        let contents = Arc::new(Mutex::new(String::from("before")));
+        let written = contents.clone();
+        let transport = Arc::new(ResultTransport::new(move |method, params| {
+            Ok(match method {
+                "workspace/metadata" => {
+                    json!({"verified":"verified", "logicalPath":params["path"]})
+                }
+                "workspace/write" => {
+                    *written.lock().unwrap() = params["text"].as_str().unwrap().to_string();
+                    response.clone()
+                }
+                _ => json!({}),
+            })
+        }));
+        let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport.clone()));
+        let context =
+            tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+                .with_files(backend)
+                .with_execution(operation(CancellationToken::new()).owner);
+        let path = PathBuf::from(format!("/workspace/malformed-write-{index}.txt"));
+        let first = context
+            .commit_text(&path, "first", WritePrecondition::None)
+            .await;
+        assert_eq!(
+            &*contents.lock().unwrap(),
+            "first",
+            "the server side effect really happened"
+        );
+        let quarantined =
+            tools::workspace_mutations().is_quarantined(&"mcp:ns-1".to_string(), &path);
+        let second = context
+            .commit_text(&path, "second", WritePrecondition::None)
+            .await;
+        let writes = transport
+            .methods()
+            .iter()
+            .filter(|method| method.as_str() == "workspace/write")
+            .count();
+        assert!(matches!(first, Err(ref error) if error.kind() == BackendErrorKind::CommitUnknown
+            && error.operation_id.as_deref().is_some_and(|id| !id.is_empty())
+            && error.owner.as_ref().is_some_and(|owner| owner.session_id == "sess-9"))
+            && quarantined && matches!(second, Err(ref error) if error.kind() == BackendErrorKind::Conflict)
+            && writes == 1, "malformed write receipt case {index} must quarantine: first={first:?}, writes={writes}");
+    }
+}
+
+#[tokio::test]
+async fn workspace_malformed_directory_does_not_report_empty_success() {
+    use tools::Tool;
+    let cases = [
+        json!({}),
+        json!({"entries":null}),
+        json!({"entries":{}}),
+        json!({"entries":[null]}),
+        json!({"entries":[{}]}),
+        json!({"entries":[{"path":"", "kind":"file"}]}),
+        json!({"entries":[{"path":"/workspace/a"}]}),
+        json!({"entries":[{"path":"/workspace/a", "kind":"unknown"}]}),
+        json!({"entries":[{"path":"/workspace/good", "kind":"file"}, {}]}),
+        json!({"entries":[], "error":{"message":"unavailable"}}),
+        json!({"entries":[], "isError":true}),
+    ];
+    let mut false_successes = Vec::new();
+    for (index, response) in cases.into_iter().enumerate() {
+        let transport = Arc::new(ResultTransport::new(move |method, params| {
+            Ok(match method {
+                "workspace/metadata" => {
+                    json!({"verified":"verified", "logicalPath":params["path"]})
+                }
+                "workspace/read" => json!({"missing":true}),
+                "workspace/list" => response.clone(),
+                _ => json!({}),
+            })
+        }));
+        let backend = Arc::new(workspace_backend(transport.clone()));
+        let direct = backend
+            .list_dir(
+                &workspace_identity("/workspace"),
+                &operation(CancellationToken::new()),
+            )
+            .await;
+        let context =
+            tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+                .with_files(backend);
+        let list = tools::implementations::list_dir::ListDirTool
+            .run(
+                &context,
+                tools::implementations::list_dir::ListDirArgs {
+                    target_directory: "/workspace".into(),
+                },
+            )
+            .await;
+        let grep = tools::implementations::grep::GrepTool
+            .run(
+                &context,
+                serde_json::from_value(json!({"pattern":"target", "path":"/workspace"})).unwrap(),
+            )
+            .await;
+        assert!(
+            transport
+                .methods()
+                .iter()
+                .filter(|method| method.as_str() == "workspace/list")
+                .count()
+                >= 3,
+            "case {index}: direct, list and grep must reach the list RPC"
+        );
+        if direct.is_ok() || list.ok || grep.ok {
+            false_successes.push((index, direct.is_ok(), list.ok, grep.ok));
+        }
+    }
+    assert!(
+        false_successes.is_empty(),
+        "malformed directory responses were accepted: {false_successes:?}"
+    );
+
+    let transport = Arc::new(ResultTransport::new(|method, params| {
+        Ok(match method {
+            "workspace/metadata" => json!({"verified":"verified", "logicalPath":params["path"]}),
+            "workspace/read" => json!({"missing":true}),
+            "workspace/list" => json!({"entries":[]}),
+            _ => json!({}),
+        })
+    }));
+    let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport));
+    let context = tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+        .with_files(backend);
+    let list = tools::implementations::list_dir::ListDirTool
+        .run(
+            &context,
+            tools::implementations::list_dir::ListDirArgs {
+                target_directory: "/workspace".into(),
+            },
+        )
+        .await;
+    let grep = tools::implementations::grep::GrepTool
+        .run(
+            &context,
+            serde_json::from_value(json!({"pattern":"target", "path":"/workspace"})).unwrap(),
+        )
+        .await;
+    assert!(list.ok && grep.ok && grep.prompt_text.contains("No matches found"));
+}
+
+#[tokio::test]
+async fn workspace_directory_entries_are_direct_children() {
+    let cases = [
+        json!({"entries":[{"path":"/workspace", "kind":"directory"}]}),
+        json!({"entries":[{"path":"/workspace/../secret", "kind":"file"}]}),
+        json!({"entries":[{"path":"../secret", "kind":"file"}]}),
+        json!({"entries":[{"path":"/other/secret", "kind":"file"}]}),
+        json!({"entries":[{"path":"/workspace/deep/file", "kind":"file"}]}),
+        json!({"entries":[{"path":"/workspace/a", "kind":"file"}, {"path":"a", "kind":"file"}]}),
+    ];
+    let mut accepted = Vec::new();
+    for (index, response) in cases.into_iter().enumerate() {
+        let transport = Arc::new(ResultTransport::new(move |_, _| Ok(response.clone())));
+        let backend = workspace_backend(transport.clone());
+        let result = backend
+            .list_dir(
+                &workspace_identity("/workspace"),
+                &operation(CancellationToken::new()),
+            )
+            .await;
+        assert_eq!(transport.methods(), ["workspace/list"]);
+        if result.is_ok() {
+            accepted.push(index);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "directory accepted non-child or duplicate entries: {accepted:?}"
+    );
+
+    let transport = Arc::new(ResultTransport::new(|_, _| {
+        Ok(json!({"entries":[
+            {"path":"note.txt", "kind":"file"},
+            {"path":"/workspace/sub", "kind":"directory"},
+            {"path":"link", "kind":"symlink"}
+        ]}))
+    }));
+    let backend = workspace_backend(transport);
+    let entries = backend
+        .list_dir(
+            &workspace_identity("/workspace"),
+            &operation(CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect::<Vec<_>>(),
+        [
+            PathBuf::from("/workspace/note.txt"),
+            PathBuf::from("/workspace/sub"),
+            PathBuf::from("/workspace/link")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn workspace_valid_write_receipt_aliases_preserve_success_without_snapshot() {
+    for response in [
+        json!({"operationId":"op"}),
+        json!({"operation_id":"op"}),
+        json!({"operationId":"op", "operation_id":"op", "error":null, "isError":false}),
+    ] {
+        let transport = Arc::new(ResultTransport::new(move |_, _| Ok(response.clone())));
+        let backend = workspace_backend(transport);
+        let receipt = backend
+            .write_text(
+                &workspace_identity("/workspace/a"),
+                "text",
+                WritePrecondition::None,
+                &operation(CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.operation_id, "op");
+        assert!(receipt.after.is_none());
+    }
+}
+
+#[tokio::test]
+async fn workspace_relative_directory_entries_obey_absolute_read_deny() {
+    use tools::{
+        PermissionPolicy, PermissionRule, ReadPathGuard, RuleAction, RuleTool, SessionPolicy, Tool,
+    };
+    let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let recorded = calls.clone();
+    let transport = Arc::new(ResultTransport::new(move |method, params| {
+        let path = params["path"].as_str().unwrap_or("").to_string();
+        recorded
+            .lock()
+            .unwrap()
+            .push((method.to_string(), path.clone()));
+        Ok(match method {
+            "workspace/metadata" => json!({"verified":"verified", "logicalPath":path}),
+            "workspace/list" => json!({"entries":[
+                {"path":"secret.txt", "kind":"file"},
+                {"path":"public.txt", "kind":"file"}]}),
+            "workspace/read" if path == "/workspace" => json!({"missing":true}),
+            "workspace/read" if path == "/workspace/public.txt" => {
+                json!({"text":"needle public", "revision":"r1"})
+            }
+            "workspace/read" => json!({"text":"needle SECRET", "revision":"r1"}),
+            _ => json!({}),
+        })
+    }));
+    let policy = SessionPolicy {
+        policy: PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some("/workspace/secret.txt".into()),
+        }])
+        .unwrap()
+        .with_remote_paths(),
+        ..Default::default()
+    };
+    let cwd = PathBuf::from("/workspace");
+    let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport));
+    let context = tools::ToolContext::new(cwd.clone(), CancellationToken::new())
+        .with_files(backend)
+        .with_guards(Some(ReadPathGuard::from_policy(&policy, cwd)), None);
+    let list = tools::implementations::list_dir::ListDirTool
+        .run(
+            &context,
+            tools::implementations::list_dir::ListDirArgs {
+                target_directory: "/workspace".into(),
+            },
+        )
+        .await;
+    let grep = tools::implementations::grep::GrepTool
+        .run(
+            &context,
+            serde_json::from_value(json!({"pattern":"needle", "path":"/workspace"})).unwrap(),
+        )
+        .await;
+    assert!(
+        list.ok
+            && list.prompt_text.contains("public.txt")
+            && !list.prompt_text.contains("secret.txt"),
+        "list={list:?}"
+    );
+    assert!(
+        grep.ok
+            && grep.prompt_text.contains("needle public")
+            && !grep.prompt_text.contains("SECRET"),
+        "grep={grep:?}"
+    );
+    let calls = calls.lock().unwrap();
+    assert!(calls
+        .iter()
+        .any(|(method, path)| method == "workspace/read" && path == "/workspace/public.txt"));
+    assert!(
+        !calls
+            .iter()
+            .any(|(method, path)| method == "workspace/read" && path == "/workspace/secret.txt"),
+        "denied content was read: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn workspace_failure_indicators_never_count_as_success() {
+    let mut accepted = Vec::new();
+    for failed_method in [
+        "workspace/metadata",
+        "workspace/read",
+        "workspace/binary",
+        "workspace/revision",
+    ] {
+        for indicator in ["error", "isError"] {
+            let transport = Arc::new(ResultTransport::new(move |method, params| {
+                let mut response = match method {
+                    "workspace/metadata" => json!({"verified":"ok", "logicalPath":params["path"]}),
+                    "workspace/read" => json!({"text":"private", "revision":"r1"}),
+                    "workspace/binary" => json!({"bytes":"cHJpdmF0ZQ=="}),
+                    "workspace/revision" => json!({"revision":"r1"}),
+                    "workspace/write" => json!({"operationId":"should-not-write"}),
+                    _ => json!({}),
+                };
+                if method == failed_method {
+                    response[indicator] = if indicator == "error" {
+                        json!({"message":"failure"})
+                    } else {
+                        json!(true)
+                    };
+                }
+                Ok(response)
+            }));
+            let backend = workspace_backend(transport.clone());
+            let op = operation(CancellationToken::new());
+            let identity = workspace_identity("/workspace/a.txt");
+            let result = match failed_method {
+                "workspace/metadata" => backend
+                    .resolve(&identity.logical_path, FileIntent::Read, &op)
+                    .await
+                    .map(|_| ()),
+                "workspace/read" => backend.read_text(&identity, &op).await.map(|_| ()),
+                "workspace/binary" => backend.read_binary(&identity, &op).await.map(|_| ()),
+                "workspace/revision" => backend
+                    .write_text(
+                        &identity,
+                        "replacement",
+                        WritePrecondition::CheckRevision(tools::TextRevision {
+                            token: "r1".into(),
+                        }),
+                        &op,
+                    )
+                    .await
+                    .map(|_| ()),
+                _ => unreachable!(),
+            };
+            let methods = transport.methods();
+            assert!(methods.iter().any(|method| method == failed_method));
+            if result.is_ok() || methods.iter().any(|method| method == "workspace/write") {
+                accepted.push((failed_method, indicator, methods));
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "workspace failure indicators became success or allowed a write: {accepted:?}"
+    );
+}
+
+#[tokio::test]
+async fn dropped_inflight_workspace_write_stays_quarantined() {
+    struct PendingWriteTransport {
+        writes: std::sync::atomic::AtomicUsize,
+        sent: tokio::sync::Notify,
+        reply: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl McpMessageTransport for PendingWriteTransport {
+        async fn request(
+            &self,
+            method: &str,
+            params: Option<Value>,
+            _: CancellationToken,
+        ) -> Result<Value, McpRpcError> {
+            match method {
+                "workspace/metadata" => {
+                    Ok(json!({"verified":"verified", "logicalPath":params.unwrap()["path"]}))
+                }
+                "workspace/write" => {
+                    self.writes
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.sent.notify_one();
+                    self.reply.notified().await;
+                    Ok(json!({"operationId":"late-receipt"}))
+                }
+                _ => Ok(json!({})),
+            }
+        }
+        async fn notify(&self, _: &str, _: Option<Value>) -> Result<(), McpRpcError> {
+            Ok(())
+        }
+        fn notification_stream(&self) -> McpNotificationStream {
+            Box::pin(futures::stream::pending())
+        }
+    }
+    let transport = Arc::new(PendingWriteTransport {
+        writes: std::sync::atomic::AtomicUsize::new(0),
+        sent: tokio::sync::Notify::new(),
+        reply: tokio::sync::Notify::new(),
+    });
+    let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport.clone()));
+    let context = tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+        .with_files(backend)
+        .with_execution(operation(CancellationToken::new()).owner);
+    let path = PathBuf::from("/workspace/dropped-inflight-write.txt");
+    let first_context = context.clone();
+    let first_path = path.clone();
+    let first = tokio::spawn(async move {
+        first_context
+            .commit_text(&first_path, "first", WritePrecondition::None)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), transport.sent.notified())
+        .await
+        .expect("first write was not sent");
+    first.abort();
+    let _ = first.await;
+    let quarantined = tools::workspace_mutations().is_quarantined(&"mcp:ns-1".to_string(), &path);
+    let second_path = path.clone();
+    let mut second = tokio::spawn(async move {
+        context
+            .commit_text(&second_path, "second", WritePrecondition::None)
+            .await
+    });
+    let second_result = tokio::time::timeout(Duration::from_millis(100), &mut second).await;
+    let rejected = matches!(second_result, Ok(Ok(Err(ref error))) if error.kind() == BackendErrorKind::Conflict);
+    if !second.is_finished() {
+        second.abort();
+        let _ = second.await;
+    }
+    let writes = transport.writes.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(quarantined && rejected && writes == 1,
+        "dropping a sent write must preserve isolation: quarantined={quarantined}, rejected={rejected}, writes={writes}");
+}
+
+#[tokio::test]
+async fn workspace_error_after_write_keeps_path_quarantined() {
+    for (index, code) in [-32603, -32602, -32000].into_iter().enumerate() {
+        let contents = Arc::new(Mutex::new(String::from("before")));
+        let written = contents.clone();
+        let transport = Arc::new(ResultTransport::new(move |method, params| match method {
+            "workspace/metadata" => {
+                Ok(json!({"verified":"verified", "logicalPath":params["path"]}))
+            }
+            "workspace/write" => {
+                *written.lock().unwrap() = params["text"].as_str().unwrap().to_string();
+                Err(McpRpcError::new(
+                    code,
+                    "server error",
+                    Some(json!({"server":true})),
+                ))
+            }
+            _ => Ok(json!({})),
+        }));
+        let backend: Arc<dyn FileBackend> = Arc::new(workspace_backend(transport.clone()));
+        let context =
+            tools::ToolContext::new(PathBuf::from("/workspace"), CancellationToken::new())
+                .with_files(backend)
+                .with_execution(operation(CancellationToken::new()).owner);
+        let path = PathBuf::from(format!("/workspace/uncertain-write-{index}.txt"));
+        let first = context
+            .commit_text(&path, "first", WritePrecondition::None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            &*contents.lock().unwrap(),
+            "first",
+            "the server side effect really happened"
+        );
+        let quarantined =
+            tools::workspace_mutations().is_quarantined(&"mcp:ns-1".to_string(), &path);
+        let second = context
+            .commit_text(&path, "second", WritePrecondition::None)
+            .await;
+        let write_count = transport
+            .methods()
+            .iter()
+            .filter(|method| method.as_str() == "workspace/write")
+            .count();
+        assert!(first.kind() == BackendErrorKind::CommitUnknown && quarantined
+            && matches!(second, Err(ref error) if error.kind() == BackendErrorKind::Conflict)
+            && write_count == 1,
+            "post-write error {code} must remain unknown and prevent retry: first={:?}, quarantined={quarantined}, writes={write_count}", first.kind());
+    }
+}
+
+#[tokio::test]
+async fn review_fix_sent_write_errors_are_commit_unknown() {
     let op = operation(CancellationToken::new());
     let cases = [
         (
@@ -586,15 +1342,15 @@ async fn review_fix_sent_write_is_commit_unknown_unless_server_rejects() {
         (McpRpcError::cancelled(), BackendErrorKind::CommitUnknown),
         (
             McpRpcError::new(-32602, "invalid params", None),
-            BackendErrorKind::Io,
+            BackendErrorKind::CommitUnknown,
         ),
         (
             McpRpcError::new(-32603, "Internal error", Some(json!({"server": true}))),
-            BackendErrorKind::Io,
+            BackendErrorKind::CommitUnknown,
         ),
     ];
     let mut problems = Vec::new();
-    for (fail, expected) in cases {
+    for (case_index, (fail, expected)) in cases.into_iter().enumerate() {
         let fail_for_handler = fail.clone();
         let transport = Arc::new(ResultTransport::new(move |method, _params| {
             if method == "workspace/write" {
@@ -606,7 +1362,7 @@ async fn review_fix_sent_write_is_commit_unknown_unless_server_rejects() {
         let backend = workspace_backend(transport.clone());
         let err = match backend
             .write_text(
-                &workspace_identity("note.txt"),
+                &workspace_identity(&format!("note-sent-error-{case_index}.txt")),
                 "next",
                 WritePrecondition::None,
                 &op,
@@ -634,16 +1390,15 @@ async fn review_fix_sent_write_is_commit_unknown_unless_server_rejects() {
                 err
             ));
         }
-        if expected == BackendErrorKind::CommitUnknown {
-            if err.operation_id.as_deref().unwrap_or("").is_empty()
+        if expected == BackendErrorKind::CommitUnknown
+            && (err.operation_id.as_deref().unwrap_or("").is_empty()
                 || err.owner.as_ref().map(|owner| owner.session_id.as_str()) != Some("sess-9")
-                || err.proved_unstarted()
-            {
-                problems.push(format!(
-                    "{} commit_unknown lost id/owner or looked unstarted: {err:?}",
-                    fail.message
-                ));
-            }
+                || err.proved_unstarted())
+        {
+            problems.push(format!(
+                "{} commit_unknown lost id/owner or looked unstarted: {err:?}",
+                fail.message
+            ));
         }
     }
 
@@ -701,7 +1456,7 @@ async fn review_fix_sent_write_is_commit_unknown_unless_server_rejects() {
 
     assert!(
         problems.is_empty(),
-        "a sent write is commit_unknown unless the server rejected it:\n{}",
+        "a sent write error is commit_unknown without proof of no side effect:\n{}",
         problems.join("\n")
     );
 }
@@ -1020,8 +1775,11 @@ fn operation(cancel: CancellationToken) -> BackendOperationContext {
     }
 }
 
+type ScriptedHandler = Box<dyn Fn(&str, &Value) -> Value + Send + Sync>;
+type ResultHandler = Box<dyn Fn(&str, &Value) -> Result<Value, McpRpcError> + Send + Sync>;
+
 struct ScriptedTransport {
-    handler: Box<dyn Fn(&str, &Value) -> Value + Send + Sync>,
+    handler: ScriptedHandler,
     calls: Mutex<Vec<String>>,
 }
 
@@ -1068,7 +1826,7 @@ impl McpMessageTransport for ScriptedTransport {
 }
 
 struct ResultTransport {
-    handler: Box<dyn Fn(&str, &Value) -> Result<Value, McpRpcError> + Send + Sync>,
+    handler: ResultHandler,
     calls: Mutex<Vec<String>>,
 }
 

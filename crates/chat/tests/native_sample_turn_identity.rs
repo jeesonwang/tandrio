@@ -176,3 +176,39 @@ async fn no_indexed_user_preserves_legacy_scope_checks() {
         }
     }
 }
+
+#[tokio::test]
+async fn turn_association_lookup_is_bound_to_the_committed_history_epoch() {
+    let (_dir, chat, index) = fixture().await;
+    assert_eq!(
+        chat.prompt_index_for_turn("internal-turn", 0)
+            .await
+            .unwrap(),
+        Some(index)
+    );
+    assert_eq!(
+        chat.prompt_index_for_turn("wire-message", 0).await.unwrap(),
+        None
+    );
+    assert!(matches!(
+        chat.prompt_index_for_turn("internal-turn", 1).await,
+        Err(ChatError::ConcurrentMutation)
+    ));
+    let snapshot = chat.items().await.unwrap();
+    let replacement = snapshot.try_to_mutable().unwrap();
+    drop(snapshot);
+    chat.replace_items(replacement).await.unwrap();
+    let epoch = chat.history_epoch().await.unwrap();
+    assert!(epoch > 0);
+    assert_eq!(
+        chat.prompt_index_for_turn("internal-turn", epoch)
+            .await
+            .unwrap(),
+        Some(index)
+    );
+    assert!(matches!(
+        chat.prompt_index_for_turn("internal-turn", 0).await,
+        Err(ChatError::ConcurrentMutation)
+    ));
+    chat.shutdown_history().await.unwrap();
+}

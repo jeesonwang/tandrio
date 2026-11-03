@@ -153,7 +153,12 @@ impl Tool for FixtureTool {
         }
         if let Some(tx) = &ctx.output {
             for text in &self.deltas {
-                let _ = tx.send(ToolOutputDelta { text: text.clone() }).await;
+                let _ = tx
+                    .send(ToolOutputDelta {
+                        text: text.clone(),
+                        bytes: None,
+                    })
+                    .await;
             }
         }
         self.returned.store(true, Ordering::SeqCst);
@@ -253,6 +258,7 @@ async fn turn_ctx(
     let (events, rx) = session_event_channel();
     *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
     let ctx = TurnCtx {
+        workspace: None,
         sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
         sampler,
         current_request_id: Arc::new(std::sync::Mutex::new(None)),
@@ -431,7 +437,8 @@ async fn slow_a_fast_b_finishes_without_waiting_for_a() {
         )),
         "B must finish while A is still running: {events:?}"
     );
-    gate.notify_waiters();
+    // One gated worker: retain a permit if it has not registered its wait yet.
+    gate.notify_one();
     let batch = timeout(Duration::from_secs(2), exec)
         .await
         .expect("batch")
@@ -739,7 +746,7 @@ async fn user_deny_skips_remaining_calls() {
     )
     .await;
     assert!(
-        matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)),
+        matches!(batch, ToolBatch::Stop(TurnOutcome::PermissionDenied)),
         "{batch:?}"
     );
     let mut events = Vec::new();
@@ -1058,6 +1065,7 @@ async fn background_bash_finishes_while_pump_still_emits_deltas() {
             let matched = matches!(
                 &event,
                 SessionEvent::ToolOutputDelta { call_id, text, .. }
+                    | SessionEvent::ToolOutputBytes { call_id, text, .. }
                     if call_id == "a" && text.contains('t')
             );
             events.push(event);
@@ -1143,4 +1151,587 @@ async fn cancel_outcome_does_not_depend_on_error_keywords() {
     assert_eq!(results[0].2, Some(InvocationOutcome::Cancelled));
     assert_eq!(results[0].3, "quiet halt");
     assert!(!results[0].1);
+}
+
+async fn reject_with_gated_persistence(cancel_during: bool, fail_write: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FixtureTool::succeeding("write_file", "must not execute");
+    let second = FixtureTool::succeeding("bash", "must not execute");
+    let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Deny]));
+    let (ctx, chat, _events) = turn_ctx(
+        dir.path().to_path_buf(),
+        permission,
+        empty_policy(),
+        mvp_with([first.clone(), second.clone()]),
+    )
+    .await;
+    let path = chat.path();
+    if fail_write {
+        chat::persist_fault::fail_stream_partial_write_for(path.clone());
+    }
+    let gate = chat::arm_writer_pause_for_test(&path, chat::WriterPause::HistoryStreamWrite);
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        run_tool_calls(
+            vec![
+                tool_call("denied", "write_file", r#"{"path":"a.txt","content":"x"}"#),
+                tool_call("skipped", "bash", r#"{"command":"true"}"#),
+            ],
+            &ctx,
+            &task_cancel,
+        )
+        .await
+    });
+    let entered = timeout(Duration::from_secs(5), gate.wait_entered()).await;
+    if entered.is_err() {
+        gate.release();
+        panic!("actual result append did not reach writer gate");
+    }
+    if cancel_during {
+        cancel.cancel();
+    }
+    gate.release();
+    let batch = timeout(Duration::from_secs(5), task)
+        .await
+        .expect("tool batch finished")
+        .unwrap();
+    if fail_write {
+        assert!(
+            matches!(batch, ToolBatch::Stop(TurnOutcome::Error { .. })),
+            "persistence error must not become cancellation or success: {batch:?}"
+        );
+    } else if cancel_during {
+        assert!(
+            matches!(batch, ToolBatch::Stop(TurnOutcome::Cancelled)),
+            "real late cancel must survive denied-result persistence: {batch:?}"
+        );
+        let results = persisted_results(&chat).await;
+        assert_eq!(
+            results
+                .iter()
+                .map(|(id, _, outcome, _)| (id.as_str(), *outcome))
+                .collect::<Vec<_>>(),
+            [
+                ("denied", Some(InvocationOutcome::Denied)),
+                ("skipped", Some(InvocationOutcome::Skipped))
+            ]
+        );
+    } else {
+        assert!(
+            matches!(batch, ToolBatch::Stop(TurnOutcome::PermissionDenied)),
+            "denial alone is not a cancelled turn: {batch:?}"
+        );
+    }
+    assert_eq!(first.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(second.calls.load(Ordering::SeqCst), 0);
+    let _ = chat.shutdown_history().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejection_rechecks_actual_cancel_after_result_persistence() {
+    reject_with_gated_persistence(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejection_persistence_failure_is_error_without_cancel() {
+    reject_with_gated_persistence(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejection_persistence_failure_is_error_even_with_actual_cancel() {
+    reject_with_gated_persistence(true, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reliable_bash_delivers_every_line_from_one_pipe_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let budget = protocol::ContentBudget::new(4_096, 16 * 1024 * 1024);
+    ctx.events = ctx
+        .events
+        .clone()
+        .with_policy(shell::EventDeliveryPolicy::Reliable(budget));
+    let args = serde_json::json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(300)))'",
+        "timeout": 5_000,
+    });
+    let batch = timeout(
+        Duration::from_secs(10),
+        run_tool_calls(
+            vec![tool_call("burst", "bash", &args.to_string())],
+            &ctx,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("real Bash command must finish");
+    assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
+    let mut actual = Vec::new();
+    let mut chunks = 0;
+    let mut display_id = None;
+    while let Ok(event) = rx.try_recv() {
+        if let SessionEvent::ToolOutputBytes {
+            call_id,
+            name,
+            bytes,
+            ..
+        } = event
+        {
+            if name == "bash" {
+                if let Some(id) = &display_id {
+                    assert_eq!(
+                        id, &call_id,
+                        "all chunks must retain the same tool identity"
+                    );
+                } else {
+                    display_id = Some(call_id);
+                }
+                actual.extend_from_slice(&bytes);
+                chunks += 1;
+            }
+        }
+        rx.finish_write();
+    }
+    let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
+    assert_eq!(
+        chunks, 300,
+        "reliable delivery must include every original line"
+    );
+    assert_eq!(actual, expected.as_bytes());
+    chat.shutdown_history().await.unwrap();
+}
+
+// A live but independently releasable owner must remain backpressure, not be
+// mistaken for an output that cannot fit alongside its own reader scratch.
+#[cfg(unix)]
+#[tokio::test]
+async fn reliable_bash_resumes_after_transient_processing_budget_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let budget = protocol::ContentBudget::new(4_096, 3 * 1024 * 1024);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    let processing = shell::EventProcessingAdmission::new(budget.clone(), move |event, _| {
+        let output = matches!(event, SessionEvent::ToolOutputBytes { .. });
+        if output {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        shell::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: if output { 1536 * 1024 } else { 0 },
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    ctx.events = ctx
+        .events
+        .clone()
+        .with_policy(shell::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            processing,
+        ));
+    let pressure = budget.try_reserve(0, 900 * 1024).unwrap();
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&delivered);
+    let reader = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if let SessionEvent::ToolOutputBytes { bytes, .. } = event {
+                output.lock().unwrap().extend_from_slice(&bytes);
+            }
+            rx.finish_write();
+        }
+    });
+    let cancel = CancellationToken::new();
+    let run_cancel = cancel.clone();
+    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 5_000});
+    let mut running = tokio::spawn(async move {
+        run_tool_calls(
+            vec![tool_call("temporary-pressure", "bash", &args.to_string())],
+            &ctx,
+            &run_cancel,
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), async {
+        while attempts.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the real Bash output must reach the synthetic estimator");
+    let snapshot = budget.snapshot();
+    assert!(snapshot.bytes + 1536 * 1024 > snapshot.max_bytes);
+    assert!(delivered.lock().unwrap().is_empty());
+    assert!(
+        !running.is_finished(),
+        "temporary pressure must wait for capacity"
+    );
+    drop(pressure);
+    let result = timeout(Duration::from_secs(5), &mut running).await;
+    if result.is_err() {
+        cancel.cancel();
+        if timeout(Duration::from_secs(3), &mut running).await.is_err() {
+            running.abort();
+        }
+    }
+    reader.abort();
+    let _ = reader.await;
+    let _ = chat.shutdown_history().await;
+    let batch = result
+        .expect("output must resume after pressure is released")
+        .expect("tool batch must join");
+    assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
+    assert_eq!(&*delivered.lock().unwrap(), b"ONE\n");
+}
+
+// Even a zero-growth claim can change the next estimate when it completes.
+// Hold one real source receipt until the producer has attempted output.
+#[cfg(unix)]
+#[tokio::test]
+async fn reliable_bash_waits_for_an_earlier_zero_growth_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let budget = protocol::ContentBudget::new(4_096, 3 * 1024 * 1024);
+    let pending = Arc::new(AtomicBool::new(true));
+    let pending_estimate = pending.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = attempts.clone();
+    let processing = shell::EventProcessingAdmission::new(budget.clone(), move |event, _| {
+        let workspace_bytes = match event {
+            SessionEvent::Notice { .. } => 32 * 1024,
+            SessionEvent::ToolOutputBytes { .. } => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if pending_estimate.load(Ordering::SeqCst) {
+                    2 * 1024 * 1024
+                } else {
+                    1024 * 1024
+                }
+            }
+            _ => 0,
+        };
+        shell::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    ctx.events = ctx
+        .events
+        .clone()
+        .with_policy(shell::EventDeliveryPolicy::ReliablePrepared(
+            budget, processing,
+        ));
+    ctx.events
+        .send(SessionEvent::Notice {
+            text: "earlier claim".into(),
+        })
+        .unwrap();
+    assert!(matches!(rx.recv().await, Some(SessionEvent::Notice { .. })));
+    let cancel = CancellationToken::new();
+    let run_cancel = cancel.clone();
+    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 5_000});
+    let mut running = tokio::spawn(async move {
+        run_tool_calls(
+            vec![tool_call("earlier-claim", "bash", &args.to_string())],
+            &ctx,
+            &run_cancel,
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), async {
+        while attempts.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the real Bash output must reach the estimator");
+    let before_release = timeout(Duration::from_millis(100), &mut running).await;
+    let waited = before_release.is_err();
+    pending.store(false, Ordering::SeqCst);
+    rx.finish_write();
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let output = delivered.clone();
+    let reader = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if let SessionEvent::ToolOutputBytes { bytes, .. } = event {
+                output.lock().unwrap().extend_from_slice(&bytes);
+            }
+            rx.finish_write();
+        }
+    });
+    let result = match before_release {
+        Ok(result) => Ok(result),
+        Err(_) => timeout(Duration::from_secs(5), &mut running).await,
+    };
+    if result.is_err() {
+        cancel.cancel();
+        if timeout(Duration::from_secs(3), &mut running).await.is_err() {
+            running.abort();
+        }
+    }
+    reader.abort();
+    let _ = reader.await;
+    let _ = chat.shutdown_history().await;
+    let batch = result
+        .expect("output must resume after the earlier claim completes")
+        .expect("tool batch must join");
+    assert!(
+        waited,
+        "a live zero-growth claim must not be classified as impossible capacity"
+    );
+    assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
+    assert_eq!(&*delivered.lock().unwrap(), b"ONE\n");
+}
+
+// Until detached-task error attribution is available, a background reader
+// must not report its budget failure on an unrelated current turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn reliable_bash_background_pressure_does_not_set_the_turn_budget_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let budget = protocol::ContentBudget::new(4_096, 2 * 1024 * 1024);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = attempts.clone();
+    let processing = shell::EventProcessingAdmission::new(budget.clone(), move |event, _| {
+        let output = matches!(event, SessionEvent::ToolOutputBytes { .. });
+        if output {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        shell::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: if output { 1536 * 1024 } else { 0 },
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    ctx.events = ctx
+        .events
+        .clone()
+        .with_policy(shell::EventDeliveryPolicy::ReliablePrepared(
+            budget, processing,
+        ));
+    let events = ctx.events.clone();
+    let tasks = ctx.bridge.tasks.clone();
+    let reader = tokio::spawn(async move {
+        while rx.recv().await.is_some() {
+            rx.finish_write();
+        }
+    });
+    let args = serde_json::json!({"command":"sleep 0.1; printf 'ONE\\n'", "background":true});
+    let batch = timeout(
+        Duration::from_secs(5),
+        run_tool_calls(
+            vec![tool_call("background-pressure", "bash", &args.to_string())],
+            &ctx,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("background command must return its task");
+    assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
+    events.clear_budget_failure();
+    let observed = timeout(Duration::from_secs(5), async {
+        while attempts.load(Ordering::SeqCst) < 2 && !events.budget_failed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let next_turn_failed = events.budget_failed();
+    timeout(Duration::from_secs(5), tasks.kill_all())
+        .await
+        .expect("background cleanup");
+    reader.abort();
+    let _ = reader.await;
+    let _ = chat.shutdown_history().await;
+    observed.expect("the detached reader must reach the exhausted budget");
+    assert!(
+        !next_turn_failed,
+        "a detached reader must not set the current turn's budget flag"
+    );
+}
+
+// The estimator is intentionally synthetic: its per-output workspace fits
+// the nominal limit but not while the real reader scratch owner is alive.
+#[cfg(unix)]
+#[tokio::test]
+async fn reliable_bash_reports_output_that_can_never_fit_its_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let budget = protocol::ContentBudget::new(4_096, 2 * 1024 * 1024);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    let processing = shell::EventProcessingAdmission::new(budget.clone(), move |event, _| {
+        let output = matches!(event, SessionEvent::ToolOutputBytes { .. });
+        if output {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        shell::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: if output { 1536 * 1024 } else { 0 },
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    ctx.events = ctx
+        .events
+        .clone()
+        .with_policy(shell::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            processing.clone(),
+        ));
+    let delivered = Arc::new(AtomicUsize::new(0));
+    let output_count = Arc::clone(&delivered);
+    let reader = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            if matches!(event, SessionEvent::ToolOutputBytes { .. }) {
+                output_count.fetch_add(1, Ordering::SeqCst);
+            }
+            rx.finish_write();
+        }
+    });
+    let cancel = CancellationToken::new();
+    let run_cancel = cancel.clone();
+    let args = serde_json::json!({"command":"printf 'ONE\\n'", "timeout": 5_000});
+    let mut running = tokio::spawn(async move {
+        run_tool_calls(
+            vec![tool_call("cannot-fit", "bash", &args.to_string())],
+            &ctx,
+            &run_cancel,
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), async {
+        while attempts.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the real Bash output must reach the synthetic estimator");
+    let snapshot = budget.snapshot();
+    assert!(snapshot.bytes >= 2 * (8 * tools::RELIABLE_OUTPUT_BLOCK_BYTES + 4096));
+    assert!(snapshot.bytes + 1536 * 1024 > snapshot.max_bytes);
+    assert_eq!(
+        delivered.load(Ordering::SeqCst),
+        0,
+        "unadmitted output cannot be confirmed"
+    );
+
+    let result = timeout(Duration::from_secs(2), &mut running).await;
+    if result.is_err() {
+        // Clean up the real process and reader before reporting the regression.
+        cancel.cancel();
+        if timeout(Duration::from_secs(3), &mut running).await.is_err() {
+            running.abort();
+        }
+    }
+    reader.abort();
+    let _ = reader.await;
+    let _ = chat.shutdown_history().await;
+    let batch = result
+        .expect("permanently unadmittable output must fail instead of retrying forever")
+        .expect("tool batch must join");
+    assert!(
+        matches!(batch, ToolBatch::Stop(TurnOutcome::Error { .. })),
+        "{batch:?}"
+    );
+    assert_eq!(delivered.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reliable_bash_cancel_interrupts_a_full_output_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let budget = protocol::ContentBudget::new(32, 16 * 1024 * 1024);
+    ctx.events = ctx
+        .events
+        .clone()
+        .with_policy(shell::EventDeliveryPolicy::Reliable(budget.clone()));
+    let cancel = CancellationToken::new();
+    let run_cancel = cancel.clone();
+    let args = serde_json::json!({
+        "command": "python3 -c 'import sys; sys.stdout.write(\"x\\n\" * 300); sys.stdout.flush()'; sleep 30; touch cancelled-command-escaped",
+        "timeout": 60_000,
+    });
+    let running = tokio::spawn(async move {
+        run_tool_calls(
+            vec![tool_call("blocked", "bash", &args.to_string())],
+            &ctx,
+            &run_cancel,
+        )
+        .await
+    });
+    timeout(Duration::from_secs(5), async {
+        while budget.snapshot().items < 32 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("real output must fill the event budget");
+    assert!(
+        !running.is_finished(),
+        "command must wait for the full output budget"
+    );
+    cancel.cancel();
+    let batch = timeout(Duration::from_secs(5), running)
+        .await
+        .expect("cancellation must interrupt the blocked output reader")
+        .expect("tool task must join");
+    assert!(
+        !matches!(batch, ToolBatch::Continue),
+        "cancelled command cannot report normal success"
+    );
+    assert!(!dir.path().join("cancelled-command-escaped").exists());
+    while rx.try_recv().is_ok() {
+        rx.finish_write();
+    }
+    drop(rx);
+    chat.shutdown_history().await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while budget.snapshot().items != 0 || budget.snapshot().bytes != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all output owners must retire after cancellation and receipt cleanup");
 }

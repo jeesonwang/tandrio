@@ -71,26 +71,50 @@ pub fn projection_allocation_bound<T: serde::Serialize + ?Sized>(value: &T, limi
 /// without also charging the append scanner's raw and parser scratch buffers.
 /// Escaped serialization is at least as large as every owned string payload.
 pub fn projection_value_bound<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> usize {
-    let mut counter = ValueCounter { bytes: std::mem::size_of::<serde_json::Value>(), limit, ..Default::default() };
-    if serde_json::to_writer(&mut counter, value).is_err() { usize::MAX } else { counter.bytes }
+    let mut counter = ValueCounter {
+        bytes: std::mem::size_of::<serde_json::Value>(),
+        limit,
+        ..Default::default()
+    };
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        usize::MAX
+    } else {
+        counter.bytes
+    }
 }
 
 /// Encoded bytes plus node storage, for a raw JSON/encoding owner.
 pub fn projection_wire_bound<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> usize {
     let mut counter = AllocationCounter::new(limit);
     counter.copies = 1;
-    if serde_json::to_writer(&mut counter, value).is_err() { usize::MAX } else { counter.bound() }
+    if serde_json::to_writer(&mut counter, value).is_err() {
+        usize::MAX
+    } else {
+        counter.bound()
+    }
 }
 
 /// Count a trusted, fixed JSON schema shape without constructing a DOM.
 /// Dynamic fields must be counted separately before allocation.
 pub fn projection_shape_bounds(json: &str, limit: usize) -> (usize, usize) {
     use std::io::Write;
-    let mut value = ValueCounter { bytes: std::mem::size_of::<serde_json::Value>(), limit, ..Default::default() };
+    let mut value = ValueCounter {
+        bytes: std::mem::size_of::<serde_json::Value>(),
+        limit,
+        ..Default::default()
+    };
     let mut wire = AllocationCounter::new(limit);
     wire.copies = 1;
-    let owned = if value.write_all(json.as_bytes()).is_ok() { value.bytes } else { usize::MAX };
-    let encoded = if wire.write_all(json.as_bytes()).is_ok() { wire.bound() } else { usize::MAX };
+    let owned = if value.write_all(json.as_bytes()).is_ok() {
+        value.bytes
+    } else {
+        usize::MAX
+    };
+    let encoded = if wire.write_all(json.as_bytes()).is_ok() {
+        wire.bound()
+    } else {
+        usize::MAX
+    };
     (owned, encoded)
 }
 
@@ -107,31 +131,61 @@ impl std::io::Write for ValueCounter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         for &byte in bytes {
             if self.unicode_left > 0 {
-                let nibble = match byte { b'0'..=b'9' => byte - b'0', b'a'..=b'f' => byte - b'a' + 10, b'A'..=b'F' => byte - b'A' + 10, _ => return Err(std::io::Error::other("invalid JSON escape")) };
+                let nibble = match byte {
+                    b'0'..=b'9' => byte - b'0',
+                    b'a'..=b'f' => byte - b'a' + 10,
+                    b'A'..=b'F' => byte - b'A' + 10,
+                    _ => return Err(std::io::Error::other("invalid JSON escape")),
+                };
                 self.unicode = self.unicode * 16 + u16::from(nibble);
                 self.unicode_left -= 1;
                 if self.unicode_left == 0 {
                     // A surrogate pair costs six here, conservatively covering
                     // the four UTF-8 bytes in the owned string.
-                    self.bytes = self.bytes.saturating_add(if self.unicode < 0x80 { 1 } else if self.unicode < 0x800 { 2 } else { 3 });
+                    self.bytes = self.bytes.saturating_add(if self.unicode < 0x80 {
+                        1
+                    } else if self.unicode < 0x800 {
+                        2
+                    } else {
+                        3
+                    });
                 }
             } else if self.quoted {
                 if self.escaped {
                     self.escaped = false;
-                    if byte == b'u' { self.unicode_left = 4; self.unicode = 0; }
-                    else { self.bytes = self.bytes.saturating_add(1); }
-                } else if byte == b'\\' { self.escaped = true; }
-                else if byte == b'"' { self.quoted = false; }
-                else { self.bytes = self.bytes.saturating_add(1); }
-            } else if byte == b'"' { self.quoted = true; }
-            else {
-                self.bytes = self.bytes.saturating_add(if matches!(byte, b'{' | b'[' | b',' | b':') { 128 } else { 1 });
+                    if byte == b'u' {
+                        self.unicode_left = 4;
+                        self.unicode = 0;
+                    } else {
+                        self.bytes = self.bytes.saturating_add(1);
+                    }
+                } else if byte == b'\\' {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.quoted = false;
+                } else {
+                    self.bytes = self.bytes.saturating_add(1);
+                }
+            } else if byte == b'"' {
+                self.quoted = true;
+            } else {
+                self.bytes =
+                    self.bytes
+                        .saturating_add(if matches!(byte, b'{' | b'[' | b',' | b':') {
+                            128
+                        } else {
+                            1
+                        });
             }
-            if self.bytes > self.limit { return Err(std::io::Error::other("allocation bound exceeded")); }
+            if self.bytes > self.limit {
+                return Err(std::io::Error::other("allocation bound exceeded"));
+            }
         }
         Ok(bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// One path's scanner and parse space. Accepted sources, rows and a prepared
@@ -158,7 +212,10 @@ impl ProjectionAppendWorkspace {
     /// Content allowance retained by this scanner, including parse/write peak.
     /// This is distinct from the actual raw allocation reported by line_capacity.
     pub fn reserved_bytes(&self) -> usize {
-        self.holds.iter().map(protocol::ContentReservation::bytes).sum()
+        self.holds
+            .iter()
+            .map(protocol::ContentReservation::bytes)
+            .sum()
     }
 
     /// Retained encoded-line allocation. It is grown before source acceptance.
@@ -178,7 +235,8 @@ impl ProjectionAppendWorkspace {
             // later readers must not allocate it after source acceptance. The
             // other three copies cover parser/serialization and realloc peak.
             let capacity = bound.div_ceil(4);
-            self.line.try_reserve_exact(capacity.saturating_sub(self.line.len()))
+            self.line
+                .try_reserve_exact(capacity.saturating_sub(self.line.len()))
                 .map_err(|_| ChatError::ContentBudgetExceeded)?;
             self.holds.push(hold);
             self.bound = bound;
@@ -383,8 +441,8 @@ impl Serialize for JournalLine {
         let mut map = serializer.serialize_map(None)?;
         if let Some(raw) = raw.as_object() {
             for (key, value) in raw {
-                if !matches!(key.as_str(), "type" | "id" | "kind" | "source")
-                    && !(key == "payload" && payload.is_some())
+                if !(matches!(key.as_str(), "type" | "id" | "kind" | "source")
+                    || key == "payload" && payload.is_some())
                 {
                     map.serialize_entry(key, value)?;
                 }
@@ -652,9 +710,12 @@ impl ProjectionJournal {
     /// and snapshot cannot observe two different lengths while an actor emits.
     /// Freeze the first matching public association identity before source
     /// acceptance without loading unrelated journal payloads.
-    pub fn association_identity(session: &Path, parent: &Path, agent: &str,
-        budget: &std::sync::Arc<protocol::ContentBudget>)
-        -> ChatResult<(Option<String>, protocol::ContentReservation)> {
+    pub fn association_identity(
+        session: &Path,
+        parent: &Path,
+        agent: &str,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+    ) -> ChatResult<(Option<String>, protocol::ContentReservation)> {
         let _io = JOURNAL_IO.lock().unwrap_or_else(|e| e.into_inner());
         crate::projection_identity::read(&projection_path(session), parent, agent, budget)
     }
@@ -767,11 +828,15 @@ impl ProjectionJournal {
             drop(work);
             return Ok(existing);
         }
-        let hold = budget.try_reserve(1, 32768 + 2048)
+        let hold = budget
+            .try_reserve(1, 32768 + 2048)
             .map_err(|_| ChatError::ContentBudgetExceeded)?;
         let workspace = std::sync::Arc::new(Mutex::new(ProjectionAppendWorkspace {
-            path: self.path.clone(), budget: budget.clone(), holds: vec![hold],
-            bound: 0, line: Vec::new(),
+            path: self.path.clone(),
+            budget: budget.clone(),
+            holds: vec![hold],
+            bound: 0,
+            line: Vec::new(),
         }));
         {
             let mut work = workspace.lock().unwrap_or_else(|e| e.into_inner());
@@ -780,7 +845,9 @@ impl ProjectionJournal {
                 work.grow(bound)?;
             }
         }
-        append_workspaces().lock().unwrap_or_else(|e| e.into_inner())
+        append_workspaces()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(self.path.clone(), std::sync::Arc::downgrade(&workspace));
         Ok(workspace)
     }
@@ -796,8 +863,16 @@ impl ProjectionJournal {
     ) -> ChatResult<AppendWorkspace> {
         let _io = JOURNAL_IO.lock().unwrap_or_else(|e| e.into_inner());
         let workspace = self.prepare_append_workspace_locked(budget, existing)?;
-        let row = BorrowedLine { ty: "record", id, kind, source, payload: Some(payload) };
-        workspace.lock().unwrap_or_else(|e| e.into_inner())
+        let row = BorrowedLine {
+            ty: "record",
+            id,
+            kind,
+            source,
+            payload: Some(payload),
+        };
+        workspace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .grow(allocation_bound(&row, budget.snapshot().max_bytes).saturating_add(4))?;
         Ok(workspace)
     }
@@ -848,7 +923,7 @@ impl ProjectionJournal {
             let mut first = true;
             while reader.read_until(b'\n', line)? != 0 {
                 if first {
-                    let header: Header = serde_json::from_slice(&line)?;
+                    let header: Header = serde_json::from_slice(line)?;
                     if header.schema_version > SCHEMA_VERSION {
                         return Err(ChatError::UnsupportedSchema {
                             found: header.schema_version,
@@ -857,7 +932,7 @@ impl ProjectionJournal {
                     }
                     first = false;
                 } else if !line.iter().all(u8::is_ascii_whitespace) {
-                    let identity: Value = serde_json::from_slice(&line)?;
+                    let identity: Value = serde_json::from_slice(line)?;
                     existing |= identity["type"].as_str() == Some("record")
                         && identity["id"].as_str() == Some(id);
                 }
@@ -1066,16 +1141,30 @@ mod once_tests {
         use std::io::Write;
         for text in ["\0".repeat(8192), "\"\\\n\t中文🙂".repeat(128)] {
             let encoded = serde_json::to_vec(&text).unwrap();
-            let mut value = ValueCounter { bytes: std::mem::size_of::<Value>(), limit: usize::MAX, ..Default::default() };
-            for byte in &encoded { value.write_all(std::slice::from_ref(byte)).unwrap(); }
+            let mut value = ValueCounter {
+                bytes: std::mem::size_of::<Value>(),
+                limit: usize::MAX,
+                ..Default::default()
+            };
+            for byte in &encoded {
+                value.write_all(std::slice::from_ref(byte)).unwrap();
+            }
             assert_eq!(value.bytes, std::mem::size_of::<Value>() + text.len());
             assert_eq!(projection_value_bound(&text, usize::MAX), value.bytes);
             assert_eq!(projection_wire_bound(&text, usize::MAX), encoded.len());
-            assert_eq!(projection_shape_bounds(std::str::from_utf8(&encoded).unwrap(), usize::MAX), (value.bytes, encoded.len()));
+            assert_eq!(
+                projection_shape_bounds(std::str::from_utf8(&encoded).unwrap(), usize::MAX),
+                (value.bytes, encoded.len())
+            );
             assert_eq!(projection_value_bound(&text, text.len() - 1), usize::MAX);
         }
-        let mut surrogate = ValueCounter { limit: usize::MAX, ..Default::default() };
-        for byte in br#""\ud83d\ude00""# { surrogate.write_all(std::slice::from_ref(byte)).unwrap(); }
+        let mut surrogate = ValueCounter {
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        for byte in br#""\ud83d\ude00""# {
+            surrogate.write_all(std::slice::from_ref(byte)).unwrap();
+        }
         assert!(surrogate.bytes >= "🙂".len());
     }
 
@@ -1084,34 +1173,77 @@ mod once_tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = ProjectionJournal::open(&dir.path().join("owned.jsonl")).unwrap();
         let budget = protocol::ContentBudget::new(32, 1024 * 1024);
-        let source = DisplaySource { owner: protocol::ExecutionOwner {
-            session_id: "owned".into(), executor_id: None, turn_id: None,
-        }, history_epoch: 0 };
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "owned".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            history_epoch: 0,
+        };
         let payload = serde_json::json!({"text": "x".repeat(16384)});
-        let work = journal.prepare_public_append("row", DisplayKind::Assistant,
-            &source, &payload, &budget, None).unwrap();
-        assert!(work.lock().unwrap().line.capacity() >= 16384,
-            "a retained scan bound must own its actual line buffer before the source is accepted");
+        let work = journal
+            .prepare_public_append(
+                "row",
+                DisplayKind::Assistant,
+                &source,
+                &payload,
+                &budget,
+                None,
+            )
+            .unwrap();
+        assert!(
+            work.lock().unwrap().line.capacity() >= 16384,
+            "a retained scan bound must own its actual line buffer before the source is accepted"
+        );
         let bytes = budget.snapshot().bytes;
         for _ in 0..100 {
-            let same = journal.prepare_public_append("row", DisplayKind::Assistant,
-                &source, &payload, &budget, None).unwrap();
+            let same = journal
+                .prepare_public_append(
+                    "row",
+                    DisplayKind::Assistant,
+                    &source,
+                    &payload,
+                    &budget,
+                    None,
+                )
+                .unwrap();
             assert!(std::sync::Arc::ptr_eq(&work, &same));
             drop(same);
-            assert_eq!(budget.snapshot().bytes, bytes,
-                "abandoned same-sized candidates cannot accumulate scanner reservations");
+            assert_eq!(
+                budget.snapshot().bytes,
+                bytes,
+                "abandoned same-sized candidates cannot accumulate scanner reservations"
+            );
         }
         let before_capacity = work.lock().unwrap().line_capacity();
         let before_bound = work.lock().unwrap().bound;
         let state = budget.snapshot();
-        let pressure = budget.try_reserve(0, state.max_bytes - state.bytes).unwrap();
-        assert!(journal.prepare_public_append("larger", DisplayKind::Assistant,
-            &source, &serde_json::json!({"text": "x".repeat(32768)}), &budget, None).is_err());
+        let pressure = budget
+            .try_reserve(0, state.max_bytes - state.bytes)
+            .unwrap();
+        assert!(journal
+            .prepare_public_append(
+                "larger",
+                DisplayKind::Assistant,
+                &source,
+                &serde_json::json!({"text": "x".repeat(32768)}),
+                &budget,
+                None
+            )
+            .is_err());
         assert_eq!(work.lock().unwrap().line_capacity(), before_capacity);
         assert_eq!(work.lock().unwrap().bound, before_bound);
         drop(pressure);
-        assert_eq!(budget.snapshot().bytes, bytes, "failed growth publishes no partial owner");
-        assert!(!journal.path.exists(), "preparing abandoned candidates writes no history");
+        assert_eq!(
+            budget.snapshot().bytes,
+            bytes,
+            "failed growth publishes no partial owner"
+        );
+        assert!(
+            !journal.path.exists(),
+            "preparing abandoned candidates writes no history"
+        );
         drop(work);
         assert_eq!(budget.snapshot().bytes, 0);
     }
@@ -1121,26 +1253,62 @@ mod once_tests {
         for final_newline in [true, false] {
             let dir = tempfile::tempdir().unwrap();
             let journal = ProjectionJournal::open(&dir.path().join("separators.jsonl")).unwrap();
-            let mut original = b"{\"schema_version\":1}\n{\"type\":\"future\",\"payload\":[1,2]}".to_vec();
-            if final_newline { original.push(b'\n'); }
+            let mut original =
+                b"{\"schema_version\":1}\n{\"type\":\"future\",\"payload\":[1,2]}".to_vec();
+            if final_newline {
+                original.push(b'\n');
+            }
             std::fs::write(&journal.path, &original).unwrap();
             let budget = protocol::ContentBudget::new(32, 1024 * 1024);
-            let source = DisplaySource { owner: protocol::ExecutionOwner {
-                session_id: "separators".into(), executor_id: None, turn_id: None,
-            }, history_epoch: 0 };
+            let source = DisplaySource {
+                owner: protocol::ExecutionOwner {
+                    session_id: "separators".into(),
+                    executor_id: None,
+                    turn_id: None,
+                },
+                history_epoch: 0,
+            };
             for id in ["first", "second"] {
-                journal.append_public_once(id, DisplayKind::Assistant, &source,
-                    &serde_json::json!({"text":id}), &budget).unwrap();
+                journal
+                    .append_public_once(
+                        id,
+                        DisplayKind::Assistant,
+                        &source,
+                        &serde_json::json!({"text":id}),
+                        &budget,
+                    )
+                    .unwrap();
             }
             let written = std::fs::read(&journal.path).unwrap();
-            assert!(written.starts_with(&original), "all unknown existing bytes are retained");
+            assert!(
+                written.starts_with(&original),
+                "all unknown existing bytes are retained"
+            );
             let text = std::str::from_utf8(&written).unwrap();
             let lines: Vec<_> = text.lines().collect();
-            assert_eq!(lines.len(), 6, "two original lines and exactly reserve/record per append");
-            for line in lines { serde_json::from_str::<Value>(line).expect("every physical JSONL row is JSON, never an inserted empty line"); }
-            journal.append_public_once("second", DisplayKind::Assistant, &source,
-                &serde_json::json!({"text":"second"}), &budget).unwrap();
-            assert_eq!(std::fs::read(&journal.path).unwrap(), written, "same ID retry remains byte-identical");
+            assert_eq!(
+                lines.len(),
+                6,
+                "two original lines and exactly reserve/record per append"
+            );
+            for line in lines {
+                serde_json::from_str::<Value>(line)
+                    .expect("every physical JSONL row is JSON, never an inserted empty line");
+            }
+            journal
+                .append_public_once(
+                    "second",
+                    DisplayKind::Assistant,
+                    &source,
+                    &serde_json::json!({"text":"second"}),
+                    &budget,
+                )
+                .unwrap();
+            assert_eq!(
+                std::fs::read(&journal.path).unwrap(),
+                written,
+                "same ID retry remains byte-identical"
+            );
             assert_eq!(budget.snapshot().bytes, 0);
         }
     }

@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use mcp::{
-    McpElicitation, McpElicitationReply, McpInteractionError, McpInteractionHandler, McpSource,
+    McpElicitation, McpElicitationReply, McpElicitationScope, McpInteractionError,
+    McpInteractionHandler, McpSource,
 };
-use protocol::{ContentBudget, ExecutionOwner};
+use protocol::{ContentBudget, ContentReservation, ExecutionOwner};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use tools::interaction::{
@@ -21,12 +22,162 @@ use crate::resources::{turn_key, TurnKey};
 use crate::session::SessionPermit;
 use crate::transport::{ClientMethod, ConnectionId, ResourceOwner};
 
-const SECURE_ENTRY_URL: &str = "https://nanobuild.invalid/secure-elicitation";
+/// An explicitly configured, HTTPS-only entry for an out-of-band login flow.
+/// Consent to open it does not itself authenticate the connection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecureEntryUrl(Arc<str>);
+
+impl SecureEntryUrl {
+    pub fn parse(value: &str) -> crate::AcpResult<Self> {
+        let authority = value
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split(['/', '?', '#']).next());
+        if value.len() > 8192
+            || value
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+            || authority.is_none_or(|part| part.is_empty() || part.contains('@'))
+            || sampler::validate_http_url(value).is_err()
+        {
+            return Err(crate::ProtocolError::invalid_params(
+                "invalid secure entry URL",
+            ));
+        }
+        Ok(Self(Arc::from(value)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecureEntryUrl {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SecureEntryUrl([redacted])")
+    }
+}
 static NEXT_ELICITATION: AtomicU64 = AtomicU64::new(1);
 
+// Each node owns its id and reservation, so removing a slot cannot refund
+// storage still retained in a Vec's spare capacity or in another snapshot.
 struct UrlSlot {
+    token: u64,
     id: String,
     consented: bool,
+    mcp_owner: Option<McpUrlOwner>,
+    next: Option<Box<UrlSlot>>,
+    _storage: ContentReservation,
+}
+
+struct McpUrlOwner {
+    source: McpSource,
+    scope: McpElicitationScope,
+    server_id: String,
+}
+
+#[derive(Default)]
+struct UrlSlots {
+    first: Option<Box<UrlSlot>>,
+    len: usize,
+}
+
+impl UrlSlots {
+    fn find(&self, id: &str) -> Option<&UrlSlot> {
+        let mut current = self.first.as_deref();
+        while let Some(slot) = current {
+            if slot.id == id {
+                return Some(slot);
+            }
+            current = slot.next.as_deref();
+        }
+        None
+    }
+
+    fn find_mcp(
+        &self,
+        source: &McpSource,
+        scope: McpElicitationScope,
+        id: &str,
+    ) -> Option<&UrlSlot> {
+        let mut current = self.first.as_deref();
+        while let Some(slot) = current {
+            if slot.mcp_owner.as_ref().is_some_and(|owner| {
+                owner.source == *source && owner.scope == scope && owner.server_id == id
+            }) {
+                return Some(slot);
+            }
+            current = slot.next.as_deref();
+        }
+        None
+    }
+
+    fn find_mut(&mut self, token: u64) -> Option<&mut UrlSlot> {
+        let mut current = self.first.as_deref_mut();
+        while let Some(slot) = current {
+            if slot.token == token {
+                return Some(slot);
+            }
+            current = slot.next.as_deref_mut();
+        }
+        None
+    }
+
+    fn remove_connection(&mut self, source: &McpSource, connection: u64) {
+        let mut link = &mut self.first;
+        while link.is_some() {
+            let matches = link.as_ref().is_some_and(|slot| {
+                slot.mcp_owner.as_ref().is_some_and(|owner| {
+                    owner.source == *source && owner.scope.connection == connection
+                })
+            });
+            if matches {
+                let mut removed = link.take().expect("matched slot");
+                *link = removed.next.take();
+                self.len -= 1;
+            } else {
+                link = &mut link.as_mut().expect("checked slot").next;
+            }
+        }
+    }
+
+    fn remove(&mut self, token: u64) {
+        let mut link = &mut self.first;
+        while link.is_some() {
+            if link.as_ref().is_some_and(|slot| slot.token == token) {
+                let mut removed = link.take().expect("matched slot");
+                *link = removed.next.take();
+                self.len -= 1;
+                return;
+            }
+            link = &mut link.as_mut().expect("checked slot").next;
+        }
+    }
+}
+
+impl Drop for UrlSlots {
+    fn drop(&mut self) {
+        while let Some(mut slot) = self.first.take() {
+            self.first = slot.next.take();
+        }
+    }
+}
+
+// A dropped request must retire its own unconsented slot even when its future
+// is cancelled between dispatch and the client's answer.
+struct PendingUrlSlot<'a> {
+    slots: &'a Mutex<UrlSlots>,
+    token: u64,
+    pending: bool,
+}
+impl Drop for PendingUrlSlot<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            self.slots
+                .lock()
+                .expect("url elicitation")
+                .remove(self.token);
+        }
+    }
 }
 
 struct BoundTurn {
@@ -34,15 +185,28 @@ struct BoundTurn {
     cancel: CancellationToken,
 }
 
+struct ActiveInteraction<'a> {
+    owner: &'a AcpInteraction,
+    key: String,
+    notifier: Option<Arc<dyn InteractionNotifier>>,
+}
+impl Drop for ActiveInteraction<'_> {
+    fn drop(&mut self) {
+        self.owner.close_key(&self.key, self.notifier.take());
+    }
+}
+
 pub(crate) struct AcpInteraction {
     permit: Arc<SessionPermit>,
     peer: ClientPeer,
     connection: ConnectionId,
     capabilities: Value,
+    secure_entry_url: Option<SecureEntryUrl>,
     shutdown: CancellationToken,
     notifier: Mutex<Option<Arc<dyn InteractionNotifier>>>,
     turns: Mutex<HashMap<TurnKey, BoundTurn>>,
-    urls: Mutex<Vec<UrlSlot>>,
+    urls: Mutex<UrlSlots>,
+    url_limit: usize,
     budget: Arc<ContentBudget>,
 }
 
@@ -52,18 +216,22 @@ impl AcpInteraction {
         peer: ClientPeer,
         connection: ConnectionId,
         capabilities: Value,
+        secure_entry_url: Option<SecureEntryUrl>,
         shutdown: CancellationToken,
         budget: Arc<ContentBudget>,
     ) -> Self {
+        let url_limit = peer.permissions_per_session();
         Self {
             permit,
             peer,
             connection,
             capabilities,
+            secure_entry_url,
             shutdown,
             notifier: Mutex::new(None),
             turns: Mutex::new(HashMap::new()),
-            urls: Mutex::new(Vec::new()),
+            urls: Mutex::new(UrlSlots::default()),
+            url_limit,
             budget,
         }
     }
@@ -112,12 +280,25 @@ impl AcpInteraction {
     fn open_key(&self) -> (String, Option<Arc<dyn InteractionNotifier>>) {
         let key = format!("elicitation:{}", self.fresh_id());
         let notifier = self.notifier.lock().expect("interaction notifier").clone();
-        if let Some(notifier) = &notifier { notifier.opened(&key); }
+        if let Some(notifier) = &notifier {
+            notifier.opened(&key);
+        }
         (key, notifier)
     }
 
     fn close_key(&self, key: &str, notifier: Option<Arc<dyn InteractionNotifier>>) {
-        if let Some(notifier) = notifier { notifier.closed(key); }
+        if let Some(notifier) = notifier {
+            notifier.closed(key);
+        }
+    }
+
+    fn active_interaction(&self) -> ActiveInteraction<'_> {
+        let (key, notifier) = self.open_key();
+        ActiveInteraction {
+            owner: self,
+            key,
+            notifier,
+        }
     }
 
     async fn request(
@@ -171,7 +352,7 @@ impl AcpInteraction {
             });
         }
         let snapshot = self.snapshot_turns();
-        let (key, notifier) = self.open_key();
+        let active = self.active_interaction();
         let params = json!({
             "mode": "form",
             "message": message,
@@ -180,7 +361,7 @@ impl AcpInteraction {
         });
         let validate_cancel = cancel.clone();
         let result = self.request(params, cancel).await;
-        self.close_key(&key, notifier);
+        drop(active);
         let value = result?;
         if !self.turns_live(&snapshot) || self.shutdown.is_cancelled() {
             return Err(InteractionError::Cancelled);
@@ -202,12 +383,17 @@ impl AcpInteraction {
         }
     }
 
+    pub(crate) fn clear_urls(&self) {
+        *self.urls.lock().expect("url elicitation") = UrlSlots::default();
+    }
+
     async fn ask_url(
         &self,
         message: &str,
         url: String,
         elicitation_id: String,
         cancel: CancellationToken,
+        mcp_owner: Option<McpUrlOwner>,
     ) -> Result<UserAnswer, InteractionError> {
         if !self.url_capable() {
             return Err(InteractionError::UnsupportedMode);
@@ -215,18 +401,55 @@ impl AcpInteraction {
         if url.is_empty() || elicitation_id.is_empty() {
             return Err(InteractionError::InvalidParams);
         }
-        {
-            let mut slots = self.urls.lock().expect("url elicitation");
-            if slots.iter().any(|slot| slot.id == elicitation_id) {
-                return Err(InteractionError::InvalidParams);
-            }
-            slots.push(UrlSlot {
-                id: elicitation_id.clone(),
-                consented: false,
-            });
-        }
+        let token = NEXT_ELICITATION.fetch_add(1, Ordering::Relaxed);
+        let revoked = {
+            let authority = self.peer.interactions.lock();
+            let revoked = authority.revocation.clone();
+            self.permit
+                .while_live(|| {
+                    let mut slots = self.urls.lock().expect("url elicitation");
+                    if slots.find(&elicitation_id).is_some() {
+                        return Err(InteractionError::InvalidParams);
+                    }
+                    if slots.len >= self.url_limit {
+                        return Err(InteractionError::BudgetExceeded);
+                    }
+                    let owner_bytes = mcp_owner.as_ref().map_or(0, |owner| {
+                        owner
+                            .source
+                            .server
+                            .capacity()
+                            .saturating_add(owner.source.session_id.capacity())
+                            .saturating_add(owner.server_id.capacity())
+                    });
+                    let bytes = std::mem::size_of::<UrlSlot>()
+                        .saturating_add(elicitation_id.len())
+                        .saturating_add(owner_bytes);
+                    let storage = self
+                        .budget
+                        .try_reserve(1, bytes)
+                        .map_err(|_| InteractionError::BudgetExceeded)?;
+                    slots.first = Some(Box::new(UrlSlot {
+                        token,
+                        id: elicitation_id.clone(),
+                        consented: false,
+                        mcp_owner,
+                        next: slots.first.take(),
+                        _storage: storage,
+                    }));
+                    slots.len += 1;
+                    Ok(())
+                })
+                .unwrap_or(Err(InteractionError::Cancelled))?;
+            revoked
+        };
+        let mut slot = PendingUrlSlot {
+            slots: &self.urls,
+            token,
+            pending: true,
+        };
         let snapshot = self.snapshot_turns();
-        let (key, notifier) = self.open_key();
+        let active = self.active_interaction();
         let params = json!({
             "mode": "url",
             "message": message,
@@ -234,52 +457,42 @@ impl AcpInteraction {
             "elicitationId": elicitation_id,
             "url": url,
         });
-        let result = self.request(params, cancel).await;
-        self.close_key(&key, notifier);
-        let value = match result {
-            Ok(value) => value,
-            Err(error) => {
-                self.urls
-                    .lock()
-                    .expect("url elicitation")
-                    .retain(|slot| slot.id != elicitation_id);
-                return Err(error);
-            }
+        let result = tokio::select! {
+            biased;
+            _ = revoked.cancelled() => Err(InteractionError::Cancelled),
+            result = self.request(params, cancel) => result,
         };
+        drop(active);
+        let value = result?;
         if !self.turns_live(&snapshot) || self.shutdown.is_cancelled() {
-            self.urls
-                .lock()
-                .expect("url elicitation")
-                .retain(|slot| slot.id != elicitation_id);
             return Err(InteractionError::Cancelled);
         }
         match action_of(&value) {
             "accept" => {
-                if let Some(slot) = self
-                    .urls
-                    .lock()
-                    .expect("url elicitation")
-                    .iter_mut()
-                    .find(|slot| slot.id == elicitation_id)
-                {
-                    slot.consented = true;
+                let _authority = self.peer.interactions.lock();
+                if revoked.is_cancelled() {
+                    return Err(InteractionError::Cancelled);
                 }
+                let accepted = self
+                    .permit
+                    .while_live(|| {
+                        let mut slots = self.urls.lock().expect("url elicitation");
+                        if let Some(entry) = slots.find_mut(token) {
+                            entry.consented = true;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !accepted {
+                    return Err(InteractionError::Cancelled);
+                }
+                slot.pending = false;
                 Ok(UserAnswer::UrlAccepted { elicitation_id })
             }
-            "decline" => {
-                self.urls
-                    .lock()
-                    .expect("url elicitation")
-                    .retain(|slot| slot.id != elicitation_id);
-                Ok(UserAnswer::Decline)
-            }
-            "cancel" => {
-                self.urls
-                    .lock()
-                    .expect("url elicitation")
-                    .retain(|slot| slot.id != elicitation_id);
-                Ok(UserAnswer::Cancel)
-            }
+            "decline" => Ok(UserAnswer::Decline),
+            "cancel" => Ok(UserAnswer::Cancel),
             _ => Err(InteractionError::InvalidAnswer),
         }
     }
@@ -359,15 +572,18 @@ impl InteractionHandle for AcpInteraction {
                 message,
                 ..
             } => {
-                if !self.url_capable() {
-                    return Err(InteractionError::InvalidParams);
-                }
+                let entry = self
+                    .secure_entry_url
+                    .as_ref()
+                    .filter(|_| self.url_capable())
+                    .ok_or(InteractionError::SecureInteractionUnavailable)?;
                 let elicitation_id = self.fresh_id();
                 self.ask_url(
                     &message,
-                    SECURE_ENTRY_URL.to_string(),
+                    entry.as_str().to_owned(),
                     elicitation_id,
                     cancel,
+                    None,
                 )
                 .await
             }
@@ -379,7 +595,10 @@ impl InteractionHandle for AcpInteraction {
                 url,
                 elicitation_id,
                 ..
-            } => self.ask_url(&message, url, elicitation_id, cancel).await,
+            } => {
+                self.ask_url(&message, url, elicitation_id, cancel, None)
+                    .await
+            }
         }
     }
 
@@ -422,36 +641,42 @@ impl InteractionHandle for AcpInteraction {
         self.urls
             .lock()
             .expect("url elicitation")
-            .iter()
-            .any(|slot| slot.id == elicitation_id && slot.consented)
+            .find(elicitation_id)
+            .is_some_and(|slot| slot.consented)
     }
 
     fn complete_url(&self, elicitation_id: &str) -> bool {
-        let mut slots = self.urls.lock().expect("url elicitation");
-        let Some(index) = slots
-            .iter()
-            .position(|slot| slot.id == elicitation_id && slot.consented)
-        else {
-            return false;
-        };
-        let id = slots[index].id.clone();
-        if self
-            .peer
-            .notify("elicitation/complete", json!({"elicitationId": id}))
-            .is_err()
-        {
-            return false;
-        }
-        slots.remove(index);
-        true
+        let _authority = self.peer.interactions.lock();
+        self.permit
+            .while_live(|| {
+                if self.shutdown.is_cancelled() {
+                    return false;
+                }
+                let mut slots = self.urls.lock().expect("url elicitation");
+                let Some(entry) = slots.find(elicitation_id).filter(|slot| slot.consented) else {
+                    return false;
+                };
+                let token = entry.token;
+                let id = entry.id.clone();
+                if self
+                    .peer
+                    .notify("elicitation/complete", json!({"elicitationId": id}))
+                    .is_err()
+                {
+                    return false;
+                }
+                slots.remove(token);
+                true
+            })
+            .unwrap_or(false)
     }
 }
 
-#[async_trait]
-impl McpInteractionHandler for AcpInteraction {
-    async fn elicit(
+impl AcpInteraction {
+    async fn elicit_mcp(
         &self,
-        _source: McpSource,
+        source: McpSource,
+        scope: Option<McpElicitationScope>,
         request: McpElicitation,
         cancel: CancellationToken,
     ) -> Result<McpElicitationReply, McpInteractionError> {
@@ -531,18 +756,19 @@ impl McpInteractionHandler for AcpInteraction {
                 if !self.url_capable() || url.is_empty() || elicitation_id.is_empty() {
                     return Ok(decline);
                 }
-                let answer = self
-                    .ask(
-                        UserQuestion::Url {
-                            message,
-                            url,
-                            elicitation_id,
-                            sensitivity: Sensitivity::Ordinary,
-                        },
-                        cancel,
-                    )
-                    .await
-                    .map_err(map_error)?;
+                let answer = if let Some(scope) = scope {
+                    let owner = McpUrlOwner {
+                        source,
+                        scope,
+                        server_id: elicitation_id,
+                    };
+                    self.ask_url(&message, url, self.fresh_id(), cancel, Some(owner))
+                        .await
+                } else {
+                    self.ask_url(&message, url, elicitation_id, cancel, None)
+                        .await
+                }
+                .map_err(map_error)?;
                 match answer {
                     UserAnswer::UrlAccepted { .. } => Ok(McpElicitationReply {
                         request_id,
@@ -563,6 +789,64 @@ impl McpInteractionHandler for AcpInteraction {
     }
 }
 
+#[async_trait]
+impl McpInteractionHandler for AcpInteraction {
+    async fn elicit(
+        &self,
+        source: McpSource,
+        request: McpElicitation,
+        cancel: CancellationToken,
+    ) -> Result<McpElicitationReply, McpInteractionError> {
+        self.elicit_mcp(source, None, request, cancel).await
+    }
+
+    async fn elicit_scoped(
+        &self,
+        source: McpSource,
+        scope: McpElicitationScope,
+        request: McpElicitation,
+        cancel: CancellationToken,
+    ) -> Result<McpElicitationReply, McpInteractionError> {
+        self.elicit_mcp(source, Some(scope), request, cancel).await
+    }
+
+    fn connection_closed(&self, source: &McpSource, connection: u64) {
+        self.urls
+            .lock()
+            .expect("url elicitation")
+            .remove_connection(source, connection);
+    }
+
+    fn url_completed(&self, source: &McpSource, scope: McpElicitationScope, id: &str) -> bool {
+        let _authority = self.peer.interactions.lock();
+        self.permit
+            .while_live(|| {
+                if self.shutdown.is_cancelled() {
+                    return false;
+                }
+                let mut slots = self.urls.lock().expect("url elicitation");
+                let Some(slot) = slots
+                    .find_mcp(source, scope, id)
+                    .filter(|slot| slot.consented)
+                else {
+                    return false;
+                };
+                let token = slot.token;
+                let acp_id = slot.id.clone();
+                if self
+                    .peer
+                    .notify("elicitation/complete", json!({"elicitationId": acp_id}))
+                    .is_err()
+                {
+                    return false;
+                }
+                slots.remove(token);
+                true
+            })
+            .unwrap_or(false)
+    }
+}
+
 fn map_error(error: InteractionError) -> McpInteractionError {
     match error {
         InteractionError::Cancelled => McpInteractionError::Cancelled,
@@ -580,64 +864,128 @@ mod source_owner_tests {
     }
     impl InteractionNotifier for RecordingNotifier {
         fn opened(&self, _: &str) {
-            self.calls.lock().unwrap().push((self.source.display_source().owner.turn_id.clone().unwrap(), true));
+            self.calls.lock().unwrap().push((
+                self.source.display_source().owner.turn_id.clone().unwrap(),
+                true,
+            ));
         }
         fn closed(&self, _: &str) {
-            self.calls.lock().unwrap().push((self.source.display_source().owner.turn_id.clone().unwrap(), false));
+            self.calls.lock().unwrap().push((
+                self.source.display_source().owner.turn_id.clone().unwrap(),
+                false,
+            ));
         }
     }
 
     #[tokio::test]
     async fn paid_source_interaction_request_keeps_its_notifier_across_new_turn_and_clear() {
         let home = tempfile::tempdir().unwrap();
-        let storage = crate::SessionStorageLayout { root: home.path().to_path_buf() };
+        let storage = crate::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
         let shutdown = CancellationToken::new();
-        let gateway = crate::Gateway::new(Arc::new(crate::ShellSessionFactory::new(storage.clone())), crate::AcpServerOptions {
-            limits: crate::ServerLimits::default(), storage,
-            workspace: crate::WorkspaceProfile { namespace: "source-notifier".into(), writable_roots: vec![] },
-            shutdown: shutdown.clone(),
-        });
+        let gateway = crate::Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            crate::AcpServerOptions {
+                limits: crate::ServerLimits::default(),
+                storage,
+                workspace: crate::WorkspaceProfile {
+                    namespace: "source-notifier".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: shutdown.clone(),
+            },
+        );
         let budget = ContentBudget::new(32, 64 * 1024);
-        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| shell::EventProcessingEstimate { workspace_items: 0,
-            workspace_bytes: 0, retained_growth: 0,
-        }).unwrap();
+        let admission = shell::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            shell::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 0,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
         let (sender, mut receiver) = shell::session_event_channel();
         sender.bind_identity("session", "executor", &home.path().join("identity"), 7);
-        let sender = sender.with_policy(shell::EventDeliveryPolicy::ReliablePrepared(budget.clone(), admission.clone()));
-        let interaction = AcpInteraction::new(Arc::new(SessionPermit::default()), gateway.peer(), gateway.connection_id(),
-            Value::Null, shutdown.clone(), budget.clone());
+        let sender = sender.with_policy(shell::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let interaction = AcpInteraction::new(
+            Arc::new(SessionPermit::default()),
+            gateway.peer(),
+            gateway.connection_id(),
+            Value::Null,
+            None,
+            shutdown.clone(),
+            budget.clone(),
+        );
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let owner = |turn: &str| ExecutionOwner { session_id: "session".into(), executor_id: Some("executor".into()), turn_id: Some(turn.into()) };
+        let owner = |turn: &str| ExecutionOwner {
+            session_id: "session".into(),
+            executor_id: Some("executor".into()),
+            turn_id: Some(turn.into()),
+        };
         sender.set_turn("A");
-        sender.send(shell::SessionEvent::Notice { text: "A".into() }).unwrap();
+        sender
+            .send(shell::SessionEvent::Notice { text: "A".into() })
+            .unwrap();
         receiver.recv().await.unwrap();
         let a = receiver.last_source().unwrap();
         let weak_a = Arc::downgrade(&a);
         receiver.finish_write();
         interaction.bind_turn(&owner("A"), 1, &CancellationToken::new());
-        interaction.attach_notifier(Arc::new(RecordingNotifier { source: a, calls: calls.clone() }));
+        interaction.attach_notifier(Arc::new(RecordingNotifier {
+            source: a,
+            calls: calls.clone(),
+        }));
         let (key_a, request_a) = interaction.open_key();
         sender.set_turn("B");
-        sender.send(shell::SessionEvent::Notice { text: "B".into() }).unwrap();
+        sender
+            .send(shell::SessionEvent::Notice { text: "B".into() })
+            .unwrap();
         receiver.recv().await.unwrap();
         let b = receiver.last_source().unwrap();
         let weak_b = Arc::downgrade(&b);
         receiver.finish_write();
         interaction.bind_turn(&owner("B"), 2, &CancellationToken::new());
-        interaction.attach_notifier(Arc::new(RecordingNotifier { source: b, calls: calls.clone() }));
+        interaction.attach_notifier(Arc::new(RecordingNotifier {
+            source: b,
+            calls: calls.clone(),
+        }));
         interaction.clear_turn(&owner("A"), 1);
-        assert!(weak_a.upgrade().is_some(), "old request remains a real source owner after its cache is replaced");
+        assert!(
+            weak_a.upgrade().is_some(),
+            "old request remains a real source owner after its cache is replaced"
+        );
         let (key_b, request_b) = interaction.open_key();
         interaction.close_key(&key_a, request_a);
-        assert!(weak_a.upgrade().is_none(), "old source retires only when its actual request owner closes");
+        assert!(
+            weak_a.upgrade().is_none(),
+            "old source retires only when its actual request owner closes"
+        );
         interaction.clear_turn(&owner("B"), 1);
-        assert!(interaction.notifier.lock().unwrap().is_some(), "stale clear cannot remove B's callback");
+        assert!(
+            interaction.notifier.lock().unwrap().is_some(),
+            "stale clear cannot remove B's callback"
+        );
         interaction.clear_turn(&owner("B"), 2);
         assert!(interaction.notifier.lock().unwrap().is_none());
-        assert!(weak_b.upgrade().is_some(), "B request still owns its source after cache retirement");
+        assert!(
+            weak_b.upgrade().is_some(),
+            "B request still owns its source after cache retirement"
+        );
         interaction.close_key(&key_b, request_b);
         assert!(weak_b.upgrade().is_none());
-        assert_eq!(*calls.lock().unwrap(), vec![("A".into(), true), ("B".into(), true), ("A".into(), false), ("B".into(), false)]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("A".into(), true),
+                ("B".into(), true),
+                ("A".into(), false),
+                ("B".into(), false)
+            ]
+        );
         drop((interaction, sender, receiver, admission));
         assert_eq!(budget.snapshot().bytes, 0);
         shutdown.cancel();

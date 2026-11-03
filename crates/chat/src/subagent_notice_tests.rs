@@ -684,20 +684,45 @@ async fn owned_notice_short_write_latches_failure_before_next_append() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("owned-notice.jsonl");
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
-    let chat = ChatStateHandle::spawn_with_environment_budget(path.clone(), "sys".into(), None, Some(budget.clone())).await.unwrap();
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        path.clone(),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
     let workspace = protocol::ContentWorkspace::reserve_with_items(&budget, 1, 16 * 1024).unwrap();
-    let content = workspace.take(1, "agent".len() + "seg".len() + "body".len()).unwrap();
-    let payload = protocol::SubagentNoticePayload { draft: draft("agent", "seg", "body"), content: Some(content), workspace: Some(workspace.clone()) };
+    let content = workspace
+        .take(1, "agent".len() + "seg".len() + "body".len())
+        .unwrap();
+    let payload = protocol::SubagentNoticePayload {
+        draft: draft("agent", "seg", "body"),
+        content: Some(content),
+        workspace: Some(workspace.clone()),
+    };
     let original = std::fs::read(&path).unwrap();
     crate::persist_fault::fail_short_append_for(path.clone());
-    let failure = chat.append_subagent_notice_owned(payload).await.unwrap_err();
+    let failure = chat
+        .append_subagent_notice_owned(payload)
+        .await
+        .unwrap_err();
     assert!(failure.to_string().contains("injected short write"));
     let partial = std::fs::read(&path).unwrap();
     assert!(partial.starts_with(&original) && partial.len() > original.len());
     assert_ne!(partial.last().copied(), Some(b'\n'));
-    let next = chat.append_subagent_notice(draft("agent", "next", "must not append")).await;
-    assert!(matches!(next, Err(ChatError::PersistenceFailed(_))), "real short write must latch the actor failure: {next:?}");
-    assert_eq!(std::fs::read(&path).unwrap(), partial, "a failed native append must not grant a notice receipt or append after the damaged line");
+    let next = chat
+        .append_subagent_notice(draft("agent", "next", "must not append"))
+        .await;
+    assert!(
+        matches!(next, Err(ChatError::PersistenceFailed(_))),
+        "real short write must latch the actor failure: {next:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        partial,
+        "a failed native append must not grant a notice receipt or append after the damaged line"
+    );
     let _ = chat.shutdown_history().await;
     drop((chat, workspace));
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
@@ -706,9 +731,12 @@ async fn owned_notice_short_write_latches_failure_before_next_append() {
 fn notice_workspace_available(workspace: &Arc<protocol::ContentWorkspace>, limit: usize) -> usize {
     let (mut low, mut high) = (0, limit);
     while low < high {
-        let mid = low + (high - low + 1) / 2;
+        let mid = low + (high - low).div_ceil(2);
         match workspace.take(0, mid) {
-            Ok(probe) => { drop(probe); low = mid; }
+            Ok(probe) => {
+                drop(probe);
+                low = mid;
+            }
             Err(_) => high = mid - 1,
         }
     }
@@ -719,22 +747,50 @@ fn notice_workspace_available(workspace: &Arc<protocol::ContentWorkspace>, limit
 async fn owned_notice_failure_repeated_oversized_returns_unused_growth_to_its_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let budget = protocol::ContentBudget::new(32, 512 * 1024 * 1024);
-    let chat = ChatStateHandle::spawn_with_environment_budget(dir.path().join("oversized.jsonl"), "sys".into(), None, Some(budget.clone())).await.unwrap();
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        dir.path().join("oversized.jsonl"),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
     let body_len = 16 * 1024 * 1024;
-    let workspace = protocol::ContentWorkspace::reserve_with_items(&budget, 1, body_len + 8 * crate::native_history_growth_bytes()).unwrap();
+    let workspace = protocol::ContentWorkspace::reserve_with_items(
+        &budget,
+        1,
+        body_len + 8 * crate::native_history_growth_bytes(),
+    )
+    .unwrap();
     let mut available = Vec::new();
     for _ in 0..3 {
         let content = workspace.take(1, body_len + 8).unwrap();
-        let payload = protocol::SubagentNoticePayload { draft: draft("agent", "seg", "x".repeat(body_len)), content: Some(content), workspace: Some(workspace.clone()) };
+        let payload = protocol::SubagentNoticePayload {
+            draft: draft("agent", "seg", "x".repeat(body_len)),
+            content: Some(content),
+            workspace: Some(workspace.clone()),
+        };
         let result = chat.append_subagent_notice_owned(payload).await;
-        assert!(matches!(result, Err(ChatError::OversizedJsonlItem { .. })), "{result:?}");
+        assert!(
+            matches!(result, Err(ChatError::OversizedJsonlItem { .. })),
+            "{result:?}"
+        );
         assert!(notices(&chat.items().await.unwrap()).is_empty());
-        available.push(notice_workspace_available(&workspace, budget.snapshot().max_bytes));
+        available.push(notice_workspace_available(
+            &workspace,
+            budget.snapshot().max_bytes,
+        ));
     }
     // The first failure can grow the real history Vec. Further failures keep
     // that actual capacity, but must not accumulate another row's unused escrow.
-    assert_eq!(available[1], available[0], "second rejected native append consumed phantom growth: {available:?}");
-    assert_eq!(available[2], available[0], "third rejected native append consumed phantom growth: {available:?}");
+    assert_eq!(
+        available[1], available[0],
+        "second rejected native append consumed phantom growth: {available:?}"
+    );
+    assert_eq!(
+        available[2], available[0],
+        "third rejected native append consumed phantom growth: {available:?}"
+    );
     chat.shutdown_history().await.unwrap();
     drop((chat, workspace));
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
@@ -745,17 +801,35 @@ async fn owned_notice_failure_encoding_requires_its_own_credit_before_writing() 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("encoding.jsonl");
     let budget = protocol::ContentBudget::new(32, 128 * 1024);
-    let chat = ChatStateHandle::spawn_with_environment_budget(path.clone(), "sys".into(), None, Some(budget.clone())).await.unwrap();
+    let chat = ChatStateHandle::spawn_with_environment_budget(
+        path.clone(),
+        "sys".into(),
+        None,
+        Some(budget.clone()),
+    )
+    .await
+    .unwrap();
     let body_len = 8192;
     // Deliberately insufficient producer credit: the real escaped JSON line is
     // six times the body, independently of its already-paid String allocation.
-    let workspace = protocol::ContentWorkspace::reserve_with_items(&budget, 1,
-        body_len + 8 + crate::native_history_growth_bytes()).unwrap();
+    let workspace = protocol::ContentWorkspace::reserve_with_items(
+        &budget,
+        1,
+        body_len + 8 + crate::native_history_growth_bytes(),
+    )
+    .unwrap();
     let content = workspace.take(1, body_len + 8).unwrap();
-    let payload = protocol::SubagentNoticePayload { draft: draft("agent", "seg", "\0".repeat(body_len)), content: Some(content), workspace: Some(workspace.clone()) };
+    let payload = protocol::SubagentNoticePayload {
+        draft: draft("agent", "seg", "\0".repeat(body_len)),
+        content: Some(content),
+        workspace: Some(workspace.clone()),
+    };
     let original = std::fs::read(&path).unwrap();
     let result = chat.append_subagent_notice_owned(payload).await;
-    assert!(matches!(result, Err(ChatError::ContentBudgetExceeded)), "unfunded independent escaped buffer must be rejected before allocation/write: {result:?}");
+    assert!(
+        matches!(result, Err(ChatError::ContentBudgetExceeded)),
+        "unfunded independent escaped buffer must be rejected before allocation/write: {result:?}"
+    );
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(notices(&chat.items().await.unwrap()).is_empty());
     chat.shutdown_history().await.unwrap();

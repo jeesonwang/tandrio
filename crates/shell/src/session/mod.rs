@@ -10,10 +10,11 @@ pub use config_commit::{CommittedConfig, PermissionMode, SessionConfigChange};
 mod compact_policy;
 mod event_identity;
 mod events;
-pub(crate) use events::event_payload_bytes;
+pub(crate) use events::{discard_unforwarded_terminal, event_payload_bytes};
 mod processing;
 pub use processing::{
-    ChildCompletionAdmission, EventPresentation, PresentationAssociation, PresentationSource, EventProcessingAdmission, EventProcessingEstimate, EventRetainedOwner,
+    ChildCompletionAdmission, EventPresentation, EventProcessingAdmission, EventProcessingEstimate,
+    EventRetainedOwner, PresentationAssociation, PresentationSource,
 };
 mod handle;
 mod mentions;
@@ -31,9 +32,8 @@ pub mod turn;
 pub use changes::{ChangesError, ChangesLedger};
 pub use client_prompt::ClientSubmission;
 pub use commands::{
-    NoticeCallback,
     merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
-    PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
+    NoticeCallback, PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
     RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,
     SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
@@ -49,12 +49,13 @@ pub use compact_policy::CompactPolicy;
 pub(crate) use events::WeakSessionEventSender;
 pub use events::{
     session_event_channel, CompactionSummaryOp, CompactionTerminal, EventDeliveryPolicy,
-    EventWriteToken, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
-    SessionEventSender, SessionOperation, SessionSendError, StopCause, SubagentWriteReceipt,
-    SubagentWriteStatus, SubscribeError,
+    EventWriteToken, OutputBarrierReceipt, QueuedKind, QueuedPromptView, SessionEvent,
+    SessionEventReceiver, SessionEventSender, SessionOperation, SessionSendError, StopCause,
+    SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
 };
 pub use handle::{
-    ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
+    ActorExitProbe, ClientPromptReceipts, SessionHandle, SubmittedOperation, SubmittedPrompt,
+    SubmittedSkill,
 };
 pub use rewind_state::RewindState;
 pub(crate) use route_bind::{
@@ -75,7 +76,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use chat::ChatStateHandle;
 use mcp::{redact_status_error, McpRuntime, McpServerStatus};
@@ -273,9 +274,24 @@ pub struct QueuePreviews {
     rows: Vec<String>,
     _funding: Option<protocol::ContentReservation>,
 }
+impl QueuePreviews {
+    fn empty_shared() -> Arc<Self> {
+        static EMPTY: OnceLock<Arc<QueuePreviews>> = OnceLock::new();
+        EMPTY
+            .get_or_init(|| {
+                Arc::new(Self {
+                    rows: Vec::new(),
+                    _funding: None,
+                })
+            })
+            .clone()
+    }
+}
 impl std::ops::Deref for QueuePreviews {
     type Target = [String];
-    fn deref(&self) -> &Self::Target { &self.rows }
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
 }
 
 pub(crate) struct AdmissionMirror {
@@ -325,8 +341,14 @@ impl AdmissionMirror {
             .clone()
     }
 
-    pub(crate) fn inspect_running_prompt_id<T>(&self, inspect: impl FnOnce(Option<&str>) -> T) -> T {
-        let prompt = self.running_prompt_id.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn inspect_running_prompt_id<T>(
+        &self,
+        inspect: impl FnOnce(Option<&str>) -> T,
+    ) -> T {
+        let prompt = self
+            .running_prompt_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         inspect(prompt.as_deref())
     }
 
@@ -345,7 +367,11 @@ impl AdmissionMirror {
         self.any_queued.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn note_prompt_started(&self, prompt_id: &str, hold: Option<protocol::ContentReservation>) {
+    pub(crate) fn note_prompt_started(
+        &self,
+        prompt_id: &str,
+        hold: Option<protocol::ContentReservation>,
+    ) {
         *self
             .running_prompt_id
             .lock()
@@ -354,14 +380,74 @@ impl AdmissionMirror {
     }
 }
 
+pub(crate) type ChildTurnAdmission =
+    Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>;
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
 type SteerResolveTestHold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 pub type DisabledProviderReader = dyn Fn(&mut dyn FnMut(&BTreeSet<String>)) + Send + Sync;
 
+/// Cancellation races a short filesystem rename, not the session actor mailbox.
+/// The lock defines whether cancellation or the durable start commits first;
+/// cancellation itself never waits for the filesystem operation.
+pub(crate) struct ImmediateTurnCancel {
+    gate: Mutex<()>,
+    pub(crate) token: CancellationToken,
+}
+impl ImmediateTurnCancel {
+    fn new(parent: Option<CancellationToken>) -> Self {
+        Self {
+            gate: Mutex::new(()),
+            token: parent.map_or_else(CancellationToken::new, |parent| parent.child_token()),
+        }
+    }
+    fn cancel(&self) {
+        match self.gate.try_lock() {
+            Ok(_gate) => self.token.cancel(),
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                let _gate = error.into_inner();
+                self.token.cancel();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => self.token.cancel(),
+        }
+    }
+    pub(crate) fn commit(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) -> chat::ChatResult<()> {
+        let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        if self.token.is_cancelled() {
+            return Err(chat::ChatError::PreconditionRejected);
+        }
+        std::fs::rename(from, to).map_err(Into::into)
+    }
+}
+
+/// A preparing/running turn owns this guard. Dropping its actor future cancels
+/// an outstanding commit even while the chat actor still holds callback clones.
+pub(crate) struct ImmediateTurnOwner(Arc<ImmediateTurnCancel>);
+impl ImmediateTurnOwner {
+    pub(crate) fn shared(&self) -> Arc<ImmediateTurnCancel> {
+        self.0.clone()
+    }
+}
+impl std::ops::Deref for ImmediateTurnOwner {
+    type Target = ImmediateTurnCancel;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl Drop for ImmediateTurnOwner {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Shared session objects the manager observes without taking the actor mailbox.
 #[derive(Clone)]
 pub(crate) struct SessionHub {
+    immediate_cancel: Arc<Mutex<Weak<ImmediateTurnCancel>>>,
     pub parent_input: Arc<ParentInputWatch>,
     pub notices: Arc<NoticeBoard>,
     pub notice_hold: Arc<Mutex<Option<NoticePublishHold>>>,
@@ -371,8 +457,7 @@ pub(crate) struct SessionHub {
     pub admission: Arc<AdmissionMirror>,
     pub queue_preview: Arc<Mutex<Arc<QueuePreviews>>>,
     pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
-    pub turn_admission:
-        Arc<Mutex<Option<Arc<dyn Fn(&ProviderScope) -> Result<(), String> + Send + Sync>>>>,
+    pub turn_admission: Arc<Mutex<Option<ChildTurnAdmission>>>,
     pub disabled_providers: Arc<Mutex<Arc<DisabledProviderReader>>>,
     pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
     /// Test hook. The next N parent notice appends fail before they touch the transcript.
@@ -380,8 +465,38 @@ pub(crate) struct SessionHub {
 }
 
 impl SessionHub {
+    pub(crate) fn register_immediate_turn_cancel(
+        &self,
+        parent: Option<CancellationToken>,
+    ) -> ImmediateTurnOwner {
+        let owner = Arc::new(ImmediateTurnCancel::new(parent));
+        *self
+            .immediate_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&owner);
+        ImmediateTurnOwner(owner)
+    }
+    pub(crate) fn cancel_immediate_turn(&self) {
+        let owner = self
+            .immediate_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade();
+        if let Some(owner) = owner {
+            owner.cancel();
+        }
+    }
+    pub(crate) fn immediate_turn_cancelled(&self) -> bool {
+        self.immediate_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+            .is_some_and(|owner| owner.token.is_cancelled())
+    }
+
     pub(crate) fn new() -> Self {
         Self {
+            immediate_cancel: Arc::new(Mutex::new(Weak::new())),
             parent_input: Arc::new(ParentInputWatch::new()),
             notices: Arc::new(NoticeBoard::new()),
             notice_hold: Arc::new(Mutex::new(None)),
@@ -389,7 +504,7 @@ impl SessionHub {
             steer_resolve_hold: Arc::new(Mutex::new(None)),
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
-            queue_preview: Arc::new(Mutex::new(Arc::new(QueuePreviews { rows: Vec::new(), _funding: None }))),
+            queue_preview: Arc::new(Mutex::new(QueuePreviews::empty_shared())),
             prompt_started: Arc::new(Mutex::new(None)),
             turn_admission: Arc::new(Mutex::new(None)),
             disabled_providers: Arc::new(Mutex::new(Arc::new(|visit| visit(&BTreeSet::new())))),
@@ -438,6 +553,8 @@ pub struct TurnCtx {
     pub permission: Arc<dyn PermissionHandle>,
     /// Working directory for the session.
     pub cwd: PathBuf,
+    /// Authorized logical workspace for this session; None is unconfirmed.
+    pub workspace: Option<protocol::WorkspaceIdentity>,
     /// Provider configuration scope for the session.
     pub provider_scope: ProviderScope,
     /// Policy governing which session operations are allowed.
@@ -491,6 +608,7 @@ pub struct RunningTurn {
     pub key: TurnKey,
     pub prompt_reply: Option<oneshot::Sender<TurnOutcome>>,
     pub cancel: CancellationToken,
+    pub(crate) _immediate_cancel: Option<ImmediateTurnOwner>,
     pub supervisor_join: JoinHandle<()>,
     pub worker_abort: tokio::task::AbortHandle,
     pub cancel_acks: Vec<oneshot::Sender<Vec<RestoredQueueItem>>>,
@@ -1324,6 +1442,8 @@ impl ExtensionOps {
     }
 }
 
+pub(crate) use processing::PresentationCache;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1365,5 +1485,3 @@ mod tests {
         assert!(disabled.is_empty(), "{disabled:?}");
     }
 }
-
-pub(crate) use processing::PresentationCache;

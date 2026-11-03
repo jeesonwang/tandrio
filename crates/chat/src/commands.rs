@@ -1,8 +1,12 @@
+pub(crate) type WaitingCommit = std::sync::Arc<
+    dyn Fn(&std::path::Path, &std::path::Path) -> crate::ChatResult<()> + Send + Sync,
+>;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use protocol::{
-    ClientMessageMeta, ConversationItem, RequestPayload, ProviderScope, RouteItem,
+    ClientMessageMeta, ConversationItem, ProviderScope, RequestPayload, RouteItem,
     SubagentNoticeReceipt, TokenUsage, ToolSpec, UserItem,
 };
 use tokio::sync::oneshot;
@@ -25,17 +29,17 @@ pub struct RewindPrepareInfo {
     pub history_tmp: PathBuf,
 }
 
+type FrozenHistory = (
+    Vec<ConversationItem>,
+    Vec<Vec<u8>>,
+    Vec<protocol::ContentReservation>,
+);
+
 pub(crate) enum ChatCommand {
     FreezeForFork {
         budget: Option<std::sync::Arc<protocol::ContentBudget>>,
         release: oneshot::Receiver<()>,
-        reply: oneshot::Sender<
-            ChatResult<(
-                Vec<ConversationItem>,
-                Vec<Vec<u8>>,
-                Vec<protocol::ContentReservation>,
-            )>,
-        >,
+        reply: oneshot::Sender<ChatResult<FrozenHistory>>,
     },
     PrepareDelete {
         reply: oneshot::Sender<ChatResult<crate::DeleteGuard>>,
@@ -52,6 +56,10 @@ pub(crate) enum ChatCommand {
         transactions: crate::SessionTransactions,
         target: crate::SessionDescriptor,
         reply: oneshot::Sender<ChatResult<crate::ForkedSession>>,
+    },
+    CloseWriterOwned {
+        prepared: tools::PreparedDiagnostic,
+        reply: tools::DiagnosticSender<Result<tools::PreparedDiagnostic, tools::Diagnostic>>,
     },
     CloseWriter {
         reply: oneshot::Sender<ChatResult<()>>,
@@ -91,6 +99,13 @@ pub(crate) enum ChatCommand {
     },
     Delete {
         reply: oneshot::Sender<ChatResult<()>>,
+    },
+    /// Consume pending question controls against the actor-owned current history.
+    ConsumeWaitingQuestions {
+        precondition: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+        admit: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+        commit: Option<WaitingCommit>,
+        reply: oneshot::Sender<ChatResult<Option<u64>>>,
     },
     Replace {
         items: crate::history_items::HistoryItems,
@@ -162,7 +177,8 @@ pub(crate) enum ChatCommand {
         reply: oneshot::Sender<ChatResult<u64>>,
     },
     AppendClientUser {
-        item: UserItem,
+        item: Box<UserItem>,
+        allocation_hold: Option<protocol::ContentReservation>,
         prepared: PreparedContent,
         meta: ClientMessageMeta,
         reply: oneshot::Sender<Result<PromptAccepted, PromptInsertError>>,
@@ -174,6 +190,11 @@ pub(crate) enum ChatCommand {
         prompt_id: String,
         prompt_index: u64,
         reply: oneshot::Sender<ChatResult<()>>,
+    },
+    PromptIndexForTurn {
+        prompt_id: String,
+        epoch: u64,
+        reply: oneshot::Sender<ChatResult<Option<u64>>>,
     },
     ExcludeTurn {
         prompt_id: String,

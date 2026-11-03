@@ -8,6 +8,27 @@ use tools::interaction::{set_pattern_worker, FormSchema, InteractionError};
 
 #[test]
 fn pattern_executor_failure_is_not_an_answer_mismatch() {
+    // The worker override is process-global. Test the unavailable-worker
+    // branch in its own process so concurrent tests keep their real worker.
+    const CHILD: &str = "NANOBUILD_PATTERN_FAILURE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "pattern_executor_failure_is_not_an_answer_mismatch",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated unavailable-worker test");
+        assert!(
+            output.status.success(),
+            "isolated test failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     install_worker();
     let digits = FormSchema::new(json!({
         "type": "object",

@@ -89,28 +89,40 @@ pub(crate) struct SteerLeaseReturn {
 }
 impl Drop for SteerLeaseReturn {
     fn drop(&mut self) {
-        if !self.armed { return; }
+        if !self.armed {
+            return;
+        }
         if let Some(sender) = self.sender.upgrade() {
             // The existing unbounded control mailbox cannot lose this to Full.
             // A closed actor has already terminated; Drop is never Written.
             let _ = sender.send(SessionCommand::ResolveSteerLease {
-                lease_id: self.lease_id, persisted_prompt_ids: Vec::new(), reason: SteerResolveReason::Cancelled,
+                lease_id: self.lease_id,
+                persisted_prompt_ids: Vec::new(),
+                reason: SteerResolveReason::Cancelled,
             });
         }
     }
 }
 impl SteerLease {
     pub(crate) fn handoff_to_execution_guard(&mut self) {
-        if let Some(return_lease) = &mut self.return_lease { return_lease.armed = false; }
+        if let Some(return_lease) = &mut self.return_lease {
+            return_lease.armed = false;
+        }
     }
 }
 impl std::fmt::Debug for SteerLease {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SteerLease").field("lease_id", &self.lease_id).field("target", &self.target).field("items", &self.items).finish_non_exhaustive()
+        f.debug_struct("SteerLease")
+            .field("lease_id", &self.lease_id)
+            .field("target", &self.target)
+            .field("items", &self.items)
+            .finish_non_exhaustive()
     }
 }
 impl PartialEq for SteerLease {
-    fn eq(&self, other: &Self) -> bool { self.lease_id == other.lease_id && self.target == other.target && self.items == other.items }
+    fn eq(&self, other: &Self) -> bool {
+        self.lease_id == other.lease_id && self.target == other.target && self.items == other.items
+    }
 }
 impl Eq for SteerLease {}
 
@@ -464,6 +476,8 @@ pub enum TurnOutcome {
         final_text: String,
     },
     Cancelled,
+    /// A user or policy rejected a tool; the prompt was not cancelled.
+    PermissionDenied,
     Empty,
     Error {
         message: String,
@@ -493,14 +507,26 @@ pub struct NoticeCallback {
     _allocation: Option<protocol::ContentReservation>,
 }
 impl NoticeCallback {
-    pub(crate) fn prepare<F>(callback: F, workspace: Option<&std::sync::Arc<protocol::ContentWorkspace>>)
-        -> Result<Self, protocol::BudgetExceeded>
-    where F: FnOnce() + Send + Sync + 'static {
-        let allocation = workspace.map(|space| space.take(0, std::mem::size_of::<F>())).transpose()?;
-        Ok(Self { callback: Box::new(callback), _allocation: allocation })
+    pub(crate) fn prepare<F>(
+        callback: F,
+        workspace: Option<&std::sync::Arc<protocol::ContentWorkspace>>,
+    ) -> Result<Self, protocol::BudgetExceeded>
+    where
+        F: FnOnce() + Send + Sync + 'static,
+    {
+        let allocation = workspace
+            .map(|space| space.take(0, std::mem::size_of::<F>()))
+            .transpose()?;
+        Ok(Self {
+            callback: Box::new(callback),
+            _allocation: allocation,
+        })
     }
     pub(crate) fn run(self) {
-        let Self { callback, _allocation } = self;
+        let Self {
+            callback,
+            _allocation,
+        } = self;
         callback();
         drop(_allocation);
     }

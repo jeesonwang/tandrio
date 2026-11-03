@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,8 @@ use crate::config::{
 use crate::http::{classify_http_init, http_transport};
 use crate::interaction::{
     record_elicitation_event, DeclineHandler, McpElicitation, McpElicitationEvent,
-    McpElicitationReply, McpInteractionError, McpInteractionHandler, McpSource,
+    McpElicitationReply, McpElicitationScope, McpInteractionError, McpInteractionHandler,
+    McpSource,
 };
 use crate::names::qualified_name;
 use crate::scope::{OutboundTurn, ReverseBindError, ReverseOrigin, ScopeBook};
@@ -44,7 +45,10 @@ use crate::transport::{
     McpReverseRequest, McpRpcError,
 };
 
+static NEXT_MCP_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
 struct SessionHandler {
+    connection: u64,
     list_changed: watch::Sender<u64>,
     resources_changed: watch::Sender<u64>,
     resource_updates: Arc<std::sync::Mutex<Vec<String>>>,
@@ -53,6 +57,13 @@ struct SessionHandler {
     source: McpSource,
     events: Arc<std::sync::Mutex<Vec<McpElicitationEvent>>>,
     book: Arc<ScopeBook>,
+}
+
+impl Drop for SessionHandler {
+    fn drop(&mut self) {
+        self.interaction
+            .connection_closed(&self.source, self.connection);
+    }
 }
 
 impl ClientHandler for SessionHandler {
@@ -107,6 +118,43 @@ impl ClientHandler for SessionHandler {
         std::future::ready(())
     }
 
+    fn on_custom_notification(
+        &self,
+        notification: rmcp::model::CustomNotification,
+        context: NotificationContext<RoleClient>,
+    ) -> impl Future<Output = ()> + Send + '_ {
+        if notification.method == "notifications/elicitation/complete" {
+            if let Some(id) = notification
+                .params
+                .as_ref()
+                .and_then(|params| params.get("elicitationId"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                let outbound = match context.extensions.get::<InboundStreamOrigin>() {
+                    Some(InboundStreamOrigin::OutboundRequest(id)) => Some(request_id_key(id)),
+                    Some(InboundStreamOrigin::Unassociated) | None => None,
+                };
+                let origin = outbound
+                    .as_deref()
+                    .map_or(ReverseOrigin::Unassociated, ReverseOrigin::Outbound);
+                let _ = self.book.with_bound(origin, |scope| {
+                    let mut source = self.source.clone();
+                    source.session_id = scope.session_id;
+                    self.interaction.url_completed(
+                        &source,
+                        McpElicitationScope {
+                            connection: self.connection,
+                            generation: scope.generation,
+                        },
+                        id,
+                    )
+                });
+            }
+        }
+        std::future::ready(())
+    }
+
     fn create_elicitation(
         &self,
         request: ElicitRequestParams,
@@ -116,6 +164,7 @@ impl ClientHandler for SessionHandler {
         let source = self.source.clone();
         let events = Arc::clone(&self.events);
         let book = Arc::clone(&self.book);
+        let connection = self.connection;
         async move {
             if !elicitation_supported(&request) {
                 return Ok(ElicitResult::new(ElicitationAction::Decline));
@@ -142,7 +191,7 @@ impl ClientHandler for SessionHandler {
             let outcome = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(McpInteractionError::Cancelled),
-                result = interaction.elicit(bound_source.clone(), mapped, cancel.clone()) => result,
+                result = interaction.elicit_scoped(bound_source.clone(), McpElicitationScope { connection, generation }, mapped, cancel.clone()) => result,
             };
             book.finish_reverse(&reverse_id);
             if book.generation() != generation || cancel.is_cancelled() {
@@ -338,22 +387,22 @@ impl McpClient {
                 return Err(err);
             }
         };
-        Ok(assemble_client(
+        Ok(assemble_client(ClientAssembly {
             config,
             fingerprint,
             startup,
             lifetime,
-            Arc::new(AtomicBool::new(false)),
-            StderrTail::new(),
-            0,
-            None,
-            "injected",
+            exceeded: Arc::new(AtomicBool::new(false)),
+            stderr: StderrTail::new(),
+            pid: 0,
+            guard: None,
+            transport_kind: "injected",
             session_id,
-            kept,
+            parts: kept,
             service,
             catalog,
             book,
-        ))
+        }))
     }
 
     pub fn name(&self) -> &str {
@@ -447,10 +496,10 @@ impl McpClient {
         let arguments = match args {
             serde_json::Value::Null => None,
             serde_json::Value::Object(map) => Some(map),
-            other => {
-                return Err(McpError::InvalidCatalog(format!(
-                    "MCP tool arguments must be a JSON object, got {other}"
-                )));
+            _ => {
+                return Err(McpError::InvalidCatalog(
+                    "MCP tool arguments must be a JSON object".into(),
+                ));
             }
         };
         let mut params = CallToolRequestParams::new(raw_name.to_string());
@@ -654,22 +703,22 @@ async fn connect_stdio(
         }
     };
 
-    Ok(assemble_client(
+    Ok(assemble_client(ClientAssembly {
         config,
         fingerprint,
         startup,
         lifetime,
-        exceeded_flag,
+        exceeded: exceeded_flag,
         stderr,
         pid,
-        Some(guard),
-        "stdio",
+        guard: Some(guard),
+        transport_kind: "stdio",
         session_id,
-        kept,
+        parts: kept,
         service,
         catalog,
         book,
-    ))
+    }))
 }
 
 async fn connect_http(
@@ -729,22 +778,22 @@ async fn connect_http(
         }
     };
 
-    Ok(assemble_client(
+    Ok(assemble_client(ClientAssembly {
         config,
         fingerprint,
         startup,
         lifetime,
-        exceeded_flag,
-        StderrTail::new(),
-        0,
-        None,
-        "http",
+        exceeded: exceeded_flag,
+        stderr: StderrTail::new(),
+        pid: 0,
+        guard: None,
+        transport_kind: "http",
         session_id,
-        kept,
+        parts: kept,
         service,
         catalog,
         book,
-    ))
+    }))
 }
 
 async fn connect_sse(
@@ -803,22 +852,22 @@ async fn connect_sse(
             });
         }
     };
-    Ok(assemble_client(
+    Ok(assemble_client(ClientAssembly {
         config,
         fingerprint,
         startup,
         lifetime,
-        exceeded_flag,
-        StderrTail::new(),
-        0,
-        None,
-        "sse",
+        exceeded: exceeded_flag,
+        stderr: StderrTail::new(),
+        pid: 0,
+        guard: None,
+        transport_kind: "sse",
         session_id,
-        kept,
+        parts: kept,
         service,
         catalog,
         book,
-    ))
+    }))
 }
 
 struct KeptSession {
@@ -859,6 +908,7 @@ fn session_parts(
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (notes, _) = broadcast::channel(32);
     let handler = SessionHandler {
+        connection: NEXT_MCP_CONNECTION.fetch_add(1, Ordering::Relaxed),
         list_changed: list_changed.clone(),
         resources_changed,
         resource_updates: Arc::clone(&resource_updates),
@@ -880,7 +930,7 @@ fn session_parts(
     }
 }
 
-fn assemble_client(
+struct ClientAssembly {
     config: McpServerConfig,
     fingerprint: String,
     startup: Duration,
@@ -895,7 +945,25 @@ fn assemble_client(
     service: RunningService<RoleClient, SessionHandler>,
     catalog: IngestedTools,
     book: Arc<ScopeBook>,
-) -> Arc<McpClient> {
+}
+
+fn assemble_client(input: ClientAssembly) -> Arc<McpClient> {
+    let ClientAssembly {
+        config,
+        fingerprint,
+        startup,
+        lifetime,
+        exceeded,
+        stderr,
+        pid,
+        guard,
+        transport_kind,
+        session_id,
+        parts,
+        service,
+        catalog,
+        book,
+    } = input;
     Arc::new(McpClient {
         name: config.name,
         fingerprint,
@@ -1300,11 +1368,11 @@ fn value_to_request_id(id: &serde_json::Value) -> Option<RequestId> {
 }
 
 fn elicitation_supported(request: &ElicitRequestParams) -> bool {
-    match request {
+    matches!(
+        request,
         ElicitRequestParams::FormElicitationParams { .. }
-        | ElicitRequestParams::UrlElicitationParams { .. } => true,
-        _ => false,
-    }
+            | ElicitRequestParams::UrlElicitationParams { .. }
+    )
 }
 
 fn scope_error(err: ReverseBindError) -> RmcpErrorData {

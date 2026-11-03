@@ -62,10 +62,13 @@ pub async fn load_prepared_from(
     prepared: &PreparedSkillCall,
     source: &dyn crate::DiscoverySource,
 ) -> Result<LoadedSkill, SkillError> {
-    let bytes = source
-        .read(prepared.path.clone())
-        .await
-        .map_err(|error| SkillError::Io(error.message))?;
+    let bytes = source.read(prepared.path.clone()).await.map_err(|error| {
+        if error.is_cancelled() {
+            SkillError::Cancelled
+        } else {
+            SkillError::Io(error.message)
+        }
+    })?;
     if bytes.len() > MAX_SKILL_FILE_BYTES {
         return Err(SkillError::Limit(format!(
             "file {} exceeds {MAX_SKILL_FILE_BYTES} bytes",

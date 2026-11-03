@@ -268,6 +268,14 @@ async fn form_url_and_followup_lifecycle() {
     assert!(!late.trace.contains(LATE_SENTINEL), "{}", late.trace);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn configured_secure_entry_is_used_only_for_consent_and_original_completion() {
+    let result = url_consent_and_foreign_completion().await;
+    assert!(result.consent_without_complete, "{}", result.trace);
+    assert!(!result.token_leaked, "{}", result.trace);
+    assert!(!result.foreign_completion.accepted);
+}
+
 struct EmptyCaps {
     elicitation_requests: usize,
     pending_prompt_leases: usize,
@@ -448,6 +456,9 @@ async fn url_consent_and_foreign_completion() -> UrlCheck {
         done("url-consent"),
     ]]);
     let (mut gateway, _, _) = start(json!({"elicitation": {"url": {}}}), scripts).await;
+    gateway.gateway().set_secure_entry_url(Some(
+        acp::SecureEntryUrl::parse("https://auth.example.test/sign-in").unwrap(),
+    ));
     let session = gateway.open_session().await;
     gateway
         .begin_call_id(
@@ -462,10 +473,7 @@ async fn url_consent_and_foreign_completion() -> UrlCheck {
         .unwrap_or("")
         .to_string();
     assert_eq!(asked["params"]["mode"], "url");
-    assert_eq!(
-        asked["params"]["url"],
-        "https://nanobuild.invalid/secure-elicitation"
-    );
+    assert_eq!(asked["params"]["url"], "https://auth.example.test/sign-in");
     assert!(!elicitation_id.is_empty());
     gateway
         .reply(

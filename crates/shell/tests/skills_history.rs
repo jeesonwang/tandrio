@@ -108,6 +108,7 @@ async fn loader_ctx(
     let (sampler, _) = scripted_handle(vec![]);
     let (events, rx) = session_event_channel();
     let ctx = TurnCtx {
+        workspace: None,
         sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
         sampler,
         current_request_id: Arc::new(std::sync::Mutex::new(None)),
@@ -541,6 +542,7 @@ async fn skill_invocation_outcome_display_round_trip_and_provider_omits_ui() {
     })
     .await
     .unwrap();
+    chat.shutdown_history().await.unwrap();
     drop(chat);
 
     let loaded = ChatStateHandle::load(path, "sys".into()).await.unwrap();

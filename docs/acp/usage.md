@@ -37,9 +37,11 @@ $STATE/.nanobuild/sessions/<workspace-hash>/<session-id>.jsonl
 
 ## 初始化
 
-`initialize` 只使用已经解析好的配置。它不拉取模型目录，不重新读取凭据，也不启动 sampler。模型目录、`configured_credentials` 登录和真正的 HTTP sampler 等到创建会话或开始回合时才用。生产路径不用 Native sampler：每个回合向 `ConnectionAuth` 领取 permit，子会话也是同一套访问控制。
+通常 `initialize` 只使用已经解析好的配置，不拉取模型目录或启动 sampler。终端登录完成后，签发该登录的活动连接在下一次需要认证的请求中消费自身的一次性交接并重新读取凭据；原 Agent 进程退出后的重连也可消费匹配启动进程身份、配置、provider 和协议版本的交接。这些操作不会发模型 HTTP 请求。生产路径不用 Native sampler：每个回合向 `ConnectionAuth` 领取 permit，子会话也是同一套访问控制。
 
-登录方法是 `configured_credentials`。它重新读取配置里的凭据，不会空成功。客户端声明 `auth.terminal` 时另外发布 `terminal` 方法；那个方法由 IDE 另开 `nanobuild --acp-login`，不能交给 `authenticate`。登出只撤销这条连接的授权，不删除进程外的配置。
+`configured_credentials` 登录会重新读取配置里的凭据，不会空成功。客户端声明 `auth.terminal` 且能创建私有交接时，Agent 还会发布 `terminal` 方法及附加启动参数；客户端在交互终端运行该命令，不能把这个方法交给 `authenticate`。用户明确保存后，交接限时且只能消费一次；原连接仍在运行时，其他连接不能认领该交接。普通启动和取消不产生授权。登出撤销当前连接及其尚未消费的交接，不删除进程外的配置。
+
+原进程退出后的标准重连没有单独的连接标识。如果同一启动器同时创建多个配置、provider 和协议均相同的新连接，它们仍可能竞争同一个交接；该场景的连接隔离尚未完成验收。
 
 ## 权限
 
@@ -62,6 +64,8 @@ acp_shutdown live_owned_resources=0
 ```toml
 [acp]
 active_profile = "local"
+# 可选：由部署者明确配置的 HTTPS 安全登录入口；不能由会话请求或客户端元数据覆盖。
+# secure_entry_url = "https://login.example.com/authorize"
 
 [[acp.workspace_profiles]]
 name = "local"
@@ -74,9 +78,32 @@ program = "nanobuild-acp-helper"
 # shared_root = "/absolute/helper-root"
 ```
 
-`namespace` 只能是 `native` 或 `local`。其它命名空间不会被当成这台机器上的同名目录；远端要单独部署 `nanobuild-acp-workspace`，不能靠会话 meta 切换。
+`native` 和 `local` 使用共享本机文件系统。其他命名空间需要部署者配置私有工作区服务和可信根；服务必须在目标工作区所在的命名空间中运行。下面的 launcher 是部署者提供的程序，它负责进入该命名空间并启动 `nanobuild-acp-workspace`，参数不会从会话请求或客户端 `_meta` 取得：
+
+```toml
+[acp]
+active_profile = "remote"
+
+[[acp.workspace_profiles]]
+name = "remote"
+namespace = "remote-workspace"
+trusted_roots = ["/workspace/project"]
+writable_roots = ["/workspace/project"]
+service = "/absolute/path/to/workspace-service-launcher"
+service_args = ["--namespace", "remote-workspace", "--root", "/workspace/project", "--write-root", "/workspace/project"]
+
+[acp.helper]
+program = "/absolute/path/to/helper-launcher"
+# args = ["..."]
+```
+
+服务的读根与写根由部署者独立设置；会话根必须通过配置和服务双方的校验，远端路径不会用 Agent 本机同名文件证明。helper launcher 必须进入同一远端命名空间并转发 Agent 追加的 `--workspace-root` 参数。配置 helper 后，v2 或不提供客户端终端的连接由 helper 在远端执行命令；没有可用远端执行通道时明确失败，不回退到本机命令。
+
+工作区服务的目录结果必须为 `{"entries": [...]}`，每项包含非空 `path` 和 `kind`（`file`、`directory` 或 `symlink`）；空目录返回空数组。条目必须是被列目录的直接子项，可用绝对路径或相对单个名称表示，不能包含 `..` 或重复。服务可以返回其他字段；缺少必填字段、类型未知或条目越界时目录请求失败，不会当作空目录或普通文件。写入成功结果必须包含非空 `operationId`（兼容 `operation_id`），可省略写后快照；如果两个名称同时出现，其值必须一致。目录或写入结果若同时带有非空 `error` 或 `isError: true`，不会当作成功。已发送的写入遇到错误或无效回执时结果视为不确定，相关路径会隔离，不能自动重写。具体能否核对不确定结果取决于后端提供的能力。第三方工作区服务需要遵守这些响应约定；旧的宽松响应不再被当作成功。
 
 `[acp.limits]` 可以覆盖单连接预算，单位是字节或毫秒，省略的字段用 `ServerLimits::default()`。非法的 0 会在启动时失败。
+
+敏感询问仅在客户端声明 URL elicitation 且部署者配置了有效的 `secure_entry_url` 时发送该入口。未配置时会明确拒绝，不会通过普通表单或聊天收集秘密。客户端同意打开 URL 不代表登录已完成，也不会通过该回复返回凭据；凭据仍由实际登录流程提供。
 
 客户端 `session/new` 的 `mcpServers` 是这一会话额外的模型 MCP。它不能替换 `config.toml` 里已有的同名服务器，也不能把 role 改成 helper。配置里的 `mcp_servers` 仍按原来的 stdio / HTTP 规则启动。
 
@@ -94,8 +121,8 @@ cargo build -p nanobuild --bin nanobuild-acp-helper --bin nanobuild-acp-workspac
 
 | 客户端没有的能力 | 行为 |
 | --- | --- |
-| `fs.readTextFile` / `fs.writeTextFile` | 本地 profile 用本机文件系统。两个都有时才走客户端文件。只有一个时，能配对的 workspace MCP 优先，否则仍是一次本机编辑 |
-| `terminal` | 不向客户端发 `terminal/*`。本机命令照常执行；私有状态走 helper 或共享根 |
+| `fs.readTextFile` / `fs.writeTextFile` | 本地 profile 使用本机文件系统补足缺失能力。远端使用配置的工作区服务；客户端文本读写也需要服务验证路径身份 |
+| `terminal` | 不向客户端发 `terminal/*`。共享本机工作区使用本机命令；远端使用已配置的同命名空间 helper，缺少 helper 时明确拒绝命令 |
 | 图片输入，或当前模型不接受图片 | `initialize` 的 prompt capability 标成不支持，图片块在进入模型前被拒绝 |
 | elicitation form / url | 不能把整个 `elicitation: {}` 当成两种都支持。普通问题走可继续的追问；秘密不走聊天或 form |
 | v1 `session` 的 compaction / notice / boolean | 没声明的标记不发送。boolean 配置对没声明的 v1 客户端改成等价 select |

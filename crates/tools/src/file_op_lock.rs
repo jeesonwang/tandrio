@@ -263,23 +263,138 @@ impl LockInner {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackedPhase {
+    Preflight,
+    PotentiallySent,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum QuarantineKind {
+    Legacy,
+    Tracked { ticket: u64, phase: TrackedPhase },
+}
+
 struct QuarantineEntry {
     operation_id: String,
     #[allow(dead_code)]
     owner: ExecutionOwner,
+    kind: QuarantineKind,
+}
+
+// Local file IDs have their own variant and can never collide with an
+// authority/path string, even if a backend chooses the same textual value.
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum QuarantineKey {
+    Path(String, String),
+    LocalFile {
+        authority: String,
+        device: u64,
+        inode: u64,
+    },
+}
+type QuarantineMap = HashMap<QuarantineKey, Vec<QuarantineEntry>>;
+
+/// Owns a single local write admission until its receipt is confirmed.
+/// Dropping before the send releases the admission; dropping after the send
+/// preserves an unknown obligation. This does not retain the remote request.
+pub struct TrackedWorkspaceWrite {
+    quarantine: Arc<Mutex<QuarantineMap>>,
+    key: QuarantineKey,
+    ticket: u64,
+    sent: bool,
+    settled: bool,
+}
+
+impl TrackedWorkspaceWrite {
+    /// Switch to potentially-sent before polling the side-effecting request.
+    pub fn mark_sent(&mut self) -> bool {
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entry) = quarantine.get_mut(&self.key).and_then(|entries| {
+            entries.iter_mut().find(|entry| matches!(entry.kind,
+                QuarantineKind::Tracked { ticket, phase: TrackedPhase::Preflight } if ticket == self.ticket))
+        }) else { return false; };
+        entry.kind = QuarantineKind::Tracked {
+            ticket: self.ticket,
+            phase: TrackedPhase::PotentiallySent,
+        };
+        self.sent = true;
+        true
+    }
+
+    /// Only the original local ticket can settle a confirmed tracked write.
+    pub fn confirm(mut self) -> bool {
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = remove_tracked(&mut quarantine, &self.key, self.ticket);
+        self.settled = true;
+        removed
+    }
+}
+
+impl Drop for TrackedWorkspaceWrite {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.sent {
+            remove_tracked(&mut quarantine, &self.key, self.ticket);
+            return;
+        }
+        if let Some(entry) = quarantine.get_mut(&self.key).and_then(|entries| {
+            entries.iter_mut().find(|entry| {
+                matches!(entry.kind,
+                QuarantineKind::Tracked { ticket, .. } if ticket == self.ticket)
+            })
+        }) {
+            entry.kind = QuarantineKind::Tracked {
+                ticket: self.ticket,
+                phase: TrackedPhase::Unknown,
+            };
+        }
+    }
+}
+
+fn remove_tracked(quarantine: &mut QuarantineMap, key: &QuarantineKey, ticket: u64) -> bool {
+    let Some(entries) = quarantine.get_mut(key) else {
+        return false;
+    };
+    let Some(index) = entries.iter().position(|entry| {
+        matches!(entry.kind,
+        QuarantineKind::Tracked { ticket: current, .. } if current == ticket)
+    }) else {
+        return false;
+    };
+    entries.remove(index);
+    if entries.is_empty() {
+        quarantine.remove(key);
+    }
+    true
 }
 
 /// One path lock per file authority in this process, plus unconfirmed-write quarantine.
 pub struct WorkspaceMutationCoordinator {
     locks: Mutex<HashMap<String, FileOpLock>>,
-    quarantine: Mutex<HashMap<(String, String), QuarantineEntry>>,
+    quarantine: Arc<Mutex<QuarantineMap>>,
+    next_tracked_ticket: AtomicU64,
 }
 
 impl WorkspaceMutationCoordinator {
     fn new() -> Self {
         Self {
             locks: Mutex::new(HashMap::new()),
-            quarantine: Mutex::new(HashMap::new()),
+            quarantine: Arc::new(Mutex::new(HashMap::new())),
+            next_tracked_ticket: AtomicU64::new(1),
         }
     }
 
@@ -288,10 +403,74 @@ impl WorkspaceMutationCoordinator {
             .locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        locks
-            .entry(authority.clone())
-            .or_insert_with(FileOpLock::new)
-            .clone()
+        locks.entry(authority.clone()).or_default().clone()
+    }
+
+    /// Atomically reserve a path before a remote write's revision preflight.
+    /// Existing active and unknown operations both prevent another admission.
+    pub fn try_begin_tracked_write(
+        &self,
+        authority: &BackendAuthorityId,
+        path: &Path,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+    ) -> Option<TrackedWorkspaceWrite> {
+        self.try_begin_tracked_key(quarantine_key(authority, path), operation_id, owner)
+    }
+
+    /// Reserve a verified local file identity independently of path spellings.
+    pub fn try_begin_tracked_local_file(
+        &self,
+        authority: &BackendAuthorityId,
+        device: u64,
+        inode: u64,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+    ) -> Option<TrackedWorkspaceWrite> {
+        self.try_begin_tracked_key(
+            local_file_key(authority, device, inode),
+            operation_id,
+            owner,
+        )
+    }
+
+    fn try_begin_tracked_key(
+        &self,
+        key: QuarantineKey,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+    ) -> Option<TrackedWorkspaceWrite> {
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if quarantine.contains_key(&key) {
+            return None;
+        }
+        let ticket = self
+            .next_tracked_ticket
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .ok()?;
+        quarantine.insert(
+            key.clone(),
+            vec![QuarantineEntry {
+                operation_id: operation_id.to_string(),
+                owner: owner.clone(),
+                kind: QuarantineKind::Tracked {
+                    ticket,
+                    phase: TrackedPhase::Preflight,
+                },
+            }],
+        );
+        Some(TrackedWorkspaceWrite {
+            quarantine: Arc::clone(&self.quarantine),
+            key,
+            ticket,
+            sent: false,
+            settled: false,
+        })
     }
 
     pub fn note_unconfirmed(
@@ -301,38 +480,83 @@ impl WorkspaceMutationCoordinator {
         operation_id: &str,
         owner: &ExecutionOwner,
     ) {
+        self.note_unconfirmed_key(quarantine_key(authority, path), operation_id, owner);
+    }
+
+    pub fn note_unconfirmed_local_file(
+        &self,
+        authority: &BackendAuthorityId,
+        device: u64,
+        inode: u64,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+    ) {
+        self.note_unconfirmed_key(
+            local_file_key(authority, device, inode),
+            operation_id,
+            owner,
+        );
+    }
+
+    fn note_unconfirmed_key(&self, key: QuarantineKey, operation_id: &str, owner: &ExecutionOwner) {
         self.quarantine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                quarantine_key(authority, path),
-                QuarantineEntry {
-                    operation_id: operation_id.to_string(),
-                    owner: owner.clone(),
-                },
-            );
+            .entry(key)
+            .or_default()
+            .push(QuarantineEntry {
+                operation_id: operation_id.to_string(),
+                owner: owner.clone(),
+                kind: QuarantineKind::Legacy,
+            });
     }
 
-    /// An explicit receipt is proof the write finished. A different operation does not clear it.
+    // A legacy string ID without an owner is proof for at most one legacy
+    // obligation. Tracked obligations can only be settled by their ticket.
+    fn clear_unique_legacy(
+        &self,
+        authority: &BackendAuthorityId,
+        path: &Path,
+        operation_id: &str,
+    ) -> bool {
+        if operation_id.is_empty() {
+            return false;
+        }
+        let key = quarantine_key(authority, path);
+        let mut quarantine = self
+            .quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(entries) = quarantine.get_mut(&key) else {
+            return false;
+        };
+        let mut matching = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.operation_id == operation_id)
+            .map(|(index, _)| index);
+        let Some(index) = matching.next() else {
+            return false;
+        };
+        if matching.next().is_some() || !matches!(entries[index].kind, QuarantineKind::Legacy) {
+            return false;
+        }
+        entries.remove(index);
+        if entries.is_empty() {
+            quarantine.remove(&key);
+        }
+        true
+    }
+
+    /// An explicit receipt is proof the write finished. A different or
+    /// ambiguous operation does not clear any outstanding obligation.
     pub fn clear_receipt(
         &self,
         authority: &BackendAuthorityId,
         path: &Path,
         receipt: &WriteReceipt,
     ) -> bool {
-        let key = quarantine_key(authority, path);
-        let mut quarantine = self
-            .quarantine
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = quarantine.get(&key) else {
-            return false;
-        };
-        if entry.operation_id != receipt.operation_id {
-            return false;
-        }
-        quarantine.remove(&key);
-        true
+        self.clear_unique_legacy(authority, path, &receipt.operation_id)
     }
 
     /// The server rejected the write. A timeout is not this proof.
@@ -342,19 +566,7 @@ impl WorkspaceMutationCoordinator {
         path: &Path,
         operation_id: &str,
     ) -> bool {
-        let key = quarantine_key(authority, path);
-        let mut quarantine = self
-            .quarantine
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = quarantine.get(&key) else {
-            return false;
-        };
-        if entry.operation_id != operation_id {
-            return false;
-        }
-        quarantine.remove(&key);
-        true
+        self.clear_unique_legacy(authority, path, operation_id)
     }
 
     /// Cancelled while the caller's token is cancelled. A timeout is not this proof.
@@ -365,22 +577,7 @@ impl WorkspaceMutationCoordinator {
         operation_id: &str,
         cancel: &CancellationToken,
     ) -> bool {
-        if !cancel.is_cancelled() {
-            return false;
-        }
-        let key = quarantine_key(authority, path);
-        let mut quarantine = self
-            .quarantine
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = quarantine.get(&key) else {
-            return false;
-        };
-        if entry.operation_id != operation_id {
-            return false;
-        }
-        quarantine.remove(&key);
-        true
+        cancel.is_cancelled() && self.clear_unique_legacy(authority, path, operation_id)
     }
 
     pub fn note_reread(&self, _authority: &BackendAuthorityId, _path: &Path) {}
@@ -393,10 +590,38 @@ impl WorkspaceMutationCoordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .contains_key(&quarantine_key(authority, path))
     }
+
+    pub fn is_local_file_quarantined(
+        &self,
+        authority: &BackendAuthorityId,
+        device: u64,
+        inode: u64,
+    ) -> bool {
+        self.quarantine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&local_file_key(authority, device, inode))
+    }
 }
 
-fn quarantine_key(authority: &str, path: &Path) -> (String, String) {
-    (authority.to_string(), path.to_string_lossy().into_owned())
+fn local_file_key(authority: &str, device: u64, inode: u64) -> QuarantineKey {
+    QuarantineKey::LocalFile {
+        authority: authority.to_string(),
+        device,
+        inode,
+    }
+}
+
+fn quarantine_key(authority: &str, path: &Path) -> QuarantineKey {
+    let logical = if authority.starts_with("mcp:") {
+        protocol::workspace::normalize_lexically(path)
+    } else {
+        path.to_path_buf()
+    };
+    QuarantineKey::Path(
+        authority.to_string(),
+        logical.to_string_lossy().into_owned(),
+    )
 }
 
 pub fn workspace_mutations() -> &'static WorkspaceMutationCoordinator {
@@ -408,6 +633,51 @@ pub fn workspace_mutations() -> &'static WorkspaceMutationCoordinator {
 mod tests {
     use super::*;
     use tokio::sync::Mutex as TokioMutex;
+
+    #[test]
+    fn local_file_identity_and_textual_path_are_distinct_domains() {
+        let coordinator = WorkspaceMutationCoordinator::new();
+        let authority = "client".to_string();
+        let owner = ExecutionOwner {
+            session_id: "identity-domain".into(),
+            executor_id: None,
+            turn_id: None,
+        };
+        let path = Path::new("/device/1/inode/2");
+        let path_ticket = coordinator
+            .try_begin_tracked_write(&authority, path, "path", &owner)
+            .unwrap();
+        let mut file_ticket = coordinator
+            .try_begin_tracked_local_file(&authority, 1, 2, "file", &owner)
+            .expect("a textual path must not collide with a typed local file identity");
+        assert!(file_ticket.mark_sent());
+        drop(file_ticket);
+        drop(path_ticket);
+        assert!(!coordinator.is_quarantined(&authority, path));
+        assert!(coordinator.is_local_file_quarantined(&authority, 1, 2));
+        assert!(!coordinator.is_local_file_quarantined(&authority, 1, 3));
+    }
+
+    #[test]
+    fn local_file_receipt_does_not_clear_another_unknown() {
+        let coordinator = WorkspaceMutationCoordinator::new();
+        let authority = "client".to_string();
+        let owner = ExecutionOwner {
+            session_id: "identity-owner".into(),
+            executor_id: None,
+            turn_id: None,
+        };
+        let mut ticket = coordinator
+            .try_begin_tracked_local_file(&authority, 11, 22, "same-id", &owner)
+            .unwrap();
+        assert!(ticket.mark_sent());
+        coordinator.note_unconfirmed_local_file(&authority, 11, 22, "same-id", &owner);
+        assert!(ticket.confirm());
+        assert!(
+            coordinator.is_local_file_quarantined(&authority, 11, 22),
+            "settling this ticket must preserve an independent same-id obligation"
+        );
+    }
 
     #[tokio::test]
     async fn serializes_same_path() {

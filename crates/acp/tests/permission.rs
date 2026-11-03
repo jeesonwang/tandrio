@@ -323,7 +323,7 @@ async fn remembered_rejection_blocks_the_same_scope() {
         )
         .await;
     let first = settle(&mut gateway, "reject-a").await;
-    assert_eq!(first["result"]["stopReason"], "cancelled", "{first}");
+    assert_eq!(first["result"]["stopReason"], "end_turn", "{first}");
     assert!(
         !gateway.cwd().join("reject-always.ran").exists(),
         "reject always must not execute"
@@ -587,7 +587,7 @@ async fn unknown_and_illegal() -> PermissionDecision {
         .await;
     let illegal_done = settle(&mut gateway, "illegal").await;
     assert_eq!(
-        illegal_done["result"]["stopReason"], "cancelled",
+        illegal_done["result"]["stopReason"], "end_turn",
         "{illegal_done}"
     );
     assert!(
@@ -606,7 +606,7 @@ async fn unknown_and_illegal() -> PermissionDecision {
         .await;
     let unknown_done = settle(&mut gateway, "unknown").await;
     assert_eq!(
-        unknown_done["result"]["stopReason"], "cancelled",
+        unknown_done["result"]["stopReason"], "end_turn",
         "{unknown_done}"
     );
     if gateway.cwd().join("unknown.ran").exists() {
@@ -903,7 +903,7 @@ async fn permission_contains_edit_preview(version: ProtocolFlavor) {
         .await;
     if version == ProtocolFlavor::V1 {
         let result = settle(&mut gateway, "edit").await;
-        assert_eq!(result["result"]["stopReason"], "cancelled", "{result}");
+        assert_eq!(result["result"]["stopReason"], "end_turn", "{result}");
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "before approval\n");
 }

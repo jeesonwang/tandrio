@@ -15,6 +15,29 @@ use crate::{
 pub const TERMINAL_METHOD_ID: &str = "terminal";
 pub const TERMINAL_LOGIN_ARG: &str = "--_acp-terminal-login-worker";
 
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("terminal authentication handoff is unavailable")]
+pub struct TerminalAuthHandoffError;
+
+/// Production-specific, one-use handoff for the terminal authentication process.
+pub trait TerminalAuthHandoff: Send + Sync {
+    fn issue(&self, provider: &str, flavor: crate::ProtocolFlavor) -> Option<Vec<String>>;
+    fn claim(
+        &self,
+        provider: &str,
+        flavor: crate::ProtocolFlavor,
+    ) -> Result<bool, TerminalAuthHandoffError>;
+    /// Claim only a login issued by this still-live connection.
+    fn claim_issued(
+        &self,
+        _provider: &str,
+        _flavor: crate::ProtocolFlavor,
+    ) -> Result<bool, TerminalAuthHandoffError> {
+        Ok(false)
+    }
+    fn revoke(&self) -> Result<(), TerminalAuthHandoffError>;
+}
+
 #[derive(Clone)]
 pub struct AuthCommitGate {
     pub entered: Arc<Notify>,
@@ -84,10 +107,28 @@ fn connection_auth(inner: &GatewayInner) -> Result<Arc<ConnectionAuth>, Error> {
         })
 }
 
-pub(crate) fn prompt_authorized(inner: &GatewayInner, provider: Option<&str>) -> Result<(), Error> {
+pub(crate) fn prompt_authorized(
+    inner: &GatewayInner,
+    provider: Option<&str>,
+    flavor: crate::ProtocolFlavor,
+) -> Result<(), Error> {
     let Some(auth) = inner.auth.lock().expect("connection auth").clone() else {
         return Ok(());
     };
+    if !auth.has_any_grant() {
+        let handoff = inner
+            .terminal_login_handoff
+            .lock()
+            .expect("terminal login handoff")
+            .clone();
+        if let Some(handoff) = handoff {
+            let generation = auth.generation();
+            if handoff.claim_issued(auth.target(), flavor).unwrap_or(false) {
+                // Logout or a competing login cannot be undone by a late claim.
+                let _ = auth.login_handoff_if_current(auth.target(), generation);
+            }
+        }
+    }
     let provider = provider.unwrap_or_else(|| auth.target());
     if auth.has_grant(provider) && !auth.is_disabled(provider) {
         Ok(())
@@ -116,6 +157,19 @@ fn terminal_args(inner: &GatewayInner, provider: &str) -> Vec<String> {
     args
 }
 
+fn terminal_handoff(inner: &GatewayInner, flavor: crate::ProtocolFlavor) -> Option<Vec<String>> {
+    let auth = inner.auth.lock().ok()?.clone()?;
+    let handoff = inner.terminal_login_handoff.lock().ok()?.clone()?;
+    let generation = auth.generation();
+    if !auth.has_any_grant() && handoff.claim(auth.target(), flavor).ok()? {
+        // Reload credentials and reject a handoff overtaken by logout.
+        let _ = auth.login_handoff_if_current(auth.target(), generation);
+    }
+    let mut args = terminal_args(inner, auth.target());
+    args.extend(handoff.issue(auth.target(), flavor)?);
+    Some(args)
+}
+
 pub(crate) fn v1_auth_methods(inner: &GatewayInner, terminal: bool) -> Vec<v1::AuthMethod> {
     let mut methods = vec![v1::AuthMethod::Agent(
         v1::AuthMethodAgent::new(CONFIGURED_CREDENTIALS, "Configured credentials")
@@ -126,11 +180,11 @@ pub(crate) fn v1_auth_methods(inner: &GatewayInner, terminal: bool) -> Vec<v1::A
             .terminal_login_ready
             .load(std::sync::atomic::Ordering::SeqCst)
     {
-        if let Some(auth) = inner.auth.lock().expect("connection auth").clone() {
+        if let Some(args) = terminal_handoff(inner, crate::ProtocolFlavor::V1) {
             methods.push(v1::AuthMethod::Terminal(
                 v1::AuthMethodTerminal::new(TERMINAL_METHOD_ID, "Terminal login")
                     .description("Open a masked terminal login for this provider")
-                    .args(terminal_args(inner, auth.target())),
+                    .args(args),
             ));
         }
     }
@@ -147,11 +201,11 @@ pub(crate) fn v2_auth_methods(inner: &GatewayInner, terminal: bool) -> Vec<v2::A
             .terminal_login_ready
             .load(std::sync::atomic::Ordering::SeqCst)
     {
-        if let Some(auth) = inner.auth.lock().expect("connection auth").clone() {
+        if let Some(args) = terminal_handoff(inner, crate::ProtocolFlavor::V2) {
             methods.push(v2::AuthMethod::Terminal(
                 v2::AuthMethodTerminal::new(TERMINAL_METHOD_ID, "Terminal login")
                     .description("Open a masked terminal login for this provider")
-                    .args(terminal_args(inner, auth.target())),
+                    .args(args),
             ));
         }
     }
@@ -188,7 +242,20 @@ pub(crate) async fn logout(inner: &GatewayInner, cancel: RequestCancellation) ->
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
-    auth.logout().map_err(auth_error)
+    auth.logout().map_err(auth_error)?;
+    if let Some(handoff) = inner
+        .terminal_login_handoff
+        .lock()
+        .expect("terminal login handoff")
+        .clone()
+    {
+        handoff.revoke().map_err(|_| {
+            to_error(ProtocolError::internal(
+                "terminal login revocation unavailable",
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn wire_protocol_v1(internal: &str) -> Option<v1::LlmProtocol> {

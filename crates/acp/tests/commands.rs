@@ -170,14 +170,20 @@ async fn wait_idle_after_user(rig: &mut AcpTestRig, session: &str, text: &str) {
                     && frame["params"]["update"]["sessionUpdate"] == "user_message"
                     && frame["params"]["update"].to_string().contains(text)
             });
-            if user.is_some_and(|user| frames[user + 1..].iter().any(|frame| {
-                frame["params"]["sessionId"] == session
-                    && frame["params"]["update"]["sessionUpdate"] == "state_update"
-                    && frame["params"]["update"]["state"] == "idle"
-            })) { return; }
+            if user.is_some_and(|user| {
+                frames[user + 1..].iter().any(|frame| {
+                    frame["params"]["sessionId"] == session
+                        && frame["params"]["update"]["sessionUpdate"] == "state_update"
+                        && frame["params"]["update"]["state"] == "idle"
+                })
+            }) {
+                return;
+            }
             rig.collect().await;
         }
-    }).await.expect("this prompt's user event must be followed by idle");
+    })
+    .await
+    .expect("this prompt's user event must be followed by idle");
 }
 
 /// The menu command is idle only after a new `state_update`/`idle` frame is in the trace.
@@ -786,7 +792,11 @@ async fn skill_enable_catalog(flavor: ProtocolFlavor) {
         .lifecycle()
         .session(&session)
         .expect("session");
-    assert!(cell.handle().skills_status().iter().any(|skill| skill.name == "ship" && skill.enabled));
+    assert!(cell
+        .handle()
+        .skills_status()
+        .iter()
+        .any(|skill| skill.name == "ship" && skill.enabled));
     rig.gate().pause();
     let submitted = cell.handle().submit_set_skill_enabled("Ship".into(), false);
     submitted
@@ -794,7 +804,12 @@ async fn skill_enable_catalog(flavor: ProtocolFlavor) {
         .await
         .expect("skill enable closed")
         .expect("skill enable");
-    cell.handle().submit_set_skill_enabled("ship".into(), true).completion.await.unwrap().unwrap();
+    cell.handle()
+        .submit_set_skill_enabled("ship".into(), true)
+        .completion
+        .await
+        .unwrap()
+        .unwrap();
     rig.gate().resume();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -804,15 +819,28 @@ async fn skill_enable_catalog(flavor: ProtocolFlavor) {
             .filter(|update| update["sessionUpdate"] == "available_commands_update")
             .count();
         if after >= before + 2 {
-            let catalogs: Vec<_> = updates(&rig).into_iter().filter(|update| update["sessionUpdate"] == "available_commands_update").collect();
+            let catalogs: Vec<_> = updates(&rig)
+                .into_iter()
+                .filter(|update| update["sessionUpdate"] == "available_commands_update")
+                .collect();
             assert_eq!(after, before + 2, "one frozen catalog per accepted change");
             let disabled = catalogs[before]["availableCommands"].as_array().unwrap();
-            assert!(!disabled.iter().any(|command| command["name"] == "ship"), "the first event must not query the re-enabled catalog");
-            let enabled = catalogs[before + 1]["availableCommands"].as_array().unwrap();
-            let ship = enabled.iter().find(|command| command["name"] == "ship").unwrap();
+            assert!(
+                !disabled.iter().any(|command| command["name"] == "ship"),
+                "the first event must not query the re-enabled catalog"
+            );
+            let enabled = catalogs[before + 1]["availableCommands"]
+                .as_array()
+                .unwrap();
+            let ship = enabled
+                .iter()
+                .find(|command| command["name"] == "ship")
+                .unwrap();
             assert_eq!(ship["description"], "Ship a reviewed release");
             assert_eq!(ship["input"]["hint"], "[tag]");
-            assert!(enabled.iter().any(|command| command["name"] == "compact" && command["input"]["hint"] == "[focus]"));
+            assert!(enabled.iter().any(
+                |command| command["name"] == "compact" && command["input"]["hint"] == "[focus]"
+            ));
             break;
         }
         if Instant::now() > deadline {
@@ -833,6 +861,8 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
         .as_str()
         .unwrap()
         .to_string();
+    let control = rig.gateway().control();
+    let previous_notification = control.notification_ticket();
     rig.gate().pause();
     rig.begin_call_id(
         "queue-v1",
@@ -840,7 +870,19 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
         json!({"sessionId": session, "text": "v1-body"}),
     )
     .await;
-    wait_until(|| probes.calls() > 0 || rig.response_ticket_ready("queue-v1")).await;
+    wait_until(|| probes.calls() > 0 || control.notification_ticket() != previous_notification)
+        .await;
+    let pending_notification = control.notification_ticket();
+    assert_ne!(
+        pending_notification, previous_notification,
+        "queue echo must be admitted while the writer is paused"
+    );
+    assert!(
+        control
+            .ticket_flush(pending_notification.expect("queue echo ticket"))
+            .is_none(),
+        "queue echo cannot have flushed while the writer is paused"
+    );
     assert_eq!(
         probes.calls(),
         0,
@@ -849,6 +891,14 @@ async fn queue_sampling_holds_foreground_until_the_model_write() {
     rig.gate().resume();
     let queued = rig.wait_id("queue-v1").await;
     assert_eq!(queued["result"]["accepted"], true, "{queued}");
+    let echoes = updates(&rig)
+        .into_iter()
+        .filter(|update| {
+            update["sessionUpdate"] == "user_message_chunk"
+                && update["content"]["text"] == "v1-body"
+        })
+        .count();
+    assert_eq!(echoes, 1, "a queued follow-up is published exactly once");
 
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

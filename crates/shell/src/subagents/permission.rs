@@ -14,6 +14,7 @@ pub struct ChildPermissionHandle {
     agent_id: String,
     bypass: AtomicBool,
     accept_edits: AtomicBool,
+    child_committed: tokio::sync::watch::Sender<bool>,
 }
 
 impl ChildPermissionHandle {
@@ -23,6 +24,7 @@ impl ChildPermissionHandle {
             accept_edits: AtomicBool::new(inner.accept_edits()),
             inner,
             agent_id,
+            child_committed: tokio::sync::watch::channel(true).0,
         }
     }
 
@@ -66,6 +68,9 @@ impl PermissionHandle for ChildPermissionHandle {
         preview: &PermissionPreview,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
+        if !self.wait_child_publication().await {
+            return PermissionDecision::Cancelled;
+        }
         let preview = self.attributed_preview(preview);
         self.inner.request_preview(name, &preview, grant).await
     }
@@ -104,11 +109,101 @@ impl PermissionHandle for ChildPermissionHandle {
             .remember_decision(&with_source(scope, &self.agent_id), decision);
     }
 
+    async fn wait_child_publication(&self) -> bool {
+        let mut committed = self.child_committed.subscribe();
+        while !*committed.borrow_and_update() {
+            if committed.changed().await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn hold_child_permissions(&self) {
+        self.child_committed.send_replace(false);
+    }
+
+    fn release_child_permissions(&self) {
+        self.child_committed.send_replace(true);
+    }
+
+    fn child_permission_waiters_for_test(&self) -> usize {
+        self.child_committed.receiver_count()
+    }
+
     fn bind_turn(&self, owner: &ExecutionOwner, generation: u64, cancel: &CancellationToken) {
         self.inner.bind_turn(owner, generation, cancel);
     }
 
     fn clear_turn(&self, owner: &ExecutionOwner, generation: u64) {
         self.inner.clear_turn(owner, generation);
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+    use std::future::Future;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    struct Inner(AtomicUsize);
+    #[async_trait]
+    impl PermissionHandle for Inner {
+        async fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<PermissionGrant>,
+        ) -> PermissionDecision {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            PermissionDecision::Allow
+        }
+        fn set_bypass(&self, _: bool) {}
+        fn bypass(&self) -> bool {
+            false
+        }
+        fn set_accept_edits(&self, _: bool) {}
+        fn accept_edits(&self) -> bool {
+            false
+        }
+        fn grant(&self, _: PermissionGrant) {}
+        fn is_granted(&self, _: &PermissionGrant) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn child_permission_waits_for_commit_and_cancelled_waiter_cannot_ask_late() {
+        let inner = Arc::new(Inner(AtomicUsize::new(0)));
+        let child = Arc::new(ChildPermissionHandle::new(inner.clone(), "child".into()));
+        child.hold_child_permissions();
+        let mut first = Box::pin(child.request("bash", "first", None));
+        let mut cancelled = Box::pin(child.request("bash", "cancelled", None));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        assert!(matches!(
+            std::future::poll_fn(|cx| Poll::Ready(cancelled.as_mut().poll(cx))).await,
+            Poll::Pending
+        ));
+        assert_eq!(child.child_permission_waiters_for_test(), 2);
+        assert_eq!(inner.0.load(Ordering::SeqCst), 0);
+        drop(cancelled);
+        assert_eq!(child.child_permission_waiters_for_test(), 1);
+        child.release_child_permissions();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), first)
+                .await
+                .unwrap(),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            inner.0.load(Ordering::SeqCst),
+            1,
+            "only the retained request can reach the parent"
+        );
     }
 }

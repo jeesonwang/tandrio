@@ -232,9 +232,21 @@ pub(crate) fn map_service_error(exceeded: bool, err: ServiceError) -> McpError {
         ServiceError::TransportSend(transport)
             if auth_required_in_source(transport.error.as_ref()) =>
         {
-            McpError::AuthRequired(transport.to_string())
+            McpError::AuthRequired("authentication required".into())
         }
-        other => McpError::Transport(other.to_string()),
+        ServiceError::McpError(error) => {
+            McpError::Transport(format!("MCP RPC error code {}", error.code.0))
+        }
+        ServiceError::TransportSend(_) => McpError::Transport("MCP transport send failed".into()),
+        ServiceError::TransportClosed => McpError::Transport("MCP transport closed".into()),
+        ServiceError::UnexpectedResponse => McpError::Transport("unexpected MCP response".into()),
+        ServiceError::SubscriptionLagged { capacity } => McpError::Transport(format!(
+            "MCP subscription exceeded buffer capacity {capacity}"
+        )),
+        ServiceError::InputRequiredRoundsExceeded { max_rounds } => {
+            McpError::Transport(format!("MCP input required exceeded {max_rounds} rounds"))
+        }
+        _ => McpError::Transport("MCP service failed".into()),
     }
 }
 
