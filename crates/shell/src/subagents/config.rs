@@ -156,6 +156,8 @@ pub struct PersistedRouteSettings {
     pub max_completion_tokens: u32,
     pub context_window_overridden: bool,
     pub max_completion_tokens_overridden: bool,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
     pub accepts_images: bool,
     pub reasoning: bool,
     pub thinking_level: Option<ThinkingLevel>,
@@ -177,6 +179,7 @@ impl PersistedRouteSettings {
             max_completion_tokens: endpoint.max_completion_tokens,
             context_window_overridden: endpoint.context_window_overridden,
             max_completion_tokens_overridden: endpoint.max_completion_tokens_overridden,
+            parallel_tool_calls: route.parallel_tool_calls,
             accepts_images: endpoint.accepts_images,
             reasoning: route.reasoning,
             thinking_level,

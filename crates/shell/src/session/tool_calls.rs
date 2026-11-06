@@ -375,7 +375,6 @@ pub struct StreamToolDispatcher {
     done_tx: mpsc::UnboundedSender<Completion>,
     done_rx: Option<mpsc::UnboundedReceiver<Completion>>,
     running_handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
-    held_calls: Vec<ToolCall>,
 }
 
 impl StreamToolDispatcher {
@@ -495,7 +494,6 @@ impl StreamToolDispatcher {
             done_tx,
             done_rx: Some(done_rx),
             running_handles,
-            held_calls: Vec::new(),
         }
     }
 
@@ -518,7 +516,6 @@ impl StreamToolDispatcher {
             }
         }
         self.hold_remaining = true;
-        self.held_calls.push(call);
     }
 
     pub fn was_prepared(&self, call_id: &str) -> bool {

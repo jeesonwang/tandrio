@@ -51,6 +51,19 @@ impl ChatCompletionsAccumulator {
         self.saw_done = true;
     }
 
+    fn flush_remaining_tools(&mut self, out: &mut Vec<Delta>) {
+        for idx in self.emitted_tool_done..self.tools.len() {
+            let tool = &self.tools[idx];
+            if !tool.id.is_empty() && !tool.name.is_empty() {
+                out.push(Delta::ToolDone {
+                    index: idx as u32,
+                    call: tool.to_tool_call(),
+                });
+            }
+        }
+        self.emitted_tool_done = self.tools.len();
+    }
+
     pub fn apply_chunk(&mut self, v: &serde_json::Value) -> Vec<Delta> {
         self.apply_chunk_at(v, Instant::now())
     }
@@ -165,18 +178,14 @@ impl ChatCompletionsAccumulator {
                     "length" => self.stop_reason = Some(StopReason::MaxTokens),
                     "tool_calls" | "function_call" => {
                         self.stop_reason = Some(StopReason::ToolCalls);
-                        for idx in self.emitted_tool_done..self.tools.len() {
-                            let tool = &self.tools[idx];
-                            if !tool.id.is_empty() && !tool.name.is_empty() {
-                                out.push(Delta::ToolDone {
-                                    index: idx as u32,
-                                    call: tool.to_tool_call(),
-                                });
-                            }
-                        }
-                        self.emitted_tool_done = self.tools.len();
+                        self.flush_remaining_tools(&mut out);
                     }
-                    "stop" | "end" => self.stop_reason = Some(StopReason::Stop),
+                    "stop" | "end" => {
+                        self.stop_reason = Some(StopReason::Stop);
+                        if self.emitted_tool_done < self.tools.len() {
+                            self.flush_remaining_tools(&mut out);
+                        }
+                    }
                     "content_filter" => {
                         self.note_fault("Provider finish_reason: content_filter".into(), true)
                     }

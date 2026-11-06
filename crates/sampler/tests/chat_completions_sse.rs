@@ -1550,3 +1550,19 @@ fn emits_tool_done_when_next_tool_index_starts_and_on_finish_reason() {
     assert!(d2.iter().any(|d| matches!(d, sampler::Delta::ToolDone { index: 1, call } if call.id == "c2")));
 }
 
+#[test]
+fn emits_tool_done_on_stop_or_end_finish_reason() {
+    for reason in ["stop", "end"] {
+        let mut acc = sampler::ChatCompletionsAccumulator::new(
+            ProviderScope::new(ApiBackend::ChatCompletions, "openai", "gpt-4o"),
+        );
+        let _ = acc.apply_chunk(&serde_json::json!({
+            "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}]}}]
+        }));
+        let finish = acc.apply_chunk(&serde_json::json!({
+            "choices": [{"delta": {}, "finish_reason": reason}]
+        }));
+        assert!(finish.iter().any(|d| matches!(d, sampler::Delta::ToolDone { index: 0, call } if call.id == "c1")));
+    }
+}
+

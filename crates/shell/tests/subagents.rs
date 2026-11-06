@@ -67,6 +67,7 @@ async fn subagent_session_boundaries() {
     child_boot_preserves_parent_permission().await;
     child_slots_and_extensions_are_isolated().await;
     child_reload_config_preserves_source().await;
+    child_snapshot_preserves_parallel_tool_calls().await;
 }
 
 fn assert_session_flags() {
@@ -1346,6 +1347,26 @@ async fn child_reload_config_preserves_source() {
             assert!(!encoded.contains(secret));
         }
     }
+}
+
+async fn child_snapshot_preserves_parallel_tool_calls() {
+    let mut route = secret_route();
+    route.parallel_tool_calls = Some(false);
+    let persisted = PersistedRouteSettings::from_route(&route, None);
+    assert_eq!(persisted.parallel_tool_calls, Some(false));
+
+    let json = serde_json::to_string(&persisted).unwrap();
+    assert!(json.contains("\"parallel_tool_calls\":false"));
+    let restored: PersistedRouteSettings = serde_json::from_str(&json).unwrap();
+    assert_eq!(restored.parallel_tool_calls, Some(false));
+
+    let json_absent = json.replace(",\"parallel_tool_calls\":false", "");
+    let legacy: PersistedRouteSettings = serde_json::from_str(&json_absent).unwrap();
+    assert_eq!(legacy.parallel_tool_calls, None);
+
+    route.parallel_tool_calls = Some(true);
+    let persisted_true = PersistedRouteSettings::from_route(&route, None);
+    assert_eq!(persisted_true.parallel_tool_calls, Some(true));
 }
 
 fn assert_snapshot_matches_switch(

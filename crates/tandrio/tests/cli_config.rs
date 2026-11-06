@@ -1132,6 +1132,7 @@ fn saved_route(
         max_completion_tokens: 8_192,
         context_window_overridden: true,
         max_completion_tokens_overridden: false,
+        parallel_tool_calls: None,
         accepts_images: true,
         reasoning: false,
         thinking_level: None,

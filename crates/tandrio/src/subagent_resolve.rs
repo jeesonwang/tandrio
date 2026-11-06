@@ -847,17 +847,86 @@ fn route_from_parts(
             max_completion_tokens: route.max_completion_tokens,
             context_window_overridden: route.context_window_overridden,
             max_completion_tokens_overridden: route.max_completion_tokens_overridden,
-            parallel_tool_calls: None,
-            parallel_tool_calls_overridden: false,
+            parallel_tool_calls: route.parallel_tool_calls,
+            parallel_tool_calls_overridden: route.parallel_tool_calls.is_some(),
             model_discovery: route.model_discovery,
             models_url,
             models_inherit_request_config,
             include_stream_options: route.include_stream_options,
             accepts_images: route.accepts_images,
         },
-        parallel_tool_calls: None,
+        parallel_tool_calls: route.parallel_tool_calls,
         reasoning: route.reasoning,
         startup_thinking: route.thinking_level,
         thinking_map: route.thinking_map.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::{ApiBackend, AuthScheme};
+
+    #[test]
+    fn route_from_parts_inherits_parallel_tool_calls() {
+        let mut settings = shell::PersistedRouteSettings {
+            provider_id: "test-provider".into(),
+            model_id: "test-model".into(),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::None,
+            base_url: "https://api.example.com".into(),
+            context_window: 100_000,
+            max_completion_tokens: 4096,
+            context_window_overridden: false,
+            max_completion_tokens_overridden: false,
+            parallel_tool_calls: Some(false),
+            accepts_images: false,
+            reasoning: false,
+            thinking_level: None,
+            thinking_map: Default::default(),
+            model_discovery: false,
+            include_stream_options: false,
+        };
+
+        let route = route_from_parts(
+            &settings,
+            "https://api.example.com".into(),
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        );
+        assert_eq!(route.parallel_tool_calls, Some(false));
+        assert_eq!(route.endpoint.parallel_tool_calls, Some(false));
+        assert!(route.endpoint.parallel_tool_calls_overridden);
+
+        settings.parallel_tool_calls = Some(true);
+        let route = route_from_parts(
+            &settings,
+            "https://api.example.com".into(),
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        );
+        assert_eq!(route.parallel_tool_calls, Some(true));
+        assert_eq!(route.endpoint.parallel_tool_calls, Some(true));
+        assert!(route.endpoint.parallel_tool_calls_overridden);
+
+        settings.parallel_tool_calls = None;
+        let route = route_from_parts(
+            &settings,
+            "https://api.example.com".into(),
+            None,
+            vec![],
+            vec![],
+            None,
+            false,
+        );
+        assert_eq!(route.parallel_tool_calls, None);
+        assert_eq!(route.endpoint.parallel_tool_calls, None);
+        assert!(!route.endpoint.parallel_tool_calls_overridden);
     }
 }
