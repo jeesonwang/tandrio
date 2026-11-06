@@ -210,6 +210,7 @@ fn reasoning_signature_replays_as_thinking_block() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -244,6 +245,7 @@ fn foreign_backend_reasoning_is_skipped_not_leaked() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -273,6 +275,7 @@ fn foreign_backend_tool_summary_is_skipped_not_leaked() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -309,6 +312,7 @@ fn unsigned_thinking_replays_as_text_before_the_answer() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -352,6 +356,7 @@ fn redacted_thinking_replays_before_tool_use() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -393,6 +398,7 @@ fn foreign_redacted_thinking_is_not_leaked() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -461,6 +467,7 @@ fn reasoning_merges_into_assistant_before_tool_results() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -508,6 +515,7 @@ fn user_images_encode_as_content_parts() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_messages(&req).unwrap();
     let content = body["messages"][0]["content"].as_array().unwrap();
@@ -989,4 +997,32 @@ fn tool_item_status(
         display: None,
         outcome,
     })
+}
+
+#[test]
+fn parallel_tool_calls_false_sets_disable_parallel_tool_use_in_messages() {
+    let mut req = make_req(
+        "claude-sonnet-4-5",
+        vec![ConversationItem::user("hi")],
+        vec![ToolSpec {
+            name: "read_file".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }],
+    )
+    .with_parallel_tool_calls(false);
+    let body = encode_messages(&req).unwrap();
+    assert_eq!(
+        body["tool_choice"],
+        serde_json::json!({"type": "auto", "disable_parallel_tool_use": true})
+    );
+
+    req.parallel_tool_calls = Some(true);
+    let body = encode_messages(&req).unwrap();
+    assert!(body.get("tool_choice").is_none());
+
+    req.parallel_tool_calls = Some(false);
+    req.tool_choice = ToolChoice::None;
+    let body = encode_messages(&req).unwrap();
+    assert_eq!(body["tool_choice"], serde_json::json!({"type": "none"}));
 }

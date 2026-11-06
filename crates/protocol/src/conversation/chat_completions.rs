@@ -49,6 +49,8 @@ fn encode_chat_completions_inner(
             .collect::<Vec<_>>());
         if req.tool_choice == ToolChoice::None {
             body["tool_choice"] = json!("none");
+        } else if let Some(parallel) = req.parallel_tool_calls {
+            body["parallel_tool_calls"] = json!(parallel);
         }
     }
     if let Some(limit) = max_completion_tokens {

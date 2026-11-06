@@ -139,6 +139,8 @@ pub fn encode_messages_with_options(
             .collect::<Vec<_>>());
         if req.tool_choice == ToolChoice::None {
             body["tool_choice"] = json!({"type": "none"});
+        } else if req.parallel_tool_calls == Some(false) {
+            body["tool_choice"] = json!({"type": "auto", "disable_parallel_tool_use": true});
         }
     }
     match &req.reasoning {

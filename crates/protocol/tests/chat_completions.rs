@@ -251,6 +251,7 @@ fn opaque_items_are_skipped_entirely() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let messages = body["messages"].as_array().unwrap();
@@ -284,6 +285,7 @@ fn same_backend_different_provider_scope_is_not_replayed() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let body = encode_chat_completions(&req).unwrap();
     let rendered = body["messages"].to_string();
@@ -645,6 +647,7 @@ fn reasoning_content_is_replayed_on_the_following_assistant() {
         image_root: None,
         tool_choice: ToolChoice::Auto,
         reasoning: ReasoningRequest::Omit,
+        parallel_tool_calls: None,
     };
     let messages = encode_chat_completions(&req).unwrap()["messages"].clone();
     assert_eq!(messages.as_array().unwrap().len(), 3);
@@ -710,4 +713,15 @@ fn packed_responses_tool_id_uses_the_call_id_on_the_chat_wire() {
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages[0]["tool_calls"][0]["id"], "c1");
     assert_eq!(messages[1]["tool_call_id"], "c1");
+}
+
+#[test]
+fn parallel_tool_calls_encoded_only_when_set_and_tools_active() {
+    let mut req = sample_req("{}").with_parallel_tool_calls(true);
+    let body = encode_chat_completions(&req).unwrap();
+    assert_eq!(body["parallel_tool_calls"], serde_json::json!(true));
+
+    req.tool_choice = ToolChoice::None;
+    let body = encode_chat_completions(&req).unwrap();
+    assert!(body.get("parallel_tool_calls").is_none());
 }

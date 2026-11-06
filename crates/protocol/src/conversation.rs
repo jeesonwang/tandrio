@@ -390,6 +390,9 @@ pub struct ConversationRequest {
     /// Caller-resolved wire value. Not part of persisted JSONL.
     #[serde(default, skip_serializing)]
     pub reasoning: ReasoningRequest,
+    /// Caller-requested parallel tool call execution. Not part of persisted JSONL.
+    #[serde(default, skip_serializing, skip_deserializing)]
+    pub parallel_tool_calls: Option<bool>,
 }
 
 impl ConversationRequest {
@@ -411,7 +414,13 @@ impl ConversationRequest {
             tool_choice: ToolChoice::Auto,
             image_root: None,
             reasoning: ReasoningRequest::Omit,
+            parallel_tool_calls: None,
         }
+    }
+
+    pub fn with_parallel_tool_calls(mut self, parallel: bool) -> Self {
+        self.parallel_tool_calls = Some(parallel);
+        self
     }
 
     pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {

@@ -153,6 +153,8 @@ pub fn encode_responses_with_options(
             .collect::<Vec<_>>());
         if req.tool_choice == ToolChoice::None {
             body["tool_choice"] = json!("none");
+        } else if let Some(parallel) = req.parallel_tool_calls {
+            body["parallel_tool_calls"] = json!(parallel);
         }
     }
     if let Some(max_tokens) = max_completion_tokens {
