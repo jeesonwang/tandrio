@@ -549,11 +549,13 @@ mod tests {
         let handle = SamplerHandle::spawn(config);
         assert_eq!(handle.current_endpoint().parallel_tool_calls, Some(true));
         assert!(handle.current_endpoint().parallel_tool_calls_overridden);
+        assert_eq!(handle.parallel_tool_calls(), Some(true));
 
         handle
             .update_model("new-model".into(), None, None)
             .expect("update_model");
         assert_eq!(handle.current_endpoint().parallel_tool_calls, None);
         assert!(!handle.current_endpoint().parallel_tool_calls_overridden);
+        assert_eq!(handle.parallel_tool_calls(), None);
     }
 }

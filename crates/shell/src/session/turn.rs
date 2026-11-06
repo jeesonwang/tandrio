@@ -803,10 +803,11 @@ pub(crate) async fn process_conversation_turn(
         // completion whose input already exceeds the window, or a length stop that
         // produced no output after filling at least 99% of it. Cached tokens are
         // already inside input_tokens. Compact before persisting either case.
+        let mut early_prepared_ids = std::collections::HashSet::new();
         if let Some(input) = reported_overflow_input(&response, window) {
             if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
                 if let Some(d) = stream_dispatcher.take() {
-                    d.abort_discard().await;
+                    early_prepared_ids = d.abort_discard().await;
                 }
                 match try_hard_compact(
                     &ctx,
@@ -914,12 +915,16 @@ pub(crate) async fn process_conversation_turn(
         identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
 
         let batch = if stop_reason == Some(StopReason::MaxTokens) {
-            let prepared_ids = if let Some(d) = stream_dispatcher.take() {
-                d.abort_discard().await
-            } else {
-                std::collections::HashSet::new()
-            };
-            fail_truncated_tool_calls_with_prepared(tool_calls, &ctx, &exec.tools, &prepared_ids).await
+            if let Some(d) = stream_dispatcher.take() {
+                early_prepared_ids.extend(d.abort_discard().await);
+            }
+            fail_truncated_tool_calls_with_prepared(
+                tool_calls,
+                &ctx,
+                &exec.tools,
+                &early_prepared_ids,
+            )
+            .await
         } else {
             let dispatcher = stream_dispatcher
                 .take()

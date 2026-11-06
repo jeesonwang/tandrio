@@ -418,12 +418,10 @@ impl StreamToolDispatcher {
                     let preflight =
                         preflight_one(&call, &worker_ctx, &worker_cancel, &worker_tools);
                     tokio::pin!(preflight);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            result = &mut preflight => break result,
-                            _ = worker_cancel.cancelled() => break Preflight::Cancelled,
-                        }
+                    tokio::select! {
+                        biased;
+                        result = &mut preflight => result,
+                        _ = worker_cancel.cancelled() => Preflight::Cancelled,
                     }
                 };
 
@@ -629,12 +627,6 @@ impl StreamToolDispatcher {
         let mut stop = false;
 
         for (index, mut item) in reconciled.into_iter().enumerate() {
-            if self.batch_cancel.is_cancelled() || self.parent_cancel.is_cancelled() {
-                force_cancel = true;
-                finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled");
-                break;
-            }
-
             match item.early_state.take() {
                 Some(EarlyState::Ready(executed)) => {
                     coord.finish_once(index, executed);
@@ -671,6 +663,16 @@ impl StreamToolDispatcher {
                     break;
                 }
                 None | Some(EarlyState::NotPreflighted) => {
+                    if self.batch_cancel.is_cancelled() || self.parent_cancel.is_cancelled() {
+                        force_cancel = true;
+                        finish_unstarted(
+                            &mut coord,
+                            index,
+                            InvocationOutcome::Cancelled,
+                            "cancelled",
+                        );
+                        break;
+                    }
                     if !self.was_prepared(&item.call.id) {
                         emit_prepared(&self.ctx, &item.call, &self.tools);
                         if let Ok(mut set) = self.prepared_ids.lock() {

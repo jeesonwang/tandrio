@@ -195,6 +195,7 @@ async fn scripted_actor(
                     let mut runtime = lock_runtime(&runtime);
                     runtime.context_window = update.context_window;
                     runtime.max_completion_tokens = update.max_completion_tokens;
+                    runtime.parallel_tool_calls = update.parallel_tool_calls;
                 }
                 publish_model_windows(
                     &windows_tx,
@@ -295,6 +296,7 @@ async fn run_script(
                     return;
                 }
                 let _ = event_tx.send(bind_request_id(ev, &request_id));
+                tokio::task::yield_now().await;
             }
             started.notify_one();
             tokio::select! {
@@ -308,6 +310,7 @@ async fn run_script(
                             return;
                         }
                         let _ = event_tx.send(bind_request_id(ev, &request_id));
+                        tokio::task::yield_now().await;
                     }
                 }
                 _ = cancel.cancelled() => {
