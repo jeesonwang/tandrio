@@ -983,6 +983,13 @@ fn apply_sse(
                     arguments_delta,
                 });
             }
+            Delta::ToolDone { index, call } => {
+                let _ = event_tx.send(SamplingEvent::ToolCallReady {
+                    request_id: request_id.to_string(),
+                    tool_index: index,
+                    call,
+                });
+            }
         }
     }
     Ok(())

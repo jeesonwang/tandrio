@@ -1,4 +1,4 @@
-use protocol::{ApiBackend, ConversationResponse, ProviderStateError};
+use protocol::{ApiBackend, ConversationResponse, ProviderStateError, ToolCall};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +20,11 @@ pub enum SamplingEvent {
         id: Option<String>,
         name: Option<String>,
         arguments_delta: Option<String>,
+    },
+    ToolCallReady {
+        request_id: String,
+        tool_index: u32,
+        call: ToolCall,
     },
     Retrying {
         request_id: String,

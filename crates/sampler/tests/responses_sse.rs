@@ -986,3 +986,24 @@ fn pipe_call_ids_round_trip_from_terminal_and_incremental_outputs() {
         }
     }
 }
+
+#[test]
+fn emits_tool_call_ready_on_output_item_done_before_response_completed() {
+    let mut acc = sampler::ResponsesAccumulator::new(
+        ProviderScope::new(ApiBackend::Responses, "openai", "gpt-5"),
+    );
+    let done_raw = r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"fc_1","type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"target_file\":\"a.rs\"}"}}"#;
+    let done_val: serde_json::Value = serde_json::from_str(done_raw).unwrap();
+    let deltas = acc.apply("response.output_item.done", &done_val, done_raw).unwrap();
+    assert_eq!(deltas.len(), 1);
+    match &deltas[0] {
+        sampler::Delta::ToolDone { index, call } => {
+            assert_eq!(*index, 0);
+            assert_eq!(call.name, "read_file");
+            assert_eq!(call.arguments, r#"{"target_file":"a.rs"}"#);
+        }
+        other => panic!("expected ToolDone, got {:?}", other),
+    }
+    assert!(!acc.completed, "stream must still be open when ToolDone fires");
+}
+

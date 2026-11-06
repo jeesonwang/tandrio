@@ -326,6 +326,15 @@ fn bind_request_id(event: SamplingEvent, request_id: &str) -> SamplingEvent {
             name,
             arguments_delta,
         },
+        SamplingEvent::ToolCallReady {
+            request_id: id,
+            tool_index,
+            call,
+        } => SamplingEvent::ToolCallReady {
+            request_id: bind(id),
+            tool_index,
+            call,
+        },
         SamplingEvent::Retrying {
             request_id: id,
             attempt,

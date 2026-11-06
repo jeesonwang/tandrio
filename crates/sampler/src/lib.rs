@@ -27,7 +27,7 @@ pub use handle::{EndpointUpdate, SamplerHandle};
 pub use stream::chat_completions::ChatCompletionsAccumulator;
 pub use stream::messages::MessagesAccumulator;
 pub use stream::responses::ResponsesAccumulator;
-pub use stream::{ParsedSseEvent, SseParseError, SseParser, MAX_SSE_EVENT_BYTES};
+pub use stream::{Delta, ParsedSseEvent, SseParseError, SseParser, MAX_SSE_EVENT_BYTES};
 
 #[cfg(feature = "test-util")]
 pub use scripted::{scripted_handle, scripted_handle_with_limits, ScriptedProbe, ScriptedResponse};

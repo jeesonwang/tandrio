@@ -985,6 +985,7 @@ fn handle_sample_event(
             let _ = events.send(SessionEvent::Retrying { attempt });
             None
         }
+        SamplingEvent::ToolCallReady { .. } => None,
     }
 }
 
@@ -1050,6 +1051,7 @@ fn sampling_request_id(event: &SamplingEvent) -> &str {
         | SamplingEvent::TextDelta { request_id, .. }
         | SamplingEvent::ReasoningDelta { request_id, .. }
         | SamplingEvent::ToolCallDelta { request_id, .. }
+        | SamplingEvent::ToolCallReady { request_id, .. }
         | SamplingEvent::Retrying { request_id, .. }
         | SamplingEvent::Completed { request_id, .. }
         | SamplingEvent::Error { request_id, .. } => request_id,

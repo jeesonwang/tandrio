@@ -490,8 +490,9 @@ impl ResponsesAccumulator {
                 }])
             }
             "response.output_item.done" => {
+                let mut tool_done = None;
                 if let Some((index, raw)) = parse_done_item(raw_data) {
-                    let captured = capture_output_item(raw.as_ref())?;
+                    let mut captured = capture_output_item(raw.as_ref())?;
                     let previous = self
                         .done_items
                         .get(&index)
@@ -508,11 +509,49 @@ impl ResponsesAccumulator {
                             captured.value["id"].as_str().filter(|id| !id.is_empty()),
                         );
                     }
+                    if captured.value["type"].as_str() == Some("function_call") {
+                        let tool_slot = self.index_map.get(&index).and_then(|&s| self.tools.get(s));
+                        if captured.value["arguments"].as_str().unwrap_or("").is_empty() {
+                            if let Some(tool) = tool_slot {
+                                if !tool.arguments.is_empty() {
+                                    captured.value["arguments"] =
+                                        serde_json::Value::String(tool.arguments.clone());
+                                }
+                            }
+                        }
+                        let call_id = captured.value["call_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| tool_slot.map(|t| t.id.as_str()))
+                            .unwrap_or("");
+                        let item_id = captured.value["id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| tool_slot.and_then(|t| t.provider_item_id.as_deref()));
+                        let name = captured.value["name"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| tool_slot.map(|t| t.name.as_str()))
+                            .unwrap_or("");
+                        let arguments = captured.value["arguments"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| tool_slot.map(|t| t.arguments.as_str()))
+                            .unwrap_or("");
+                        let call = ToolCall {
+                            id: pack_responses_tool_id(call_id, item_id),
+                            name: name.to_string(),
+                            arguments: arguments.to_string(),
+                        };
+                        if !call.id.is_empty() && !call.name.is_empty() {
+                            tool_done = Some(Delta::ToolDone { index, call });
+                        }
+                    }
                     self.done_items.insert(index, captured);
                     self.provider_state_bytes = total;
                     self.saw_output = true;
                 }
-                Ok(vec![])
+                Ok(tool_done.into_iter().collect())
             }
             "response.completed" => {
                 self.usage = parse_usage(&data["response"]);

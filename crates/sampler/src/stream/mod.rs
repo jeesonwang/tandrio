@@ -49,6 +49,7 @@ impl StreamKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delta {
     Text(String),
     Thinking(String),
@@ -57,6 +58,10 @@ pub enum Delta {
         id: Option<String>,
         name: Option<String>,
         arguments_delta: Option<String>,
+    },
+    ToolDone {
+        index: u32,
+        call: ToolCall,
     },
 }
 
@@ -96,6 +101,14 @@ pub struct AccumTool {
 }
 
 impl AccumTool {
+    pub fn to_tool_call(&self) -> ToolCall {
+        ToolCall {
+            id: pack_responses_tool_id(&self.id, self.provider_item_id.as_deref()),
+            name: self.name.clone(),
+            arguments: self.arguments.clone(),
+        }
+    }
+
     pub fn into_tool_call(self) -> ToolCall {
         ToolCall {
             id: pack_responses_tool_id(&self.id, self.provider_item_id.as_deref()),
