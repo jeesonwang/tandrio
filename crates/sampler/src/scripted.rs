@@ -25,6 +25,13 @@ pub enum ScriptedResponse {
         release: Arc<Notify>,
         events: Vec<SamplingEvent>,
     },
+    /// Test-only: send `prefix`, notify `started`, wait for `release` or cancel, then send `suffix`.
+    PrefixGated {
+        prefix: Vec<SamplingEvent>,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        suffix: Vec<SamplingEvent>,
+    },
 }
 
 #[derive(Clone)]
@@ -232,6 +239,7 @@ async fn run_script(
                     return;
                 }
                 let _ = event_tx.send(bind_request_id(ev, &request_id));
+                tokio::task::yield_now().await;
             }
         }
         Some(ScriptedResponse::HangUntilCancel) | None => {
@@ -254,6 +262,44 @@ async fn run_script(
             tokio::select! {
                 _ = release.notified() => {
                     for ev in events {
+                        if cancel.is_cancelled() {
+                            let _ = event_tx.send(SamplingEvent::Error {
+                                request_id,
+                                error: SamplingError::Cancelled,
+                            });
+                            return;
+                        }
+                        let _ = event_tx.send(bind_request_id(ev, &request_id));
+                    }
+                }
+                _ = cancel.cancelled() => {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                }
+            }
+        }
+        Some(ScriptedResponse::PrefixGated {
+            prefix,
+            started,
+            release,
+            suffix,
+        }) => {
+            for ev in prefix {
+                if cancel.is_cancelled() {
+                    let _ = event_tx.send(SamplingEvent::Error {
+                        request_id,
+                        error: SamplingError::Cancelled,
+                    });
+                    return;
+                }
+                let _ = event_tx.send(bind_request_id(ev, &request_id));
+            }
+            started.notify_one();
+            tokio::select! {
+                _ = release.notified() => {
+                    for ev in suffix {
                         if cancel.is_cancelled() {
                             let _ = event_tx.send(SamplingEvent::Error {
                                 request_id,

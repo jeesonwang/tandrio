@@ -403,6 +403,7 @@ async fn compact_full_replace(
                     &quiet_events,
                     cancel,
                     &request_id,
+                    None,
                 )
                 .await;
                 drop(current_guard);

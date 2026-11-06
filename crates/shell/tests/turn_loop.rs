@@ -8165,3 +8165,397 @@ fn pending_transition_merge_is_monotonic() {
         }
     );
 }
+
+async fn spawn_session_with_sampler_perm(
+    sampler: sampler::SamplerHandle,
+    probe: ScriptedProbe,
+    permission: Arc<dyn PermissionHandle>,
+) -> (SessionHandle, ScriptedProbe, ChatStateHandle, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    std::fs::write(cwd.join("README"), "readme body\n").unwrap();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat.clone(),
+        permission,
+        test_wiring(),
+    );
+    std::mem::forget(dir);
+    (handle, probe, chat, cwd)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_read_only_tool_runs_before_response_completed() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::StreamStarted {
+                    request_id: String::new(),
+                },
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: c1.clone(),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone()]),
+            }],
+        },
+        completed_text("done"),
+    ]);
+    sampler.set_parallel_tool_calls(Some(true));
+    let (h, _probe, chat, _cwd) = spawn_session_with_sampler_perm(
+        sampler,
+        probe.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let prompt_rx = send_prompt(&h, "p1", "read", FollowUpRoute::Queue);
+
+    started.notified().await;
+
+    let mut tool_started = false;
+    let start_wait = std::time::Instant::now();
+    while start_wait.elapsed() < Duration::from_secs(2) {
+        if let Ok(Some(event)) = timeout(Duration::from_millis(100), ev.recv()).await {
+            if matches!(event, SessionEvent::ToolStarted { ref call_id, .. } if call_id == "c1") {
+                tool_started = true;
+                break;
+            }
+        }
+    }
+    assert!(tool_started, "ToolStarted for c1 should arrive before stream Completed");
+
+    release.notify_one();
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+
+    let requests = probe.captured_requests();
+    assert!(!requests.is_empty());
+    assert_eq!(requests[0].parallel_tool_calls, Some(true));
+
+    let items = chat.items().await.unwrap();
+    let tool_results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0].tool_call_id, "c1");
+    assert!(tool_results[0].content.contains("readme body"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_mutating_tool_is_held_until_stream_completes() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let c1 = tool_call("c1", "bash", r#"{"command":"printf X > early.txt"}"#);
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::StreamStarted {
+                    request_id: String::new(),
+                },
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: c1.clone(),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone()]),
+            }],
+        },
+        completed_text("done"),
+    ]);
+    let (h, _probe, _chat, cwd) = spawn_session_with_sampler_perm(
+        sampler,
+        probe,
+        Arc::new(AtomicPermission::allow_all()),
+    )
+    .await;
+    let prompt_rx = send_prompt(&h, "p1", "write early", FollowUpRoute::Queue);
+
+    started.notified().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!cwd.join("early.txt").exists(), "mutating tool must be held while stream is open");
+
+    release.notify_one();
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+    assert!(cwd.join("early.txt").exists(), "mutating tool must run after stream completes");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_tool_call_aborts_cleanly_on_max_tokens_truncation() {
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let c2 = tool_call("c2", "read_file", r#"{"target"#);
+    let mut response = ConversationResponse::assistant("", vec![c1.clone(), c2.clone()]);
+    response.stop_reason = Some(StopReason::MaxTokens);
+    let (h, probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![
+            SamplingEvent::StreamStarted {
+                request_id: String::new(),
+            },
+            SamplingEvent::ToolCallReady {
+                request_id: String::new(),
+                tool_index: 0,
+                call: c1.clone(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            },
+        ]),
+        completed_text("recovered"),
+    ])
+    .await;
+    let outcome = prompt_and_wait(&h, "p1", "test truncation").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "recovered".into(),
+        }
+    );
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 2);
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results
+        .iter()
+        .all(|result| result.content.contains("was not executed")));
+    assert!(results
+        .iter()
+        .all(|result| !result.content.contains("readme body")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_cancel_after_tool_call_ready_persists_no_orphan_result() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let (h, _probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::PrefixGated {
+            prefix: vec![
+                SamplingEvent::StreamStarted {
+                    request_id: String::new(),
+                },
+                SamplingEvent::ToolCallReady {
+                    request_id: String::new(),
+                    tool_index: 0,
+                    call: c1.clone(),
+                },
+            ],
+            started: started.clone(),
+            release: release.clone(),
+            suffix: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone()]),
+            }],
+        },
+    ])
+    .await;
+    let prompt_rx = send_prompt(&h, "p1", "read", FollowUpRoute::Queue);
+    started.notified().await;
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: false,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(outcome, TurnOutcome::Cancelled);
+
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert!(results.is_empty(), "cancelled stream must not persist orphan ToolResults");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_reconcile_by_id_does_not_double_execute() {
+    let c1 = tool_call("c1", "read_file", r#"{"target_file":"README"}"#);
+    let c2 = tool_call("c2", "read_file", r#"{"target_file":"README"}"#);
+    let (h, _probe, chat) = spawn_session_with_chat(vec![
+        ScriptedResponse::Events(vec![
+            SamplingEvent::StreamStarted {
+                request_id: String::new(),
+            },
+            SamplingEvent::ToolCallReady {
+                request_id: String::new(),
+                tool_index: 0,
+                call: c1.clone(),
+            },
+            SamplingEvent::ToolCallReady {
+                request_id: String::new(),
+                tool_index: 0,
+                call: c1.clone(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![c1.clone(), c2.clone()]),
+            },
+        ]),
+        completed_text("done"),
+    ])
+    .await;
+    let mut ev = h.subscribe().unwrap();
+    let outcome = prompt_and_wait(&h, "p1", "test reconcile").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+
+    let events = recv_until_ended(&mut ev).await;
+    let c1_starts = events
+        .iter()
+        .filter(|event| matches!(event, SessionEvent::ToolStarted { call_id, .. } if call_id == "c1"))
+        .count();
+    assert_eq!(c1_starts, 1, "c1 must be started exactly once");
+
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].tool_call_id, "c1");
+    assert_eq!(results[1].tool_call_id, "c2");
+}
+
+struct DelayedPermission {
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl PermissionHandle for DelayedPermission {
+    async fn request(
+        &self,
+        _name: &str,
+        _summary: &str,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.release.notified().await;
+        PermissionDecision::Allow
+    }
+    fn set_bypass(&self, _on: bool) {}
+    fn bypass(&self) -> bool { false }
+    fn set_accept_edits(&self, _on: bool) {}
+    fn accept_edits(&self) -> bool { false }
+    fn grant(&self, _grant: PermissionGrant) {}
+    fn is_granted(&self, _grant: &PermissionGrant) -> bool { false }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_time_permission_prompt_does_not_stall_draining() {
+    let perm_release = Arc::new(tokio::sync::Notify::new());
+    let perm = Arc::new(DelayedPermission {
+        release: perm_release.clone(),
+    });
+    let c1 = tool_call("c1", "bash", r#"{"command":"true"}"#);
+
+    let mut deltas = Vec::new();
+    for i in 0..1500 {
+        deltas.push(SamplingEvent::ToolCallDelta {
+            request_id: String::new(),
+            tool_index: 0,
+            id: None,
+            name: None,
+            arguments_delta: Some(format!(" {i}")),
+        });
+    }
+
+    let mut events = vec![
+        SamplingEvent::StreamStarted {
+            request_id: String::new(),
+        },
+        SamplingEvent::ToolCallReady {
+            request_id: String::new(),
+            tool_index: 0,
+            call: c1.clone(),
+        },
+    ];
+    events.extend(deltas);
+    events.push(SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant("", vec![c1.clone()]),
+    });
+
+    let (sampler, probe) = scripted_handle(vec![
+        ScriptedResponse::Events(events),
+        completed_text("done"),
+    ]);
+    let (h, _probe, chat, _cwd) = spawn_session_with_sampler_perm(sampler, probe, perm).await;
+
+    let prompt_rx = send_prompt(&h, "p1", "test stall", FollowUpRoute::Queue);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    perm_release.notify_one();
+
+    let outcome = prompt_rx.await.unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into(),
+        }
+    );
+
+    let items = chat.items().await.unwrap();
+    let results: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].tool_call_id, "c1");
+}

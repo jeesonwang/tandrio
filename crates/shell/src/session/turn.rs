@@ -26,7 +26,9 @@ use super::mentions::{attach_mentions, emit_attach_skip_notices};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
-use super::tool_calls::{execute_tool_calls, fail_truncated_tool_calls, ToolBatch};
+use super::tool_calls::{
+    fail_truncated_tool_calls_with_prepared, StreamToolDispatcher, ToolBatch,
+};
 use super::{
     SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
@@ -452,6 +454,10 @@ pub(crate) fn stamp_reasoning(request: &mut ConversationRequest, ctx: &TurnCtx) 
     request.reasoning = reasoning_request(ctx);
 }
 
+pub(crate) fn stamp_parallel_tool_calls(request: &mut ConversationRequest, ctx: &TurnCtx) {
+    request.parallel_tool_calls = ctx.sampler.parallel_tool_calls();
+}
+
 fn reasoning_request(ctx: &TurnCtx) -> ReasoningRequest {
     if !ctx.reasoning {
         return ReasoningRequest::Omit;
@@ -534,6 +540,8 @@ pub(crate) struct TurnExecution {
     tools: tools::ToolSnapshot,
     extension_context: String,
 }
+
+pub(crate) type ExecEnv = TurnExecution;
 
 pub(crate) struct TurnStart {
     pub request: TurnRequest,
@@ -722,21 +730,31 @@ pub(crate) async fn process_conversation_turn(
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
         stamp_reasoning(&mut req, &ctx);
-        req.parallel_tool_calls = ctx.sampler.parallel_tool_calls();
+        stamp_parallel_tool_calls(&mut req, &ctx);
         ctx.sampler
             .submit_with_token_estimate(request_id.clone(), req, token_estimate);
+        let mut stream_dispatcher: Option<StreamToolDispatcher> = None;
         let mut response = match drain_sample(
             ctx.sampler.clone(),
             ctx.sampler_events.clone(),
             &ctx.events,
             &cancel,
             &request_id,
+            Some((&ctx, &exec, &mut stream_dispatcher)),
         )
         .await
         {
             SampleOut::Response(response) => response,
-            SampleOut::Outcome(outcome) => return outcome,
+            SampleOut::Outcome(outcome) => {
+                if let Some(d) = stream_dispatcher.take() {
+                    d.abort_discard().await;
+                }
+                return outcome;
+            }
             SampleOut::Error(error) => {
+                if let Some(d) = stream_dispatcher.take() {
+                    d.abort_discard().await;
+                }
                 if error.is_context_overflow_hint()
                     && turn.allow(
                         CompactTrigger::Hard,
@@ -772,6 +790,9 @@ pub(crate) async fn process_conversation_turn(
         let tool_calls = response.tool_calls();
         let stop_reason = response.stop_reason;
         if let Err(error) = validate_provider_state_limits(&response.items) {
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
             let message = error.to_string();
             let _ = ctx.events.send(SessionEvent::Error {
                 message: message.clone(),
@@ -784,6 +805,9 @@ pub(crate) async fn process_conversation_turn(
         // already inside input_tokens. Compact before persisting either case.
         if let Some(input) = reported_overflow_input(&response, window) {
             if turn.allow(CompactTrigger::Hard, ctx.compact.load(), input) {
+                if let Some(d) = stream_dispatcher.take() {
+                    d.abort_discard().await;
+                }
                 match try_hard_compact(
                     &ctx,
                     &cancel,
@@ -805,6 +829,9 @@ pub(crate) async fn process_conversation_turn(
         // while a response containing only Reasoning items is Completed.
         // Do not also check final_text.is_empty(), which would misclassify an empty Assistant.
         if response.items.is_empty() {
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
@@ -814,9 +841,15 @@ pub(crate) async fn process_conversation_turn(
             }
         }
         if let Err(error) = persist_sample_response(&ctx, sample_anchor, response).await {
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
             return persistence_outcome(&ctx.events, error);
         }
         if tool_calls.is_empty() {
+            if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await;
+            }
             let chat_request = match ctx
                 .chat
                 .build_request_with_extension_context(
@@ -881,9 +914,17 @@ pub(crate) async fn process_conversation_turn(
         identical_tool_calls.observe(&step_signature(&tool_calls), step_tool_name, is_true_noop);
 
         let batch = if stop_reason == Some(StopReason::MaxTokens) {
-            fail_truncated_tool_calls(tool_calls, &ctx, &exec.tools).await
+            let prepared_ids = if let Some(d) = stream_dispatcher.take() {
+                d.abort_discard().await
+            } else {
+                std::collections::HashSet::new()
+            };
+            fail_truncated_tool_calls_with_prepared(tool_calls, &ctx, &exec.tools, &prepared_ids).await
         } else {
-            execute_tool_calls(tool_calls, &ctx, &cancel, &exec.tools).await
+            let dispatcher = stream_dispatcher
+                .take()
+                .unwrap_or_else(|| StreamToolDispatcher::new(&ctx, &cancel, &exec.tools));
+            dispatcher.finish_batch(tool_calls).await
         };
         match batch {
             ToolBatch::Continue => {
@@ -918,6 +959,7 @@ pub(crate) async fn drain_sample(
     events: &SessionEventSender,
     cancel: &CancellationToken,
     request_id: &str,
+    mut stream_dispatch: Option<(&TurnCtx, &ExecEnv, &mut Option<StreamToolDispatcher>)>,
 ) -> SampleOut {
     // Drain events for this request until it completes, fails, is cancelled, or
     // the shared sampler event channel becomes unusable.
@@ -929,18 +971,53 @@ pub(crate) async fn drain_sample(
                 // even if the actor's best-effort cancel ran before registration,
                 // this cancellation happens after submit.
                 sampler.cancel(request_id);
+                if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                    if let Some(d) = dispatcher.take() {
+                        d.abort_discard().await;
+                    }
+                }
                 return SampleOut::Outcome(TurnOutcome::Cancelled);
             }
             event = rx.recv() => match event {
                 Ok(event) => {
+                    if sampling_request_id(&event) == request_id {
+                        match &event {
+                            SamplingEvent::ToolCallReady { call, .. } => {
+                                if let Some((ctx, exec, ref mut dispatcher)) = stream_dispatch {
+                                    let d = dispatcher.get_or_insert_with(|| {
+                                        StreamToolDispatcher::new(ctx, cancel, &exec.tools)
+                                    });
+                                    d.push(call.clone());
+                                }
+                            }
+                            SamplingEvent::Retrying { .. } => {
+                                if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                                    if let Some(d) = dispatcher.take() {
+                                        d.abort_discard().await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(out) = handle_sample_event(event, request_id, events) {
                         return out;
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                        if let Some(d) = dispatcher.take() {
+                            d.abort_discard().await;
+                        }
+                    }
                     return sample_error(events, SamplingError::Lagged);
                 }
                 Err(broadcast::error::RecvError::Closed) => {
+                    if let Some((_, _, ref mut dispatcher)) = stream_dispatch {
+                        if let Some(d) = dispatcher.take() {
+                            d.abort_discard().await;
+                        }
+                    }
                     let message = String::from("sampler event channel closed");
                     let _ = events.send(SessionEvent::Error {
                         message: message.clone(),

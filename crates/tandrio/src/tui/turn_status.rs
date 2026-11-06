@@ -155,7 +155,6 @@ impl TurnStatus {
                 summary,
                 ..
             } => {
-                self.writing_tool_names.clear();
                 self.start_running_tool(call_id, name, summary, now);
             }
             SessionEvent::ToolFinished { call_id, .. } => {
