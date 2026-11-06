@@ -70,7 +70,7 @@ struct ExecutedCall {
     preview: String,
     preview_truncated: bool,
     display: Option<ToolDisplayData>,
-    discovered: Vec<std::path::PathBuf>,
+    discovery_targets: Vec<std::path::PathBuf>,
     todo_list: Option<tools::TodoListSnapshot>,
     images: Vec<ImageRef>,
 }
@@ -88,7 +88,7 @@ impl ExecutedCall {
             preview,
             preview_truncated,
             display: None,
-            discovered: Vec::new(),
+            discovery_targets: Vec::new(),
             todo_list: None,
             images: Vec::new(),
         }
@@ -142,7 +142,7 @@ impl ExecutedCall {
             preview,
             preview_truncated,
             display: result.display,
-            discovered: Vec::new(),
+            discovery_targets: Vec::new(),
             todo_list: result.todo_list,
             images: result.images,
         };
@@ -209,12 +209,12 @@ enum TaskOutcome {
 }
 
 struct Completion {
-    index: usize,
+    call_id: String,
     result: TaskOutcome,
 }
 
 struct PanicNotify {
-    index: usize,
+    call_id: String,
     done_tx: mpsc::UnboundedSender<Completion>,
     disarmed: bool,
 }
@@ -223,7 +223,7 @@ impl Drop for PanicNotify {
     fn drop(&mut self) {
         if !self.disarmed && std::thread::panicking() {
             let _ = self.done_tx.send(Completion {
-                index: self.index,
+                call_id: self.call_id.clone(),
                 result: TaskOutcome::Panic,
             });
         }
@@ -294,8 +294,20 @@ pub async fn fail_truncated_tool_calls(
     ctx: &TurnCtx,
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
+    fail_truncated_tool_calls_with_prepared(calls, ctx, tools, &std::collections::HashSet::new())
+        .await
+}
+
+pub async fn fail_truncated_tool_calls_with_prepared(
+    calls: Vec<ToolCall>,
+    ctx: &TurnCtx,
+    tools: &tools::ToolSnapshot,
+    already_prepared: &std::collections::HashSet<String>,
+) -> ToolBatch {
     for call in &calls {
-        emit_prepared(ctx, call, tools);
+        if !already_prepared.contains(&call.id) {
+            emit_prepared(ctx, call, tools);
+        }
         let content = format!(
             "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
             call.name
@@ -327,118 +339,452 @@ pub async fn fail_truncated_tool_calls(
     ToolBatch::Continue
 }
 
+enum EarlyState {
+    Ready(ExecutedCall),
+    Running(JoinHandle<()>),
+    Rejected { tool_name: String },
+    Cancelled,
+    NotPreflighted,
+}
+
+struct EarlyDispatched {
+    call: ToolCall,
+    state: EarlyState,
+}
+
+fn is_early_eligible(name: &str, tools: &tools::ToolSnapshot) -> bool {
+    match tools.get(name) {
+        Some(registered) => {
+            registered.origin == ToolOrigin::Builtin
+                && matches!(name, "read_file" | "grep" | "list_dir")
+        }
+        None => false,
+    }
+}
+
+pub struct StreamToolDispatcher {
+    ctx: TurnCtx,
+    parent_cancel: CancellationToken,
+    batch_cancel: CancellationToken,
+    tools: tools::ToolSnapshot,
+    hold_remaining: bool,
+    pushed_ids: std::collections::HashSet<String>,
+    prepared_ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    early_tx: Option<mpsc::UnboundedSender<ToolCall>>,
+    worker_handle: Option<JoinHandle<Vec<EarlyDispatched>>>,
+    done_tx: mpsc::UnboundedSender<Completion>,
+    done_rx: Option<mpsc::UnboundedReceiver<Completion>>,
+    running_handles: Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+    held_calls: Vec<ToolCall>,
+}
+
+impl StreamToolDispatcher {
+    pub fn new(
+        ctx: &TurnCtx,
+        cancel: &CancellationToken,
+        tools: &tools::ToolSnapshot,
+    ) -> Self {
+        let batch_cancel = cancel.child_token();
+        let (early_tx, mut early_rx) = mpsc::unbounded_channel::<ToolCall>();
+        let (done_tx, done_rx) = mpsc::unbounded_channel::<Completion>();
+        let prepared_ids = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let running_handles = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let worker_ctx = ctx.clone();
+        let worker_cancel = batch_cancel.clone();
+        let worker_tools = tools.clone();
+        let worker_done_tx = done_tx.clone();
+        let worker_prepared = Arc::clone(&prepared_ids);
+        let worker_handles = Arc::clone(&running_handles);
+
+        let worker_handle = tokio::spawn(async move {
+            let mut dispatched = Vec::new();
+            let mut halted = false;
+
+            while let Some(call) = early_rx.recv().await {
+                if halted || worker_cancel.is_cancelled() {
+                    dispatched.push(EarlyDispatched {
+                        call,
+                        state: EarlyState::NotPreflighted,
+                    });
+                    continue;
+                }
+
+                emit_prepared(&worker_ctx, &call, &worker_tools);
+                if let Ok(mut set) = worker_prepared.lock() {
+                    set.insert(call.id.clone());
+                }
+
+                let outcome = {
+                    let preflight =
+                        preflight_one(&call, &worker_ctx, &worker_cancel, &worker_tools);
+                    tokio::pin!(preflight);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut preflight => break result,
+                            _ = worker_cancel.cancelled() => break Preflight::Cancelled,
+                        }
+                    }
+                };
+
+                match outcome {
+                    Preflight::Ready(executed) => {
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Ready(executed),
+                        });
+                    }
+                    Preflight::Cancelled => {
+                        halted = true;
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Cancelled,
+                        });
+                    }
+                    Preflight::Rejected { tool_name } => {
+                        halted = true;
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Rejected { tool_name },
+                        });
+                    }
+                    Preflight::Run(prepared) => {
+                        let ctx_task = worker_ctx.clone();
+                        let cancel_task = worker_cancel.clone();
+                        let done_tx = worker_done_tx.clone();
+                        let tools = worker_tools.clone();
+                        let call_id = prepared.call.id.clone();
+                        let handle = tokio::spawn(async move {
+                            let mut panic_notify = PanicNotify {
+                                call_id: call_id.clone(),
+                                done_tx: done_tx.clone(),
+                                disarmed: false,
+                            };
+                            let executed =
+                                execute_prepared(ctx_task, *prepared, cancel_task, tools).await;
+                            panic_notify.disarmed = true;
+                            let _ = done_tx.send(Completion {
+                                call_id,
+                                result: TaskOutcome::Finished(Box::new(executed)),
+                            });
+                        });
+                        if let Ok(mut handles) = worker_handles.lock() {
+                            handles.push(handle.abort_handle());
+                        }
+                        dispatched.push(EarlyDispatched {
+                            call,
+                            state: EarlyState::Running(handle),
+                        });
+                    }
+                }
+            }
+            dispatched
+        });
+
+        Self {
+            ctx: ctx.clone(),
+            parent_cancel: cancel.clone(),
+            batch_cancel,
+            tools: tools.clone(),
+            hold_remaining: false,
+            pushed_ids: std::collections::HashSet::new(),
+            prepared_ids,
+            early_tx: Some(early_tx),
+            worker_handle: Some(worker_handle),
+            done_tx,
+            done_rx: Some(done_rx),
+            running_handles,
+            held_calls: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, call: ToolCall) {
+        let repaired = repaired_tool_arguments(&call.arguments)
+            .unwrap_or_else(|| call.arguments.clone());
+        let call = ToolCall {
+            id: call.id,
+            name: call.name,
+            arguments: repaired,
+        };
+        if !self.pushed_ids.insert(call.id.clone()) {
+            return;
+        }
+        if !self.hold_remaining && is_early_eligible(&call.name, &self.tools) {
+            if let Some(tx) = &self.early_tx {
+                if tx.send(call.clone()).is_ok() {
+                    return;
+                }
+            }
+        }
+        self.hold_remaining = true;
+        self.held_calls.push(call);
+    }
+
+    pub fn was_prepared(&self, call_id: &str) -> bool {
+        self.prepared_ids
+            .lock()
+            .map(|set| set.contains(call_id))
+            .unwrap_or(false)
+    }
+
+    pub fn prepared_call_ids(&self) -> std::collections::HashSet<String> {
+        self.prepared_ids
+            .lock()
+            .map(|set| set.clone())
+            .unwrap_or_default()
+    }
+
+    pub async fn abort_discard(mut self) -> std::collections::HashSet<String> {
+        self.batch_cancel.cancel();
+        drop(self.early_tx.take());
+        if let Some(handle) = self.worker_handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if let Ok(mut handles) = self.running_handles.lock() {
+            for abort_handle in handles.drain(..) {
+                abort_handle.abort();
+            }
+        }
+        self.prepared_call_ids()
+    }
+
+    pub async fn finish_batch(mut self, final_calls: Vec<ToolCall>) -> ToolBatch {
+        drop(self.early_tx.take());
+        let early_slots = if let Some(handle) = self.worker_handle.take() {
+            handle.await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        restore_agents_md_history(&self.ctx).await;
+
+        let mut early_map: std::collections::HashMap<String, EarlyDispatched> =
+            std::collections::HashMap::new();
+        for slot in early_slots {
+            early_map.insert(slot.call.id.clone(), slot);
+        }
+
+        let final_ids: std::collections::HashSet<&str> =
+            final_calls.iter().map(|c| c.id.as_str()).collect();
+        for (id, slot) in &mut early_map {
+            if !final_ids.contains(id.as_str()) {
+                if let EarlyState::Running(handle) = &mut slot.state {
+                    handle.abort();
+                }
+            }
+        }
+
+        struct ReconciledItem {
+            call: ToolCall,
+            early_state: Option<EarlyState>,
+        }
+
+        let mut reconciled = Vec::with_capacity(final_calls.len());
+        for call in final_calls {
+            if let Some(early) = early_map.remove(&call.id) {
+                let final_args = repaired_tool_arguments(&call.arguments)
+                    .unwrap_or_else(|| call.arguments.clone());
+                if final_args != early.call.arguments {
+                    let _ = self.ctx.events.send(SessionEvent::Notice {
+                        text: format!(
+                            "Tool call \"{}\" (id: {}) argument mismatch between stream and final response; keeping streamed version",
+                            call.name, call.id
+                        ),
+                    });
+                }
+                reconciled.push(ReconciledItem {
+                    call: early.call,
+                    early_state: Some(early.state),
+                });
+            } else {
+                let repaired = repaired_tool_arguments(&call.arguments)
+                    .unwrap_or_else(|| call.arguments.clone());
+                reconciled.push(ReconciledItem {
+                    call: ToolCall {
+                        id: call.id,
+                        name: call.name,
+                        arguments: repaired,
+                    },
+                    early_state: None,
+                });
+            }
+        }
+
+        let calls_len = reconciled.len();
+        let reconciled_names: Vec<String> =
+            reconciled.iter().map(|item| item.call.name.clone()).collect();
+        let done_rx = self
+            .done_rx
+            .take()
+            .expect("done_rx must be present on finish_batch");
+        let mut coord = Coordinator {
+            slots: reconciled
+                .iter()
+                .map(|item| Slot::pending(&item.call, &self.tools))
+                .collect(),
+            ctx: &self.ctx,
+            done_rx,
+        };
+
+        let mut force_cancel = false;
+        let mut stop = false;
+
+        for (index, mut item) in reconciled.into_iter().enumerate() {
+            if self.batch_cancel.is_cancelled() || self.parent_cancel.is_cancelled() {
+                force_cancel = true;
+                finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled");
+                break;
+            }
+
+            match item.early_state.take() {
+                Some(EarlyState::Ready(executed)) => {
+                    coord.finish_once(index, executed);
+                }
+                Some(EarlyState::Running(handle)) => {
+                    coord.slots[index].mutating = false;
+                    coord.slots[index].handle = Some(handle);
+                }
+                Some(EarlyState::Rejected { tool_name }) => {
+                    stop = true;
+                    let denied = coord.slots[index]
+                        .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
+                    coord.finish_once(index, denied);
+                    for rest in index + 1..calls_len {
+                        let skipped = coord.slots[rest].mcp_terminal(
+                            InvocationOutcome::Skipped,
+                            skipped_after_rejection_message(&reconciled_names[rest]),
+                        );
+                        coord.finish_once(rest, skipped);
+                    }
+                    break;
+                }
+                Some(EarlyState::Cancelled) => {
+                    force_cancel = true;
+                    let executed =
+                        coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                    coord.finish_once(index, executed);
+                    finish_unstarted(
+                        &mut coord,
+                        index + 1,
+                        InvocationOutcome::Cancelled,
+                        "cancelled",
+                    );
+                    break;
+                }
+                None | Some(EarlyState::NotPreflighted) => {
+                    if !self.was_prepared(&item.call.id) {
+                        emit_prepared(&self.ctx, &item.call, &self.tools);
+                        if let Ok(mut set) = self.prepared_ids.lock() {
+                            set.insert(item.call.id.clone());
+                        }
+                    }
+
+                    let preflight =
+                        preflight_one(&item.call, &self.ctx, &self.batch_cancel, &self.tools);
+                    tokio::pin!(preflight);
+                    let outcome = loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut preflight => break result,
+                            Some(completion) = coord.done_rx.recv() => {
+                                coord.apply_completion(completion);
+                            }
+                        }
+                    };
+
+                    match outcome {
+                        Preflight::Ready(executed) => coord.finish_once(index, executed),
+                        Preflight::Cancelled => {
+                            force_cancel = true;
+                            let executed = coord.slots[index]
+                                .mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
+                            coord.finish_once(index, executed);
+                            finish_unstarted(
+                                &mut coord,
+                                index + 1,
+                                InvocationOutcome::Cancelled,
+                                "cancelled",
+                            );
+                            break;
+                        }
+                        Preflight::Rejected { tool_name } => {
+                            stop = true;
+                            let denied = coord.slots[index]
+                                .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
+                            coord.finish_once(index, denied);
+                            for rest in index + 1..calls_len {
+                                let skipped = coord.slots[rest].mcp_terminal(
+                                    InvocationOutcome::Skipped,
+                                    skipped_after_rejection_message(&reconciled_names[rest]),
+                                );
+                                coord.finish_once(rest, skipped);
+                            }
+                            break;
+                        }
+                        Preflight::Run(prepared) => {
+                            let ordered_todo = prepared.call.name == "todo_write";
+                            let mutating =
+                                ordered_todo || !matches!(prepared.lock_key, MutationLockKey::None);
+                            coord.slots[index].mutating = mutating;
+                            let ctx_task = self.ctx.clone();
+                            let cancel_task = self.batch_cancel.clone();
+                            let done_tx = self.done_tx.clone();
+                            let tools = self.tools.clone();
+                            let call_id = prepared.call.id.clone();
+                            let handle = tokio::spawn(async move {
+                                let mut panic_notify = PanicNotify {
+                                    call_id: call_id.clone(),
+                                    done_tx: done_tx.clone(),
+                                    disarmed: false,
+                                };
+                                let executed =
+                                    execute_prepared(ctx_task, *prepared, cancel_task, tools).await;
+                                panic_notify.disarmed = true;
+                                let _ = done_tx.send(Completion {
+                                    call_id,
+                                    result: TaskOutcome::Finished(Box::new(executed)),
+                                });
+                            });
+                            if let Ok(mut handles) = self.running_handles.lock() {
+                                handles.push(handle.abort_handle());
+                            }
+                            coord.slots[index].handle = Some(handle);
+                            if ordered_todo {
+                                coord.wait_for_slot(index).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(self.done_tx);
+        coord.wait_remaining(&self.batch_cancel, force_cancel).await;
+        persist_slots(
+            coord.slots,
+            &self.ctx,
+            force_cancel
+                || stop
+                || self.batch_cancel.is_cancelled()
+                || self.parent_cancel.is_cancelled(),
+        )
+        .await
+    }
+}
+
 pub async fn execute_tool_calls(
     calls: Vec<ToolCall>,
     ctx: &TurnCtx,
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
-    restore_agents_md_history(ctx).await;
-    let (done_tx, done_rx) = mpsc::unbounded_channel();
-    let mut coord = Coordinator {
-        slots: calls
-            .iter()
-            .map(|call| Slot::pending(call, tools))
-            .collect(),
-        ctx,
-        done_rx,
-    };
+    let mut dispatcher = StreamToolDispatcher::new(ctx, cancel, tools);
     for call in &calls {
-        emit_prepared(ctx, call, tools);
+        dispatcher.push(call.clone());
     }
-
-    let mut force_cancel = false;
-    let mut stop = false;
-    for (index, call) in calls.iter().enumerate() {
-        if cancel.is_cancelled() {
-            force_cancel = true;
-            finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled");
-            break;
-        }
-
-        let preflight = preflight_one(call, ctx, cancel, tools);
-        tokio::pin!(preflight);
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                result = &mut preflight => break result,
-                Some(completion) = coord.done_rx.recv() => {
-                    coord.apply_completion(completion);
-                }
-            }
-        };
-
-        match outcome {
-            Preflight::Ready(executed) => coord.finish_once(index, executed),
-            Preflight::Cancelled => {
-                force_cancel = true;
-                let executed =
-                    coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                coord.finish_once(index, executed);
-                finish_unstarted(
-                    &mut coord,
-                    index + 1,
-                    InvocationOutcome::Cancelled,
-                    "cancelled",
-                );
-                break;
-            }
-            Preflight::Rejected { tool_name } => {
-                stop = true;
-                let denied = coord.slots[index]
-                    .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
-                coord.finish_once(index, denied);
-                #[allow(clippy::needless_range_loop)]
-                for rest in index + 1..calls.len() {
-                    let skipped = coord.slots[rest].mcp_terminal(
-                        InvocationOutcome::Skipped,
-                        skipped_after_rejection_message(&calls[rest].name),
-                    );
-                    coord.finish_once(rest, skipped);
-                }
-                break;
-            }
-            Preflight::Run(prepared) => {
-                let ordered_todo = prepared.call.name == "todo_write";
-                // A todo write changes shared session state even though it does
-                // not need the file mutation lock. Once started, cancellation
-                // must retain its actual result instead of aborting the task.
-                let mutating = ordered_todo || !matches!(prepared.lock_key, MutationLockKey::None);
-                coord.slots[index].mutating = mutating;
-                let ctx_task = ctx.clone();
-                let cancel_task = cancel.clone();
-                let done_tx = done_tx.clone();
-                let tools = tools.clone();
-                coord.slots[index].handle = Some(tokio::spawn(async move {
-                    let mut panic_notify = PanicNotify {
-                        index,
-                        done_tx: done_tx.clone(),
-                        disarmed: false,
-                    };
-                    let executed = execute_prepared(ctx_task, *prepared, cancel_task, tools).await;
-                    panic_notify.disarmed = true;
-                    let _ = done_tx.send(Completion {
-                        index,
-                        result: TaskOutcome::Finished(Box::new(executed)),
-                    });
-                }));
-                if ordered_todo {
-                    // The model sees tool results in slot order. Finish each
-                    // todo write before starting a later call in this batch so
-                    // result order matches shared-list update order.
-                    coord.wait_for_slot(index).await;
-                }
-            }
-        }
-    }
-    drop(done_tx);
-    coord.wait_remaining(cancel, force_cancel).await;
-    persist_slots(
-        coord.slots,
-        ctx,
-        force_cancel || stop || cancel.is_cancelled(),
-    )
-    .await
+    dispatcher.finish_batch(calls).await
 }
 
 fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &tools::ToolSnapshot) {
@@ -533,12 +879,15 @@ impl Coordinator<'_> {
     }
 
     fn apply_completion(&mut self, completion: Completion) {
+        let Some(index) = self.slots.iter().position(|s| s.id == completion.call_id) else {
+            return;
+        };
         match completion.result {
-            TaskOutcome::Finished(executed) => self.finish_once(completion.index, *executed),
+            TaskOutcome::Finished(executed) => self.finish_once(index, *executed),
             TaskOutcome::Panic => {
-                let executed = self.slots[completion.index]
+                let executed = self.slots[index]
                     .mcp_terminal(InvocationOutcome::Failed, "tool task panicked");
-                self.finish_once(completion.index, executed);
+                self.finish_once(index, executed);
             }
         }
     }
@@ -639,7 +988,7 @@ impl Coordinator<'_> {
             Err(error) => {
                 if error.is_panic() {
                     self.apply_completion(Completion {
-                        index,
+                        call_id: self.slots[index].id.clone(),
                         result: TaskOutcome::Panic,
                     });
                 } else if !self.slots[index].finished {
@@ -896,11 +1245,7 @@ async fn execute_prepared(
         }
     }
     let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
-    for path in discovery_targets(&ctx, &name, &prepared.accesses) {
-        executed
-            .discovered
-            .extend(ctx.bridge.discover_agents_md(&path));
-    }
+    executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
     executed
 }
 
@@ -911,7 +1256,9 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
             let _ = handle.await;
         }
         if let Some(outcome) = &mut slot.outcome {
-            discovered.append(&mut outcome.discovered);
+            for target in &outcome.discovery_targets {
+                discovered.extend(ctx.bridge.discover_agents_md(target));
+            }
         }
     }
     for slot in &slots {
@@ -1119,7 +1466,10 @@ mod tests {
         MAX_DISPLAY_BYTES,
     };
 
-    use super::{execute_tool_calls, tool_result_preview, ToolBatch, TOOL_RESULT_PREVIEW_BYTES};
+    use super::{
+        execute_tool_calls, tool_result_preview, StreamToolDispatcher, ToolBatch,
+        TOOL_RESULT_PREVIEW_BYTES,
+    };
     use crate::session::{session_event_channel, TurnCtx, TurnOutcome};
 
     async fn run_tool_calls(
@@ -1847,5 +2197,122 @@ mod tests {
         assert_eq!(encoded["display"]["type"], "read");
         assert_eq!(encoded["display"]["data"]["path"], "sample.rs");
         assert_eq!(encoded["display"]["data"]["content"], "fn main() {}");
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_executes_early_and_held_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Allow]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+        let c2 = tool_call("c2", "write_file", r#"{"path":"out.txt","content":"written"}"#);
+
+        dispatcher.push(c1.clone());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(dispatcher.was_prepared("c1"));
+
+        dispatcher.push(c2.clone());
+        // c2 was mutating, so it was held
+        assert!(!dispatcher.was_prepared("c2"));
+
+        let batch = dispatcher.finish_batch(vec![c1, c2]).await;
+        assert!(matches!(batch, ToolBatch::Continue), "batch was {batch:?}");
+        assert!(dir.path().join("out.txt").exists());
+
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 2);
+        assert!(results[0].contains("world"));
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_duplicate_push_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+
+        dispatcher.push(c1.clone());
+        dispatcher.push(c1.clone());
+
+        let batch = dispatcher.finish_batch(vec![c1]).await;
+        assert!(matches!(batch, ToolBatch::Continue));
+
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 1);
+        assert!(results[0].contains("world"));
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_abort_discard_persists_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "read_file", r#"{"target_file":"hello.txt"}"#);
+        dispatcher.push(c1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let prepared_ids = dispatcher.abort_discard().await;
+        assert!(prepared_ids.contains("c1"));
+
+        let items = chat.items().await.unwrap();
+        assert!(tool_results(&items).is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_argument_mismatch_keeps_streamed_version() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "content_a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "content_b").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1_streamed = tool_call("c1", "read_file", r#"{"target_file":"a.txt"}"#);
+        dispatcher.push(c1_streamed);
+
+        let c1_final = tool_call("c1", "read_file", r#"{"target_file":"b.txt"}"#);
+        let batch = dispatcher.finish_batch(vec![c1_final]).await;
+        assert!(matches!(batch, ToolBatch::Continue));
+
+        let results = tool_results(&chat.items().await.unwrap());
+        assert_eq!(results.len(), 1);
+        assert!(results[0].contains("content_a"));
+    }
+
+    #[tokio::test]
+    async fn stream_dispatcher_holds_subsequent_reads_after_mutating_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("hello.txt"), "world").unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (ctx, _chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let tools = ctx.bridge.snapshot();
+        let cancel = CancellationToken::new();
+
+        let mut dispatcher = StreamToolDispatcher::new(&ctx, &cancel, &tools);
+        let c1 = tool_call("c1", "write_file", r#"{"path":"out.txt","content":"val"}"#);
+        let c2 = tool_call("c2", "read_file", r#"{"target_file":"hello.txt"}"#);
+
+        dispatcher.push(c1);
+        dispatcher.push(c2);
+
+        assert!(!dispatcher.was_prepared("c1"));
+        assert!(!dispatcher.was_prepared("c2"));
     }
 }
