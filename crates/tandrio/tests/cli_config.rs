@@ -476,12 +476,14 @@ name = "Grok 4 last"
                 name: "Grok 4 last".into(),
                 context_window: None,
                 max_completion_tokens: None,
+                parallel_tool_calls: None,
             },
             ModelCatalogEntry {
                 id: "grok-3".into(),
                 name: "grok-3".into(),
                 context_window: Some(128000),
                 max_completion_tokens: Some(4096),
+                parallel_tool_calls: None,
             },
         ]
     );
@@ -511,6 +513,7 @@ fn load_model_catalog_missing_file_returns_current_model() {
             name: "grok-4".into(),
             context_window: None,
             max_completion_tokens: None,
+            parallel_tool_calls: None,
         }]
     );
     assert!(loaded.warnings.is_empty());
@@ -557,6 +560,7 @@ fn load_model_catalog_without_models_section_returns_current_model() {
             name: "current".into(),
             context_window: None,
             max_completion_tokens: None,
+            parallel_tool_calls: None,
         }]
     );
     assert!(loaded.warnings.is_empty());
@@ -720,6 +724,8 @@ fn unused_sampler_config() -> SamplerConfig {
         context_window_overridden: true,
         max_completion_tokens: 8_192,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         auto_compact_threshold_percent: 85,
         model_discovery: false,
         models_url: None,

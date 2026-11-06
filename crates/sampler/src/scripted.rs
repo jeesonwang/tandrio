@@ -93,6 +93,8 @@ pub fn scripted_handle_with_limits(
             max_completion_tokens,
             context_window_overridden: true,
             max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: true,
             model_discovery: false,
             models_url: None,
             models_inherit_request_config: false,

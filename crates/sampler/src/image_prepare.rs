@@ -452,6 +452,8 @@ mod tests {
             context_window_overridden: false,
             max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
             max_completion_tokens_overridden: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model_discovery: false,
             models_url: None,

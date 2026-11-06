@@ -67,6 +67,7 @@ fn route_snapshot(
     RouteSnapshot {
         route_name: route_name.into(),
         model_id: endpoint.model.clone(),
+        parallel_tool_calls: endpoint.parallel_tool_calls,
         endpoint,
         reasoning,
         startup_thinking: startup,

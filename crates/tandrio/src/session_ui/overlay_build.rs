@@ -309,6 +309,7 @@ pub(crate) fn current_only_catalog(current_model: &str) -> ProviderCatalog {
                 name: current_model.to_string(),
                 context_window: None,
                 max_completion_tokens: None,
+                parallel_tool_calls: None,
                 accepts_images: true,
                 reasoning: false,
                 startup_thinking: None,

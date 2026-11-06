@@ -1629,6 +1629,7 @@ impl SessionActor {
         RouteSnapshot {
             route_name: self.turn_ctx.route_name.clone(),
             model_id: endpoint.model.clone(),
+            parallel_tool_calls: endpoint.parallel_tool_calls,
             endpoint,
             reasoning: self.turn_ctx.reasoning,
             startup_thinking: self.stored_thinking(),

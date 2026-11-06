@@ -1591,6 +1591,7 @@ fn secret_route() -> RouteSnapshot {
     RouteSnapshot {
         route_name: "switched".into(),
         model_id: "switched-model".into(),
+        parallel_tool_calls: None,
         endpoint,
         reasoning: true,
         startup_thinking: Some(ThinkingLevel::High),
@@ -1634,6 +1635,8 @@ fn endpoint(
         max_completion_tokens,
         context_window_overridden: true,
         max_completion_tokens_overridden: true,
+        parallel_tool_calls: None,
+        parallel_tool_calls_overridden: false,
         model_discovery: false,
         models_url: None,
         models_inherit_request_config: false,
@@ -1651,6 +1654,7 @@ fn route_snapshot(
     RouteSnapshot {
         route_name: route_name.into(),
         model_id: endpoint.model.clone(),
+        parallel_tool_calls: endpoint.parallel_tool_calls,
         endpoint,
         reasoning,
         startup_thinking: startup,

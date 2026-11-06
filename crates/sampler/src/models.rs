@@ -8,9 +8,10 @@ use crate::config::SamplerConfig;
 const MODELS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ModelCapabilities {
-    context_window: Option<u64>,
-    max_completion_tokens: Option<u32>,
+pub(crate) struct ModelCapabilities {
+    pub(crate) context_window: Option<u64>,
+    pub(crate) max_completion_tokens: Option<u32>,
+    pub(crate) supports_parallel_tool_calls: Option<bool>,
 }
 
 #[cfg(test)]
@@ -25,7 +26,10 @@ pub(crate) async fn apply_discovered_model_capabilities_with_client(
     if !config.model_discovery {
         return;
     }
-    if config.context_window_overridden && config.max_completion_tokens_overridden {
+    if config.context_window_overridden
+        && config.max_completion_tokens_overridden
+        && config.parallel_tool_calls_overridden
+    {
         return;
     }
 
@@ -40,6 +44,11 @@ pub(crate) async fn apply_discovered_model_capabilities_with_client(
     if !config.max_completion_tokens_overridden {
         if let Some(max_completion_tokens) = capabilities.max_completion_tokens {
             config.max_completion_tokens = max_completion_tokens;
+        }
+    }
+    if !config.parallel_tool_calls_overridden {
+        if let Some(parallel) = capabilities.supports_parallel_tool_calls {
+            config.parallel_tool_calls = Some(parallel);
         }
     }
 }
@@ -133,14 +142,52 @@ fn parse_model_capabilities(body: &Value, model: &str) -> Option<ModelCapabiliti
     )
     .and_then(|value| u32::try_from(value).ok());
 
-    if context_window.is_none() && max_completion_tokens.is_none() {
+    let supports_parallel_tool_calls = first_bool(
+        object,
+        metadata,
+        &[
+            "supports_parallel_tool_calls",
+            "supportsParallelToolCalls",
+            "parallel_tool_calls",
+            "parallelToolCalls",
+        ],
+    );
+
+    if context_window.is_none()
+        && max_completion_tokens.is_none()
+        && supports_parallel_tool_calls.is_none()
+    {
         None
     } else {
         Some(ModelCapabilities {
             context_window,
             max_completion_tokens,
+            supports_parallel_tool_calls,
         })
     }
+}
+
+fn first_bool(
+    object: &Map<String, Value>,
+    metadata: Option<&Map<String, Value>>,
+    keys: &[&str],
+) -> Option<bool> {
+    keys.iter()
+        .find_map(|key| get_bool(object, key))
+        .or_else(|| {
+            metadata.and_then(|metadata| keys.iter().find_map(|key| get_bool(metadata, key)))
+        })
+}
+
+fn get_bool(object: &Map<String, Value>, key: &str) -> Option<bool> {
+    let value = object.get(key)?;
+    value.as_bool().or_else(|| {
+        value.as_str().and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        })
+    })
 }
 
 fn model_matches(entry: &Value, model: &str) -> bool {
@@ -215,6 +262,8 @@ mod tests {
             context_window_overridden: false,
             max_completion_tokens: crate::config::DEFAULT_MAX_COMPLETION_TOKENS,
             max_completion_tokens_overridden: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             auto_compact_threshold_percent: crate::config::DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model_discovery: true,
             models_url: None,
@@ -248,6 +297,7 @@ mod tests {
             Some(ModelCapabilities {
                 context_window: Some(32_768),
                 max_completion_tokens: None,
+                supports_parallel_tool_calls: None,
             })
         );
     }
@@ -268,6 +318,7 @@ mod tests {
             Some(ModelCapabilities {
                 context_window: Some(256_000),
                 max_completion_tokens: Some(16_384),
+                supports_parallel_tool_calls: None,
             })
         );
     }
@@ -289,6 +340,7 @@ mod tests {
             Some(ModelCapabilities {
                 context_window: Some(131_072),
                 max_completion_tokens: Some(4_096),
+                supports_parallel_tool_calls: None,
             })
         );
     }
@@ -688,24 +740,7 @@ mod tests {
     }
 
     fn endpoint_for(config: &SamplerConfig) -> crate::EndpointUpdate {
-        crate::EndpointUpdate {
-            base_url: config.base_url.clone(),
-            api_key: config.api_key.clone(),
-            api_backend: config.api_backend,
-            auth_scheme: config.auth_scheme,
-            headers: config.headers.clone(),
-            query_params: config.query_params.clone(),
-            model: config.model.clone(),
-            context_window: config.context_window,
-            max_completion_tokens: config.max_completion_tokens,
-            context_window_overridden: config.context_window_overridden,
-            max_completion_tokens_overridden: config.max_completion_tokens_overridden,
-            model_discovery: config.model_discovery,
-            models_url: config.models_url.clone(),
-            models_inherit_request_config: config.models_inherit_request_config,
-            include_stream_options: config.include_stream_options,
-            accepts_images: config.accepts_images,
-        }
+        crate::EndpointUpdate::from_config(config)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -948,5 +983,109 @@ mod tests {
             handle.max_completion_tokens(),
             crate::config::DEFAULT_MAX_COMPLETION_TOKENS
         );
+    }
+
+    #[test]
+    fn parses_supports_parallel_tool_calls_keys() {
+        for key in [
+            "supports_parallel_tool_calls",
+            "supportsParallelToolCalls",
+            "parallel_tool_calls",
+            "parallelToolCalls",
+        ] {
+            let body = json!({
+                "data": [{
+                    "id": "model-1",
+                    key: false
+                }]
+            });
+            assert_eq!(
+                parse_model_capabilities(&body, "model-1"),
+                Some(ModelCapabilities {
+                    context_window: None,
+                    max_completion_tokens: None,
+                    supports_parallel_tool_calls: Some(false),
+                })
+            );
+            let body_true = json!({
+                "data": [{
+                    "id": "model-1",
+                    key: true
+                }]
+            });
+            assert_eq!(
+                parse_model_capabilities(&body_true, "model-1"),
+                Some(ModelCapabilities {
+                    context_window: None,
+                    max_completion_tokens: None,
+                    supports_parallel_tool_calls: Some(true),
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_parses_supports_parallel_tool_calls() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "Qwen/Qwen3-32B",
+                    "context_window": 128000,
+                    "supports_parallel_tool_calls": false
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let cfg = config(&server);
+        let caps = fetch_model_capabilities(&cfg, &reqwest::Client::new())
+            .await
+            .expect("capabilities");
+        assert_eq!(caps.supports_parallel_tool_calls, Some(false));
+    }
+
+    #[tokio::test]
+    async fn discovery_applies_supports_parallel_tool_calls() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "Qwen/Qwen3-32B",
+                    "supports_parallel_tool_calls": false
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = config(&server);
+        assert_eq!(cfg.parallel_tool_calls, None);
+
+        apply_discovered_model_capabilities(&mut cfg).await;
+        assert_eq!(cfg.parallel_tool_calls, Some(false));
+    }
+
+    #[tokio::test]
+    async fn config_override_preempts_discovered_parallel_tool_calls() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [{
+                    "id": "Qwen/Qwen3-32B",
+                    "supports_parallel_tool_calls": false
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let mut cfg = config(&server).with_parallel_tool_calls(Some(true));
+        assert_eq!(cfg.parallel_tool_calls, Some(true));
+        assert!(cfg.parallel_tool_calls_overridden);
+
+        apply_discovered_model_capabilities(&mut cfg).await;
+        assert_eq!(cfg.parallel_tool_calls, Some(true));
     }
 }

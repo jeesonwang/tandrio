@@ -28,6 +28,8 @@ pub struct EndpointUpdate {
     pub max_completion_tokens: u32,
     pub context_window_overridden: bool,
     pub max_completion_tokens_overridden: bool,
+    pub parallel_tool_calls: Option<bool>,
+    pub parallel_tool_calls_overridden: bool,
     pub model_discovery: bool,
     pub models_url: Option<String>,
     pub models_inherit_request_config: bool,
@@ -36,6 +38,12 @@ pub struct EndpointUpdate {
 }
 
 impl EndpointUpdate {
+    pub fn with_parallel_tool_calls(mut self, parallel: Option<bool>) -> Self {
+        self.parallel_tool_calls = parallel;
+        self.parallel_tool_calls_overridden = parallel.is_some();
+        self
+    }
+
     pub(crate) fn from_config(config: &SamplerConfig) -> Self {
         Self {
             base_url: config.base_url.clone(),
@@ -49,6 +57,8 @@ impl EndpointUpdate {
             max_completion_tokens: config.max_completion_tokens,
             context_window_overridden: config.context_window_overridden,
             max_completion_tokens_overridden: config.max_completion_tokens_overridden,
+            parallel_tool_calls: config.parallel_tool_calls,
+            parallel_tool_calls_overridden: config.parallel_tool_calls_overridden,
             model_discovery: config.model_discovery,
             models_url: config.models_url.clone(),
             models_inherit_request_config: config.models_inherit_request_config,
@@ -159,6 +169,7 @@ pub(crate) fn publish_model_windows(
 pub(crate) struct SamplerRuntimeConfig {
     pub context_window: u64,
     pub max_completion_tokens: u32,
+    pub parallel_tool_calls: Option<bool>,
     pub auto_compact_threshold_percent: u8,
 }
 
@@ -167,6 +178,7 @@ impl Default for SamplerRuntimeConfig {
         Self {
             context_window: DEFAULT_CONTEXT_WINDOW,
             max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
+            parallel_tool_calls: None,
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
         }
     }
@@ -233,6 +245,7 @@ impl SamplerHandle {
         let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
             context_window: config.context_window,
             max_completion_tokens: config.max_completion_tokens,
+            parallel_tool_calls: config.parallel_tool_calls,
             auto_compact_threshold_percent: config.auto_compact_threshold_percent,
         }));
         let endpoint = Arc::new(Mutex::new(EndpointUpdate::from_config(&config)));
@@ -318,6 +331,8 @@ impl SamplerHandle {
     ) -> Result<(), String> {
         let mut update = lock_endpoint(&self.endpoint).clone();
         update.model = model;
+        update.parallel_tool_calls = None;
+        update.parallel_tool_calls_overridden = false;
         match context_window {
             Some(context_window) => {
                 update.context_window = context_window;
@@ -380,6 +395,14 @@ impl SamplerHandle {
         lock_endpoint(&self.endpoint).accepts_images
     }
 
+    pub fn parallel_tool_calls(&self) -> Option<bool> {
+        self.runtime_config().parallel_tool_calls
+    }
+
+    pub fn set_parallel_tool_calls(&self, value: Option<bool>) {
+        lock_runtime(&self.runtime).parallel_tool_calls = value;
+    }
+
     /// Model id on the endpoint last confirmed by `update_endpoint`.
     pub fn model(&self) -> String {
         lock_endpoint(&self.endpoint).model.clone()
@@ -416,6 +439,8 @@ mod tests {
             context_window_overridden: false,
             max_completion_tokens: DEFAULT_MAX_COMPLETION_TOKENS,
             max_completion_tokens_overridden: false,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             auto_compact_threshold_percent: DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
             model_discovery: false,
             models_url: None,
@@ -511,5 +536,24 @@ mod tests {
             }
             tokio::task::yield_now().await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_model_resets_parallel_tool_calls() {
+        let config = sampler_config(ProviderScope::new(
+            ApiBackend::Responses,
+            "provider",
+            "expected-model",
+        ))
+        .with_parallel_tool_calls(Some(true));
+        let handle = SamplerHandle::spawn(config);
+        assert_eq!(handle.current_endpoint().parallel_tool_calls, Some(true));
+        assert!(handle.current_endpoint().parallel_tool_calls_overridden);
+
+        handle
+            .update_model("new-model".into(), None, None)
+            .expect("update_model");
+        assert_eq!(handle.current_endpoint().parallel_tool_calls, None);
+        assert!(!handle.current_endpoint().parallel_tool_calls_overridden);
     }
 }

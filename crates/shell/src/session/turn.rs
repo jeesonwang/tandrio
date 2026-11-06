@@ -722,6 +722,7 @@ pub(crate) async fn process_conversation_turn(
             let _ = ctx.events.send(SessionEvent::ImagesOmitted);
         }
         stamp_reasoning(&mut req, &ctx);
+        req.parallel_tool_calls = ctx.sampler.parallel_tool_calls();
         ctx.sampler
             .submit_with_token_estimate(request_id.clone(), req, token_estimate);
         let mut response = match drain_sample(

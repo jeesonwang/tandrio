@@ -131,6 +131,7 @@ pub struct RouteSnapshot {
     pub route_name: String,
     pub model_id: String,
     pub endpoint: EndpointUpdate,
+    pub parallel_tool_calls: Option<bool>,
     pub reasoning: bool,
     pub startup_thinking: Option<ThinkingLevel>,
     pub thinking_map: BTreeMap<ThinkingLevel, String>,

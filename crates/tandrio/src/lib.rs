@@ -140,12 +140,15 @@ pub(crate) fn route_snapshot_for_model(
             max_completion_tokens,
             context_window_overridden,
             max_completion_tokens_overridden,
+            parallel_tool_calls: model.parallel_tool_calls,
+            parallel_tool_calls_overridden: model.parallel_tool_calls.is_some(),
             model_discovery: provider.model_discovery,
             models_url: provider.models_url.clone(),
             models_inherit_request_config: provider.models_inherit_request_config,
             include_stream_options: provider.include_stream_options,
             accepts_images: model.accepts_images,
         },
+        parallel_tool_calls: model.parallel_tool_calls,
         reasoning: model.reasoning,
         startup_thinking: model.startup_thinking,
         thinking_map: model.thinking_map.clone(),
@@ -202,6 +205,11 @@ fn catalog_route_snapshot(
     } else {
         model.startup_thinking
     };
+    let parallel_tool_calls = if selected {
+        cfg.parallel_tool_calls
+    } else {
+        model.parallel_tool_calls
+    };
     RouteSnapshot {
         route_name: provider.route_name.clone(),
         model_id: model.id.clone(),
@@ -217,12 +225,15 @@ fn catalog_route_snapshot(
             max_completion_tokens,
             context_window_overridden,
             max_completion_tokens_overridden,
+            parallel_tool_calls,
+            parallel_tool_calls_overridden: parallel_tool_calls.is_some(),
             model_discovery: provider.model_discovery,
             models_url: provider.models_url.clone(),
             models_inherit_request_config: provider.models_inherit_request_config,
             include_stream_options: provider.include_stream_options,
             accepts_images,
         },
+        parallel_tool_calls,
         reasoning,
         startup_thinking,
         thinking_map: model.thinking_map.clone(),
@@ -245,12 +256,15 @@ fn startup_route_from_config(cfg: &AppConfig) -> RouteSnapshot {
             max_completion_tokens: cfg.max_completion_tokens,
             context_window_overridden: cfg.context_window_overridden,
             max_completion_tokens_overridden: cfg.max_completion_tokens_overridden,
+            parallel_tool_calls: cfg.parallel_tool_calls,
+            parallel_tool_calls_overridden: cfg.parallel_tool_calls.is_some(),
             model_discovery: cfg.model_discovery,
             models_url: cfg.models_url.clone(),
             models_inherit_request_config: cfg.models_inherit_request_config,
             include_stream_options: cfg.include_stream_options,
             accepts_images: cfg.accepts_images,
         },
+        parallel_tool_calls: cfg.parallel_tool_calls,
         reasoning: cfg.reasoning,
         startup_thinking: cfg.thinking_level,
         thinking_map: cfg.thinking_map.clone(),
@@ -345,6 +359,8 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         context_window_overridden: cfg.context_window_overridden,
         max_completion_tokens: cfg.max_completion_tokens,
         max_completion_tokens_overridden: cfg.max_completion_tokens_overridden,
+        parallel_tool_calls: cfg.parallel_tool_calls,
+        parallel_tool_calls_overridden: cfg.parallel_tool_calls.is_some(),
         auto_compact_threshold_percent: cfg.auto_compact_threshold_percent,
         model_discovery: cfg.model_discovery,
         models_url: cfg.models_url,

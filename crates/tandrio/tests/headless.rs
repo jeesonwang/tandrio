@@ -200,6 +200,8 @@ async fn session_creation_error_is_exit_2_without_sending_prompt() {
             context_window_overridden: true,
             max_completion_tokens: 8_192,
             max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
             auto_compact_threshold_percent: 85,
             model_discovery: false,
             models_url: None,

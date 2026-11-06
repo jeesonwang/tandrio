@@ -42,6 +42,7 @@ pub struct AppConfig {
     pub context_window_overridden: bool,
     pub max_completion_tokens: u32,
     pub max_completion_tokens_overridden: bool,
+    pub parallel_tool_calls: Option<bool>,
     pub auto_compact_threshold_percent: u8,
     pub model_discovery: bool,
     pub models_url: Option<String>,
@@ -184,6 +185,7 @@ pub struct ModelCatalogEntry {
     pub name: String,
     pub context_window: Option<u64>,
     pub max_completion_tokens: Option<u32>,
+    pub parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +200,7 @@ pub struct ModelCapabilities {
     pub name: String,
     pub context_window: Option<u64>,
     pub max_completion_tokens: Option<u32>,
+    pub parallel_tool_calls: Option<bool>,
     pub accepts_images: bool,
     pub reasoning: bool,
     pub startup_thinking: Option<ThinkingLevel>,
@@ -402,6 +405,8 @@ struct ModelFileEntry {
     name: Option<String>,
     context_window: Option<u64>,
     max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    parallel_tool_calls: Option<bool>,
     input: Option<Vec<String>>,
     #[serde(default)]
     reasoning: bool,
@@ -513,6 +518,7 @@ fn fallback_model_catalog(current_model: &str) -> ModelCatalogLoad {
             name: current_model.to_string(),
             context_window: None,
             max_completion_tokens: None,
+            parallel_tool_calls: None,
         }],
         warnings: Vec::new(),
     }
@@ -543,6 +549,7 @@ fn model_catalog_from_file(
             name,
             context_window: model.context_window,
             max_completion_tokens: model.max_completion_tokens,
+            parallel_tool_calls: model.parallel_tool_calls,
         };
         if let Some(existing) = entries.iter_mut().find(|item| item.id == id) {
             if warned.insert(id.clone()) {
@@ -1091,6 +1098,7 @@ fn synthetic_model(implicit_model_id: &str) -> ModelCapabilities {
         name: implicit_model_id.to_string(),
         context_window: None,
         max_completion_tokens: None,
+        parallel_tool_calls: None,
         accepts_images: true,
         reasoning: false,
         startup_thinking: None,
@@ -1126,6 +1134,7 @@ fn model_from_entry(
             name,
             context_window: model.context_window,
             max_completion_tokens: model.max_completion_tokens,
+            parallel_tool_calls: model.parallel_tool_calls,
             accepts_images,
             reasoning: false,
             startup_thinking: None,
@@ -1143,6 +1152,7 @@ fn model_from_entry(
         name,
         context_window: model.context_window,
         max_completion_tokens: model.max_completion_tokens,
+        parallel_tool_calls: model.parallel_tool_calls,
         accepts_images,
         reasoning: true,
         startup_thinking,
@@ -2377,6 +2387,7 @@ pub fn load_config_with_dir(
         context_window_overridden: windows.context_window_overridden,
         max_completion_tokens: windows.max_completion_tokens,
         max_completion_tokens_overridden: windows.max_completion_tokens_overridden,
+        parallel_tool_calls: selection.model.parallel_tool_calls,
         auto_compact_threshold_percent,
         model_discovery,
         models_url,
@@ -2925,6 +2936,40 @@ fn env_u8(key: &str) -> Option<u8> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn parses_parallel_tool_calls_from_config_toml() {
+        let toml = r#"
+model = "qwen-custom"
+api_key = "k"
+
+[[models]]
+id = "qwen-custom"
+parallel_tool_calls = false
+
+[[models]]
+id = "qwen-parallel"
+parallel_tool_calls = true
+
+[[models]]
+id = "qwen-default"
+"#;
+        let file: FileConfig = toml::from_str(toml).expect("parse toml");
+        let load = model_catalog_from_file(file.models.clone(), "qwen-custom").expect("catalog");
+        assert_eq!(load.entries.len(), 3);
+        assert_eq!(load.entries[0].id, "qwen-custom");
+        assert_eq!(load.entries[0].parallel_tool_calls, Some(false));
+        assert_eq!(load.entries[1].id, "qwen-parallel");
+        assert_eq!(load.entries[1].parallel_tool_calls, Some(true));
+        assert_eq!(load.entries[2].id, "qwen-default");
+        assert_eq!(load.entries[2].parallel_tool_calls, None);
+
+        let mut warnings = Vec::new();
+        let caps = model_from_entry(file.models[0].clone(), true, &mut warnings).unwrap();
+        assert_eq!(caps.parallel_tool_calls, Some(false));
+        let caps_default = model_from_entry(file.models[2].clone(), true, &mut warnings).unwrap();
+        assert_eq!(caps_default.parallel_tool_calls, None);
+    }
 
     #[test]
     fn follow_up_behavior_defaults_to_queue() {
