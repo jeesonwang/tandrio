@@ -96,21 +96,15 @@ impl Drop for ReturnToSlot {
 #[derive(Clone)]
 pub struct ChildSessionFactory {
     permission: Arc<dyn PermissionHandle>,
-    file_op_lock: FileOpLock,
     sessions_dir: PathBuf,
     hooks: Arc<FactoryHooks>,
     changes: Option<Arc<crate::ChangesLedger>>,
 }
 
 impl ChildSessionFactory {
-    pub fn new(
-        permission: Arc<dyn PermissionHandle>,
-        file_op_lock: FileOpLock,
-        sessions_dir: PathBuf,
-    ) -> Self {
+    pub fn new(permission: Arc<dyn PermissionHandle>, sessions_dir: PathBuf) -> Self {
         Self {
             permission,
-            file_op_lock,
             sessions_dir,
             hooks: Arc::new(FactoryHooks::new()),
             changes: None,
@@ -311,7 +305,7 @@ impl ChildSessionFactory {
         // Cancel drops this future at the load await. The sampler is created on the
         // synchronous path below, so that drop cannot leave its actor running.
         let loaded =
-            load_child_chat(&config, session_path, self.file_op_lock.clone(), reload).await?;
+            load_child_chat(&config, session_path, FileOpLock::new(), reload).await?;
         let sampler = match self
             .hooks
             .sampler_factory

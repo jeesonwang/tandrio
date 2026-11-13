@@ -53,7 +53,6 @@ impl Fixture {
         let store = SubagentStore::open(handle.session_path()).unwrap();
         let factory = ChildSessionFactory::new(
             handle.permission(),
-            handle.file_op_lock().unwrap(),
             store.directory().to_path_buf(),
         );
         let manager = SubagentManager::new(parent, factory, SubagentBoot::empty(store));

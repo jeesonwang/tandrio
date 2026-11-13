@@ -766,8 +766,7 @@ fn bind_subagent_manager(
     let parent = SubagentParent::from_session(handle, resolver)
         .map_err(|err| HostError::Resume(err.to_string()))?;
     let sessions_dir = boot.sessions_dir();
-    let lock = handle.file_op_lock().unwrap_or_default();
-    let mut factory = ChildSessionFactory::new(handle.permission(), lock, sessions_dir)
+    let mut factory = ChildSessionFactory::new(handle.permission(), sessions_dir)
         .with_changes_if_absent(handle.changes_ledger());
     if let Some(make) = wiring.child_sampler_factory.clone() {
         factory = factory.with_sampler_factory(move |config| make(config));

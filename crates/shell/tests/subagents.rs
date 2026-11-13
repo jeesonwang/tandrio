@@ -1037,9 +1037,8 @@ async fn child_boot_preserves_parent_permission() {
     let cwd = dir.path().to_path_buf();
     let permission = Arc::new(CountingPermission::new());
     let permission_handle: Arc<dyn PermissionHandle> = permission.clone();
-    let lock = FileOpLock::new();
     let factory =
-        ChildSessionFactory::new(permission_handle.clone(), lock, dir.path().join("children"))
+        ChildSessionFactory::new(permission_handle.clone(), dir.path().join("children"))
             .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let mut children = Vec::new();
     for mode in [
@@ -1132,7 +1131,7 @@ async fn child_slots_and_extensions_are_isolated() {
     assert!(!parent.extension_snapshot().dirty);
 
     let factory =
-        ChildSessionFactory::new(permission_handle, lock.clone(), dir.path().join("children"))
+        ChildSessionFactory::new(permission_handle, dir.path().join("children"))
             .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let empty_child = factory
         .create(plain_child_config(
@@ -1145,10 +1144,8 @@ async fn child_slots_and_extensions_are_isolated() {
     assert!(!empty_child.extensions().same_runtime(&parent_ops));
     assert!(!empty_child.extension_snapshot().dirty);
     assert!(empty_child.mcp_status().is_empty());
-    assert!(FileOpLock::ptr_eq(
-        &lock,
-        &empty_child.file_op_lock().expect("child lock")
-    ));
+    let empty_child_lock = empty_child.file_op_lock().expect("child lock");
+    assert!(!FileOpLock::ptr_eq(&lock, &empty_child_lock));
     let child_slot = empty_child.live_route_slot().expect("child route slot");
     assert!(!Arc::ptr_eq(&live, &child_slot));
     assert_eq!(child_slot.lock().unwrap().model_id, "child-model");
@@ -1166,6 +1163,8 @@ async fn child_slots_and_extensions_are_isolated() {
         ))
         .await
         .unwrap();
+    let busy_child_lock = busy_child.file_op_lock().expect("busy child lock");
+    assert!(!FileOpLock::ptr_eq(&empty_child_lock, &busy_child_lock));
     assert!(!busy_child.extensions().same_runtime(&parent.extensions()));
     assert!(!busy_child.mcp_status().is_empty());
     assert!(!parent.mcp_status().is_empty());
@@ -1218,6 +1217,77 @@ async fn child_slots_and_extensions_are_isolated() {
     empty_child.shutdown().await.unwrap();
     busy_child.shutdown().await.unwrap();
     reloaded.shutdown().await.unwrap();
+    parent.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_tools_are_not_blocked_by_parent_tool_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let permission = Arc::new(CountingPermission::new());
+    let permission_handle: Arc<dyn PermissionHandle> = permission.clone();
+    let lock = FileOpLock::new();
+    let startup = route_snapshot(
+        "startup",
+        endpoint(
+            "startup-model",
+            "https://startup.example/v1",
+            100_000,
+            1_024,
+            None,
+        ),
+        false,
+        None,
+    );
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let wiring = SessionWiring::new(protocol::ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        "startup-model",
+    ))
+    .with_route_catalog(vec![startup.clone()], ThinkingLevel::Medium)
+    .with_route_slots(startup.clone(), live)
+    .with_active_route(startup)
+    .with_file_op_lock(lock.clone());
+    let chat = chat::ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let parent = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        agent_definition(agent::PermissionMode::Default),
+        sampler,
+        chat,
+        permission_handle.clone(),
+        wiring,
+    );
+
+    let factory =
+        ChildSessionFactory::new(permission_handle, dir.path().join("children"))
+            .with_sampler_factory(|_| scripted_handle(vec![]).0);
+
+    let _parent_excl = parent.file_op_lock().unwrap().wait_for_exclusive().await;
+
+    let child = factory
+        .create(plain_child_config(
+            cwd,
+            agent::PermissionMode::Default,
+            BTreeMap::new(),
+        ))
+        .await
+        .unwrap();
+
+    let child_lock = child.file_op_lock().expect("child lock");
+    let child_exclusive = timeout(Duration::from_millis(100), child_lock.wait_for_exclusive())
+        .await
+        .expect("child exclusive lock acquisition did not time out");
+    drop(child_exclusive);
+
+    let _child_path = timeout(Duration::from_millis(100), child_lock.wait_for_path("child.txt"))
+        .await
+        .expect("child path lock acquisition did not time out");
+
+    child.shutdown().await.unwrap();
     parent.shutdown().await.unwrap();
 }
 
@@ -1871,7 +1941,6 @@ struct ParentFixture {
     prompt_seq: AtomicUsize,
     permission: Arc<dyn PermissionHandle>,
     counting: Arc<CountingPermission>,
-    lock: FileOpLock,
     store_dir: PathBuf,
     factory: ChildSessionFactory,
     saw_taint_at_factory: Arc<AtomicBool>,
@@ -1998,7 +2067,6 @@ impl ParentFixture {
         let shutdown_for_child = Arc::clone(&next_shutdown_hold);
         let factory = ChildSessionFactory::new(
             Arc::clone(&counting) as Arc<dyn PermissionHandle>,
-            lock.clone(),
             store_dir.clone(),
         )
         .with_sampler_factory(move |config| {
@@ -2062,7 +2130,6 @@ impl ParentFixture {
             prompt_seq: AtomicUsize::new(0),
             permission: permission_handle,
             counting,
-            lock,
             store_dir,
             factory,
             saw_taint_at_factory,
@@ -2557,7 +2624,6 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
     };
     let nested_factory = ChildSessionFactory::new(
         Arc::clone(&fixture.permission),
-        fixture.lock.clone(),
         fixture.store_dir.clone(),
     )
     .with_sampler_factory(|_config| {

@@ -3338,7 +3338,6 @@ mod tests {
         let config = parent.snapshot_for_subagent().await.expect("child config");
         let factory = crate::ChildSessionFactory::new(
             parent.permission(),
-            parent.file_op_lock().expect("lock"),
             cwd.join("children"),
         )
         .with_changes(parent.changes_ledger().expect("ledger"));
