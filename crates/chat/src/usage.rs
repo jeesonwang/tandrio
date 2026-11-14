@@ -177,6 +177,11 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
             ConversationItem::SubagentNotice(notice) => bytes += notice.message.len(),
+            ConversationItem::BackgroundTaskNotice(notice) => {
+                bytes += protocol::background_task_notice_fragment(notice)
+                    .len()
+                    .max(notice.summary.len());
+            }
         }
     }
     bytes.div_ceil(4) as u64

@@ -150,6 +150,9 @@ impl TokenEstimateBuilder {
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
             ConversationItem::SubagentNotice(item) => self.add_text(&item.message),
+            ConversationItem::BackgroundTaskNotice(item) => {
+                self.add_text(&protocol::background_task_notice_fragment(item));
+            }
         }
     }
 
@@ -264,6 +267,34 @@ mod tests {
         let delta = estimate_request_token_budget(&with_notice).input_tokens()
             - estimate_request_token_budget(&base).input_tokens();
         assert_eq!(delta, (message.len() as u64).saturating_add(3) / 4);
+
+        let bg_item = protocol::BackgroundTaskNoticeItem {
+            notice_seq: 1,
+            delivery_id: "deliv-1".into(),
+            entries: vec![protocol::BackgroundTaskNoticeEntry {
+                task_id: "task-1".into(),
+                status: protocol::BackgroundTaskNoticeStatus::Completed,
+                exit_code: Some(0),
+                signal: None,
+                duration_ms: Some(100),
+                label: "echo hi".into(),
+                output_note: None,
+                cleanup_unconfirmed: false,
+            }],
+            remaining_pending: 0,
+            summary: "summary text".into(),
+        };
+        let expected_fragment = protocol::background_task_notice_fragment(&bg_item);
+        let with_bg_notice = ConversationRequest::new(
+            scope.clone(),
+            vec![ConversationItem::BackgroundTaskNotice(bg_item)],
+            vec![],
+        );
+        let bg_tokens = estimate_request_token_budget(&with_bg_notice).input_tokens();
+        assert_eq!(
+            bg_tokens,
+            (expected_fragment.len() as u64).saturating_add(3) / 4
+        );
         let with_meta = ConversationRequest::new(
             scope,
             vec![

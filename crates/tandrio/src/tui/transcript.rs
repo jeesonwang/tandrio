@@ -858,7 +858,8 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_) => {}
+                | ConversationItem::Route(_)
+                | ConversationItem::BackgroundTaskNotice(_) => {}
                 ConversationItem::SubagentNotice(notice) => {
                     let hist = agents
                         .entry(notice.agent_id.clone())

@@ -131,6 +131,17 @@ pub fn encode_responses_with_options(
                     }],
                 }));
             }
+            ConversationItem::BackgroundTaskNotice(notice) => {
+                can_replay_tool_item_ids = false;
+                input.push(json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": super::notice::background_task_notice_fragment(notice),
+                    }],
+                }));
+            }
         }
     }
 

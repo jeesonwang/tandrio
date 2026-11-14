@@ -2,6 +2,7 @@ use super::{
     chat_completions::{encode_chat_completions, encode_chat_completions_with_options},
     messages::{encode_messages, encode_messages_with_options},
     responses::{encode_responses, encode_responses_with_options},
+    BackgroundTaskNoticeEntry, BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus,
     ConversationItem, ConversationRequest, ProviderRawItem, ProviderScope, ProviderStateError,
     ReasoningItem, SubagentNoticeItem, SubagentNoticeStatus, ToolCall,
 };
@@ -285,4 +286,138 @@ fn subagent_notice_encodes_reasoning_prefix() {
     let note = body.find("notice-prefix").expect(&body);
     assert!(raw_at < call && call < result && result < note, "{body}");
     assert!(body[raw_at..call].contains("call-text") || call > raw_at);
+}
+
+#[test]
+fn background_task_notice_is_not_encoded_as_bare_user_and_preserves_batch_fields() {
+    let item = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq: 42,
+        delivery_id: "deliv-1".into(),
+        entries: vec![
+            BackgroundTaskNoticeEntry {
+                task_id: "task-alpha".into(),
+                status: BackgroundTaskNoticeStatus::TimedOut,
+                exit_code: None,
+                signal: Some(9),
+                duration_ms: Some(15_000),
+                label: "sleep 30".into(),
+                output_note: Some("use get_task_output to inspect logs".into()),
+                cleanup_unconfirmed: false,
+            },
+            BackgroundTaskNoticeEntry {
+                task_id: "task-beta".into(),
+                status: BackgroundTaskNoticeStatus::StoppedByUser,
+                exit_code: Some(130),
+                signal: None,
+                duration_ms: Some(1_200),
+                label: "cargo build".into(),
+                output_note: None,
+                cleanup_unconfirmed: true,
+            },
+            BackgroundTaskNoticeEntry {
+                task_id: "task-gamma".into(),
+                status: BackgroundTaskNoticeStatus::StoppedByModel,
+                exit_code: None,
+                signal: Some(15),
+                duration_ms: Some(450),
+                label: "tail -f log".into(),
+                output_note: None,
+                cleanup_unconfirmed: false,
+            },
+        ],
+        remaining_pending: 3,
+        summary: "background task results".into(),
+    });
+
+    // Verify serde tag uses "background_task_notice", NOT "user"
+    let serialized = serde_json::to_string(&item).expect("serialize");
+    let json_val: Value = serde_json::from_str(&serialized).expect("parse json");
+    assert_eq!(json_val["type"], "background_task_notice");
+    assert_ne!(json_val["type"], "user");
+
+    // Verify Messages, Responses, and Chat Completions encoders
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        for encoded in encode_all(backend, &[item.clone()]) {
+            let body = blob(&encoded.expect("encode"));
+
+            // Must NOT leak internal Rust struct names
+            assert!(!body.contains("BackgroundTaskNoticeItem"), "{body}");
+            assert!(!body.contains("BackgroundTaskNoticeEntry"), "{body}");
+
+            // All task IDs must be present
+            assert!(body.contains("task-alpha"), "{body}");
+            assert!(body.contains("task-beta"), "{body}");
+            assert!(body.contains("task-gamma"), "{body}");
+
+            // Distinct termination statuses
+            assert!(body.contains("timed out") || body.contains("timed_out"), "{body}");
+            assert!(body.contains("stopped by user; do not restart"), "{body}");
+            assert!(body.contains("stopped by model"), "{body}");
+
+            // Output-note guidance referencing get_task_output
+            assert!(body.contains("get_task_output"), "{body}");
+
+            // Cleanup diagnostic for cleanup_unconfirmed: true
+            assert!(body.contains("cleanup unconfirmed"), "{body}");
+
+            // Overflow hint for remaining_pending: 3
+            assert!(
+                body.contains("remaining_pending: 3")
+                    || body.contains("remaining pending: 3")
+                    || body.contains("3 additional"),
+                "{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn normalize_subagent_notices_delays_background_task_notice_across_tool_group() {
+    let bg_notice = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq: 10,
+        delivery_id: "deliv-bg".into(),
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: "task-delayed".into(),
+            status: BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(250),
+            label: "ls -la".into(),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+        remaining_pending: 0,
+        summary: "task finished".into(),
+    });
+
+    let items = vec![
+        ConversationItem::user("before"),
+        assistant_calls("call-text", &["call-1", "call-2"]),
+        bg_notice,
+        ConversationItem::tool_result("call-1", "result-1"),
+        ConversationItem::tool_result("call-2", "result-2"),
+        ConversationItem::assistant("after-text", Vec::new()),
+    ];
+
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        for encoded in encode_all(backend, &items) {
+            let body = blob(&encoded.expect("paired encode"));
+            let call_1 = body.find("call-1").expect(&body);
+            let call_2 = body.find("call-2").expect(&body);
+            let result_1 = body.find("result-1").expect(&body);
+            let result_2 = body.find("result-2").expect(&body);
+            let task = body.find("task-delayed").expect(&body);
+
+            assert!(call_1 < call_2 && call_2 < result_1, "{body}");
+            assert!(result_1 < result_2 && result_2 < task, "{body}");
+        }
+    }
 }

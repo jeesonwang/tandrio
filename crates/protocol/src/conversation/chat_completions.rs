@@ -257,6 +257,12 @@ fn push_non_tool(
                 "content": super::notice::subagent_notice_fragment(notice),
             }));
         }
+        ConversationItem::BackgroundTaskNotice(notice) => {
+            messages.push(json!({
+                "role": "user",
+                "content": super::notice::background_task_notice_fragment(notice),
+            }));
+        }
         ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_)

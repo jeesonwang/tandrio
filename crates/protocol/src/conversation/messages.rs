@@ -115,6 +115,14 @@ pub fn encode_messages_with_options(
                     "content": super::notice::subagent_notice_fragment(notice),
                 }));
             }
+            ConversationItem::BackgroundTaskNotice(notice) => {
+                flush_assistant(&mut pending_assistant, &mut messages);
+                flush_tools(&mut pending_tool_results, &mut messages);
+                messages.push(json!({
+                    "role": "user",
+                    "content": super::notice::background_task_notice_fragment(notice),
+                }));
+            }
         }
     }
     flush_assistant(&mut pending_assistant, &mut messages);

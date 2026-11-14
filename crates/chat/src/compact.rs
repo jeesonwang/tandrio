@@ -47,6 +47,7 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
         ConversationItem::SubagentNotice(_) => last_user.is_some_and(|index| i < index),
+        ConversationItem::BackgroundTaskNotice(_) => false,
         ConversationItem::System(_)
         | ConversationItem::SystemReminder(_)
         | ConversationItem::SessionMeta(_)

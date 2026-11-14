@@ -31,6 +31,62 @@ pub enum ConversationItem {
     SessionMeta(SessionMetaItem),
     Route(RouteItem),
     SubagentNotice(SubagentNoticeItem),
+    #[serde(rename = "background_task_notice")]
+    BackgroundTaskNotice(BackgroundTaskNoticeItem),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundTaskNoticeStatus {
+    Completed,
+    Failed,
+    TimedOut,
+    StoppedByUser,
+    StoppedByModel,
+    SessionClosed,
+    InterruptedOnRestart,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskNoticeEntry {
+    pub task_id: String,
+    pub status: BackgroundTaskNoticeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_note: Option<String>,
+    #[serde(default)]
+    pub cleanup_unconfirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskNoticeItem {
+    pub notice_seq: u64,
+    pub delivery_id: String,
+    pub entries: Vec<BackgroundTaskNoticeEntry>,
+    #[serde(default)]
+    pub remaining_pending: usize,
+    pub summary: String,
+}
+
+/// Notice fields before the parent chat actor assigns `notice_seq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskNoticeDraft {
+    pub delivery_id: String,
+    pub entries: Vec<BackgroundTaskNoticeEntry>,
+    pub remaining_pending: usize,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BackgroundTaskNoticeReceipt {
+    pub notice_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -556,7 +612,9 @@ impl fmt::Display for ProviderStateError {
 
 pub mod notice;
 
-pub use notice::normalize_subagent_notices;
+pub use notice::{
+    background_task_notice_fragment, normalize_subagent_notices, subagent_notice_fragment,
+};
 
 pub(crate) fn prepared_image(
     image: &ImageRef,
@@ -900,6 +958,18 @@ impl ConversationItem {
                 .starts_with(ENVIRONMENT_CONTEXT_OPEN_TAG),
             _ => false,
         }
+    }
+
+    pub fn notice_seq(&self) -> Option<u64> {
+        match self {
+            Self::SubagentNotice(notice) => Some(notice.notice_seq),
+            Self::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+            _ => None,
+        }
+    }
+
+    pub fn is_notice(&self) -> bool {
+        matches!(self, Self::SubagentNotice(_) | Self::BackgroundTaskNotice(_))
     }
 }
 

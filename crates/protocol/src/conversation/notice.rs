@@ -1,11 +1,77 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use super::{ConversationItem, ProviderStateError, SubagentNoticeItem};
+use super::{
+    BackgroundTaskNoticeEntry, BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus,
+    ConversationItem, ProviderStateError, SubagentNoticeItem,
+};
 
 pub fn subagent_notice_fragment(notice: &SubagentNoticeItem) -> String {
     let json = serde_json::to_string(notice).unwrap_or_else(|_| "{}".to_string());
     format!("<subagent_notification>{json}</subagent_notification>")
+}
+
+pub fn background_task_notice_fragment(notice: &BackgroundTaskNoticeItem) -> String {
+    let mut fragment = String::new();
+    fragment.push_str("<background_task_notification>\n");
+    if !notice.summary.trim().is_empty() {
+        fragment.push_str(notice.summary.trim());
+        fragment.push('\n');
+    }
+    for entry in &notice.entries {
+        fragment.push_str(&format_task_entry_row(entry));
+        fragment.push('\n');
+    }
+    if notice.remaining_pending > 0 {
+        fragment.push_str(&format!(
+            "Notice: {} additional background tasks pending delivery (remaining_pending: {}).\n",
+            notice.remaining_pending, notice.remaining_pending
+        ));
+    }
+    fragment.push_str("</background_task_notification>");
+    fragment
+}
+
+fn format_task_entry_row(entry: &BackgroundTaskNoticeEntry) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!("Task {}", entry.task_id));
+    if !entry.label.is_empty() {
+        parts.push(format!("({})", entry.label));
+    }
+    parts.push(format!("status: {}", format_task_status(&entry.status)));
+    if let Some(code) = entry.exit_code {
+        parts.push(format!("exit code: {code}"));
+    }
+    if let Some(sig) = entry.signal {
+        parts.push(format!("signal: {sig}"));
+    }
+    if let Some(duration) = entry.duration_ms {
+        parts.push(format!("duration: {duration}ms"));
+    }
+    if let Some(note) = &entry.output_note {
+        parts.push(format!("output: {note}"));
+    } else {
+        parts.push("output: use `get_task_output` to retrieve full logs".to_string());
+    }
+    if entry.cleanup_unconfirmed {
+        parts.push("warning: cleanup unconfirmed; child processes may remain".to_string());
+    }
+    parts.join(" | ")
+}
+
+fn format_task_status(status: &BackgroundTaskNoticeStatus) -> &'static str {
+    match status {
+        BackgroundTaskNoticeStatus::Completed => "completed",
+        BackgroundTaskNoticeStatus::Failed => "failed",
+        BackgroundTaskNoticeStatus::TimedOut => "timed out",
+        BackgroundTaskNoticeStatus::StoppedByUser => {
+            "stopped by user; do not restart; do not automatically restart"
+        }
+        BackgroundTaskNoticeStatus::StoppedByModel => "stopped by model",
+        BackgroundTaskNoticeStatus::SessionClosed => "session closed",
+        BackgroundTaskNoticeStatus::InterruptedOnRestart => "interrupted on restart",
+        BackgroundTaskNoticeStatus::Unknown => "unknown",
+    }
 }
 
 fn is_prefix_token(item: &ConversationItem) -> bool {
@@ -14,6 +80,7 @@ fn is_prefix_token(item: &ConversationItem) -> bool {
         ConversationItem::Reasoning(_)
             | ConversationItem::BackendToolCall(_)
             | ConversationItem::SubagentNotice(_)
+            | ConversationItem::BackgroundTaskNotice(_)
     )
 }
 
@@ -37,10 +104,12 @@ fn tool_call_ids(item: &ConversationItem) -> Vec<String> {
 pub fn normalize_subagent_notices(
     items: &[ConversationItem],
 ) -> Result<Cow<'_, [ConversationItem]>, ProviderStateError> {
-    if !items
-        .iter()
-        .any(|item| matches!(item, ConversationItem::SubagentNotice(_)))
-    {
+    if !items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::SubagentNotice(_) | ConversationItem::BackgroundTaskNotice(_)
+        )
+    }) {
         return Ok(Cow::Borrowed(items));
     }
 
@@ -107,6 +176,7 @@ fn tool_group_end(
                 }
             }
             ConversationItem::SubagentNotice(_)
+            | ConversationItem::BackgroundTaskNotice(_)
             | ConversationItem::Reasoning(_)
             | ConversationItem::BackendToolCall(_)
             | ConversationItem::SessionMeta(_)
@@ -128,7 +198,10 @@ fn delay_notices(group: &[ConversationItem]) -> Vec<ConversationItem> {
     let mut kept = Vec::with_capacity(group.len());
     let mut notices = Vec::new();
     for item in group {
-        if matches!(item, ConversationItem::SubagentNotice(_)) {
+        if matches!(
+            item,
+            ConversationItem::SubagentNotice(_) | ConversationItem::BackgroundTaskNotice(_)
+        ) {
             notices.push(item.clone());
         } else {
             kept.push(item.clone());
