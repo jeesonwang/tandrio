@@ -518,10 +518,7 @@ impl StreamToolDispatcher {
                     continue;
                 }
 
-                emit_prepared(&worker_ctx, &call, &worker_tools);
-                if let Ok(mut set) = worker_prepared.lock() {
-                    set.insert(call.id.clone());
-                }
+                ensure_prepared(&worker_ctx, &call, &worker_tools, &worker_prepared);
 
                 let outcome = {
                     let preflight =
@@ -726,6 +723,9 @@ impl StreamToolDispatcher {
             ctx: &self.ctx,
             done_rx,
         };
+        for item in &reconciled {
+            ensure_prepared(&self.ctx, &item.call, &self.tools, &self.prepared_ids);
+        }
 
         let mut force_cancel = false;
         let mut stop = false;
@@ -778,13 +778,6 @@ impl StreamToolDispatcher {
                         );
                         break;
                     }
-                    if !self.was_prepared(&item.call.id) {
-                        emit_prepared(&self.ctx, &item.call, &self.tools);
-                        if let Ok(mut set) = self.prepared_ids.lock() {
-                            set.insert(item.call.id.clone());
-                        }
-                    }
-
                     let preflight =
                         preflight_one(&item.call, &self.ctx, &self.batch_cancel, &self.tools);
                     tokio::pin!(preflight);
@@ -874,6 +867,21 @@ pub async fn execute_tool_calls(
         dispatcher.push(call.clone());
     }
     dispatcher.finish_batch(calls).await
+}
+
+fn ensure_prepared(
+    ctx: &TurnCtx,
+    call: &ToolCall,
+    tools: &tools::ToolSnapshot,
+    prepared_ids: &std::sync::Mutex<std::collections::HashSet<String>>,
+) {
+    let should_emit = prepared_ids
+        .lock()
+        .map(|mut set| set.insert(call.id.clone()))
+        .unwrap_or(true);
+    if should_emit {
+        emit_prepared(ctx, call, tools);
+    }
 }
 
 fn emit_prepared(ctx: &TurnCtx, call: &ToolCall, tools: &tools::ToolSnapshot) {
