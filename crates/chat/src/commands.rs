@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use protocol::{
-    ConversationItem, ConversationRequest, ProviderScope, RouteItem, SubagentNoticeDraft,
-    SubagentNoticeReceipt, TokenUsage, ToolSpec,
+    BackgroundTaskNoticeDraft, BackgroundTaskNoticeReceipt, ConversationItem, ConversationRequest,
+    ProviderScope, RouteItem, SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage, ToolSpec,
 };
 use tokio::sync::oneshot;
 
@@ -106,6 +106,10 @@ pub(crate) enum ChatCommand {
     AppendSubagentNotice {
         notice: SubagentNoticeDraft,
         reply: oneshot::Sender<ChatResult<SubagentNoticeReceipt>>,
+    },
+    AppendBackgroundTaskNotice {
+        notice: BackgroundTaskNoticeDraft,
+        reply: oneshot::Sender<ChatResult<BackgroundTaskNoticeReceipt>>,
     },
     SnapshotForCompact {
         reply: oneshot::Sender<ChatResult<CompactSnapshot>>,

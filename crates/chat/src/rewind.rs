@@ -48,6 +48,22 @@ pub enum CheckpointTaint {
     },
 }
 
+impl CheckpointTaint {
+    pub fn is_blocking(&self) -> bool {
+        match self {
+            Self::BackgroundTask | Self::BashExecuted => false,
+            Self::IncompleteCheckpoint { .. }
+            | Self::UnsupportedFile { .. }
+            | Self::SnapshotIo { .. }
+            | Self::Subagent { .. } => true,
+        }
+    }
+}
+
+pub fn blocking_taints(taints: &[CheckpointTaint]) -> Vec<CheckpointTaint> {
+    taints.iter().filter(|t| t.is_blocking()).cloned().collect()
+}
+
 #[derive(Debug)]
 pub enum SnapshotOutcome {
     Captured(FileSnapshot),
@@ -1078,6 +1094,69 @@ mod tests {
         assert!(matches!(err, PrepareError::Taints(_)));
         assert!(!rewind_txn_path(&session).exists());
         assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn rewind_transaction_allows_background_task_taint_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "now").unwrap();
+
+        let mut point = RewindPoint::new(1);
+        point.mark_taint(CheckpointTaint::BackgroundTask);
+        point.add_before(captured(dir.path(), &file));
+        point.set_after(captured(dir.path(), &file));
+
+        let taints = range_taints(std::slice::from_ref(&point), 1);
+        assert_eq!(taints, vec![CheckpointTaint::BackgroundTask]);
+        assert_eq!(blocking_taints(&taints), Vec::<CheckpointTaint>::new());
+
+        let plans = plan_rewind(std::slice::from_ref(&point), 1);
+        let txn_res = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-bg-taint".into(),
+            1,
+            &plans,
+            &[],
+            sidecar_suffix(&session, ".dummy-conv"),
+            sidecar_suffix(&session, ".dummy-meta"),
+            sidecar_suffix(&session, ".dummy-hist"),
+            &taints,
+            None,
+        )
+        .await;
+        assert!(txn_res.is_ok(), "prepare_rewind_transaction failed: {:?}", txn_res.err());
+
+        // Verify mixed [BackgroundTask, Subagent] still blocks on Subagent
+        let mut mixed_point = RewindPoint::new(1);
+        mixed_point.mark_taint(CheckpointTaint::BackgroundTask);
+        mixed_point.mark_taint(CheckpointTaint::Subagent {
+            reason: "subagent active".into(),
+        });
+        let mixed_taints = range_taints(std::slice::from_ref(&mixed_point), 1);
+        let blocking = blocking_taints(&mixed_taints);
+        assert_eq!(blocking.len(), 1);
+        assert!(matches!(blocking[0], CheckpointTaint::Subagent { .. }));
+
+        let mixed_err = prepare_rewind_transaction(
+            &session,
+            dir.path(),
+            "txn-mixed-taint".into(),
+            1,
+            &plans,
+            &[],
+            sidecar_suffix(&session, ".dummy-conv2"),
+            sidecar_suffix(&session, ".dummy-meta2"),
+            sidecar_suffix(&session, ".dummy-hist2"),
+            &mixed_taints,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(mixed_err, PrepareError::Taints(_)));
     }
 
     async fn two_file_session() -> (

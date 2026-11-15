@@ -46,8 +46,9 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
-        ConversationItem::SubagentNotice(_) => last_user.is_some_and(|index| i < index),
-        ConversationItem::BackgroundTaskNotice(_) => false,
+        ConversationItem::SubagentNotice(_) | ConversationItem::BackgroundTaskNotice(_) => {
+            last_user.is_some_and(|index| i < index)
+        }
         ConversationItem::System(_)
         | ConversationItem::SystemReminder(_)
         | ConversationItem::SessionMeta(_)
@@ -97,7 +98,8 @@ fn is_keepable_tail_item(item: &ConversationItem) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_)
-        | ConversationItem::SubagentNotice(_) => true,
+        | ConversationItem::SubagentNotice(_)
+        | ConversationItem::BackgroundTaskNotice(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
         ConversationItem::SystemReminder(r)
             if r.content
@@ -458,7 +460,13 @@ pub fn drop_working_tail(items: Vec<ConversationItem>) -> Vec<ConversationItem> 
             if *i <= user_idx || *i >= cont_idx {
                 return true;
             }
-            !is_keepable_tail_item(item)
+            match item {
+                ConversationItem::Assistant(_)
+                | ConversationItem::ToolResult(_)
+                | ConversationItem::Reasoning(_)
+                | ConversationItem::BackendToolCall(_) => false,
+                _ => true,
+            }
         })
         .map(|(_, item)| item)
         .collect()
@@ -1756,5 +1764,88 @@ mod tests {
         assert!(out
             .iter()
             .any(|item| matches!(item, ConversationItem::SessionMeta(_))));
+    }
+
+    #[test]
+    fn compaction_and_merge_rewind_history_retain_background_task_notice() {
+        let bg_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+            notice_seq: 1,
+            delivery_id: "del-1".into(),
+            entries: vec![protocol::BackgroundTaskNoticeEntry {
+                task_id: "t1".into(),
+                status: protocol::BackgroundTaskNoticeStatus::Completed,
+                exit_code: Some(0),
+                signal: None,
+                duration_ms: Some(100),
+                label: "echo".into(),
+                output_note: None,
+                cleanup_unconfirmed: false,
+            }],
+            remaining_pending: 0,
+            summary: "summary".into(),
+        });
+        let subagent_item = ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
+            notice_seq: 2,
+            agent_id: "a1".into(),
+            status: protocol::SubagentNoticeStatus::Completed,
+            submission_id: "s1".into(),
+            message: "subagent msg".into(),
+            result_truncated: false,
+        });
+
+        // 1. is_compactable: before last user is compactable, at tail is not
+        let items_with_user_after = vec![
+            ConversationItem::system("sys"),
+            bg_item.clone(),
+            ConversationItem::user("user 1"),
+        ];
+        assert!(is_compactable(&items_with_user_after));
+
+        let items_at_tail = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("user 1"),
+            bg_item.clone(),
+        ];
+        assert!(!is_compactable(&items_at_tail));
+
+        // 2. is_keepable_tail_item: BackgroundTaskNotice and SubagentNotice are both keepable
+        assert!(is_keepable_tail_item(&bg_item));
+        assert!(is_keepable_tail_item(&subagent_item));
+
+        // 3. skip_rewind_history_item: neither BackgroundTaskNotice nor SubagentNotice is skipped
+        assert!(!skip_rewind_history_item(&bg_item));
+        assert!(!skip_rewind_history_item(&subagent_item));
+
+        // 4. drop_working_tail: keeps keepable tail items between last user and continuation
+        let tail_test_items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u1"),
+            bg_item.clone(),
+            subagent_item.clone(),
+            ConversationItem::assistant("assistant msg", vec![]),
+            ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary")),
+        ];
+        let dropped = drop_working_tail(tail_test_items);
+        assert!(dropped.contains(&bg_item));
+        assert!(dropped.contains(&subagent_item));
+        // assistant was dropped because it's not keepable in working tail between user and continuation
+        assert!(!dropped.iter().any(|i| matches!(i, ConversationItem::Assistant(_))));
+
+        // 5. merge_rewind_history: preserves BackgroundTaskNotice in archive and live
+        let archive = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            bg_item.clone(),
+        ];
+        let live = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            bg_item.clone(),
+            subagent_item.clone(),
+            ConversationItem::indexed_user("u2", 2),
+        ];
+        let merged = merge_rewind_history(&archive, &live);
+        assert!(merged.contains(&bg_item));
+        assert!(merged.contains(&subagent_item));
     }
 }

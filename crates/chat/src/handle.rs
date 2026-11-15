@@ -2,8 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    AssistantItem, ConversationItem, ProviderScope, RouteItem, SubagentNoticeDraft,
-    SubagentNoticeReceipt, TokenUsage, ToolResultItem, ToolSpec,
+    AssistantItem, BackgroundTaskNoticeDraft, BackgroundTaskNoticeReceipt, ConversationItem,
+    ProviderScope, RouteItem, SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage,
+    ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -386,6 +387,17 @@ impl ChatStateHandle {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::AppendSubagentNotice { notice, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn append_background_task_notice(
+        &self,
+        notice: BackgroundTaskNoticeDraft,
+    ) -> ChatResult<BackgroundTaskNoticeReceipt> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AppendBackgroundTaskNotice { notice, reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }

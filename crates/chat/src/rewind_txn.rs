@@ -10,8 +10,9 @@ use tools::{
 
 use crate::persist;
 use crate::rewind::{
-    detect_conflicts, rewind_points_path, snapshot_file, write_points_file, CheckpointTaint,
-    Conflict, ConflictKind, FileSnapshot, RewindFilePlan, RewindPoint, SnapshotOutcome,
+    blocking_taints, detect_conflicts, rewind_points_path, snapshot_file, write_points_file,
+    CheckpointTaint, Conflict, ConflictKind, FileSnapshot, RewindFilePlan, RewindPoint,
+    SnapshotOutcome,
 };
 use crate::usage;
 
@@ -147,8 +148,9 @@ pub async fn prepare_rewind_transaction(
     taints: &[CheckpointTaint],
     write_guard: Option<&WritePathGuard>,
 ) -> Result<RewindTransaction, PrepareError> {
-    if !taints.is_empty() {
-        return Err(PrepareError::Taints(taints.to_vec()));
+    let blocking = blocking_taints(taints);
+    if !blocking.is_empty() {
+        return Err(PrepareError::Taints(blocking));
     }
 
     let plan_roots = precheck_plans(plans, write_root, write_guard)?;

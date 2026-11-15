@@ -113,15 +113,30 @@ pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
     if let Some(child_dir) = subagent_dir_for(session_path) {
         remove_subagent_tree(&child_dir).await?;
     }
-    for path in session_artifact_paths(session_path) {
+    tools::remove_task_sidecar_dir(session_path)?;
+    remove_image_dir(&crate::images::image_dir_for(session_path)).await?;
+    remove_changes_temps(session_path).await?;
+    let sidecars = [
+        crate::rewind::rewind_points_path(session_path),
+        crate::rewind_txn::rewind_txn_path(session_path),
+        rewind_history_path(session_path),
+        crate::changes::changes_path_for(session_path),
+        crate::changes::changes_lock_path(session_path),
+        crate::usage::meta_path_for(session_path),
+    ];
+    for path in sidecars {
         match tokio::fs::remove_file(&path).await {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    remove_changes_temps(session_path).await?;
-    remove_image_dir(&crate::images::image_dir_for(session_path)).await
+    match tokio::fs::remove_file(session_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 async fn remove_changes_temps(session_path: &Path) -> io::Result<()> {
@@ -491,7 +506,8 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
                     | ConversationItem::BackendToolCall(_)
                     | ConversationItem::SessionMeta(_)
                     | ConversationItem::Route(_)
-                    | ConversationItem::SubagentNotice(_),
+                    | ConversationItem::SubagentNotice(_)
+                    | ConversationItem::BackgroundTaskNotice(_),
                 ) => {
                     insert_at += 1;
                 }
@@ -1186,6 +1202,44 @@ mod tests {
         }
         assert!(!images.exists());
         remove_session_artifacts(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_session_artifacts_deletes_tasks_sidecar_before_jsonl_and_preserves_jsonl_on_sidecar_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session_with_tasks.jsonl");
+        std::fs::write(&session, "{\"schema_version\":2}\n").unwrap();
+        let meta = crate::usage::meta_path_for(&session);
+        std::fs::write(&meta, "{\"schema_version\":2}\n").unwrap();
+
+        let tasks_dir = tools::task_dir_for(&session);
+        std::fs::create_dir_all(&tasks_dir).unwrap();
+        let task_log = tasks_dir.join("task1.log");
+        std::fs::write(&task_log, "task log output\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Make tasks_dir read-only so deletion of task1.log fails with PermissionDenied
+            std::fs::set_permissions(&tasks_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+            let res = remove_session_artifacts(&session).await;
+            assert!(res.is_err(), "expected remove_session_artifacts to fail when tasks sidecar cannot be deleted");
+
+            // On failure, session.jsonl and .meta.json MUST be preserved intact!
+            assert!(session.exists(), "session.jsonl must remain intact when tasks deletion fails");
+            assert!(meta.exists(), ".meta.json must remain intact when tasks deletion fails");
+
+            // Restore write permission on tasks_dir so cleanup can proceed
+            std::fs::set_permissions(&tasks_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // Now run normal removal; verify it cleans everything including .tasks/
+        let res = remove_session_artifacts(&session).await;
+        assert!(res.is_ok(), "normal removal must succeed: {:?}", res.err());
+        assert!(!session.exists(), "session.jsonl should be removed");
+        assert!(!meta.exists(), ".meta.json should be removed");
+        assert!(!tasks_dir.exists(), ".tasks directory should be removed");
     }
 
     #[test]

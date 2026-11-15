@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use protocol::{
-    ApiBackend, ConversationItem, ProviderScope, SubagentNoticeDraft, SubagentNoticeItem,
+    ApiBackend, BackgroundTaskNoticeDraft, BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus,
+    ConversationItem, ProviderScope, SubagentNoticeDraft, SubagentNoticeItem,
     SubagentNoticeStatus, TokenUsage, ToolCall, UsageCompleteness,
 };
 
@@ -22,6 +23,24 @@ fn draft(agent: &str, submission: &str, message: impl Into<String>) -> SubagentN
         submission_id: submission.into(),
         message: message.into(),
         result_truncated: false,
+    }
+}
+
+fn bg_draft(delivery_id: &str, task_id: &str, summary: &str) -> BackgroundTaskNoticeDraft {
+    BackgroundTaskNoticeDraft {
+        delivery_id: delivery_id.into(),
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: task_id.into(),
+            status: BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(150),
+            label: "test-task".into(),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+        remaining_pending: 0,
+        summary: summary.into(),
     }
 }
 
@@ -672,4 +691,63 @@ fn subagent_notice_tail_rules() {
             .find(|item| matches!(item, ConversationItem::SubagentNotice(_))),
         Some(ConversationItem::SubagentNotice(_))
     ));
+}
+
+#[tokio::test]
+async fn background_task_notice_deduplicates_on_delivery_id_and_reconciles_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_path = dir.path().join("bg_notice.jsonl");
+    let chat = ChatStateHandle::spawn(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+
+    let d1 = bg_draft("delivery-1", "task-1", "Task 1 completed");
+    let r1 = chat.append_background_task_notice(d1.clone()).await.unwrap();
+    assert_eq!(r1.notice_seq, 1);
+
+    // Append twice with same delivery_id -> second returns existing notice_seq without duplicating JSONL line
+    let r1_dup = chat.append_background_task_notice(d1).await.unwrap();
+    assert_eq!(r1_dup.notice_seq, 1);
+
+    let items = chat.items().await.unwrap();
+    let bg_notices: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::BackgroundTaskNotice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bg_notices.len(), 1);
+    assert_eq!(bg_notices[0].delivery_id, "delivery-1");
+
+    // Reopen session and verify reconcile_notice_book advances high_water and records key cleanly
+    let reopened = ChatStateHandle::load(session_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let reopened_items = reopened.items().await.unwrap();
+    let meta = crate::usage::read_meta(&crate::usage::meta_path_for(&session_path))
+        .unwrap()
+        .unwrap();
+    let (book, invalidate) = crate::usage::reconcile_notice_book(&meta, &reopened_items);
+    assert!(!invalidate);
+    assert_eq!(book.high_water, 1);
+    let key = crate::usage::bg_task_notice_key("delivery-1");
+    assert_eq!(book.receipts.get(&key), Some(&1));
+
+    // Append new delivery_id -> gets high_water + 1 (i.e. 2)
+    let d2 = bg_draft("delivery-2", "task-2", "Task 2 completed");
+    let r2 = reopened.append_background_task_notice(d2).await.unwrap();
+    assert_eq!(r2.notice_seq, 2);
+
+    let reopened_items2 = reopened.items().await.unwrap();
+    let bg_notices2: Vec<_> = reopened_items2
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::BackgroundTaskNotice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bg_notices2.len(), 2);
+    assert_eq!(bg_notices2[1].delivery_id, "delivery-2");
+    assert_eq!(bg_notices2[1].notice_seq, 2);
 }
