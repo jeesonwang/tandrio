@@ -505,8 +505,13 @@ impl TaskRegistry {
             let snap = self.record_snapshot_locked(&id, &task);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
-            if let Some(store) = inner.log_store.as_ref() {
+            if let Some(store) = inner.log_store.clone() {
                 store.register_task(&id, snap);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.sync_meta().await;
+                    });
+                }
             }
             if let Some(sink) = inner.event_sink.as_ref() {
                 sink.emit_started(start_event);
@@ -537,8 +542,13 @@ impl TaskRegistry {
             let snap = self.record_snapshot_locked(&id, &task);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
-            if let Some(store) = inner.log_store.as_ref() {
+            if let Some(store) = inner.log_store.clone() {
                 store.register_task(&id, snap);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.sync_meta().await;
+                    });
+                }
             }
             if let Some(sink) = inner.event_sink.as_ref() {
                 sink.emit_started(start_event);
@@ -652,15 +662,12 @@ impl TaskRegistry {
             inner.active_count = inner.active_count.saturating_sub(1);
             prune_completed_locked(&mut inner);
             if let Some(store) = inner.log_store.clone() {
-                store.mark_terminal(
-                    id,
-                    snap.termination
-                        .clone()
-                        .unwrap_or(TerminationReason::Unknown),
-                );
-                tokio::spawn(async move {
-                    let _ = store.sync_meta().await;
-                });
+                store.mark_terminal_with_snapshot(id, snap.clone());
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = store.sync_meta().await;
+                    });
+                }
             }
             if let Some(sink) = inner.event_sink.as_ref() {
                 sink.emit_completed(complete_event);
@@ -696,6 +703,11 @@ impl TaskRegistry {
         }
         if let Some(store) = inner.log_store.clone() {
             store.mark_delivered(id);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = store.sync_meta().await;
+                });
+            }
         }
         prune_completed_locked(&mut inner);
     }

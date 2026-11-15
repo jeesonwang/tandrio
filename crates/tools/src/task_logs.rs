@@ -261,6 +261,9 @@ enum WriterMsg {
         task_id: String,
         data: Vec<u8>,
     },
+    CloseAndUnlink {
+        task_id: String,
+    },
     SyncMeta {
         content: Vec<u8>,
         ack: oneshot::Sender<io::Result<()>>,
@@ -316,22 +319,28 @@ struct Ledger {
     order: Vec<String>,
 }
 
+enum WriterTaskHandle {
+    Tokio(tokio::task::JoinHandle<()>),
+    Thread(std::thread::JoinHandle<()>),
+}
+
 enum StoreBackend {
     InMemory,
     Persistent {
         session_path: PathBuf,
         sidecar_dir: PathBuf,
         writer_tx: mpsc::Sender<WriterMsg>,
-        writer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+        writer_handle: Mutex<Option<WriterTaskHandle>>,
         simulate_slow: Arc<AtomicBool>,
+        simulate_write_error: Arc<AtomicBool>,
     },
 }
 
 pub struct TaskLogStore {
     config: TaskLogConfig,
     backend: StoreBackend,
-    ledger: Mutex<Ledger>,
-    session_used: AtomicU64,
+    ledger: Arc<Mutex<Ledger>>,
+    session_used: Arc<AtomicU64>,
 }
 
 impl TaskLogStore {
@@ -347,10 +356,21 @@ impl TaskLogStore {
             mpsc::channel::<WriterMsg>(config.writer_queue_capacity.max(1));
         let simulate_slow = Arc::new(AtomicBool::new(false));
         let simulate_slow_worker = simulate_slow.clone();
+        let simulate_write_error = Arc::new(AtomicBool::new(false));
+        let simulate_write_error_worker = simulate_write_error.clone();
         let sidecar_dir_worker = sidecar_dir.clone();
         let session_path_worker = session_path.clone();
 
-        let writer_handle = tokio::spawn(async move {
+        let ledger = Arc::new(Mutex::new(Ledger {
+            tasks: HashMap::new(),
+            order: Vec::new(),
+        }));
+        let session_used = Arc::new(AtomicU64::new(0));
+
+        let ledger_worker = ledger.clone();
+        let session_used_worker = session_used.clone();
+
+        let worker = async move {
             let mut open_files: HashMap<String, File> = HashMap::new();
             while let Some(msg) = writer_rx.recv().await {
                 if simulate_slow_worker.load(Ordering::Acquire) {
@@ -358,6 +378,24 @@ impl TaskLogStore {
                 }
                 match msg {
                     WriterMsg::Write { task_id, data } => {
+                        if simulate_write_error_worker.load(Ordering::Acquire) {
+                            open_files.remove(&task_id);
+                            let mut l = ledger_worker.lock().unwrap();
+                            if let Some(task) = l.tasks.get_mut(&task_id) {
+                                task.writer_stopped = true;
+                                task.log_availability =
+                                    LogAvailability::Incomplete("disk_write_error".to_string());
+                                if let Some(ref mut snap) = task.snapshot {
+                                    snap.log_availability =
+                                        LogAvailability::Incomplete("disk_write_error".to_string());
+                                }
+                                session_used_worker.fetch_sub(data.len() as u64, Ordering::AcqRel);
+                                task.total_log_bytes =
+                                    task.total_log_bytes.saturating_sub(data.len() as u64);
+                            }
+                            continue;
+                        }
+
                         let file = if let Some(f) = open_files.get_mut(&task_id) {
                             f
                         } else {
@@ -367,13 +405,53 @@ impl TaskLogStore {
                                         open_files.insert(task_id.clone(), f);
                                         open_files.get_mut(&task_id).unwrap()
                                     }
-                                    Err(_) => continue,
+                                    Err(_) => {
+                                        let mut l = ledger_worker.lock().unwrap();
+                                        if let Some(task) = l.tasks.get_mut(&task_id) {
+                                            task.writer_stopped = true;
+                                            task.log_availability =
+                                                LogAvailability::Incomplete("disk_write_error".to_string());
+                                            if let Some(ref mut snap) = task.snapshot {
+                                                snap.log_availability =
+                                                    LogAvailability::Incomplete("disk_write_error".to_string());
+                                            }
+                                            session_used_worker
+                                                .fetch_sub(data.len() as u64, Ordering::AcqRel);
+                                            task.total_log_bytes =
+                                                task.total_log_bytes.saturating_sub(data.len() as u64);
+                                        }
+                                        continue;
+                                    }
                                 }
                             } else {
                                 continue;
                             }
                         };
-                        let _ = file.write_all(&data);
+                        if file.write_all(&data).is_err() {
+                            open_files.remove(&task_id);
+                            let mut l = ledger_worker.lock().unwrap();
+                            if let Some(task) = l.tasks.get_mut(&task_id) {
+                                task.writer_stopped = true;
+                                task.log_availability =
+                                    LogAvailability::Incomplete("disk_write_error".to_string());
+                                if let Some(ref mut snap) = task.snapshot {
+                                    snap.log_availability =
+                                        LogAvailability::Incomplete("disk_write_error".to_string());
+                                }
+                                session_used_worker.fetch_sub(data.len() as u64, Ordering::AcqRel);
+                                task.total_log_bytes =
+                                    task.total_log_bytes.saturating_sub(data.len() as u64);
+                            }
+                        }
+                    }
+                    WriterMsg::CloseAndUnlink { task_id } => {
+                        if let Some(mut f) = open_files.remove(&task_id) {
+                            let _ = f.flush();
+                            drop(f);
+                        }
+                        if let Some(path) = log_file_path(&sidecar_dir_worker, &task_id) {
+                            let _ = std::fs::remove_file(path);
+                        }
                     }
                     WriterMsg::SyncMeta { content, ack } => {
                         let meta_path = tasks_meta_path_for(&session_path_worker);
@@ -396,7 +474,20 @@ impl TaskLogStore {
                     }
                 }
             }
-        });
+        };
+
+        let writer_handle = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            WriterTaskHandle::Tokio(handle.spawn(worker))
+        } else {
+            WriterTaskHandle::Thread(std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(worker);
+                }
+            }))
+        };
 
         Ok(Self {
             config,
@@ -406,12 +497,10 @@ impl TaskLogStore {
                 writer_tx,
                 writer_handle: Mutex::new(Some(writer_handle)),
                 simulate_slow,
+                simulate_write_error,
             },
-            ledger: Mutex::new(Ledger {
-                tasks: HashMap::new(),
-                order: Vec::new(),
-            }),
-            session_used: AtomicU64::new(0),
+            ledger,
+            session_used,
         })
     }
 
@@ -419,11 +508,11 @@ impl TaskLogStore {
         Self {
             config,
             backend: StoreBackend::InMemory,
-            ledger: Mutex::new(Ledger {
+            ledger: Arc::new(Mutex::new(Ledger {
                 tasks: HashMap::new(),
                 order: Vec::new(),
-            }),
-            session_used: AtomicU64::new(0),
+            })),
+            session_used: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -552,9 +641,11 @@ impl TaskLogStore {
     pub async fn flush(&self) -> io::Result<()> {
         if let StoreBackend::Persistent { ref writer_tx, .. } = self.backend {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if writer_tx.send(WriterMsg::Flush { ack: ack_tx }).await.is_ok() {
-                let _ = ack_rx.await;
-            }
+            writer_tx
+                .send(WriterMsg::Flush { ack: ack_tx })
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "task log writer stopped"))?;
+            let _ = ack_rx.await;
         }
         Ok(())
     }
@@ -605,30 +696,39 @@ impl TaskLogStore {
 
         if let StoreBackend::Persistent { ref writer_tx, .. } = self.backend {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if writer_tx
+            writer_tx
                 .send(WriterMsg::SyncMeta { content, ack: ack_tx })
                 .await
-                .is_ok()
-            {
-                return ack_rx.await.unwrap_or_else(|_| {
-                    Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "meta writer channel dropped",
-                    ))
-                });
-            }
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "task log writer stopped")
+                })?;
+            return ack_rx.await.unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "meta writer channel dropped",
+                ))
+            });
         }
         Ok(())
+    }
+
+    pub fn mark_terminal_with_snapshot(&self, task_id: &str, snapshot: TaskRecordSnapshot) {
+        let mut ledger = self.ledger.lock().unwrap();
+        if let Some(task) = ledger.tasks.get_mut(task_id) {
+            task.terminal = true;
+            task.termination_reason = snapshot.termination.clone();
+            task.snapshot = Some(snapshot);
+        }
     }
 
     pub fn mark_terminal(&self, task_id: &str, reason: TerminationReason) {
         let mut ledger = self.ledger.lock().unwrap();
         if let Some(task) = ledger.tasks.get_mut(task_id) {
             task.terminal = true;
-            task.termination_reason = Some(reason);
+            task.termination_reason = Some(reason.clone());
             if let Some(ref mut snap) = task.snapshot {
                 snap.phase = TaskPhase::Terminal;
-                snap.termination = task.termination_reason.clone();
+                snap.termination = Some(reason);
             }
         }
     }
@@ -662,7 +762,26 @@ impl TaskLogStore {
 
         self.session_used.fetch_sub(reclaimed, Ordering::AcqRel);
 
-        if let StoreBackend::Persistent { ref sidecar_dir, .. } = self.backend {
+        if let StoreBackend::Persistent {
+            ref writer_tx,
+            ref sidecar_dir,
+            ..
+        } = self.backend
+        {
+            if writer_tx
+                .try_send(WriterMsg::CloseAndUnlink {
+                    task_id: task_id.to_string(),
+                })
+                .is_err()
+            {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let tx = writer_tx.clone();
+                    let tid = task_id.to_string();
+                    handle.spawn(async move {
+                        let _ = tx.send(WriterMsg::CloseAndUnlink { task_id: tid }).await;
+                    });
+                }
+            }
             if let Some(path) = log_file_path(sidecar_dir, task_id) {
                 let _ = std::fs::remove_file(path);
             }
@@ -673,15 +792,19 @@ impl TaskLogStore {
     pub fn evict_oldest_delivered(&self) -> Option<String> {
         let candidate = {
             let ledger = self.ledger.lock().unwrap();
-            ledger.order.iter().find(|id| {
-                if let Some(task) = ledger.tasks.get(*id) {
-                    task.delivered
-                        && task.terminal
-                        && task.log_availability != LogAvailability::Evicted
-                } else {
-                    false
-                }
-            }).cloned()
+            ledger
+                .order
+                .iter()
+                .find(|id| {
+                    if let Some(task) = ledger.tasks.get(*id) {
+                        task.delivered
+                            && task.terminal
+                            && task.log_availability != LogAvailability::Evicted
+                    } else {
+                        false
+                    }
+                })
+                .cloned()
         };
         if let Some(ref id) = candidate {
             self.evict_delivered_log(id);
@@ -690,8 +813,21 @@ impl TaskLogStore {
     }
 
     pub fn simulate_slow_writer(&self, slow: bool) {
-        if let StoreBackend::Persistent { ref simulate_slow, .. } = self.backend {
+        if let StoreBackend::Persistent {
+            ref simulate_slow, ..
+        } = self.backend
+        {
             simulate_slow.store(slow, Ordering::Release);
+        }
+    }
+
+    pub fn simulate_write_error(&self, error: bool) {
+        if let StoreBackend::Persistent {
+            ref simulate_write_error,
+            ..
+        } = self.backend
+        {
+            simulate_write_error.store(error, Ordering::Release);
         }
     }
 
@@ -821,7 +957,11 @@ impl TaskLogStore {
         let total_log_bytes = file_len.max(task_snap.total_log_bytes);
         let total_stream_bytes = task_snap.total_stream_bytes.max(total_log_bytes);
 
-        let clamped_len = requested_len.min(MAX_LOG_PAGE_BYTES);
+        let clamped_len = if requested_len == 0 {
+            0
+        } else {
+            requested_len.max(4).min(MAX_LOG_PAGE_BYTES)
+        };
         if offset >= file_len {
             return Ok(TaskLogPage {
                 task_id: task_id.to_string(),
@@ -898,18 +1038,49 @@ impl TaskLogStore {
             }
             let handle = writer_handle.lock().unwrap().take();
             if let Some(h) = handle {
-                let _ = h.await;
+                match h {
+                    WriterTaskHandle::Tokio(th) => {
+                        let _ = th.await;
+                    }
+                    WriterTaskHandle::Thread(th) => {
+                        let _ = th.join();
+                    }
+                }
             }
         }
     }
 
     pub fn recover_persisted_tasks(session_path: &Path) -> io::Result<Vec<TaskRecordSnapshot>> {
-        let meta_path = tasks_meta_path_for(session_path);
-        if !meta_path.exists() {
-            return Ok(Vec::new());
+        let sidecar_dir = task_dir_for(session_path);
+        let dir_meta = match std::fs::symlink_metadata(&sidecar_dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sidecar directory is a symlink or not a directory",
+            ));
         }
 
-        let bytes = std::fs::read(&meta_path)?;
+        let meta_path = tasks_meta_path_for(session_path);
+        let file_meta = match std::fs::symlink_metadata(&meta_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tasks.meta.json is a symlink or not a file",
+            ));
+        }
+
+        let mut file = open_log_file_read(&meta_path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+
         let parsed: PersistedTasksFormat = serde_json::from_slice(&bytes)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
@@ -1245,5 +1416,114 @@ mod tests {
             assert!(outside.exists());
             assert_eq!(std::fs::read_to_string(&outside).unwrap(), "preserve me");
         }
+    }
+
+    #[test]
+    fn task_registry_with_log_store_sync_context_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("sync_test.jsonl");
+        let store = Arc::new(
+            TaskLogStore::new_persistent(&session_path, TaskLogConfig::default()).unwrap(),
+        );
+        let registry = crate::tasks::TaskRegistry::new().with_log_store(store);
+
+        let output = Arc::new(Mutex::new(String::new()));
+        let id = registry.insert_test_task("echo test", output, crate::tasks::TaskStatus::Running);
+
+        registry.mark_delivered(&id);
+        let _ = registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+    }
+
+    #[test]
+    fn recover_persisted_tasks_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("sess_sym.jsonl");
+
+        // Case A: sidecar dir itself is a symlink
+        #[cfg(unix)]
+        {
+            let fake_target = dir.path().join("fake_sidecar");
+            std::fs::create_dir(&fake_target).unwrap();
+            let sidecar_symlink = task_dir_for(&session_path);
+            std::os::unix::fs::symlink(&fake_target, &sidecar_symlink).unwrap();
+
+            let res = TaskLogStore::recover_persisted_tasks(&session_path);
+            assert!(
+                res.is_err(),
+                "recover_persisted_tasks must reject symlink sidecar dir"
+            );
+            std::fs::remove_file(&sidecar_symlink).unwrap();
+        }
+
+        // Case B: tasks.meta.json is a symlink
+        #[cfg(unix)]
+        {
+            let sidecar_dir = task_dir_for(&session_path);
+            std::fs::create_dir(&sidecar_dir).unwrap();
+            let outside_meta = dir.path().join("outside_meta.json");
+            std::fs::write(&outside_meta, "{}").unwrap();
+            let meta_symlink = tasks_meta_path_for(&session_path);
+            std::os::unix::fs::symlink(&outside_meta, &meta_symlink).unwrap();
+
+            let res = TaskLogStore::recover_persisted_tasks(&session_path);
+            assert!(
+                res.is_err(),
+                "recover_persisted_tasks must reject symlink tasks.meta.json"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_log_page_requested_len_one_makes_forward_progress_on_multibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("progress.jsonl");
+        let store =
+            TaskLogStore::new_persistent(&session_path, TaskLogConfig::default()).unwrap();
+
+        let task_id = "task-progress";
+        store.register_task(task_id, None);
+        store.append_chunk(task_id, "中国".as_bytes());
+        store.mark_terminal(task_id, TerminationReason::Exited(0));
+        store.flush().await.unwrap();
+
+        let page1 = store.read_log_page(task_id, 0, 1).unwrap();
+        assert!(page1.next_offset > 0, "next_offset must advance forward");
+        assert_eq!(page1.next_offset, 3);
+        assert_eq!(page1.content, "中");
+
+        let page2 = store.read_log_page(task_id, page1.next_offset, 1).unwrap();
+        assert_eq!(page2.next_offset, 6);
+        assert_eq!(page2.content, "国");
+        assert!(page2.eof);
+    }
+
+    #[tokio::test]
+    async fn writer_disk_error_sets_incomplete_and_stops_subsequent_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_path = dir.path().join("disk_err.jsonl");
+        let store =
+            TaskLogStore::new_persistent(&session_path, TaskLogConfig::default()).unwrap();
+
+        let task_id = "task-disk-err";
+        store.register_task(task_id, None);
+
+        store.simulate_write_error(true);
+        store.append_chunk(task_id, b"chunk that fails disk write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let page = store.read_log_page(task_id, 0, 1024).unwrap();
+        assert!(
+            matches!(page.log_availability, LogAvailability::Incomplete(ref s) if s.contains("disk_write_error")),
+            "Expected disk_write_error, got {:?}",
+            page.log_availability
+        );
+
+        store.simulate_write_error(false);
+        store.append_chunk(task_id, b"chunk after failure");
+        let page2 = store.read_log_page(task_id, 0, 1024).unwrap();
+        assert_eq!(page2.total_log_bytes, 0);
+        assert!(
+            matches!(page2.log_availability, LogAvailability::Incomplete(ref s) if s.contains("disk_write_error"))
+        );
     }
 }
