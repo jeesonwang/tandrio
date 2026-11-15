@@ -361,13 +361,13 @@ struct RegistryInner {
     active_count: usize,
     undelivered_count: usize,
     shutting_down: bool,
+    event_sink: Option<TaskEventSink>,
 }
 
 #[derive(Clone)]
 pub struct TaskRegistry {
     inner: Arc<Mutex<RegistryInner>>,
     completion_counter: Arc<AtomicU64>,
-    event_sink: Arc<Mutex<Option<TaskEventSink>>>,
 }
 
 impl Default for TaskRegistry {
@@ -384,20 +384,20 @@ impl TaskRegistry {
                 active_count: 0,
                 undelivered_count: 0,
                 shutting_down: false,
+                event_sink: None,
             })),
             completion_counter: Arc::new(AtomicU64::new(0)),
-            event_sink: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn with_event_sink(sink: TaskEventSink) -> Self {
         let registry = Self::new();
-        *registry.event_sink.lock().expect("event sink") = Some(sink);
+        registry.inner.lock().expect("task registry").event_sink = Some(sink);
         registry
     }
 
     pub fn set_event_sink(&self, sink: TaskEventSink) {
-        *self.event_sink.lock().expect("event sink") = Some(sink);
+        self.inner.lock().expect("task registry").event_sink = Some(sink);
     }
 
     pub fn reserve_capacity(&self) -> Result<TaskReservation, CapacityError> {
@@ -478,10 +478,9 @@ impl TaskRegistry {
             let mut inner = self.inner.lock().expect("task registry");
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
-        }
-
-        if let Some(sink) = self.event_sink.lock().expect("event sink").as_ref() {
-            sink.emit_started(start_event);
+            if let Some(sink) = inner.event_sink.as_ref() {
+                sink.emit_started(start_event);
+            }
         }
 
         id
@@ -507,10 +506,9 @@ impl TaskRegistry {
             }
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
-        }
-
-        if let Some(sink) = self.event_sink.lock().expect("event sink").as_ref() {
-            sink.emit_started(start_event);
+            if let Some(sink) = inner.event_sink.as_ref() {
+                sink.emit_started(start_event);
+            }
         }
 
         id
@@ -554,7 +552,7 @@ impl TaskRegistry {
         output_drain_incomplete: bool,
         log_avail: Option<LogAvailability>,
     ) -> Option<TaskRecordSnapshot> {
-        let (snapshot, complete_event, notify) = {
+        let (snapshot, notify) = {
             let mut inner = self.inner.lock().expect("task registry");
             let (snap, complete_event, notify) = {
                 let task = inner.tasks.get(id)?;
@@ -619,17 +617,23 @@ impl TaskRegistry {
 
             inner.active_count = inner.active_count.saturating_sub(1);
             prune_completed_locked(&mut inner);
+            if let Some(sink) = inner.event_sink.as_ref() {
+                sink.emit_completed(complete_event);
+            }
 
-            (snap, complete_event, notify)
+            (snap, notify)
         };
 
         notify.notify_waiters();
 
-        if let Some(sink) = self.event_sink.lock().expect("event sink").as_ref() {
-            sink.emit_completed(complete_event);
-        }
-
         Some(snapshot)
+    }
+
+    pub fn mark_cleanup_unconfirmed(&self, id: &str) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            task.cleanup_unconfirmed.store(true, Ordering::Release);
+        }
     }
 
     pub fn stop_notify(&self, id: &str) -> Option<Arc<Notify>> {
@@ -828,7 +832,7 @@ impl TaskRegistry {
     }
 
     pub async fn kill_with_origin(&self, id: &str, origin: StopOrigin) -> KillOutcome {
-        let (mut terminal_rx, stop_notify, pgid) = {
+        let (mut terminal_rx, stop_notify, pgid, cleanup_unconfirmed) = {
             let inner = self.inner.lock().expect("task registry");
             let Some(task) = inner.tasks.get(id) else {
                 return KillOutcome::NotFound;
@@ -842,19 +846,24 @@ impl TaskRegistry {
             if intent.is_none() {
                 *intent = Some(origin);
             }
-            (task.terminal_rx.clone(), task.stop_notify.clone(), task.pgid)
+            (
+                task.terminal_rx.clone(),
+                task.stop_notify.clone(),
+                task.pgid,
+                task.cleanup_unconfirmed.clone(),
+            )
         };
 
         stop_notify.notify_waiters();
 
-        if pgid > 1 {
+        if pgid > 1 && !cleanup_unconfirmed.load(Ordering::Acquire) {
             kill_pgid(pgid, libc::SIGTERM);
         }
 
         let converged = if let Some(snap) = wait_for_terminal(&mut terminal_rx, SIGTERM_GRACE).await {
             Some(snap)
         } else {
-            if pgid > 1 {
+            if pgid > 1 && !cleanup_unconfirmed.load(Ordering::Acquire) {
                 kill_pgid(pgid, libc::SIGKILL);
             }
             wait_for_terminal(&mut terminal_rx, REAP_TIMEOUT).await
@@ -890,6 +899,7 @@ impl TaskRegistry {
             i32,
             watch::Receiver<Option<TaskRecordSnapshot>>,
             Arc<Notify>,
+            Arc<AtomicBool>,
         )> = {
             let mut inner = self.inner.lock().expect("task registry");
             inner.shutting_down = true;
@@ -908,6 +918,7 @@ impl TaskRegistry {
                             task.pgid,
                             task.terminal_rx.clone(),
                             task.stop_notify.clone(),
+                            task.cleanup_unconfirmed.clone(),
                         ))
                     } else {
                         None
@@ -916,28 +927,28 @@ impl TaskRegistry {
                 .collect()
         };
 
-        for (_, pgid, _, notify) in &non_terminal_tasks {
+        for (_, pgid, _, notify, cleanup_unconfirmed) in &non_terminal_tasks {
             notify.notify_waiters();
-            if *pgid > 1 {
+            if *pgid > 1 && !cleanup_unconfirmed.load(Ordering::Acquire) {
                 kill_pgid(*pgid, libc::SIGTERM);
             }
         }
 
         let mut join_set = tokio::task::JoinSet::new();
-        for (id, pgid, mut rx, _) in non_terminal_tasks {
+        for (id, pgid, mut rx, _, cleanup_unconfirmed) in non_terminal_tasks {
             let sc = self.clone();
             join_set.spawn(async move {
                 let converged = if wait_for_terminal(&mut rx, SIGTERM_GRACE).await.is_some() {
                     true
                 } else {
-                    if pgid > 1 {
+                    if pgid > 1 && !cleanup_unconfirmed.load(Ordering::Acquire) {
                         kill_pgid(pgid, libc::SIGKILL);
                     }
                     wait_for_terminal(&mut rx, REAP_TIMEOUT).await.is_some()
                 };
 
                 if !converged {
-                    if pgid > 1 {
+                    if pgid > 1 && !cleanup_unconfirmed.load(Ordering::Acquire) {
                         kill_pgid(pgid, libc::SIGKILL);
                     }
                     sc.commit_terminal(
@@ -961,7 +972,7 @@ impl TaskRegistry {
                 let inner = self.inner.lock().expect("task registry");
                 for (_, task) in inner.tasks.iter() {
                     if *task.phase.lock().expect("task phase") != TaskPhase::Terminal {
-                        if task.pgid > 1 {
+                        if task.pgid > 1 && !task.cleanup_unconfirmed.load(Ordering::Acquire) {
                             kill_pgid(task.pgid, libc::SIGKILL);
                         }
                         task.cleanup_unconfirmed.store(true, Ordering::Release);
@@ -1377,5 +1388,125 @@ mod tests {
             "shutdown took {elapsed:?}, expected < 3s"
         );
         assert!(!report.timed_out);
+    }
+
+    #[tokio::test]
+    async fn task_started_strictly_precedes_completed_under_concurrent_load() {
+        let (sink, mut rx) = TaskEventSink::channel();
+        let tasks = TaskRegistry::with_event_sink(sink);
+
+        let collector = tokio::spawn(async move {
+            let mut started = std::collections::HashSet::new();
+            let mut completed_count = 0;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    TaskLifecycleEvent::Started(ev) => {
+                        assert!(
+                            !started.contains(&ev.id),
+                            "duplicate Started for {}",
+                            ev.id
+                        );
+                        started.insert(ev.id);
+                    }
+                    TaskLifecycleEvent::Completed(ev) => {
+                        assert!(
+                            started.contains(&ev.id),
+                            "Completed({}) received before Started",
+                            ev.id
+                        );
+                        completed_count += 1;
+                        if completed_count == 200 {
+                            break;
+                        }
+                    }
+                }
+            }
+            completed_count
+        });
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for worker_idx in 0..8 {
+            let tasks = tasks.clone();
+            join_set.spawn(async move {
+                for i in 0..25 {
+                    let res = tasks.reserve_capacity().expect("reservation");
+                    let id = tasks.register_reserved(
+                        res,
+                        format!("cmd-{worker_idx}-{i}"),
+                        1,
+                        Arc::new(Mutex::new(String::new())),
+                        None,
+                    );
+                    tasks.commit_terminal(
+                        &id,
+                        TerminationReason::Exited(0),
+                        false,
+                        false,
+                        None,
+                    );
+                    tasks.mark_delivered(&id);
+                }
+            });
+        }
+
+        while join_set.join_next().await.is_some() {}
+        let completed = collector.await.expect("collector finished");
+        assert_eq!(completed, 200);
+    }
+
+    #[tokio::test]
+    async fn lost_ownership_prevents_signals_in_kill_with_origin_and_shutdown_all() {
+        let tasks = TaskRegistry::new();
+
+        // 1. Test kill_with_origin skips signaling when cleanup_unconfirmed == true
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("sleep 60");
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        let pgid = child.id() as i32;
+
+        let res = tasks.reserve_capacity().expect("reserve");
+        let id = tasks.register_reserved(
+            res,
+            "sleep-cmd".into(),
+            pgid,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        tasks.mark_cleanup_unconfirmed(&id);
+
+        let outcome = tasks.kill_with_origin(&id, StopOrigin::User).await;
+        assert_eq!(outcome, KillOutcome::Killed);
+        // Verify child process was NOT signaled and is still alive
+        assert!(child.try_wait().unwrap().is_none());
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // 2. Test shutdown_all_bounded skips signaling when cleanup_unconfirmed == true
+        let shutdown_tasks = TaskRegistry::new();
+        let mut cmd2 = Command::new("sh");
+        cmd2.arg("-c").arg("sleep 60");
+        cmd2.process_group(0);
+        let mut child2 = cmd2.spawn().expect("spawn sleep 2");
+        let pgid2 = child2.id() as i32;
+
+        let res2 = shutdown_tasks.reserve_capacity().expect("reserve 2");
+        let id2 = shutdown_tasks.register_reserved(
+            res2,
+            "sleep-cmd-2".into(),
+            pgid2,
+            Arc::new(Mutex::new(String::new())),
+            None,
+        );
+        shutdown_tasks.mark_cleanup_unconfirmed(&id2);
+
+        let report = shutdown_tasks
+            .shutdown_all_bounded(Duration::from_millis(500))
+            .await;
+        assert!(report.cleanup_unconfirmed_task_ids.contains(&id2));
+        // Verify child2 process was NOT signaled and is still alive
+        assert!(child2.try_wait().unwrap().is_none());
+        let _ = child2.kill();
+        let _ = child2.wait();
     }
 }
