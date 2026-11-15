@@ -510,3 +510,53 @@ async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unc
     );
 }
 
+#[tokio::test]
+async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout() {
+    let cwd = cwd();
+    let chat = ChatStateHandle::spawn(cwd.join("session.jsonl"), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, probe) = scripted_handle(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "c1",
+                "bash",
+                r#"{"command":"printf 'headless-bg-done\n'","background":true}"#,
+            )],
+        ),
+        completed_text("background task launched successfully"),
+    ]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(HeadlessPermission::new(true)),
+        test_wiring().with_background_task_auto_wake(false),
+    );
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "launch background".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert_eq!(code, 0, "headless run should exit 0");
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "background task launched successfully\n",
+        "stdout must contain exactly the model's text without wake turns or extra text"
+    );
+    assert_eq!(
+        probe.submits.load(Ordering::SeqCst),
+        2,
+        "only 2 submits (prompt -> tool, tool result -> text); auto_wake=false must not start follow-up wake turns"
+    );
+}
+
