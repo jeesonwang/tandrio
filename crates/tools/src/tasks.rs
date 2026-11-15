@@ -8,6 +8,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::presentation::ToolDisplayStatus;
+use crate::task_logs::TaskLogStore;
 
 pub const MAX_ACTIVE_TASKS: usize = 32;
 pub const MAX_UNDELIVERED_TASKS: usize = 256;
@@ -362,6 +363,7 @@ struct RegistryInner {
     undelivered_count: usize,
     shutting_down: bool,
     event_sink: Option<TaskEventSink>,
+    log_store: Option<Arc<TaskLogStore>>,
 }
 
 #[derive(Clone)]
@@ -385,6 +387,7 @@ impl TaskRegistry {
                 undelivered_count: 0,
                 shutting_down: false,
                 event_sink: None,
+                log_store: None,
             })),
             completion_counter: Arc::new(AtomicU64::new(0)),
         }
@@ -398,6 +401,29 @@ impl TaskRegistry {
 
     pub fn set_event_sink(&self, sink: TaskEventSink) {
         self.inner.lock().expect("task registry").event_sink = Some(sink);
+    }
+
+    pub fn with_log_store(self, store: Arc<TaskLogStore>) -> Self {
+        self.inner.lock().expect("task registry").log_store = Some(store);
+        self
+    }
+
+    pub fn set_log_store(&self, store: Arc<TaskLogStore>) {
+        self.inner.lock().expect("task registry").log_store = Some(store);
+    }
+
+    pub fn log_store(&self) -> Option<Arc<TaskLogStore>> {
+        self.inner.lock().expect("task registry").log_store.clone()
+    }
+
+    pub fn append_log_chunk(&self, id: &str, chunk: &[u8]) {
+        let store = {
+            let inner = self.inner.lock().expect("task registry");
+            inner.log_store.clone()
+        };
+        if let Some(s) = store {
+            s.append_chunk(id, chunk);
+        }
     }
 
     pub fn reserve_capacity(&self) -> Result<TaskReservation, CapacityError> {
@@ -476,8 +502,12 @@ impl TaskRegistry {
 
         {
             let mut inner = self.inner.lock().expect("task registry");
+            let snap = self.record_snapshot_locked(&id, &task);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
+            if let Some(store) = inner.log_store.as_ref() {
+                store.register_task(&id, snap);
+            }
             if let Some(sink) = inner.event_sink.as_ref() {
                 sink.emit_started(start_event);
             }
@@ -504,8 +534,12 @@ impl TaskRegistry {
             if task.needs_model_delivery.load(Ordering::Acquire) {
                 inner.undelivered_count += 1;
             }
+            let snap = self.record_snapshot_locked(&id, &task);
             inner.tasks.insert(id.clone(), task);
             prune_completed_locked(&mut inner);
+            if let Some(store) = inner.log_store.as_ref() {
+                store.register_task(&id, snap);
+            }
             if let Some(sink) = inner.event_sink.as_ref() {
                 sink.emit_started(start_event);
             }
@@ -617,6 +651,17 @@ impl TaskRegistry {
 
             inner.active_count = inner.active_count.saturating_sub(1);
             prune_completed_locked(&mut inner);
+            if let Some(store) = inner.log_store.clone() {
+                store.mark_terminal(
+                    id,
+                    snap.termination
+                        .clone()
+                        .unwrap_or(TerminationReason::Unknown),
+                );
+                tokio::spawn(async move {
+                    let _ = store.sync_meta().await;
+                });
+            }
             if let Some(sink) = inner.event_sink.as_ref() {
                 sink.emit_completed(complete_event);
             }
@@ -648,6 +693,9 @@ impl TaskRegistry {
             if task.needs_model_delivery.swap(false, Ordering::AcqRel) {
                 inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
             }
+        }
+        if let Some(store) = inner.log_store.clone() {
+            store.mark_delivered(id);
         }
         prune_completed_locked(&mut inner);
     }

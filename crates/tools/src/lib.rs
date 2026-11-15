@@ -16,6 +16,7 @@ mod schema;
 mod serde_lenient;
 mod shell_state;
 mod subagents;
+pub mod task_logs;
 mod tasks;
 mod tool;
 
@@ -79,6 +80,11 @@ pub use subagents::{
     SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,
     SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
     SubagentWaitResult,
+};
+pub use task_logs::{
+    remove_task_sidecar_dir, task_dir_for, tasks_meta_path_for, TaskLogConfig, TaskLogError,
+    TaskLogPage, TaskLogStore, DEFAULT_SESSION_LIMIT_BYTES, DEFAULT_TASK_LIMIT_BYTES,
+    DEFAULT_WRITER_QUEUE_CAPACITY, MAX_LOG_PAGE_BYTES,
 };
 pub use tasks::{
     BackgroundTask, CapacityError, KillOutcome, LogAvailability, OutputDrainState,
