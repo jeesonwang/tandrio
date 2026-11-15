@@ -318,12 +318,20 @@ fn push_stream(pending: &mut Vec<u8>, chunk: &[u8], output: Option<&Sender<ToolO
     }
 }
 
+const MAX_PRE_PROMOTE_LOG_BUF: usize = 4 * 1024 * 1024;
+
+enum LogSink {
+    None,
+    Buffer(Vec<u8>),
+    Attached(Arc<TaskRegistry>, String),
+}
+
 async fn read_pipe<R: AsyncRead + Unpin>(
     mut reader: R,
     budget: usize,
     live: Option<LivePublish>,
     output: Option<Sender<ToolOutputDelta>>,
-    log_sink: Arc<Mutex<Option<(Arc<TaskRegistry>, String)>>>,
+    log_sink: Arc<Mutex<LogSink>>,
 ) -> Capped {
     let mut acc = CappedAcc::new(budget);
     let mut buf = vec![0u8; 8192];
@@ -339,8 +347,19 @@ async fn read_pipe<R: AsyncRead + Unpin>(
                     live.set(acc.text());
                 }
                 push_stream(&mut pending, chunk, output.as_ref());
-                if let Some((ref registry, ref id)) = *log_sink.lock().unwrap() {
-                    registry.append_log_chunk(id, chunk);
+                let mut sink = log_sink.lock().unwrap();
+                match &mut *sink {
+                    LogSink::None => {}
+                    LogSink::Buffer(buf) => {
+                        let room = MAX_PRE_PROMOTE_LOG_BUF.saturating_sub(buf.len());
+                        if room > 0 {
+                            let take = room.min(chunk.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    LogSink::Attached(registry, id) => {
+                        registry.append_log_chunk(id, chunk);
+                    }
                 }
             }
             Err(_) => break,
@@ -425,7 +444,7 @@ fn take_pipes(
     rx_stderr: tokio::net::unix::pipe::Receiver,
     live: Option<Arc<Mutex<String>>>,
     output: Option<Sender<ToolOutputDelta>>,
-    log_sink: Arc<Mutex<Option<(Arc<TaskRegistry>, String)>>>,
+    log_sink: Arc<Mutex<LogSink>>,
 ) -> (JoinHandle<Capped>, JoinHandle<Capped>) {
     let (stdout_live, stderr_live) = split_live(live);
     let stdout_output = output.clone();
@@ -459,9 +478,11 @@ async fn drain_pipes_bounded(
     let mut stderr_handle = stderr_task;
 
     let drain_fut = async {
-        let out = (&mut stdout_handle).await.ok().map(|c| c.text);
-        let err = (&mut stderr_handle).await.ok().map(|c| c.text);
-        (out, err)
+        let (out_res, err_res) = tokio::join!(&mut stdout_handle, &mut stderr_handle);
+        (
+            out_res.ok().map(|c| c.text),
+            err_res.ok().map(|c| c.text),
+        )
     };
 
     match tokio::time::timeout(drain_timeout, drain_fut).await {
@@ -741,15 +762,6 @@ impl Tool for BashTool {
             let spawned_at = tokio::time::Instant::now();
             let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
             let output = Arc::new(Mutex::new(String::new()));
-            let log_sink = Arc::new(Mutex::new(None));
-            let (stdout_task, stderr_task) = take_pipes(
-                rx_stdout,
-                rx_stderr,
-                Some(output.clone()),
-                ctx.output.clone(),
-                log_sink.clone(),
-            );
-
             let pump_handle = ctx
                 .output_pump_slot
                 .as_ref()
@@ -761,7 +773,14 @@ impl Tool for BashTool {
                 output.clone(),
                 args.description.clone(),
             );
-            *log_sink.lock().unwrap() = Some((self.tasks.clone(), id.clone()));
+            let log_sink = Arc::new(Mutex::new(LogSink::Attached(self.tasks.clone(), id.clone())));
+            let (stdout_task, stderr_task) = take_pipes(
+                rx_stdout,
+                rx_stderr,
+                Some(output.clone()),
+                ctx.output.clone(),
+                log_sink,
+            );
 
             let tasks_clone = self.tasks.clone();
             let pipe_drain_timeout = self.pipe_drain_timeout;
@@ -828,7 +847,11 @@ impl Tool for BashTool {
         let spawned_at = tokio::time::Instant::now();
         let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
         let output = Arc::new(Mutex::new(String::new()));
-        let log_sink = Arc::new(Mutex::new(None));
+        let log_sink = Arc::new(Mutex::new(if has_wait {
+            LogSink::Buffer(Vec::new())
+        } else {
+            LogSink::None
+        }));
         let (stdout_task, stderr_task) = take_pipes(
             rx_stdout,
             rx_stderr,
@@ -1023,9 +1046,18 @@ impl Tool for BashTool {
                         output.clone(),
                         args.description.clone(),
                     );
+                    {
+                        let mut sink = log_sink.lock().unwrap();
+                        if let LogSink::Buffer(buf) = std::mem::replace(
+                            &mut *sink,
+                            LogSink::Attached(self.tasks.clone(), id.clone()),
+                        ) {
+                            if !buf.is_empty() {
+                                self.tasks.append_log_chunk(&id, &buf);
+                            }
+                        }
+                    }
                     let existing = output.lock().expect("task output").clone();
-                    self.tasks.append_log_chunk(&id, existing.as_bytes());
-                    *log_sink.lock().unwrap() = Some((self.tasks.clone(), id.clone()));
 
                     let tasks_clone = self.tasks.clone();
                     let pipe_drain_timeout = self.pipe_drain_timeout;
