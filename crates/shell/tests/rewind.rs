@@ -481,7 +481,10 @@ async fn background_bash_checkpoint_has_no_file_taint() {
     let loaded = load_points(&rewind_points_path(&session_path(&spawned.cwd)))
         .await
         .unwrap();
-    assert!(loaded[0].taints.is_empty(), "{:?}", loaded[0].taints);
+    assert_eq!(
+        loaded[0].taints,
+        vec![chat::rewind::CheckpointTaint::BackgroundTask]
+    );
 }
 
 #[tokio::test]

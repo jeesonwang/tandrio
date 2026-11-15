@@ -26,6 +26,7 @@ pub(crate) struct PreparedSession {
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
+    task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     pub(crate) handle: SessionHandle,
 }
 
@@ -87,6 +88,8 @@ pub(crate) fn prepare_session(
     .with_subagent_accept_send_hold(Arc::clone(&accept_send_hold))
     .with_hub(hub.clone())
     .with_changes(turn_ctx.changes.clone());
+    let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
+    turn_ctx.bridge.tasks.set_event_sink(task_sink);
     PreparedSession {
         agent,
         turn_ctx,
@@ -101,6 +104,7 @@ pub(crate) fn prepare_session(
         subagent_taint_hold,
         accept_send_hold,
         hub,
+        task_event_rx,
         handle,
     }
 }
@@ -120,6 +124,7 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         subagent_taint_hold,
         accept_send_hold,
         hub,
+        task_event_rx,
         handle,
     } = prepared;
     tokio::spawn(
@@ -137,6 +142,7 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
             subagent_taint_hold,
             accept_send_hold,
             hub,
+            task_event_rx,
         )
         .run(),
     );

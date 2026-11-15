@@ -183,7 +183,10 @@ impl TurnStatus {
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }
             | SessionEvent::ImagesOmitted
-            | SessionEvent::ModelWindows { .. } => {}
+            | SessionEvent::ModelWindows { .. }
+            | SessionEvent::TaskStarted { .. }
+            | SessionEvent::TaskCompleted { .. }
+            | SessionEvent::BackgroundWakeStarted { .. } => {}
         }
     }
 

@@ -32,6 +32,7 @@ use tools::{
     PermissionRule, RuleAction, RuleTool, SessionPolicy, Tool, ToolBridge, ToolContext,
     ToolOutputDelta, ToolRunResult,
 };
+use chat::rewind::CheckpointTaint;
 
 fn tool_call(id: &str, name: &str, arguments: &str) -> ToolCall {
     ToolCall {
@@ -251,6 +252,59 @@ async fn turn_ctx(
         .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
     let (events, rx) = session_event_channel();
+    let (sink, mut task_rx) = tools::TaskEventSink::channel();
+    bridge.tasks.set_event_sink(sink);
+    let events_clone = events.clone();
+    let session_id = "test-session".to_string();
+    tokio::spawn(async move {
+        while let Some(event) = task_rx.recv().await {
+            match event {
+                tools::TaskLifecycleEvent::Started(start) => {
+                    let _ = events_clone.send(SessionEvent::TaskStarted {
+                        session_id: start.owner_session_id.unwrap_or_else(|| session_id.clone()),
+                        task_id: start.id,
+                        tool_call_id: start.tool_call_id,
+                        command: start.command,
+                        description: start.description,
+                        cwd: start.cwd,
+                        started_at_ms: start.started_at_ms,
+                    });
+                }
+                tools::TaskLifecycleEvent::Completed(complete) => {
+                    let label = complete
+                        .snapshot
+                        .description
+                        .clone()
+                        .unwrap_or_else(|| complete.snapshot.command.clone());
+                    let termination = complete
+                        .snapshot
+                        .termination
+                        .unwrap_or(tools::TerminationReason::Unknown);
+                    let duration_ms = complete
+                        .snapshot
+                        .finished_at_ms
+                        .unwrap_or(complete.snapshot.started_at_ms)
+                        .saturating_sub(complete.snapshot.started_at_ms);
+                    let summary = format!("{}: {:?}", label, termination);
+                    let _ = events_clone.send(SessionEvent::TaskCompleted {
+                        session_id: complete
+                            .snapshot
+                            .owner_session_id
+                            .unwrap_or_else(|| session_id.clone()),
+                        task_id: complete.id,
+                        tool_call_id: complete.snapshot.tool_call_id,
+                        label,
+                        duration_ms,
+                        termination,
+                        output_drain_incomplete: complete.snapshot.output_drain_incomplete,
+                        cleanup_unconfirmed: complete.snapshot.cleanup_unconfirmed,
+                        log_availability: complete.snapshot.log_availability,
+                        summary,
+                    });
+                }
+            }
+        }
+    });
     *bridge.shell_state().lock().expect("shell cwd") = tools::ShellState::new(cwd.clone());
     let ctx = TurnCtx {
         sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
@@ -285,6 +339,7 @@ async fn turn_ctx(
         changes: None,
         executor_session_id: String::new(),
         change_turn: shell::TurnCtx::idle_change_turn(),
+        background_task_auto_wake: true,
     };
     (ctx, chat, rx)
 }
@@ -1143,4 +1198,138 @@ async fn cancel_outcome_does_not_depend_on_error_keywords() {
     assert_eq!(results[0].2, Some(InvocationOutcome::Cancelled));
     assert_eq!(results[0].3, "quiet halt");
     assert!(!results[0].1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kill_task_uses_mutation_lock_key_none_when_file_write_lock_active() {
+    let dir = tempfile::tempdir().unwrap();
+    let holder_gate = Arc::new(Notify::new());
+    let holder = FixtureTool::gated("write_file", "held", holder_gate.clone());
+    let kill = FixtureTool::succeeding("kill_task", "killed");
+    let (ctx, _chat, _rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        mvp_with([holder.clone(), kill.clone()]),
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let calls = vec![
+        tool_call("a", "write_file", r#"{"path":"out.txt","content":"x"}"#),
+        tool_call("b", "kill_task", r#"{"task_id":"b-1"}"#),
+    ];
+    let holder_started = holder.started.notified();
+    tokio::pin!(holder_started);
+    let kill_started = kill.started.notified();
+    tokio::pin!(kill_started);
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
+    timeout(Duration::from_secs(2), holder_started)
+        .await
+        .expect("write_file holder should start");
+    // kill_task must start executing without waiting for write_file's write lock to release!
+    timeout(Duration::from_secs(2), kill_started)
+        .await
+        .expect("kill_task should use MutationLockKey::None and start while write_file is active");
+    holder_gate.notify_one();
+    let _ = timeout(Duration::from_secs(2), exec)
+        .await
+        .expect("exec completed");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_background_command_emits_task_started_before_task_completed_and_preserves_deltas() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _chat, mut rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let calls = vec![tool_call(
+        "call-1",
+        "bash",
+        r#"{"command":"printf 'fast-out\\n'","background":true}"#,
+    )];
+    let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
+    let mut saw_started = false;
+    let mut saw_fast_out_delta = false;
+    let mut saw_completed = false;
+    let timeout_result = timeout(Duration::from_secs(5), async {
+        while let Some(event) = rx.recv().await {
+            match event {
+                SessionEvent::TaskStarted { .. } => {
+                    assert!(!saw_completed, "TaskStarted must arrive before TaskCompleted");
+                    saw_started = true;
+                }
+                SessionEvent::ToolOutputDelta { text, .. } => {
+                    if text.contains("fast-out") {
+                        assert!(!saw_completed, "fast-out ToolOutputDelta must arrive before TaskCompleted");
+                        saw_fast_out_delta = true;
+                    }
+                }
+                SessionEvent::TaskCompleted { .. } => {
+                    assert!(saw_started, "TaskStarted must arrive before TaskCompleted");
+                    assert!(saw_fast_out_delta, "fast-out delta must arrive before TaskCompleted");
+                    saw_completed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(timeout_result.is_ok(), "event stream timed out");
+    assert!(saw_started, "SessionEvent::TaskStarted must be emitted");
+    assert!(saw_fast_out_delta, "ToolOutputDelta with fast-out must be emitted");
+    assert!(saw_completed, "SessionEvent::TaskCompleted must be emitted");
+    let _ = timeout(Duration::from_secs(2), exec)
+        .await
+        .expect("batch completed");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_bash_marks_checkpoint_taint_background_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _chat, _rx) = turn_ctx(
+        dir.path().to_path_buf(),
+        Arc::new(AtomicPermission::allow_all()),
+        empty_policy(),
+        Arc::new(ToolBridge::mvp()),
+    )
+    .await;
+    let cancel = CancellationToken::new();
+
+    // 1. Explicit background=true
+    ctx.rewind.begin_prompt(1);
+    assert!(
+        !ctx.rewind.open_taints().unwrap_or_default().contains(&CheckpointTaint::BackgroundTask),
+        "fresh rewind point must not have BackgroundTask taint"
+    );
+    let calls = vec![tool_call(
+        "call-bg",
+        "bash",
+        r#"{"command":"sleep 0.2","background":true}"#,
+    )];
+    let _ = run_tool_calls(calls, &ctx, &cancel).await;
+    assert!(
+        ctx.rewind.open_taints().unwrap_or_default().contains(&CheckpointTaint::BackgroundTask),
+        "explicit background bash must mark CheckpointTaint::BackgroundTask on open rewind point"
+    );
+
+    // 2. block_until_ms expiry handoff to background
+    ctx.rewind.begin_prompt(2);
+    let calls = vec![tool_call(
+        "call-block",
+        "bash",
+        r#"{"command":"sleep 0.3","block_until_ms":50}"#,
+    )];
+    let _ = run_tool_calls(calls, &ctx, &cancel).await;
+    assert!(
+        ctx.rewind.open_taints().unwrap_or_default().contains(&CheckpointTaint::BackgroundTask),
+        "block_until_ms expiry handoff to background must mark CheckpointTaint::BackgroundTask"
+    );
 }

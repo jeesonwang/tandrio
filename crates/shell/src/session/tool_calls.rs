@@ -246,20 +246,22 @@ impl Drop for PanicNotify {
 }
 
 struct UnattachedPump {
-    handle: Option<JoinHandle<()>>,
+    slot: Arc<std::sync::Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl Drop for UnattachedPump {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
+        if let Ok(mut lock) = self.slot.lock() {
+            if let Some(handle) = lock.take() {
+                handle.abort();
+            }
         }
     }
 }
 
 impl UnattachedPump {
-    fn disarm(&mut self) -> JoinHandle<()> {
-        self.handle.take().expect("pump already disarmed")
+    fn take(&mut self) -> Option<JoinHandle<()>> {
+        self.slot.lock().ok().and_then(|mut lock| lock.take())
     }
 }
 
@@ -296,12 +298,13 @@ fn mutation_lock_key(
             "todo_write"
             | "load_skill"
             | "get_task_output"
+            | "kill_task"
             | "spawn_subagent"
             | "send_subagent_message"
             | "wait_subagent"
             | "interrupt_subagent"
             | "list_subagents" => MutationLockKey::None,
-            "bash" | "kill_task" | _ => MutationLockKey::Exclusive,
+            "bash" | _ => MutationLockKey::Exclusive,
         },
     }
 }
@@ -1293,16 +1296,18 @@ async fn execute_prepared(
     let events = ctx.events.clone();
     let pump_call_id = call_id.clone();
     let pump_name = name.clone();
+    let pump_handle = tokio::spawn(async move {
+        while let Some(delta) = out_rx.recv().await {
+            let _ = events.send(SessionEvent::ToolOutputDelta {
+                call_id: pump_call_id.clone(),
+                name: pump_name.clone(),
+                text: delta.text,
+            });
+        }
+    });
+    let pump_slot = Arc::new(std::sync::Mutex::new(Some(pump_handle)));
     let mut pump = UnattachedPump {
-        handle: Some(tokio::spawn(async move {
-            while let Some(delta) = out_rx.recv().await {
-                let _ = events.send(SessionEvent::ToolOutputDelta {
-                    call_id: pump_call_id.clone(),
-                    name: pump_name.clone(),
-                    text: delta.text,
-                });
-            }
-        })),
+        slot: pump_slot.clone(),
     };
     let turn_id = ctx
         .change_turn
@@ -1312,9 +1317,11 @@ async fn execute_prepared(
     let tool_ctx = guarded_context(
         &ctx,
         &cancel,
-        Some(out_tx.clone()),
+        Some(out_tx),
         ReadGuardPhase::Execute(approved),
     )
+    .with_call_id(call_id.clone())
+    .with_output_pump_slot(Some(pump_slot.clone()))
     .with_change_call(tools::FileChangeCall {
         executor_session_id: ctx.executor_session_id.clone(),
         turn_id,
@@ -1328,14 +1335,17 @@ async fn execute_prepared(
             result
         }
     };
-    drop(out_tx);
-    match pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks) {
-        Some(id) => {
-            ctx.bridge.tasks.attach_pump(&id, pump.disarm());
+    let took_background_pump = match pump.take() {
+        Some(handle) => {
+            let _ = handle.await;
+            false
         }
-        None => {
-            let _ = pump.disarm().await;
-        }
+        None => true,
+    };
+    if (prepared.call.name == "bash" && took_background_pump)
+        || pump_task_id(&prepared.call.name, &result, &ctx.bridge.tasks).is_some()
+    {
+        ctx.rewind.mark_taint(chat::rewind::CheckpointTaint::BackgroundTask);
     }
     let mut executed = ExecutedCall::from_result(&name, result, &prepared.origin, &prepared.args);
     executed.discovery_targets = discovery_targets(&ctx, &name, &prepared.accesses);
@@ -1816,6 +1826,7 @@ mod tests {
             changes: None,
             executor_session_id: String::new(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: true,
         };
         (ctx, chat, rx)
     }
@@ -2529,8 +2540,8 @@ mod tests {
         assert!(super::is_mutating_slot("bash", &key));
 
         let key = super::mutation_lock_key(&kill_task, cwd, &serde_json::json!({"task_id":"1"}));
-        assert_eq!(key, super::MutationLockKey::Exclusive);
-        assert!(super::is_mutating_slot("kill_task", &key));
+        assert_eq!(key, super::MutationLockKey::None);
+        assert!(!super::is_mutating_slot("kill_task", &key));
 
         let mcp_tool = tools::RegisteredTool {
             tool: Arc::new(DummyTool("custom_mcp")),
@@ -2588,13 +2599,13 @@ mod tests {
             let tool = snapshot.get(&def.name).unwrap();
             let key = super::mutation_lock_key(&tool, cwd, &serde_json::json!({}));
             match def.name.as_str() {
-                "read_file" | "list_dir" | "todo_write" | "get_task_output" => {
+                "read_file" | "list_dir" | "todo_write" | "get_task_output" | "kill_task" => {
                     assert_eq!(key, super::MutationLockKey::None);
                 }
                 "grep" => {
                     assert_eq!(key, super::MutationLockKey::SharedPath(norm_ws.clone()));
                 }
-                "write_file" | "search_replace" | "bash" | "kill_task" => {
+                "write_file" | "search_replace" | "bash" => {
                     assert_eq!(key, super::MutationLockKey::Exclusive);
                 }
                 other => panic!("unexpected mvp tool: {other}"),

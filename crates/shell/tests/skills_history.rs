@@ -146,6 +146,7 @@ async fn loader_ctx(
         changes: None,
         executor_session_id: String::new(),
         change_turn: shell::TurnCtx::idle_change_turn(),
+        background_task_auto_wake: true,
     };
     (ctx, chat, session_path, rx)
 }

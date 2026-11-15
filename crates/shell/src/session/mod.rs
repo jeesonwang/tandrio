@@ -25,6 +25,7 @@ pub use commands::{
     SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
 pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
+pub use tools::ShutdownCleanupReport;
 
 /// `shutdown_running` emits this as `TurnOutcome::Error`. It is an internal
 /// stop, not a model failure the parent can reload.
@@ -420,6 +421,8 @@ pub struct TurnCtx {
     pub executor_session_id: String,
     /// Prompt index for the active turn. Tool dedup pairs it with the call id.
     pub change_turn: Arc<Mutex<String>>,
+    /// Whether background task completion triggers synthetic wake turns.
+    pub background_task_auto_wake: bool,
 }
 
 pub struct RunningTurn {

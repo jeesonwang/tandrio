@@ -28,4 +28,4 @@ pub use subagents::{
     ReloadConfigError, SpawnPause, SpawnTestGate, SubagentBoot, SubagentControlSlot,
     SubagentManager, SubagentOrigins, SubagentParent, SubagentRecord, SubagentStore, WaitTestHooks,
 };
-pub use tools::{SubagentError, SubagentStatus};
+pub use tools::{ShutdownCleanupReport, SubagentError, SubagentStatus};

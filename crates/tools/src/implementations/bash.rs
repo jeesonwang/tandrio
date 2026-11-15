@@ -50,7 +50,7 @@ struct CanonicalBashArgs {
     #[schemars(
         with = "crate::schema::IntegerSchema",
         default = "schema_default_timeout_ms",
-        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 minutes) for pure foreground commands; background tasks have no total timeout unless explicitly provided."
+        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 min) for foreground commands; background tasks have no total timeout unless provided."
     )]
     pub timeout: Option<u64>,
     #[schemars(
@@ -68,7 +68,7 @@ struct CanonicalBashArgs {
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait this long then background if still running. 0 is the same as background=true. If background=true is also specified, immediate background execution takes priority."
+        description = "Wait this long then background if running. 0 is same as background=true. If background=true is set, immediate background takes priority."
     )]
     pub block_until_ms: Option<u64>,
 }
@@ -711,12 +711,12 @@ impl Tool for BashTool {
     fn description(&self) -> &'static str {
         "Run a bash command and return its output.\n\n\
          Usage notes:\n\
-         - You can specify an optional timeout in milliseconds (up to 300000ms). If not specified, pure foreground commands will timeout after 120000ms. Background tasks (or commands with block_until_ms) do not have an implicit 120s timeout; an explicit positive timeout applies end-to-end.\n\
-         - Timeout enforcement: when the timeout fires, the process group is terminated (SIGTERM, escalated to SIGKILL after a ~200ms grace period). Descendants that did not detach via `setsid` / `nohup` will also be killed.\n\
-         - If the output exceeds 32768 bytes, the middle is truncated (you keep the beginning and end).\n\
-         - You can use the background parameter to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background. Check on it later with the get_task_output tool. You do not need to use '&' at the end of the command when using this parameter.\n\
-         - block_until_ms waits this long then backgrounds the command if it is still running. 0 is the same as background=true. If background=true is also specified, immediate background execution takes priority.\n\
-         - Concurrency note: background commands release the tool execution lock upon returning a task id. Subsequent tools (e.g. read_file/write_file) may run concurrently with background tasks."
+         - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks have no implicit timeout; explicit positive timeout applies end-to-end.\n\
+         - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
+         - Output exceeding 32768 bytes is truncated in the middle.\n\
+         - `background=true`: returns task id immediately, manages lifetime without '&'. Check with get_task_output.\n\
+         - `block_until_ms`: waits then backgrounds if still running. 0 is same as background=true. If both are set, immediate background takes priority.\n\
+         - Concurrency: background tasks release execution lock; subsequent tools run concurrently."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
@@ -766,12 +766,14 @@ impl Tool for BashTool {
                 .output_pump_slot
                 .as_ref()
                 .and_then(|slot| slot.lock().ok()?.take());
-            let id = self.tasks.register_reserved(
+            let id = self.tasks.register_reserved_full(
                 reservation,
                 args.command.clone(),
                 pgid,
                 output.clone(),
                 args.description.clone(),
+                ctx.call_id.clone(),
+                Some(ctx.cwd.to_string_lossy().to_string()),
             );
             let log_sink = Arc::new(Mutex::new(LogSink::Attached(self.tasks.clone(), id.clone())));
             let (stdout_task, stderr_task) = take_pipes(
@@ -1039,12 +1041,14 @@ impl Tool for BashTool {
                         .output_pump_slot
                         .as_ref()
                         .and_then(|slot| slot.lock().ok()?.take());
-                    let id = self.tasks.register_reserved(
+                    let id = self.tasks.register_reserved_full(
                         reservation,
                         args.command.clone(),
                         pgid,
                         output.clone(),
                         args.description.clone(),
+                        ctx.call_id.clone(),
+                        Some(ctx.cwd.to_string_lossy().to_string()),
                     );
                     {
                         let mut sink = log_sink.lock().unwrap();

@@ -443,7 +443,10 @@ impl TranscriptModel {
             | SessionEvent::Notice { .. }
             | SessionEvent::TodosUpdated { .. }
             | SessionEvent::ImagesOmitted
-            | SessionEvent::ModelWindows { .. } => {}
+            | SessionEvent::ModelWindows { .. }
+            | SessionEvent::TaskStarted { .. }
+            | SessionEvent::TaskCompleted { .. }
+            | SessionEvent::BackgroundWakeStarted { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,

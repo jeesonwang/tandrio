@@ -57,6 +57,9 @@ pub struct SessionWiring {
     pub persist_new_route: bool,
     /// Root sessions start enabled. Child sessions do not use this wiring.
     pub subagents_enabled: bool,
+    pub task_log_limit_bytes: Option<u64>,
+    pub session_log_limit_bytes: Option<u64>,
+    pub background_task_auto_wake: bool,
     file_op_lock: Option<FileOpLock>,
     child_config_resolver: Option<Arc<dyn ChildConfigResolver>>,
     subagent_origins: SubagentOrigins,
@@ -86,6 +89,9 @@ impl SessionWiring {
             active_route: None,
             persist_new_route: false,
             subagents_enabled: true,
+            task_log_limit_bytes: None,
+            session_log_limit_bytes: None,
+            background_task_auto_wake: true,
             file_op_lock: None,
             child_config_resolver: None,
             subagent_origins: SubagentOrigins::default(),
@@ -337,6 +343,19 @@ fn finish_session(
         ops
     };
     let executor_session_id = session_stem(&chat.path());
+    let log_config = tools::TaskLogConfig {
+        task_limit_bytes: wiring.task_log_limit_bytes.unwrap_or(tools::DEFAULT_TASK_LIMIT_BYTES),
+        session_limit_bytes: wiring.session_log_limit_bytes.unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
+        writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
+    };
+    let session_path = chat.path();
+    let store = match tools::TaskLogStore::new_persistent(&session_path, log_config.clone()) {
+        Ok(s) => Arc::new(s),
+        Err(_) => Arc::new(tools::TaskLogStore::in_memory(log_config)),
+    };
+    built.bridge.tasks.set_log_store(store);
+    built.bridge.bind_owner_session_id(executor_session_id.clone());
+
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -370,6 +389,7 @@ fn finish_session(
         changes,
         executor_session_id,
         change_turn: TurnCtx::idle_change_turn(),
+        background_task_auto_wake: wiring.background_task_auto_wake,
     };
     let origins = wiring.subagent_origins.clone();
     session::prepare_session(
@@ -462,6 +482,15 @@ pub(crate) fn finish_child_session(
     extensions.publish_skills(&bridge);
     let live_route = Arc::new(Mutex::new(config.route.clone()));
     let executor_session_id = session_stem(&chat.path());
+    let log_config = tools::TaskLogConfig::default();
+    let session_path = chat.path();
+    let store = match tools::TaskLogStore::new_persistent(&session_path, log_config.clone()) {
+        Ok(s) => Arc::new(s),
+        Err(_) => Arc::new(tools::TaskLogStore::in_memory(log_config)),
+    };
+    bridge.tasks.set_log_store(store);
+    bridge.bind_owner_session_id(executor_session_id.clone());
+
     let turn_ctx = TurnCtx {
         sampler,
         sampler_events,
@@ -495,6 +524,7 @@ pub(crate) fn finish_child_session(
         changes,
         executor_session_id,
         change_turn: TurnCtx::idle_change_turn(),
+        background_task_auto_wake: false,
     };
     session::spawn(
         agent,

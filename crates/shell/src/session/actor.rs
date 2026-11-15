@@ -113,6 +113,7 @@ pub(crate) struct SessionActor {
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_finished: bool,
+    task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
 }
 
 impl SessionActor {
@@ -131,6 +132,7 @@ impl SessionActor {
         subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
         accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
         hub: SessionHub,
+        task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     ) -> Self {
         let catalog_provider_origins = origins.providers.clone();
         let startup_provider_origin = turn_ctx
@@ -169,9 +171,68 @@ impl SessionActor {
             hub,
             shutdown_replies: Vec::new(),
             shutdown_finished: false,
+            task_event_rx,
         };
         actor.prime_initialize();
         actor
+    }
+
+    fn forward_task_lifecycle_event(&self, event: tools::TaskLifecycleEvent) {
+        match event {
+            tools::TaskLifecycleEvent::Started(start) => {
+                let session_id = start
+                    .owner_session_id
+                    .unwrap_or_else(|| self.turn_ctx.executor_session_id.clone());
+                let _ = self.turn_ctx.events.send(SessionEvent::TaskStarted {
+                    session_id,
+                    task_id: start.id,
+                    tool_call_id: start.tool_call_id,
+                    command: start.command,
+                    description: start.description,
+                    cwd: start.cwd,
+                    started_at_ms: start.started_at_ms,
+                });
+            }
+            tools::TaskLifecycleEvent::Completed(complete) => {
+                let session_id = complete
+                    .snapshot
+                    .owner_session_id
+                    .unwrap_or_else(|| self.turn_ctx.executor_session_id.clone());
+                let label = complete
+                    .snapshot
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| complete.snapshot.command.clone());
+                let termination = complete
+                    .snapshot
+                    .termination
+                    .unwrap_or(tools::TerminationReason::Unknown);
+                let duration_ms = complete
+                    .snapshot
+                    .finished_at_ms
+                    .unwrap_or(complete.snapshot.started_at_ms)
+                    .saturating_sub(complete.snapshot.started_at_ms);
+                let summary = format!("{}: {:?}", label, termination);
+                let _ = self.turn_ctx.events.send(SessionEvent::TaskCompleted {
+                    session_id,
+                    task_id: complete.id,
+                    tool_call_id: complete.snapshot.tool_call_id,
+                    label,
+                    duration_ms,
+                    termination,
+                    output_drain_incomplete: complete.snapshot.output_drain_incomplete,
+                    cleanup_unconfirmed: complete.snapshot.cleanup_unconfirmed,
+                    log_availability: complete.snapshot.log_availability,
+                    summary,
+                });
+            }
+        }
+    }
+
+    fn drain_task_events(&mut self) {
+        while let Ok(event) = self.task_event_rx.try_recv() {
+            self.forward_task_lifecycle_event(event);
+        }
     }
 
     fn publish_queue_state(&self) {
@@ -1799,6 +1860,7 @@ impl SessionActor {
         self.shutdown_running().await;
         self.publish_queue_state();
         self.turn_ctx.bridge.kill_all_background().await;
+        self.drain_task_events();
         self.discard_unprocessed();
         if let Some(reply) = self.delete_reply.take() {
             if let Some(ledger) = &self.turn_ctx.changes {
@@ -3065,6 +3127,12 @@ impl SessionActor {
                         };
                         if self.handle_turn_finished(prompt_id, outcome).await {
                             stop = true;
+                        }
+                        continue;
+                    }
+                    task_event = self.task_event_rx.recv() => {
+                        if let Some(event) = task_event {
+                            self.forward_task_lifecycle_event(event);
                         }
                         continue;
                     }

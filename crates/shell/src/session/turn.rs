@@ -592,6 +592,9 @@ pub(crate) async fn process_conversation_turn(
             reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
         });
     }
+    if !ctx.bridge.tasks.running_snapshots().is_empty() {
+        ctx.rewind.mark_taint(CheckpointTaint::BackgroundTask);
+    }
     ctx.compact.begin_prompt();
     let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
     if input.persisted_prompt_index.is_none() {
@@ -1183,6 +1186,7 @@ pub(crate) fn spawn_turn_supervisor(
         persisted_prompt_index,
     } = start_input;
     let rewind = ctx.rewind.clone();
+    let tasks = ctx.bridge.tasks.clone();
     let worker_prompt_id = prompt_id.clone();
     let worker = tokio::spawn(async move {
         if start.await.is_err() || cancel.is_cancelled() {
@@ -1251,6 +1255,9 @@ pub(crate) fn spawn_turn_supervisor(
                 message: format!("turn task exited: {error}"),
             },
         };
+        if !tasks.running_snapshots().is_empty() {
+            rewind.mark_taint(CheckpointTaint::BackgroundTask);
+        }
         let outcome = match rewind.finalize().await {
             Ok(()) => outcome,
             Err(error) => TurnOutcome::Error {

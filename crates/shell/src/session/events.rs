@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use protocol::{ImageSpan, InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
-use tools::{SubagentSnapshot, ToolDisplayData};
+use tools::{LogAvailability, SubagentSnapshot, TerminationReason, ToolDisplayData};
 
 use super::commands::{ExtensionOperationKind, TurnKey, TurnPreparation};
 use super::TurnOutcome;
@@ -172,6 +172,31 @@ pub enum SessionEvent {
     SubagentTranscript {
         agent_id: String,
         event: Box<SessionEvent>,
+    },
+    TaskStarted {
+        session_id: String,
+        task_id: String,
+        tool_call_id: Option<String>,
+        command: String,
+        description: Option<String>,
+        cwd: Option<String>,
+        started_at_ms: u64,
+    },
+    TaskCompleted {
+        session_id: String,
+        task_id: String,
+        tool_call_id: Option<String>,
+        label: String,
+        duration_ms: u64,
+        termination: TerminationReason,
+        output_drain_incomplete: bool,
+        cleanup_unconfirmed: bool,
+        log_availability: LogAvailability,
+        summary: String,
+    },
+    BackgroundWakeStarted {
+        turn_id: String,
+        task_ids: Vec<String>,
     },
 }
 

@@ -113,6 +113,9 @@ pub struct TaskRecordSnapshot {
 pub struct TaskStartEvent {
     pub id: String,
     pub command: String,
+    pub description: Option<String>,
+    pub cwd: Option<String>,
+    pub started_at_ms: u64,
     pub tool_call_id: Option<String>,
     pub owner_session_id: Option<String>,
 }
@@ -364,6 +367,7 @@ struct RegistryInner {
     shutting_down: bool,
     event_sink: Option<TaskEventSink>,
     log_store: Option<Arc<TaskLogStore>>,
+    owner_session_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -388,6 +392,7 @@ impl TaskRegistry {
                 shutting_down: false,
                 event_sink: None,
                 log_store: None,
+                owner_session_id: None,
             })),
             completion_counter: Arc::new(AtomicU64::new(0)),
         }
@@ -401,6 +406,14 @@ impl TaskRegistry {
 
     pub fn set_event_sink(&self, sink: TaskEventSink) {
         self.inner.lock().expect("task registry").event_sink = Some(sink);
+    }
+
+    pub fn set_owner_session_id(&self, session_id: impl Into<String>) {
+        self.inner.lock().expect("task registry").owner_session_id = Some(session_id.into());
+    }
+
+    pub fn owner_session_id(&self) -> Option<String> {
+        self.inner.lock().expect("task registry").owner_session_id.clone()
     }
 
     pub fn with_log_store(self, store: Arc<TaskLogStore>) -> Self {
@@ -448,11 +461,24 @@ impl TaskRegistry {
 
     pub fn register_reserved(
         &self,
+        reservation: TaskReservation,
+        command: String,
+        pgid: i32,
+        output: Arc<Mutex<String>>,
+        description: Option<String>,
+    ) -> String {
+        self.register_reserved_full(reservation, command, pgid, output, description, None, None)
+    }
+
+    pub fn register_reserved_full(
+        &self,
         mut reservation: TaskReservation,
         command: String,
         pgid: i32,
         output: Arc<Mutex<String>>,
         description: Option<String>,
+        tool_call_id: Option<String>,
+        cwd: Option<String>,
     ) -> String {
         reservation.active_reserved = false;
         reservation.undelivered_reserved = false;
@@ -464,12 +490,14 @@ impl TaskRegistry {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
+        let owner_session_id = self.inner.lock().expect("task registry").owner_session_id.clone();
+
         let task = BackgroundTask {
             command: command.clone(),
             description: description.clone(),
-            tool_call_id: None,
-            owner_session_id: None,
-            cwd: None,
+            tool_call_id: tool_call_id.clone(),
+            owner_session_id: owner_session_id.clone(),
+            cwd: cwd.clone(),
             started_at_ms,
             finished_at_ms: Mutex::new(None),
             pgid,
@@ -496,8 +524,11 @@ impl TaskRegistry {
         let start_event = TaskStartEvent {
             id: id.clone(),
             command,
-            tool_call_id: None,
-            owner_session_id: None,
+            description,
+            cwd,
+            started_at_ms,
+            tool_call_id,
+            owner_session_id,
         };
 
         {
@@ -527,6 +558,9 @@ impl TaskRegistry {
         let start_event = TaskStartEvent {
             id: id.clone(),
             command: task.command.clone(),
+            description: task.description.clone(),
+            cwd: task.cwd.clone(),
+            started_at_ms: task.started_at_ms,
             tool_call_id: task.tool_call_id.clone(),
             owner_session_id: task.owner_session_id.clone(),
         };

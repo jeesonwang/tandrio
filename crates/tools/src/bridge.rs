@@ -91,6 +91,10 @@ impl ToolBridge {
         self
     }
 
+    pub fn bind_owner_session_id(&self, session_id: impl Into<String>) {
+        self.tasks.set_owner_session_id(session_id);
+    }
+
     pub fn seed_agents_md(
         &self,
         initial_paths: Vec<PathBuf>,
