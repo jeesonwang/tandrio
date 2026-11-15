@@ -437,7 +437,7 @@ pub async fn run(cli: Cli, env: EnvSnapshot, home: Option<PathBuf>) -> i32 {
         permission,
         plan.resume_path,
         cli.max_turns,
-        wiring,
+        wiring.with_background_task_auto_wake(false),
     )
     .await
     {

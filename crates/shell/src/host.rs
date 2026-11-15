@@ -108,6 +108,21 @@ impl SessionWiring {
         self
     }
 
+    pub fn with_background_task_auto_wake(mut self, enabled: bool) -> Self {
+        self.background_task_auto_wake = enabled;
+        self
+    }
+
+    pub fn with_task_log_limits(
+        mut self,
+        task_limit_bytes: Option<u64>,
+        session_limit_bytes: Option<u64>,
+    ) -> Self {
+        self.task_log_limit_bytes = task_limit_bytes;
+        self.session_log_limit_bytes = session_limit_bytes;
+        self
+    }
+
     pub fn child_config_resolver(&self) -> Option<Arc<dyn ChildConfigResolver>> {
         self.child_config_resolver.clone()
     }
