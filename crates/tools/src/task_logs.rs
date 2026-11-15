@@ -682,6 +682,8 @@ impl TaskLogStore {
                             log_availability: entry.log_availability.clone(),
                             output_bytes: entry.total_log_bytes,
                             tail_preview: String::new(),
+                            needs_model_delivery: false,
+                            origin_branch_active: true,
                         }
                     };
                     list.push(snap);

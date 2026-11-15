@@ -84,14 +84,15 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
     };
     let new_items = items[..cut].to_vec();
     let remaining_points: Vec<_> = points
-        .into_iter()
+        .iter()
         .filter(|point| point.prompt_index < target)
+        .cloned()
         .collect();
     let new_ledger = TokenLedger::reseeded_for_items(&new_items);
     let txn_id = uuid::Uuid::now_v7().to_string();
     let chat_guard = match ctx
         .chat
-        .prepare_rewind(new_items, new_ledger, txn_id.clone())
+        .prepare_rewind(new_items.clone(), new_ledger, txn_id.clone())
         .await
     {
         Ok(guard) => guard,
@@ -119,11 +120,32 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
         }
     };
 
-    let mut report = commit_rewind(&ctx.chat, txn, chat_guard, ctx.changes.clone()).await;
+    let mut advisory_taints: Vec<chat::rewind::CheckpointTaint> =
+        chat::rewind::range_taints(&points, target)
+            .into_iter()
+            .filter(|t| !t.is_blocking())
+            .collect();
+    if !ctx.bridge.tasks.running_snapshots().is_empty()
+        && !advisory_taints.contains(&chat::rewind::CheckpointTaint::BackgroundTask)
+    {
+        advisory_taints.push(chat::rewind::CheckpointTaint::BackgroundTask);
+    }
+
+    let mut report = commit_rewind(
+        &ctx.chat,
+        txn,
+        chat_guard,
+        ctx.changes.clone(),
+        &ctx.tasks_coordinator,
+        &new_items,
+        &ctx.bridge.tasks,
+    )
+    .await;
     report.recovered_transaction |= recovered_transaction;
     if report.message == "rewound" {
         report.prompt_text = Some(prompt_text);
         report.had_images = had_images;
+        report.taints = advisory_taints;
     }
     report
 }
@@ -133,6 +155,9 @@ async fn commit_rewind(
     mut txn: RewindTransaction,
     guard: ChatRewindGuard,
     changes: Option<std::sync::Arc<super::ChangesLedger>>,
+    tasks_coordinator: &std::sync::Arc<std::sync::Mutex<super::SessionTaskCoordinator>>,
+    surviving_items: &[ConversationItem],
+    tasks: &tools::TaskRegistry,
 ) -> RewindReport {
     let target = txn.journal.target;
     if let Err(error) = txn.set_phase(RewindPhase::Applying).await {
@@ -150,6 +175,10 @@ async fn commit_rewind(
     if let Err(error) = guard.commit().await {
         return rollback_live_report(chat, txn, error).await;
     }
+    tasks_coordinator
+        .lock()
+        .expect("tasks coordinator")
+        .on_rewind_committed(target, surviving_items, tasks);
     txn.note_session_artifacts_applied();
     if let Err(error) = txn.finish_committed().await {
         return RewindReport::error(format!("rewind recovery required: {error}"));

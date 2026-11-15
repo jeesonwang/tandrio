@@ -14,7 +14,8 @@ use protocol::{ConversationItem, ConversationRequest, ProviderScope, ToolChoice}
 use sampler::estimate_request_token_budget;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    parse_agents_md_discovery_reminder, workspace_display_path, TaskSnapshot, AGENTS_MD_FILENAME,
+    parse_agents_md_discovery_reminder, workspace_display_path, TaskRecordSnapshot,
+    AGENTS_MD_FILENAME,
 };
 
 use super::turn::{drain_sample, CurrentRequestGuard, SampleOut};
@@ -209,11 +210,16 @@ fn summarizer_source(
     items
         .iter()
         .filter(|item| {
-            !matches!(
-                item,
-                ConversationItem::SubagentNotice(notice)
-                    if retained_notices.contains(&notice.notice_seq)
-            )
+            let seq = match item {
+                ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                _ => None,
+            };
+            if let Some(seq) = seq {
+                !retained_notices.contains(&seq)
+            } else {
+                true
+            }
         })
         .cloned()
         .collect()
@@ -236,17 +242,23 @@ fn compact_stage_items(
         .iter()
         .filter_map(|item| match item {
             ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+            ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
             _ => None,
         })
         .collect();
     let history: Vec<ConversationItem> = history
         .iter()
         .filter(|item| {
-            !matches!(
-                item,
-                ConversationItem::SubagentNotice(notice)
-                    if required_sequences.contains(&notice.notice_seq)
-            )
+            let seq = match item {
+                ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                _ => None,
+            };
+            if let Some(seq) = seq {
+                !required_sequences.contains(&seq)
+            } else {
+                true
+            }
         })
         .cloned()
         .collect();
@@ -322,6 +334,7 @@ async fn compact_full_replace(
         .into_iter()
         .filter_map(|item| match item {
             ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+            ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
             _ => None,
         })
         .collect();
@@ -331,11 +344,16 @@ async fn compact_full_replace(
             .unwrap_or_default()
             .iter()
             .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::SubagentNotice(notice)
-                        if !retained_notices.contains(&notice.notice_seq)
-                )
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    !retained_notices.contains(&seq)
+                } else {
+                    false
+                }
             })
             .cloned()
             .collect();
@@ -473,11 +491,16 @@ async fn compact_full_replace(
         let tail_source: Vec<ConversationItem> = items
             .iter()
             .filter(|item| {
-                !matches!(
-                    item,
-                    ConversationItem::SubagentNotice(notice)
-                        if !retained_notices.contains(&notice.notice_seq)
-                )
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    retained_notices.contains(&seq)
+                } else {
+                    true
+                }
             })
             .cloned()
             .collect();
@@ -535,13 +558,21 @@ async fn compact_full_replace(
         }
         let lost_notices: BTreeSet<u64> = items
             .iter()
-            .filter_map(|item| match item {
-                ConversationItem::SubagentNotice(notice)
-                    if retained_notices.contains(&notice.notice_seq) && !fitted.contains(item) =>
-                {
-                    Some(notice.notice_seq)
+            .filter_map(|item| {
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    if retained_notices.contains(&seq) && !fitted.contains(item) {
+                        Some(seq)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
-                _ => None,
             })
             .collect();
         if !lost_notices.is_empty() {
@@ -676,25 +707,73 @@ fn startup_agents_md_paths(cwd: &Path) -> Vec<PathBuf> {
 
 async fn runtime_compaction_reminder(ctx: &TurnCtx) -> Option<String> {
     format_runtime_compaction_reminder(
-        &ctx.bridge.tasks.snapshots(),
+        &ctx.bridge.tasks.record_snapshots(),
         &recent_file_labels(ctx).await,
     )
 }
 
+fn task_snapshot_line(task: &TaskRecordSnapshot) -> String {
+    let status_str = match task.phase {
+        tools::TaskPhase::Running => "running".to_string(),
+        tools::TaskPhase::Draining => "draining".to_string(),
+        tools::TaskPhase::Starting => "starting".to_string(),
+        tools::TaskPhase::Terminal => match &task.termination {
+            Some(tools::TerminationReason::Exited(c)) => format!("exit: {c}"),
+            Some(tools::TerminationReason::Signaled(s)) => format!("signal: {s}"),
+            Some(tools::TerminationReason::TimedOut) => "timed out".to_string(),
+            Some(tools::TerminationReason::UserStopped) => "stopped by user".to_string(),
+            Some(tools::TerminationReason::ModelStopped) => "stopped by model".to_string(),
+            Some(tools::TerminationReason::SessionClosed) => "session closed".to_string(),
+            Some(tools::TerminationReason::InterruptedOnRestart) => {
+                "interrupted on restart".to_string()
+            }
+            Some(tools::TerminationReason::WaitError(_))
+            | Some(tools::TerminationReason::Unknown)
+            | None => "unknown".to_string(),
+        },
+    };
+    let annotation = if !task.origin_branch_active {
+        " [discarded branch]"
+    } else if task.needs_model_delivery {
+        " [undelivered]"
+    } else {
+        ""
+    };
+    format!("- `{}` {status_str}{annotation} (`{}`)", task.id, task.command)
+}
+
+fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
+    match task.phase {
+        tools::TaskPhase::Starting | tools::TaskPhase::Running | tools::TaskPhase::Draining => 0,
+        tools::TaskPhase::Terminal => {
+            if task.needs_model_delivery {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
 pub(crate) fn format_runtime_compaction_reminder(
-    tasks: &[TaskSnapshot],
+    tasks: &[TaskRecordSnapshot],
     files: &[String],
 ) -> Option<String> {
     let mut lines = Vec::new();
     if !tasks.is_empty() {
         lines.push("Background tasks:".to_string());
-        for task in tasks.iter().take(MAX_RUNTIME_TASKS) {
-            lines.push(format!(
-                "- `{}` {} (`{}`)",
-                task.id,
-                task.status.as_line(),
-                task.command
-            ));
+        let mut sorted = tasks.to_vec();
+        sorted.sort_by(|a, b| {
+            let priority_a = task_compaction_priority(a);
+            let priority_b = task_compaction_priority(b);
+            priority_a.cmp(&priority_b).then_with(|| {
+                let time_a = a.finished_at_ms.unwrap_or(a.started_at_ms);
+                let time_b = b.finished_at_ms.unwrap_or(b.started_at_ms);
+                time_b.cmp(&time_a)
+            })
+        });
+        for task in sorted.iter().take(MAX_RUNTIME_TASKS) {
+            lines.push(task_snapshot_line(task));
         }
     }
     if !files.is_empty() {
@@ -1162,7 +1241,7 @@ fn is_skeleton_keepable(item: &ConversationItem) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
-        ConversationItem::SubagentNotice(_) => true,
+        ConversationItem::SubagentNotice(_) | ConversationItem::BackgroundTaskNotice(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
         ConversationItem::SystemReminder(reminder)
             if reminder
@@ -1727,11 +1806,24 @@ mod tests {
 
     #[test]
     fn runtime_reminder_lists_tasks_and_files() {
-        let tasks = vec![TaskSnapshot {
+        let tasks = vec![TaskRecordSnapshot {
             id: "b-1".into(),
             command: "sleep 8".into(),
-            status: tools::TaskStatus::Running,
-            output: String::new(),
+            tool_call_id: None,
+            owner_session_id: None,
+            description: None,
+            cwd: None,
+            started_at_ms: 0,
+            finished_at_ms: None,
+            phase: tools::TaskPhase::Running,
+            termination: None,
+            cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
+            log_availability: tools::LogAvailability::Available,
+            output_bytes: 0,
+            tail_preview: String::new(),
+            needs_model_delivery: false,
+            origin_branch_active: true,
         }];
         let reminder =
             format_runtime_compaction_reminder(&tasks, &["src/main.rs".into()]).expect("reminder");
@@ -1739,6 +1831,111 @@ mod tests {
         assert!(reminder.contains("`b-1` running (`sleep 8`)"));
         assert!(reminder.contains("- src/main.rs"));
         assert!(format_runtime_compaction_reminder(&[], &[]).is_none());
+    }
+
+    #[test]
+    fn compaction_runtime_reminder_prioritizes_active_and_undelivered_over_old_delivered_and_retains_notices() {
+        use tools::{LogAvailability, TaskPhase, TerminationReason};
+
+        // 25 completed delivered tasks
+        let mut tasks = Vec::new();
+        for i in 1..=25 {
+            tasks.push(TaskRecordSnapshot {
+                id: format!("b-delivered-{i}"),
+                tool_call_id: None,
+                owner_session_id: None,
+                command: format!("echo delivered-{i}"),
+                description: None,
+                cwd: None,
+                started_at_ms: i * 100,
+                finished_at_ms: Some(i * 100 + 50),
+                phase: TaskPhase::Terminal,
+                termination: Some(TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: LogAvailability::Available,
+                output_bytes: 10,
+                tail_preview: String::new(),
+                needs_model_delivery: false,
+                origin_branch_active: true,
+            });
+        }
+        // 2 running tasks
+        for i in 1..=2 {
+            tasks.push(TaskRecordSnapshot {
+                id: format!("b-running-{i}"),
+                tool_call_id: None,
+                owner_session_id: None,
+                command: format!("echo running-{i}"),
+                description: None,
+                cwd: None,
+                started_at_ms: 5000 + i * 10,
+                finished_at_ms: None,
+                phase: TaskPhase::Running,
+                termination: None,
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: LogAvailability::Available,
+                output_bytes: 0,
+                tail_preview: String::new(),
+                needs_model_delivery: true,
+                origin_branch_active: true,
+            });
+        }
+        // 2 undelivered tasks
+        for i in 1..=2 {
+            tasks.push(TaskRecordSnapshot {
+                id: format!("b-undelivered-{i}"),
+                tool_call_id: None,
+                owner_session_id: None,
+                command: format!("echo undelivered-{i}"),
+                description: None,
+                cwd: None,
+                started_at_ms: 6000 + i * 10,
+                finished_at_ms: Some(6000 + i * 10 + 50),
+                phase: TaskPhase::Terminal,
+                termination: Some(TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: LogAvailability::Available,
+                output_bytes: 10,
+                tail_preview: String::new(),
+                needs_model_delivery: true,
+                origin_branch_active: true,
+            });
+        }
+
+        let reminder = format_runtime_compaction_reminder(&tasks, &[]).expect("reminder");
+        // Must contain all 2 running and all 2 undelivered
+        assert!(reminder.contains("b-running-1"));
+        assert!(reminder.contains("b-running-2"));
+        assert!(reminder.contains("b-undelivered-1"));
+        assert!(reminder.contains("b-undelivered-2"));
+        assert!(reminder.contains("[undelivered]"));
+
+        // Count number of background task lines (lines starting with "- `b-")
+        let task_lines: Vec<_> = reminder.lines().filter(|l| l.trim_start().starts_with("- `b-")).collect();
+        assert_eq!(task_lines.len(), MAX_RUNTIME_TASKS, "expected capped at 20 tasks");
+
+        // Verify BackgroundTaskNotice retention helpers
+        let bg_notice_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+            delivery_id: "del-1".into(),
+            notice_seq: 42,
+            entries: vec![],
+            remaining_pending: 0,
+            summary: "1 task completed".into(),
+        });
+        let items = vec![bg_notice_item.clone()];
+        let mut retained = BTreeSet::new();
+        retained.insert(42);
+
+        // summarizer_source excludes retained notices
+        assert!(summarizer_source(&items, &retained).is_empty());
+        // summarizer_source keeps non-retained notices
+        assert_eq!(summarizer_source(&items, &BTreeSet::new()).len(), 1);
+
+        // is_skeleton_keepable keeps BackgroundTaskNotice
+        assert!(is_skeleton_keepable(&bg_notice_item));
     }
 
     #[tokio::test]

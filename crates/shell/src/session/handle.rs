@@ -30,8 +30,8 @@ const SHUTDOWN_STOPPED: u8 = 2;
 
 struct ShutdownGate {
     phase: Arc<AtomicU8>,
-    result: watch::Sender<Option<Result<(), String>>>,
-    wait: watch::Receiver<Option<Result<(), String>>>,
+    result: watch::Sender<Option<Result<tools::ShutdownCleanupReport, String>>>,
+    wait: watch::Receiver<Option<Result<tools::ShutdownCleanupReport, String>>>,
 }
 
 impl ShutdownGate {
@@ -428,7 +428,7 @@ impl SessionHandle {
         })
     }
 
-    pub async fn shutdown(&self) -> Result<(), String> {
+    pub async fn shutdown_with_report(&self) -> Result<tools::ShutdownCleanupReport, String> {
         match self.shutdown_gate.phase.compare_exchange(
             SHUTDOWN_IDLE,
             SHUTDOWN_STOPPING,
@@ -439,19 +439,20 @@ impl SessionHandle {
                 let (tx, rx) = oneshot::channel();
                 if self
                     .cmd_tx
-                    .send(SessionCommand::ConfirmShutdown { respond_to: tx })
+                    .send(SessionCommand::ConfirmShutdownWithReport { respond_to: tx })
                     .is_err()
                 {
-                    let _ = self.shutdown_gate.result.send(Some(Ok(())));
+                    let default_report = tools::ShutdownCleanupReport::default();
+                    let _ = self.shutdown_gate.result.send(Some(Ok(default_report.clone())));
                     self.shutdown_gate
                         .phase
                         .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
-                    return Ok(());
+                    return Ok(default_report);
                 }
                 let result_tx = self.shutdown_gate.result.clone();
                 let phase = Arc::clone(&self.shutdown_gate.phase);
                 tokio::spawn(async move {
-                    let result = rx.await.unwrap_or(Ok(()));
+                    let result = rx.await.unwrap_or_else(|_| Ok(tools::ShutdownCleanupReport::default()));
                     let _ = result_tx.send(Some(result));
                     phase.store(SHUTDOWN_STOPPED, Ordering::SeqCst);
                 });
@@ -461,7 +462,7 @@ impl SessionHandle {
                         break result;
                     }
                     if wait.changed().await.is_err() {
-                        break Ok(());
+                        break Ok(tools::ShutdownCleanupReport::default());
                     }
                 };
                 self.shutdown_gate
@@ -473,17 +474,21 @@ impl SessionHandle {
         }
     }
 
+    pub async fn shutdown(&self) -> Result<(), String> {
+        self.shutdown_with_report().await.map(|_| ())
+    }
+
     /// Callers that arrive while stopping, or after `STOPPED`, share the
     /// receipt the collector task stored. An empty watch is waited on; `Ok(())`
     /// is not invented for a value that is about to be published.
-    async fn await_shutdown_receipt(&self) -> Result<(), String> {
+    async fn await_shutdown_receipt(&self) -> Result<tools::ShutdownCleanupReport, String> {
         let mut wait = self.shutdown_gate.wait.clone();
         loop {
             if let Some(result) = wait.borrow().clone() {
                 return result;
             }
             if wait.changed().await.is_err() {
-                return wait.borrow().clone().unwrap_or(Ok(()));
+                return wait.borrow().clone().unwrap_or_else(|| Ok(tools::ShutdownCleanupReport::default()));
             }
         }
     }

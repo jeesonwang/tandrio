@@ -712,3 +712,398 @@ async fn rewind_truncates_conversation_when_file_modified_externally() {
     let items = spawned.chat.items().await.unwrap();
     assert_eq!(user_indices(&items), vec![1]);
 }
+
+#[tokio::test]
+async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to_pending() {
+    let spawned = spawn_allowed(vec![
+        completed_text("turn 1"),
+        completed_text("turn 2"),
+        completed_text("wake response"),
+    ])
+    .await;
+    prompt_and_wait(&spawned.handle, "p1", "one").await;
+    prompt_and_wait(&spawned.handle, "p2", "two").await;
+
+    let tasks = spawned.handle.tasks().expect("tasks registry");
+    let coordinator = spawned.handle.tasks_coordinator();
+
+    // Turn 1 starts Task A, completed and delivered on Turn 2
+    {
+        let mut coord = coordinator.lock().unwrap();
+        coord.on_task_started(
+            tools::TaskStartEvent {
+                id: "b-task-a".into(),
+                command: "echo a".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 100,
+                tool_call_id: Some("call-a".into()),
+                owner_session_id: None,
+            },
+            Some(1),
+            false,
+        );
+        coord.on_task_completed(tools::TaskCompleteEvent {
+            id: "b-task-a".into(),
+            snapshot: tools::TaskRecordSnapshot {
+                id: "b-task-a".into(),
+                command: "echo a".into(),
+                description: None,
+                cwd: None,
+                owner_session_id: None,
+                tool_call_id: Some("call-a".into()),
+                started_at_ms: 100,
+                finished_at_ms: Some(150),
+                phase: tools::TaskPhase::Terminal,
+                termination: Some(tools::TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: tools::LogAvailability::Available,
+                output_bytes: 2,
+                tail_preview: "a\n".into(),
+                needs_model_delivery: true,
+                origin_branch_active: true,
+            },
+        });
+        coord.on_terminal_tool_result_persisted(&["b-task-a".into()], "proof-call-turn-2", Some(2), &tasks);
+
+        // Turn 2 starts Task B (pruned branch)
+        coord.on_task_started(
+            tools::TaskStartEvent {
+                id: "b-task-b".into(),
+                command: "echo b".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 200,
+                tool_call_id: Some("call-b".into()),
+                owner_session_id: None,
+            },
+            Some(2),
+            false,
+        );
+
+        // Uncertain task with started_turn_prompt_index: None
+        coord.on_task_started(
+            tools::TaskStartEvent {
+                id: "b-task-uncertain".into(),
+                command: "echo unc".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 250,
+                tool_call_id: None,
+                owner_session_id: None,
+            },
+            None,
+            false,
+        );
+        coord.set_auto_wake_suppressed(true);
+    }
+
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert_eq!(report.message, "rewound");
+
+    {
+        let coord = coordinator.lock().unwrap();
+        // Task B and Uncertain task must be marked DiscardedBranch with origin_branch_active = false
+        let task_b = coord.get_task("b-task-b").expect("task b exists");
+        assert!(!task_b.origin_branch_active, "expected task b origin_branch_active == false");
+        assert_eq!(task_b.delivery, shell::DeliveryState::DiscardedBranch);
+
+        let task_unc = coord.get_task("b-task-uncertain").expect("task unc exists");
+        assert!(!task_unc.origin_branch_active, "expected uncertain task origin_branch_active == false");
+        assert_eq!(task_unc.delivery, shell::DeliveryState::DiscardedBranch);
+
+        // Kept branch Task A had proof stripped -> reset to Pending!
+        let task_a = coord.get_task("b-task-a").expect("task a exists");
+        assert!(task_a.origin_branch_active, "expected task a origin_branch_active == true");
+        assert_eq!(task_a.delivery, shell::DeliveryState::Pending);
+    }
+
+    // Now unsuppress auto wake and verify re-delivery on surviving branch
+    coordinator.lock().unwrap().set_auto_wake_suppressed(false);
+    let (draft, batch_ids) = coordinator.lock().unwrap().reserve_next_batch(10, 1000).expect("can reserve on surviving branch");
+    assert_eq!(batch_ids, vec!["b-task-a"]);
+    assert_eq!(draft.entries[0].task_id, "b-task-a");
+}
+
+#[tokio::test]
+async fn rewind_succeeds_even_when_reset_pushes_undelivered_to_or_above_256_blocking_only_new_admissions() {
+    let spawned = spawn_allowed(vec![
+        completed_text("turn 1"),
+        completed_text("turn 2"),
+        completed_text("wake response"),
+    ])
+    .await;
+    prompt_and_wait(&spawned.handle, "p1", "one").await;
+    prompt_and_wait(&spawned.handle, "p2", "two").await;
+
+    let tasks = spawned.handle.tasks().expect("tasks registry");
+    let coordinator = spawned.handle.tasks_coordinator();
+
+    {
+        let mut coord = coordinator.lock().unwrap();
+        coord.on_task_started(
+            tools::TaskStartEvent {
+                id: "b-task-a".into(),
+                command: "echo a".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 100,
+                tool_call_id: Some("call-a".into()),
+                owner_session_id: None,
+            },
+            Some(1),
+            false,
+        );
+        coord.on_task_completed(tools::TaskCompleteEvent {
+            id: "b-task-a".into(),
+            snapshot: tools::TaskRecordSnapshot {
+                id: "b-task-a".into(),
+                command: "echo a".into(),
+                description: None,
+                cwd: None,
+                owner_session_id: None,
+                tool_call_id: Some("call-a".into()),
+                started_at_ms: 100,
+                finished_at_ms: Some(150),
+                phase: tools::TaskPhase::Terminal,
+                termination: Some(tools::TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: tools::LogAvailability::Available,
+                output_bytes: 2,
+                tail_preview: "a\n".into(),
+                needs_model_delivery: true,
+                origin_branch_active: true,
+            },
+        });
+        coord.on_terminal_tool_result_persisted(&["b-task-a".into()], "proof-call-turn-2", Some(2), &tasks);
+    }
+    assert_eq!(coordinator.lock().unwrap().pending_count(), 0);
+
+    // Fill undelivered count up to 256
+    while tasks.undelivered_count() < tools::MAX_UNDELIVERED_TASKS {
+        tasks.force_reclaim_undelivered_slot(&format!("b-filler-{}", tasks.undelivered_count()));
+    }
+    assert_eq!(tasks.undelivered_count(), 256);
+
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert_eq!(report.message, "rewound");
+
+    // Task A re-delivered on surviving branch!
+    let items = spawned.chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e| e.task_id == "b-task-a"))));
+
+    // New admissions blocked because undelivered >= 256
+    assert!(tasks.reserve_capacity().is_err());
+}
+
+#[tokio::test]
+async fn rewind_with_background_task_taint_returns_advisory_taint_and_does_not_block() {
+    let spawned = spawn_allowed(vec![
+        completed_text("turn 1"),
+        completed_text("turn 2"),
+    ])
+    .await;
+    prompt_and_wait(&spawned.handle, "p1", "one").await;
+    prompt_and_wait(&spawned.handle, "p2", "two").await;
+
+    let points_path = rewind_points_path(&spawned.cwd.join("session.jsonl"));
+    let mut points = load_points(&points_path).await.unwrap();
+    if let Some(p) = points.last_mut() {
+        p.taints.push(chat::rewind::CheckpointTaint::BackgroundTask);
+    }
+    chat::rewind::rewrite_points_atomic(&points_path, &points).await.unwrap();
+
+    let report = rewind_and_wait(&spawned.handle, Some(2)).await;
+    assert_eq!(report.message, "rewound");
+    assert!(report.taints.contains(&chat::rewind::CheckpointTaint::BackgroundTask));
+}
+
+#[tokio::test]
+async fn session_delete_stops_admissions_shuts_down_concurrently_quiesces_logs_and_deletes_sidecar_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+
+    // 1. Session with unconfirmed cleanup: shutdown_with_report() returns unconfirmed IDs cleanly,
+    // and handle.shutdown() preserves Result<(), String> compat.
+    let session_shutdown_path = cwd.join("session_shutdown.jsonl");
+    let chat_shutdown = ChatStateHandle::spawn(session_shutdown_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler1, _) = scripted_handle(vec![completed_text("ok")]);
+    let handle_shutdown = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler1,
+        chat_shutdown.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+
+    let tasks_shutdown = handle_shutdown.tasks().expect("tasks registry");
+    let store_shutdown = tasks_shutdown.log_store().expect("log store");
+    let task_id_shutdown = tasks_shutdown.insert_test_task(
+        "sleep 60",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Running,
+    );
+    store_shutdown.register_task(&task_id_shutdown, None);
+    store_shutdown.append_chunk(&task_id_shutdown, b"in-flight task logs\n");
+    tasks_shutdown.mark_cleanup_unconfirmed(&task_id_shutdown);
+
+    let shutdown_task_dir = tools::task_dir_for(&session_shutdown_path);
+    assert!(shutdown_task_dir.exists());
+
+    // shutdown_with_report returns unconfirmed IDs cleanly:
+    let report = handle_shutdown
+        .shutdown_with_report()
+        .await
+        .expect("shutdown report");
+    assert!(report.cleanup_unconfirmed_task_ids.contains(&task_id_shutdown));
+
+    // Subsequent or concurrent shutdown() preserves Result<(), String> compat:
+    assert_eq!(handle_shutdown.shutdown().await, Ok(()));
+
+    // Admissions are closed immediately on shutdown:
+    assert!(
+        tasks_shutdown.reserve_capacity().is_err(),
+        "admissions must be closed"
+    );
+
+    // 2. Session delete with unconfirmed cleanup fails, preserving session files and sidecar for retry:
+    let session_del_unconf_path = cwd.join("session_del_unconf.jsonl");
+    let chat_del_unconf = ChatStateHandle::spawn(session_del_unconf_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler_del, _) = scripted_handle(vec![completed_text("ok")]);
+    let handle_del_unconf = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler_del,
+        chat_del_unconf.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+
+    let tasks_del_unconf = handle_del_unconf.tasks().expect("tasks registry");
+    let store_del_unconf = tasks_del_unconf.log_store().expect("log store");
+    let task_id_del_unconf = tasks_del_unconf.insert_test_task(
+        "sleep unconfirmed",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Running,
+    );
+    store_del_unconf.register_task(&task_id_del_unconf, None);
+    store_del_unconf.append_chunk(&task_id_del_unconf, b"in-flight logs\n");
+    tasks_del_unconf.mark_cleanup_unconfirmed(&task_id_del_unconf);
+
+    let del_unconf_task_dir = tools::task_dir_for(&session_del_unconf_path);
+    assert!(del_unconf_task_dir.exists());
+
+    // Delete fails with error naming the unconfirmed task:
+    let del_err = handle_del_unconf
+        .delete()
+        .await
+        .expect_err("delete must fail when unconfirmed tasks exist");
+    assert!(
+        del_err.contains(&task_id_del_unconf),
+        "error must name unconfirmed task: {del_err}"
+    );
+
+    // Admissions are closed immediately on delete attempt:
+    assert!(
+        tasks_del_unconf.reserve_capacity().is_err(),
+        "admissions must be closed"
+    );
+
+    // Session files and sidecar are preserved for retry when delete fails:
+    assert!(
+        session_del_unconf_path.exists(),
+        "session jsonl must be preserved when delete fails"
+    );
+    assert!(
+        del_unconf_task_dir.exists(),
+        "sidecar task dir must be preserved when delete fails"
+    );
+
+    // 3. Non-delete close: shutdown() quiesces log writer cleanly and preserves sidecar for restart:
+    let session_close_path = cwd.join("session_close.jsonl");
+    let chat_close = ChatStateHandle::spawn(session_close_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler2, _) = scripted_handle(vec![completed_text("ok")]);
+    let handle_close = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler2,
+        chat_close.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+
+    let tasks_close = handle_close.tasks().expect("tasks registry");
+    let store_close = tasks_close.log_store().expect("log store");
+    let task_id_close = tasks_close.insert_test_task(
+        "echo close",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Exited(0),
+    );
+    store_close.register_task(&task_id_close, None);
+    store_close.append_chunk(&task_id_close, b"persisted logs on close\n");
+
+    let close_task_dir = tools::task_dir_for(&session_close_path);
+    assert!(close_task_dir.exists());
+
+    handle_close.shutdown().await.expect("clean shutdown");
+    assert!(
+        session_close_path.exists(),
+        "session file must remain after non-delete shutdown"
+    );
+    assert!(
+        close_task_dir.exists(),
+        "task sidecar must remain after non-delete shutdown"
+    );
+
+    // 4. Clean session delete: stops admissions, shuts down, quiesces writer, and deletes sidecar first then jsonl:
+    let session_clean_path = cwd.join("session_clean.jsonl");
+    let chat_clean = ChatStateHandle::spawn(session_clean_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler3, _) = scripted_handle(vec![completed_text("ok")]);
+    let handle_clean = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler3,
+        chat_clean.clone(),
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+
+    let tasks_clean = handle_clean.tasks().expect("tasks registry");
+    let store_clean = tasks_clean.log_store().expect("log store");
+    let task_id_clean = tasks_clean.insert_test_task(
+        "echo clean",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Exited(0),
+    );
+    store_clean.register_task(&task_id_clean, None);
+    store_clean.append_chunk(&task_id_clean, b"logs before clean delete\n");
+
+    let clean_task_dir = tools::task_dir_for(&session_clean_path);
+    assert!(clean_task_dir.exists());
+
+    handle_clean.delete().await.expect("clean delete succeeds");
+
+    assert!(
+        tasks_clean.reserve_capacity().is_err(),
+        "admissions must be closed after delete"
+    );
+    assert!(
+        !clean_task_dir.exists(),
+        "sidecar task dir must be deleted on clean delete"
+    );
+    assert!(
+        !session_clean_path.exists(),
+        "session jsonl must be deleted on clean delete"
+    );
+}

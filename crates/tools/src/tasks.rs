@@ -107,6 +107,14 @@ pub struct TaskRecordSnapshot {
     pub log_availability: LogAvailability,
     pub output_bytes: u64,
     pub tail_preview: String,
+    #[serde(default)]
+    pub needs_model_delivery: bool,
+    #[serde(default = "default_true")]
+    pub origin_branch_active: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,6 +861,8 @@ impl TaskRegistry {
             log_availability: task.log_availability.lock().expect("log availability").clone(),
             output_bytes,
             tail_preview,
+            needs_model_delivery: task.needs_model_delivery.load(Ordering::Acquire),
+            origin_branch_active: true,
         })
     }
 
@@ -860,6 +870,47 @@ impl TaskRegistry {
         let inner = self.inner.lock().expect("task registry");
         let task = inner.tasks.get(id)?;
         self.record_snapshot_locked(id, task)
+    }
+
+    pub fn record_snapshots(&self) -> Vec<TaskRecordSnapshot> {
+        let inner = self.inner.lock().expect("task registry");
+        let mut ids: Vec<String> = inner.tasks.keys().cloned().collect();
+        ids.sort();
+        ids.into_iter()
+            .filter_map(|id| self.record_snapshot_locked(&id, inner.tasks.get(&id)?))
+            .collect()
+    }
+
+    pub fn close_admissions(&self) {
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.shutting_down = true;
+    }
+
+    pub fn force_reclaim_undelivered_slot(&self, id: &str) {
+        let mut inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            if !task.needs_model_delivery.swap(true, Ordering::AcqRel) {
+                inner.undelivered_count += 1;
+            }
+        } else {
+            inner.undelivered_count += 1;
+        }
+    }
+
+    pub fn release_undelivered_slot(&self, id: &str) {
+        let mut inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            if task.needs_model_delivery.swap(false, Ordering::AcqRel) {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+            }
+        } else {
+            inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+        }
+    }
+
+    pub fn undelivered_count(&self) -> usize {
+        let inner = self.inner.lock().expect("task registry");
+        inner.undelivered_count
     }
 
     pub async fn wait(&self, id: &str, timeout_ms: u64) -> Option<TaskSnapshot> {

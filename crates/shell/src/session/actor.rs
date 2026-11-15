@@ -112,7 +112,9 @@ pub(crate) struct SessionActor {
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
+    shutdown_with_report_replies: Vec<oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>>,
     shutdown_finished: bool,
+    shutdown_report: Option<Result<tools::ShutdownCleanupReport, String>>,
     task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     coordinator: Arc<Mutex<super::tasks::SessionTaskCoordinator>>,
     max_turns_exhausted: bool,
@@ -173,7 +175,9 @@ impl SessionActor {
             accept_send_hold,
             hub,
             shutdown_replies: Vec::new(),
+            shutdown_with_report_replies: Vec::new(),
             shutdown_finished: false,
+            shutdown_report: None,
             task_event_rx,
             coordinator,
             max_turns_exhausted: false,
@@ -1408,6 +1412,7 @@ impl SessionActor {
         &mut self,
         delete_reply: Option<oneshot::Sender<Result<(), String>>>,
     ) -> bool {
+        self.turn_ctx.bridge.tasks.close_admissions();
         let incoming = if delete_reply.is_some() {
             PendingTurnTransition::Delete
         } else {
@@ -1463,10 +1468,30 @@ impl SessionActor {
 
     fn note_shutdown_reply(&mut self, respond_to: oneshot::Sender<Result<(), String>>) {
         if self.shutdown_finished {
-            let _ = respond_to.send(Ok(()));
+            let res = self
+                .shutdown_report
+                .as_ref()
+                .map(|r| r.as_ref().map(|_| ()).map_err(|e| e.clone()))
+                .unwrap_or(Ok(()));
+            let _ = respond_to.send(res);
             return;
         }
         self.shutdown_replies.push(respond_to);
+    }
+
+    fn note_shutdown_with_report_reply(
+        &mut self,
+        respond_to: oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>,
+    ) {
+        if self.shutdown_finished {
+            let res = self
+                .shutdown_report
+                .clone()
+                .unwrap_or_else(|| Ok(tools::ShutdownCleanupReport::default()));
+            let _ = respond_to.send(res);
+            return;
+        }
+        self.shutdown_with_report_replies.push(respond_to);
     }
 
     fn answer_snapshot(&self, respond_to: oneshot::Sender<Result<ChildSessionConfig, String>>) {
@@ -1943,6 +1968,9 @@ impl SessionActor {
             SessionCommand::ConfirmShutdown { respond_to } => {
                 self.shutdown_replies.push(respond_to);
             }
+            SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                self.shutdown_with_report_replies.push(respond_to);
+            }
             SessionCommand::GetItems { respond_to } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
@@ -1991,6 +2019,7 @@ impl SessionActor {
             return;
         }
         self.shutdown_finished = true;
+        self.turn_ctx.bridge.tasks.close_admissions();
         let hold = self
             .shutdown_test_hold
             .lock()
@@ -2015,9 +2044,22 @@ impl SessionActor {
         }
         self.shutdown_running().await;
         self.publish_queue_state();
-        self.turn_ctx.bridge.kill_all_background().await;
-        self.drain_task_events();
+        let shutdown_report = self
+            .turn_ctx
+            .bridge
+            .tasks
+            .shutdown_all_bounded(tools::SHUTDOWN_BUDGET)
+            .await;
+        let is_delete = self.delete_reply.is_some();
+        if !is_delete {
+            self.drain_task_events();
+        }
         self.discard_unprocessed();
+
+        if let Some(store) = self.turn_ctx.bridge.tasks.log_store() {
+            store.quiesce_for_delete().await;
+        }
+
         if let Some(reply) = self.delete_reply.take() {
             if let Some(ledger) = &self.turn_ctx.changes {
                 let session_path = self.turn_ctx.chat.persistent_path();
@@ -2028,39 +2070,50 @@ impl SessionActor {
                     ledger.quiesce_for_delete().await;
                 }
             }
-            let hook = self
-                .hub
-                .before_delete
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let result = if let Some(hook) = hook {
-                match self.drive_delete_hook(hook).await {
-                    Ok(()) => self
-                        .turn_ctx
+            let delete_result = if !shutdown_report.cleanup_unconfirmed_task_ids.is_empty() {
+                Err(format!(
+                    "session delete failed: unconfirmed background tasks: [{}]",
+                    shutdown_report.cleanup_unconfirmed_task_ids.join(", ")
+                ))
+            } else {
+                let hook = self
+                    .hub
+                    .before_delete
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    match self.drive_delete_hook(hook).await {
+                        Ok(()) => self
+                            .turn_ctx
+                            .chat
+                            .delete()
+                            .await
+                            .map_err(|err| err.to_string()),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    self.turn_ctx
                         .chat
                         .delete()
                         .await
-                        .map_err(|err| err.to_string()),
-                    Err(error) => Err(error),
+                        .map_err(|err| err.to_string())
                 }
-            } else {
-                self.turn_ctx
-                    .chat
-                    .delete()
-                    .await
-                    .map_err(|err| err.to_string())
             };
-            let _ = reply.send(result);
+            let _ = reply.send(delete_result);
         }
         if let Some(ledger) = &self.turn_ctx.changes {
             ledger.wait_saves().await;
         }
-        let result = match failure {
+        let result: Result<tools::ShutdownCleanupReport, String> = match failure {
             Some(message) => Err(message),
-            None => Ok(()),
+            None => Ok(shutdown_report),
         };
+        self.shutdown_report = Some(result.clone());
         for reply in self.shutdown_replies.drain(..) {
+            let _ = reply.send(result.as_ref().map(|_| ()).map_err(|e| e.clone()));
+        }
+        for reply in self.shutdown_with_report_replies.drain(..) {
             let _ = reply.send(result.clone());
         }
     }
@@ -2741,6 +2794,11 @@ impl SessionActor {
         let (report, bind, origin) = loop {
             tokio::select! {
                 finished = &mut work => break finished,
+                task_event = self.task_event_rx.recv() => {
+                    if let Some(event) = task_event {
+                        self.handle_task_event_sync(event);
+                    }
+                }
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
                     None | Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
@@ -2750,6 +2808,12 @@ impl SessionActor {
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
                         shutting_down = true;
                         self.note_shutdown_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_with_report_reply(respond_to);
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                     }
@@ -3003,6 +3067,11 @@ impl SessionActor {
         let result = loop {
             tokio::select! {
                 result = &mut work => break result,
+                task_event = self.task_event_rx.recv() => {
+                    if let Some(event) = task_event {
+                        self.handle_task_event_sync(event);
+                    }
+                }
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
                     None | Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
@@ -3013,6 +3082,13 @@ impl SessionActor {
                     Some(SessionCommand::ConfirmShutdown { respond_to }) => {
                         shutting_down = true;
                         self.note_shutdown_reply(respond_to);
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
+                    Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                        shutting_down = true;
+                        self.note_shutdown_with_report_reply(respond_to);
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
                         cancel.cancel();
@@ -3605,6 +3681,12 @@ impl SessionActor {
                 }
                 Some(SessionCommand::ConfirmShutdown { respond_to }) => {
                     self.note_shutdown_reply(respond_to);
+                    if self.begin_shutdown_or_delete(None).await {
+                        stop = true;
+                    }
+                }
+                Some(SessionCommand::ConfirmShutdownWithReport { respond_to }) => {
+                    self.note_shutdown_with_report_reply(respond_to);
                     if self.begin_shutdown_or_delete(None).await {
                         stop = true;
                     }

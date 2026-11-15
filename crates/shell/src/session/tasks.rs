@@ -339,6 +339,83 @@ impl SessionTaskCoordinator {
             .filter(|t| matches!(t.delivery, DeliveryState::Delivered { .. }))
             .count()
     }
+
+    pub fn on_rewind_committed(
+        &mut self,
+        target_prompt_index: u64,
+        surviving_items: &[protocol::ConversationItem],
+        registry: &tools::TaskRegistry,
+    ) {
+        let mut surviving_tool_call_ids = std::collections::HashSet::new();
+        let mut surviving_notice_seqs = std::collections::HashSet::new();
+        for item in surviving_items {
+            match item {
+                protocol::ConversationItem::BackendToolCall(call) => {
+                    surviving_tool_call_ids.insert(call.id.clone());
+                }
+                protocol::ConversationItem::ToolResult(result) => {
+                    surviving_tool_call_ids.insert(result.tool_call_id.clone());
+                }
+                protocol::ConversationItem::BackgroundTaskNotice(notice) => {
+                    surviving_notice_seqs.insert(notice.notice_seq);
+                }
+                _ => {}
+            }
+        }
+
+        for record in self.tasks.values_mut() {
+            let in_pruned_branch = match record.started_turn_prompt_index {
+                None => true, // conservatively discard uncertain branch
+                Some(idx) if idx >= target_prompt_index => true,
+                Some(_) => {
+                    record.started_in_synthetic_wake
+                        && record
+                            .origin_bash_call_id
+                            .as_ref()
+                            .map(|id| !surviving_tool_call_ids.contains(id))
+                            .unwrap_or(true)
+                }
+            };
+
+            if in_pruned_branch {
+                record.origin_branch_active = false;
+                if matches!(
+                    record.delivery,
+                    DeliveryState::Pending | DeliveryState::Reserved { .. }
+                ) {
+                    registry.release_undelivered_slot(&record.task_id);
+                }
+                record.delivery = DeliveryState::DiscardedBranch;
+                record.failed_delivery_id = None;
+            } else {
+                record.origin_branch_active = true;
+                match &record.delivery {
+                    DeliveryState::Delivered { proof } => {
+                        let proof_survived = match &proof.kind {
+                            DeliveryProofKind::NoticeSeq(seq) => {
+                                surviving_notice_seqs.contains(seq)
+                            }
+                            DeliveryProofKind::ToolResultCallId(ref id) => {
+                                surviving_tool_call_ids.contains(id)
+                            }
+                        };
+                        if !proof_survived {
+                            record.delivery = DeliveryState::Pending;
+                            record.failed_delivery_id = None;
+                            registry.force_reclaim_undelivered_slot(&record.task_id);
+                        }
+                    }
+                    DeliveryState::Reserved { .. } => {
+                        record.delivery = DeliveryState::Pending;
+                        record.failed_delivery_id = None;
+                    }
+                    DeliveryState::Pending | DeliveryState::DiscardedBranch => {}
+                }
+            }
+        }
+
+        self.last_committed_prompt_index = Some(target_prompt_index.saturating_sub(1));
+    }
 }
 
 pub fn completion_to_notice_entry(
@@ -424,6 +501,8 @@ mod tests {
             log_availability: LogAvailability::Available,
             output_bytes: 42,
             tail_preview: "test\n".to_string(),
+            needs_model_delivery: false,
+            origin_branch_active: true,
         }
     }
 

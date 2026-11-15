@@ -333,6 +333,9 @@ pub enum SessionCommand {
     ConfirmShutdown {
         respond_to: oneshot::Sender<Result<(), String>>,
     },
+    ConfirmShutdownWithReport {
+        respond_to: oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>,
+    },
     Shutdown,
 }
 
