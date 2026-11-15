@@ -239,6 +239,7 @@ pub struct BackgroundTask {
     pub output_drain_incomplete: Arc<AtomicBool>,
     pub log_availability: Mutex<LogAvailability>,
     pub needs_model_delivery: Arc<AtomicBool>,
+    pub origin_branch_active: Arc<AtomicBool>,
 }
 
 impl BackgroundTask {
@@ -287,6 +288,7 @@ impl BackgroundTask {
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
             needs_model_delivery: Arc::new(AtomicBool::new(false)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -328,6 +330,7 @@ impl BackgroundTask {
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
             needs_model_delivery: Arc::new(AtomicBool::new(true)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -527,6 +530,7 @@ impl TaskRegistry {
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
             needs_model_delivery: Arc::new(AtomicBool::new(true)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
         };
 
         let start_event = TaskStartEvent {
@@ -862,8 +866,15 @@ impl TaskRegistry {
             output_bytes,
             tail_preview,
             needs_model_delivery: task.needs_model_delivery.load(Ordering::Acquire),
-            origin_branch_active: true,
+            origin_branch_active: task.origin_branch_active.load(Ordering::Acquire),
         })
+    }
+
+    pub fn set_origin_branch_active(&self, id: &str, active: bool) {
+        let inner = self.inner.lock().expect("task registry");
+        if let Some(task) = inner.tasks.get(id) {
+            task.origin_branch_active.store(active, Ordering::Release);
+        }
     }
 
     pub fn record_snapshot(&self, id: &str) -> Option<TaskRecordSnapshot> {
@@ -1254,6 +1265,7 @@ mod tests {
             output_drain_incomplete: Arc::new(AtomicBool::new(false)),
             log_availability: Mutex::new(LogAvailability::Available),
             needs_model_delivery: Arc::new(AtomicBool::new(false)),
+            origin_branch_active: Arc::new(AtomicBool::new(true)),
         }
     }
 

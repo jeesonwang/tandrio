@@ -3036,6 +3036,7 @@ impl SessionActor {
             self.shutdown_session().await;
             return (true, report);
         }
+        self.drain_task_events();
         self.maybe_start_next().await;
         self.publish_queue_state();
         (false, report)

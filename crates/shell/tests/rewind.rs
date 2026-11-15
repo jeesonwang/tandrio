@@ -727,12 +727,39 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
     let tasks = spawned.handle.tasks().expect("tasks registry");
     let coordinator = spawned.handle.tasks_coordinator();
 
+    let res_a = tasks.reserve_capacity().expect("reserve a");
+    let id_a = tasks.register_reserved(
+        res_a,
+        "echo a".into(),
+        1,
+        Arc::new(std::sync::Mutex::new(String::new())),
+        Some("call-a".into()),
+    );
+
+    let res_b = tasks.reserve_capacity().expect("reserve b");
+    let id_b = tasks.register_reserved(
+        res_b,
+        "echo b".into(),
+        1,
+        Arc::new(std::sync::Mutex::new(String::new())),
+        Some("call-b".into()),
+    );
+
+    let res_wake = tasks.reserve_capacity().expect("reserve wake");
+    let id_wake = tasks.register_reserved(
+        res_wake,
+        "echo wake".into(),
+        1,
+        Arc::new(std::sync::Mutex::new(String::new())),
+        Some("call-wake-cut".into()),
+    );
+
     // Turn 1 starts Task A, completed and delivered on Turn 2
     {
         let mut coord = coordinator.lock().unwrap();
         coord.on_task_started(
             tools::TaskStartEvent {
-                id: "b-task-a".into(),
+                id: id_a.clone(),
                 command: "echo a".into(),
                 description: None,
                 cwd: None,
@@ -744,9 +771,9 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             false,
         );
         coord.on_task_completed(tools::TaskCompleteEvent {
-            id: "b-task-a".into(),
+            id: id_a.clone(),
             snapshot: tools::TaskRecordSnapshot {
-                id: "b-task-a".into(),
+                id: id_a.clone(),
                 command: "echo a".into(),
                 description: None,
                 cwd: None,
@@ -765,12 +792,12 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
                 origin_branch_active: true,
             },
         });
-        coord.on_terminal_tool_result_persisted(&["b-task-a".into()], "proof-call-turn-2", Some(2), &tasks);
+        coord.on_terminal_tool_result_persisted(&[id_a.clone()], "proof-call-turn-2", Some(2), &tasks);
 
         // Turn 2 starts Task B (pruned branch)
         coord.on_task_started(
             tools::TaskStartEvent {
-                id: "b-task-b".into(),
+                id: id_b.clone(),
                 command: "echo b".into(),
                 description: None,
                 cwd: None,
@@ -780,6 +807,21 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
             },
             Some(2),
             false,
+        );
+
+        // Task started inside synthetic wake whose origin bash call is pruned
+        coord.on_task_started(
+            tools::TaskStartEvent {
+                id: id_wake.clone(),
+                command: "echo wake".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 220,
+                tool_call_id: Some("call-wake-cut".into()),
+                owner_session_id: None,
+            },
+            Some(1),
+            true, // started_in_synthetic_wake!
         );
 
         // Uncertain task with started_turn_prompt_index: None
@@ -805,25 +847,85 @@ async fn rewind_discards_pruned_branch_task_wake_and_resets_kept_branch_proof_to
     {
         let coord = coordinator.lock().unwrap();
         // Task B and Uncertain task must be marked DiscardedBranch with origin_branch_active = false
-        let task_b = coord.get_task("b-task-b").expect("task b exists");
+        let task_b = coord.get_task(&id_b).expect("task b exists");
         assert!(!task_b.origin_branch_active, "expected task b origin_branch_active == false");
         assert_eq!(task_b.delivery, shell::DeliveryState::DiscardedBranch);
+        assert!(!tasks.record_snapshot(&id_b).unwrap().origin_branch_active, "registry origin_branch_active must be false");
+
+        // Synthetic wake task must be marked DiscardedBranch because origin call id was pruned
+        let task_wake = coord.get_task(&id_wake).expect("task wake exists");
+        assert!(!task_wake.origin_branch_active, "expected wake task origin_branch_active == false");
+        assert_eq!(task_wake.delivery, shell::DeliveryState::DiscardedBranch);
+        assert!(!tasks.record_snapshot(&id_wake).unwrap().origin_branch_active, "registry wake task origin_branch_active must be false");
 
         let task_unc = coord.get_task("b-task-uncertain").expect("task unc exists");
         assert!(!task_unc.origin_branch_active, "expected uncertain task origin_branch_active == false");
         assert_eq!(task_unc.delivery, shell::DeliveryState::DiscardedBranch);
 
         // Kept branch Task A had proof stripped -> reset to Pending!
-        let task_a = coord.get_task("b-task-a").expect("task a exists");
+        let task_a = coord.get_task(&id_a).expect("task a exists");
         assert!(task_a.origin_branch_active, "expected task a origin_branch_active == true");
         assert_eq!(task_a.delivery, shell::DeliveryState::Pending);
+        assert!(tasks.record_snapshot(&id_a).unwrap().origin_branch_active, "registry kept task origin_branch_active must be true");
+    }
+
+    // Verify format_runtime_compaction_reminder shows [discarded branch] for pruned tasks
+    {
+        let snapshots = tasks.record_snapshots();
+        let reminder = shell::format_runtime_compaction_reminder(&snapshots, &[]).expect("compaction reminder");
+        assert!(reminder.contains(&id_b));
+        assert!(reminder.contains(&id_wake));
+        assert!(reminder.contains("[discarded branch]"));
+    }
+
+    // Compacted history case: live indices differ from rewind_history()[..cut] while proof matching survives accurately
+    {
+        let compacted_items = vec![
+            protocol::ConversationItem::system("system instructions"),
+            protocol::ConversationItem::system("summary of earlier turns"),
+            protocol::ConversationItem::user("user message"),
+            protocol::ConversationItem::tool_result("surviving-compacted-proof", "proof output"),
+        ];
+        let res_compact = tasks.reserve_capacity().expect("reserve compact task");
+        let id_compact = tasks.register_reserved(
+            res_compact,
+            "echo compact".into(),
+            1,
+            Arc::new(std::sync::Mutex::new(String::new())),
+            None,
+        );
+        let mut coord = coordinator.lock().unwrap();
+        coord.on_task_started(
+            tools::TaskStartEvent {
+                id: id_compact.clone(),
+                command: "echo compact".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 100,
+                tool_call_id: None,
+                owner_session_id: None,
+            },
+            Some(1),
+            false,
+        );
+        coord.on_task_completed(tools::TaskCompleteEvent {
+            id: id_compact.clone(),
+            snapshot: tasks.record_snapshot(&id_compact).unwrap(),
+        });
+        coord.on_terminal_tool_result_persisted(&[id_compact.clone()], "surviving-compacted-proof", Some(1), &tasks);
+
+        // on_rewind_committed against compacted items where indices shifted still matches proof by identity
+        coord.on_rewind_committed(2, &compacted_items, &tasks);
+        let task_c = coord.get_task(&id_compact).unwrap();
+        assert!(task_c.origin_branch_active);
+        assert!(matches!(task_c.delivery, shell::DeliveryState::Delivered { .. }));
     }
 
     // Now unsuppress auto wake and verify re-delivery on surviving branch
     coordinator.lock().unwrap().set_auto_wake_suppressed(false);
     let (draft, batch_ids) = coordinator.lock().unwrap().reserve_next_batch(10, 1000).expect("can reserve on surviving branch");
-    assert_eq!(batch_ids, vec!["b-task-a"]);
-    assert_eq!(draft.entries[0].task_id, "b-task-a");
+    assert_eq!(batch_ids, vec![id_a.as_str()]);
+    assert_eq!(draft.entries[0].task_id, id_a.as_str());
 }
 
 #[tokio::test]

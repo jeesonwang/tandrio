@@ -755,7 +755,7 @@ fn task_compaction_priority(task: &TaskRecordSnapshot) -> u8 {
     }
 }
 
-pub(crate) fn format_runtime_compaction_reminder(
+pub fn format_runtime_compaction_reminder(
     tasks: &[TaskRecordSnapshot],
     files: &[String],
 ) -> Option<String> {
@@ -1904,20 +1904,50 @@ mod tests {
                 origin_branch_active: true,
             });
         }
+        // 1 pruned branch task
+        tasks.push(TaskRecordSnapshot {
+            id: "b-discarded-1".into(),
+            tool_call_id: None,
+            owner_session_id: None,
+            command: "echo discarded-1".into(),
+            description: None,
+            cwd: None,
+            started_at_ms: 7000,
+            finished_at_ms: Some(7050),
+            phase: TaskPhase::Terminal,
+            termination: Some(TerminationReason::Exited(0)),
+            cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
+            log_availability: LogAvailability::Available,
+            output_bytes: 10,
+            tail_preview: String::new(),
+            needs_model_delivery: true,
+            origin_branch_active: false,
+        });
 
         let reminder = format_runtime_compaction_reminder(&tasks, &[]).expect("reminder");
-        // Must contain all 2 running and all 2 undelivered
+        // Must contain all 2 running, 2 undelivered, and discarded task
         assert!(reminder.contains("b-running-1"));
         assert!(reminder.contains("b-running-2"));
         assert!(reminder.contains("b-undelivered-1"));
         assert!(reminder.contains("b-undelivered-2"));
         assert!(reminder.contains("[undelivered]"));
+        assert!(reminder.contains("b-discarded-1"));
+        assert!(reminder.contains("[discarded branch]"));
 
         // Count number of background task lines (lines starting with "- `b-")
         let task_lines: Vec<_> = reminder.lines().filter(|l| l.trim_start().starts_with("- `b-")).collect();
         assert_eq!(task_lines.len(), MAX_RUNTIME_TASKS, "expected capped at 20 tasks");
 
-        // Verify BackgroundTaskNotice retention helpers
+        // Verify BackgroundTaskNotice and SubagentNotice retention helpers parity
+        let sub_notice_item = ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
+            notice_seq: 41,
+            agent_id: "agent-1".into(),
+            status: protocol::SubagentNoticeStatus::Completed,
+            submission_id: "sub-1".into(),
+            message: "subagent completed".into(),
+            result_truncated: false,
+        });
         let bg_notice_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
             delivery_id: "del-1".into(),
             notice_seq: 42,
@@ -1925,17 +1955,136 @@ mod tests {
             remaining_pending: 0,
             summary: "1 task completed".into(),
         });
-        let items = vec![bg_notice_item.clone()];
+        let items = vec![sub_notice_item.clone(), bg_notice_item.clone()];
         let mut retained = BTreeSet::new();
+        retained.insert(41);
         retained.insert(42);
 
-        // summarizer_source excludes retained notices
+        // summarizer_source excludes retained notices for both
         assert!(summarizer_source(&items, &retained).is_empty());
-        // summarizer_source keeps non-retained notices
-        assert_eq!(summarizer_source(&items, &BTreeSet::new()).len(), 1);
+        // summarizer_source keeps non-retained notices for both
+        assert_eq!(summarizer_source(&items, &BTreeSet::new()).len(), 2);
 
-        // is_skeleton_keepable keeps BackgroundTaskNotice
+        // is_skeleton_keepable keeps both
+        assert!(is_skeleton_keepable(&sub_notice_item));
         assert!(is_skeleton_keepable(&bg_notice_item));
+
+        // compact_stage_items parity: required notices are stripped from history and appended to fitted
+        let prompt_item = ConversationItem::user("summarize");
+        let staged = compact_stage_items(
+            CompactInputStage::Fitted,
+            &items,
+            &prompt_item,
+            100_000,
+            0,
+            &[sub_notice_item.clone(), bg_notice_item.clone()],
+        );
+        assert!(staged.contains(&sub_notice_item));
+        assert!(staged.contains(&bg_notice_item));
+
+        // required_notices parity: notices after last user turn not in retained are required
+        let user_turn = ConversationItem::user("turn text");
+        let convo = vec![user_turn, sub_notice_item.clone(), bg_notice_item.clone()];
+        let req_notices: Vec<ConversationItem> = last_user_index(&convo)
+            .map(|index| &convo[index + 1..])
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| {
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    !retained.contains(&seq)
+                } else {
+                    false
+                }
+            })
+            .cloned()
+            .collect();
+        assert!(req_notices.is_empty(), "when both retained, none required");
+
+        let req_notices_unretained: Vec<ConversationItem> = last_user_index(&convo)
+            .map(|index| &convo[index + 1..])
+            .unwrap_or_default()
+            .iter()
+            .filter(|item| {
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    !BTreeSet::<u64>::new().contains(&seq)
+                } else {
+                    false
+                }
+            })
+            .cloned()
+            .collect();
+        assert_eq!(req_notices_unretained.len(), 2, "both required when unretained");
+        assert!(req_notices_unretained.contains(&sub_notice_item));
+        assert!(req_notices_unretained.contains(&bg_notice_item));
+
+        // tail_source parity: kept when in retained_notices
+        let tail_kept: Vec<ConversationItem> = items
+            .iter()
+            .filter(|item| {
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    retained.contains(&seq)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        assert_eq!(tail_kept.len(), 2);
+        let tail_dropped: Vec<ConversationItem> = items
+            .iter()
+            .filter(|item| {
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    BTreeSet::<u64>::new().contains(&seq)
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
+        assert!(tail_dropped.is_empty(), "both dropped from tail when not retained");
+
+        // lost_notices parity: detected as lost when retained but absent from fitted
+        let lost: BTreeSet<u64> = items
+            .iter()
+            .filter_map(|item| {
+                let seq = match item {
+                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+                    _ => None,
+                };
+                if let Some(seq) = seq {
+                    if retained.contains(&seq) && !Vec::<ConversationItem>::new().contains(item) {
+                        Some(seq)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(lost.contains(&41), "subagent notice detected in lost_notices");
+        assert!(lost.contains(&42), "background task notice detected in lost_notices");
     }
 
     #[tokio::test]

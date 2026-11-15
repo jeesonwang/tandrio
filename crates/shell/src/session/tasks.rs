@@ -69,8 +69,12 @@ impl SessionTaskCoordinator {
     ) {
         if let Some(record) = self.tasks.get_mut(&ev.id) {
             record.origin_bash_call_id = ev.tool_call_id;
-            record.started_turn_prompt_index = current_prompt_index;
-            record.started_in_synthetic_wake = in_synthetic_wake;
+            if current_prompt_index.is_some() || record.started_turn_prompt_index.is_none() {
+                record.started_turn_prompt_index = current_prompt_index;
+            }
+            if in_synthetic_wake || !record.started_in_synthetic_wake {
+                record.started_in_synthetic_wake = in_synthetic_wake;
+            }
             record.origin_branch_active = true;
             if !matches!(record.delivery, DeliveryState::Delivered { .. }) {
                 record.delivery = DeliveryState::Pending;
@@ -379,6 +383,7 @@ impl SessionTaskCoordinator {
 
             if in_pruned_branch {
                 record.origin_branch_active = false;
+                registry.set_origin_branch_active(&record.task_id, false);
                 if matches!(
                     record.delivery,
                     DeliveryState::Pending | DeliveryState::Reserved { .. }
@@ -389,6 +394,7 @@ impl SessionTaskCoordinator {
                 record.failed_delivery_id = None;
             } else {
                 record.origin_branch_active = true;
+                registry.set_origin_branch_active(&record.task_id, true);
                 match &record.delivery {
                     DeliveryState::Delivered { proof } => {
                         let proof_survived = match &proof.kind {

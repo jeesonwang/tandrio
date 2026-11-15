@@ -25,7 +25,7 @@ pub use commands::{
     RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,
     SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
 };
-pub use compact::SUMMARY_BUDGET_RESERVE_TOKENS;
+pub use compact::{format_runtime_compaction_reminder, SUMMARY_BUDGET_RESERVE_TOKENS};
 pub use tools::ShutdownCleanupReport;
 
 /// `shutdown_running` emits this as `TurnOutcome::Error`. It is an internal
