@@ -85,6 +85,8 @@ pub struct ToolContext {
     pub image_store: Option<Arc<dyn ImageStore>>,
     pub changes: Option<Arc<dyn FileChangeObserver>>,
     pub change_call: Option<crate::changes::FileChangeCall>,
+    pub call_id: Option<String>,
+    pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
 }
 
 impl std::fmt::Debug for ToolContext {
@@ -96,6 +98,8 @@ impl std::fmt::Debug for ToolContext {
             .field("has_write_guard", &self.write_guard.is_some())
             .field("has_snapshot", &self.snapshot.is_some())
             .field("has_changes", &self.changes.is_some())
+            .field("call_id", &self.call_id)
+            .field("has_output_pump_slot", &self.output_pump_slot.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -113,6 +117,8 @@ impl ToolContext {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         }
     }
 
@@ -156,6 +162,24 @@ impl ToolContext {
 
     pub fn with_change_call(mut self, call: crate::changes::FileChangeCall) -> Self {
         self.change_call = Some(call);
+        self
+    }
+
+    pub fn with_call_id(mut self, call_id: impl Into<String>) -> Self {
+        self.call_id = Some(call_id.into());
+        self
+    }
+
+    pub fn with_opt_call_id(mut self, call_id: Option<String>) -> Self {
+        self.call_id = call_id;
+        self
+    }
+
+    pub fn with_output_pump_slot(
+        mut self,
+        slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
+    ) -> Self {
+        self.output_pump_slot = slot;
         self
     }
 

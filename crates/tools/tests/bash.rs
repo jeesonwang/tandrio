@@ -20,6 +20,7 @@ fn fg_tool() -> BashTool {
         registry: Arc::new(BashRegistry::new()),
         state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd))),
         tasks: Arc::new(TaskRegistry::new()),
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     }
 }
 
@@ -53,6 +54,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         registry: Arc::new(BashRegistry::new()),
         state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd.clone()))),
         tasks: Arc::new(TaskRegistry::new()),
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     };
     tool.run(
         &ctx(&cwd),
@@ -94,6 +96,7 @@ async fn cancel_kills_process_group() {
         registry,
         state,
         tasks,
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     });
     let bridge = Arc::new(bridge);
 
@@ -209,6 +212,7 @@ async fn second_call_sees_cd_and_exported_var() {
         registry,
         state: state.clone(),
         tasks: Arc::new(TaskRegistry::new()),
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
     let first = tool
@@ -1387,4 +1391,419 @@ mod task_display {
         assert_eq!(display.tasks[0].status, ToolDisplayStatus::AlreadyExited);
         assert!(already.prompt_text.starts_with("already_exited\n"));
     }
+}
+
+#[test]
+fn bash_schema_hides_is_background_alias_and_rejects_dual_key_including_null() {
+    let schema = tools::generate_schema::<BashArgs>();
+    let props = schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .expect("properties");
+    assert!(props.contains_key("background"), "schema must contain 'background'");
+    assert!(
+        !props.contains_key("is_background"),
+        "schema must NOT contain 'is_background'"
+    );
+
+    let timeout_desc = props["timeout"]["description"].as_str().unwrap();
+    assert!(
+        !timeout_desc.contains("enforced for foreground commands only"),
+        "timeout description must remove legacy foreground-only phrasing: {timeout_desc}"
+    );
+
+    // Reject when both 'background' and 'is_background' appear, even if one is null:
+    let dual1 = serde_json::json!({
+        "command": "x",
+        "background": true,
+        "is_background": null
+    });
+    let err1 = serde_json::from_value::<BashArgs>(dual1).unwrap_err();
+    assert!(
+        err1.to_string().to_lowercase().contains("background"),
+        "expected conflict error: {err1}"
+    );
+
+    let dual2 = serde_json::json!({
+        "command": "x",
+        "background": null,
+        "is_background": false
+    });
+    let err2 = serde_json::from_value::<BashArgs>(dual2).unwrap_err();
+    assert!(
+        err2.to_string().to_lowercase().contains("background"),
+        "expected conflict error: {err2}"
+    );
+
+    // Accept is_background alone:
+    let single = serde_json::json!({
+        "command": "x",
+        "is_background": true
+    });
+    let parsed: BashArgs =
+        serde_json::from_value(single).expect("is_background should deserialize");
+    assert_eq!(parsed.background, Some(true));
+}
+
+#[tokio::test]
+async fn bash_block_until_ms_positive_without_timeout_has_no_implicit_120s_deadline_and_respects_explicit_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+
+    // 1. block_until_ms: 20 without timeout has NO implicit 120s deadline (deadline == None)
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "sleep 1",
+                "block_until_ms": 20
+            }),
+            "c-no-timeout",
+        )
+        .await;
+    assert!(started.ok, "{}", started.prompt_text);
+    let id_no_timeout = task_id(&started.prompt_text);
+
+    // Snapshot after 50ms: still running, no 120s timeout triggered
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let snap = bridge
+        .tasks
+        .record_snapshot(&id_no_timeout)
+        .expect("record snapshot");
+    assert_eq!(snap.phase, tools::TaskPhase::Running);
+    assert_eq!(snap.termination, None);
+
+    // 2. block_until_ms: 20 with explicit timeout: 150 expires with TimedOut
+    let started_timeout = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "sleep 30",
+                "block_until_ms": 20,
+                "timeout": 150
+            }),
+            "c-explicit-timeout",
+        )
+        .await;
+    assert!(started_timeout.ok, "{}", started_timeout.prompt_text);
+    let id_timeout = task_id(&started_timeout.prompt_text);
+
+    // Wait for the timeout task to complete
+    let done = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": id_timeout, "timeout": 2000}),
+            "w-explicit-timeout",
+        )
+        .await;
+    assert!(done.ok, "{}", done.prompt_text);
+    let snap_timeout = bridge
+        .tasks
+        .record_snapshot(&id_timeout)
+        .expect("record snapshot");
+    assert_eq!(
+        snap_timeout.termination,
+        Some(tools::TerminationReason::TimedOut)
+    );
+
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foreground_and_background() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+
+    // 1. Foreground mode: sh -c 'sleep 1.2 &' with timeout: 100
+    let start_fg = Instant::now();
+    let out_fg = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "sh -c 'sleep 1.2 &'",
+                "timeout": 100
+            }),
+            "c-fg-descendant",
+        )
+        .await;
+    let elapsed_fg = start_fg.elapsed();
+    assert!(
+        elapsed_fg < Duration::from_millis(600),
+        "foreground must expire near ~100ms, elapsed {elapsed_fg:?}"
+    );
+    assert!(!out_fg.ok, "timeout should report failure: {}", out_fg.prompt_text);
+    assert!(
+        out_fg.prompt_text.to_lowercase().contains("timeout"),
+        "{}",
+        out_fg.prompt_text
+    );
+
+    // 2. Background mode: sh -c 'sleep 1.2 &' with background: true, timeout: 100
+    let start_bg = Instant::now();
+    let started_bg = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "sh -c 'sleep 1.2 &'",
+                "background": true,
+                "timeout": 100
+            }),
+            "c-bg-descendant",
+        )
+        .await;
+    assert!(started_bg.ok, "{}", started_bg.prompt_text);
+    let id_bg = task_id(&started_bg.prompt_text);
+    let _done_bg = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": id_bg, "timeout": 2000}),
+            "w-bg-descendant",
+        )
+        .await;
+    let elapsed_bg = start_bg.elapsed();
+    assert!(
+        elapsed_bg < Duration::from_millis(800),
+        "background must expire near ~100ms, elapsed {elapsed_bg:?}"
+    );
+    let snap_bg = bridge.tasks.record_snapshot(&id_bg).expect("snapshot");
+    assert_eq!(
+        snap_bg.termination,
+        Some(tools::TerminationReason::TimedOut)
+    );
+
+    // 3. Trapped descendant holding pipe, natural exit of leader:
+    // With a short pipe drain timeout (configured via tool hook), reader closes at drain cap,
+    // sets output_drain_incomplete = true, kills -pgid, and emits terminal.
+    let registry = Arc::new(tools::BashRegistry::new());
+    let state = Arc::new(std::sync::Mutex::new(tools::ShellState::new(
+        dir.path().to_path_buf(),
+    )));
+    let tasks = Arc::new(tools::TaskRegistry::new());
+    let tool = tools::implementations::bash::BashTool {
+        registry,
+        state,
+        tasks: tasks.clone(),
+        pipe_drain_timeout: Duration::from_millis(100),
+    };
+
+    let out_drain = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "trap '' TERM; (while true; do sleep 1; done) & exit 0".to_string(),
+                timeout: Some(5000),
+                description: None,
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(out_drain.ok, "{}", out_drain.prompt_text);
+
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn bash_natural_exit_eof_with_detached_pgid_grandchild_terminates_sleep_before_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = live_bridge(dir.path());
+
+    // 1. Foreground: sh -c 'sleep 600 >/dev/null 2>&1 & exit 0'
+    let pid_file = dir.path().join("fg_child.pid");
+    let cmd_fg = format!(
+        "sh -c '(sleep 600 & echo $! > \"{}\") >/dev/null 2>&1 & exit 0'",
+        pid_file.display()
+    );
+    let out_fg = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command": cmd_fg}),
+            "c-fg-detached",
+        )
+        .await;
+    assert!(out_fg.ok, "{}", out_fg.prompt_text);
+    if pid_file.exists() {
+        if let Ok(content) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = content.trim().parse::<i32>() {
+                let is_alive = unsafe { libc::kill(pid, 0) == 0 };
+                assert!(
+                    !is_alive,
+                    "detached grandchild {pid} must be terminated before foreground returns"
+                );
+            }
+        }
+    }
+
+    // 2. Background: sh -c 'sleep 600 >/dev/null 2>&1 & exit 0'
+    let pid_file_bg = dir.path().join("bg_child.pid");
+    let cmd_bg = format!(
+        "sh -c '(sleep 600 & echo $! > \"{}\") >/dev/null 2>&1 & exit 0'",
+        pid_file_bg.display()
+    );
+    let started_bg = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({"command": cmd_bg, "background": true}),
+            "c-bg-detached",
+        )
+        .await;
+    assert!(started_bg.ok, "{}", started_bg.prompt_text);
+    let id_bg = task_id(&started_bg.prompt_text);
+
+    let done_bg = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": id_bg, "timeout": 2000}),
+            "w-bg-detached",
+        )
+        .await;
+    assert!(done_bg.ok, "{}", done_bg.prompt_text);
+    let snap_bg = bridge.tasks.record_snapshot(&id_bg).expect("snapshot");
+    assert!(
+        !snap_bg.cleanup_unconfirmed,
+        "cleanup_unconfirmed must be false"
+    );
+
+    if pid_file_bg.exists() {
+        if let Ok(content) = std::fs::read_to_string(&pid_file_bg) {
+            if let Ok(pid) = content.trim().parse::<i32>() {
+                let is_alive = unsafe { libc::kill(pid, 0) == 0 };
+                assert!(
+                    !is_alive,
+                    "detached background grandchild {pid} must be terminated before TaskCompleted"
+                );
+            }
+        }
+    }
+
+    bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with_pagination() {
+    let dir = tempfile::tempdir().unwrap();
+    let session_file = dir.path().join("test_session.jsonl");
+    let log_store = Arc::new(
+        tools::TaskLogStore::new_persistent(&session_file, tools::TaskLogConfig::default())
+            .expect("persistent store"),
+    );
+    let tasks = Arc::new(tools::TaskRegistry::new().with_log_store(log_store.clone()));
+
+    let mut bridge = ToolBridge::new();
+    let bash = Arc::clone(&bridge.bash);
+    let state = bridge.shell_state();
+    bridge.tasks = tasks.clone();
+    bridge.register(tools::implementations::bash::BashTool {
+        registry: bash,
+        state,
+        tasks: tasks.clone(),
+        pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+    });
+    bridge.register(tools::implementations::task_output::TaskOutputTool {
+        tasks: tasks.clone(),
+    });
+    let bridge = Arc::new(bridge);
+
+    // Generate > 100 KiB of deterministic output: 70000 'A's + newline + 50000 'B's + newline
+    let started = bridge
+        .call(
+            ctx(dir.path()),
+            "bash",
+            serde_json::json!({
+                "command": "python3 -c 'import sys; sys.stdout.write(\"A\" * 70000 + \"\\n\" + \"B\" * 50000 + \"\\n\")'",
+                "background": true
+            }),
+            "c-large-output",
+        )
+        .await;
+    assert!(started.ok, "{}", started.prompt_text);
+    let id = task_id(&started.prompt_text);
+
+    // Wait for the task to finish
+    let done = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({"task_id": id.clone(), "timeout": 5000}),
+            "w-wait-large",
+        )
+        .await;
+    assert!(done.ok, "{}", done.prompt_text);
+
+    // Page through completely with offset & length
+    let mut offset: u64 = 0;
+    let length: usize = 65536;
+    let mut collected = String::new();
+
+    loop {
+        let page_res = bridge
+            .call(
+                ctx(dir.path()),
+                "get_task_output",
+                serde_json::json!({
+                    "task_id": id.clone(),
+                    "offset": offset,
+                    "length": length
+                }),
+                "w-page",
+            )
+            .await;
+        assert!(page_res.ok, "{}", page_res.prompt_text);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&page_res.prompt_text).expect("page response JSON");
+        let content = parsed["content"].as_str().expect("content field");
+        collected.push_str(content);
+        let eof = parsed["eof"].as_bool().unwrap_or(false);
+        let next_offset = parsed["next_offset"].as_u64().expect("next_offset");
+        assert_eq!(parsed["completed"], true);
+        assert_eq!(parsed["cleanup_unconfirmed"], false);
+
+        if eof || next_offset == offset {
+            break;
+        }
+        offset = next_offset;
+    }
+
+    let expected = format!("{}\n{}\n", "A".repeat(70000), "B".repeat(50000));
+    assert_eq!(
+        collected.len(),
+        expected.len(),
+        "collected bytes vs expected bytes"
+    );
+    assert_eq!(
+        collected, expected,
+        "exact concatenated content must match expected stdout"
+    );
+
+    // Rejection of multi-ID + pagination:
+    let multi_err = bridge
+        .call(
+            ctx(dir.path()),
+            "get_task_output",
+            serde_json::json!({
+                "task_ids": [id.clone(), "b-other".to_string()],
+                "offset": 0,
+                "length": 100
+            }),
+            "w-multi-err",
+        )
+        .await;
+    assert!(!multi_err.ok, "multi-ID with pagination must fail validation");
+    assert!(
+        multi_err.prompt_text.to_lowercase().contains("pagination")
+            || multi_err.prompt_text.to_lowercase().contains("single"),
+        "{}",
+        multi_err.prompt_text
+    );
+
+    bridge.kill_all_background().await;
 }

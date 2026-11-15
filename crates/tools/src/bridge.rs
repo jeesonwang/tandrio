@@ -176,6 +176,7 @@ impl ToolBridge {
             registry: bash,
             state,
             tasks: tasks.clone(),
+            pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
         });
         b.register(crate::implementations::task_output::TaskOutputTool {
             tasks: tasks.clone(),

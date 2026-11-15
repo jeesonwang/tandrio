@@ -41,7 +41,7 @@ impl Tool for KillTaskTool {
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let id = args.task_id.as_str();
-        match self.tasks.kill(id).await {
+        match self.tasks.kill_with_origin(id, crate::tasks::StopOrigin::Model).await {
             KillOutcome::Killed => with_kill_display(
                 ToolRunResult::new(
                     true,

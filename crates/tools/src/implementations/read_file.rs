@@ -329,6 +329,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let read = ReadFileTool
             .run(
@@ -379,6 +381,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let preview_read = ReadFileTool
             .run(
@@ -475,6 +479,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let allowed = ReadFileTool
             .run(
@@ -505,6 +511,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let blocked = ReadFileTool
             .run(
@@ -570,6 +578,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let result = GrepTool
             .run(
@@ -627,6 +637,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let result = ReadFileTool
             .run(
@@ -671,6 +683,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let swap_target = target.clone();
         let env_path = cwd.path().join(".env");
@@ -720,6 +734,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let result = ReadFileTool
             .run(

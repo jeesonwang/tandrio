@@ -373,6 +373,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let result = SearchReplaceTool
             .run(
@@ -432,6 +434,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let swap_target = target.clone();
         let swap_sentinel = sentinel.clone();

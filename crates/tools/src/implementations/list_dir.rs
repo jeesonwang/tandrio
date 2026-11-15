@@ -545,6 +545,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
         let listed = ListDirTool
             .run(
@@ -594,6 +596,8 @@ mod tests {
             image_store: None,
             changes: None,
             change_call: None,
+            call_id: None,
+            output_pump_slot: None,
         };
 
         let listed = ListDirTool
