@@ -107,6 +107,7 @@ pub struct SessionHandle {
     /// Keeps a no-ledger subscription pending. A dropped sender would make
     /// `recv` ready forever and spin the session loop.
     changes_keepalive: Mutex<Vec<mpsc::UnboundedSender<tools::SessionChangesSnapshot>>>,
+    tasks_coordinator: Arc<Mutex<super::SessionTaskCoordinator>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -152,7 +153,20 @@ impl SessionHandle {
             shutdown_gate: ShutdownGate::new(),
             changes: None,
             changes_keepalive: Mutex::new(Vec::new()),
+            tasks_coordinator: Arc::new(Mutex::new(super::SessionTaskCoordinator::new())),
         }
+    }
+
+    pub(crate) fn with_tasks_coordinator(
+        mut self,
+        coordinator: Arc<Mutex<super::SessionTaskCoordinator>>,
+    ) -> Self {
+        self.tasks_coordinator = coordinator;
+        self
+    }
+
+    pub fn tasks_coordinator(&self) -> Arc<Mutex<super::SessionTaskCoordinator>> {
+        Arc::clone(&self.tasks_coordinator)
     }
 
     pub(crate) fn with_changes(mut self, changes: Option<Arc<super::ChangesLedger>>) -> Self {
@@ -387,6 +401,10 @@ impl SessionHandle {
             Some(bridge) => bridge.tasks.running_snapshots(),
             None => Vec::new(),
         }
+    }
+
+    pub fn tasks(&self) -> Option<Arc<tools::TaskRegistry>> {
+        self.bridge.as_ref().map(|bridge| bridge.tasks.clone())
     }
 
     pub fn submit_prompt(&self, text: String) -> Result<SubmittedPrompt, String> {

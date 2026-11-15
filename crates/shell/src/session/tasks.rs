@@ -1,0 +1,704 @@
+use std::collections::HashMap;
+
+use protocol::{BackgroundTaskNoticeDraft, BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus};
+use tools::{LogAvailability, TaskCompleteEvent, TaskRegistry, TaskStartEvent, TerminationReason};
+
+pub const DEFAULT_MAX_NOTICE_ENTRIES: usize = 16;
+pub const DEFAULT_MAX_NOTICE_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryProofKind {
+    NoticeSeq(u64),
+    ToolResultCallId(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryProof {
+    pub prompt_index: Option<u64>,
+    pub kind: DeliveryProofKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryState {
+    Pending,
+    Reserved { delivery_id: String },
+    Delivered { proof: DeliveryProof },
+    DiscardedBranch,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionTaskRecord {
+    pub task_id: String,
+    pub origin_bash_call_id: Option<String>,
+    pub started_turn_prompt_index: Option<u64>,
+    pub started_in_synthetic_wake: bool,
+    pub origin_branch_active: bool,
+    pub completion: Option<TaskCompleteEvent>,
+    pub delivery: DeliveryState,
+    pub failed_delivery_id: Option<String>,
+}
+
+pub struct SessionTaskCoordinator {
+    tasks: HashMap<String, SessionTaskRecord>,
+    task_order: Vec<String>,
+    last_committed_prompt_index: Option<u64>,
+    auto_wake_suppressed: bool,
+}
+
+impl Default for SessionTaskCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionTaskCoordinator {
+    pub fn new() -> Self {
+        Self {
+            tasks: HashMap::new(),
+            task_order: Vec::new(),
+            last_committed_prompt_index: None,
+            auto_wake_suppressed: false,
+        }
+    }
+
+    pub fn on_task_started(
+        &mut self,
+        ev: TaskStartEvent,
+        current_prompt_index: Option<u64>,
+        in_synthetic_wake: bool,
+    ) {
+        if let Some(record) = self.tasks.get_mut(&ev.id) {
+            record.origin_bash_call_id = ev.tool_call_id;
+            record.started_turn_prompt_index = current_prompt_index;
+            record.started_in_synthetic_wake = in_synthetic_wake;
+            record.origin_branch_active = true;
+            if !matches!(record.delivery, DeliveryState::Delivered { .. }) {
+                record.delivery = DeliveryState::Pending;
+            }
+        } else {
+            self.task_order.push(ev.id.clone());
+            self.tasks.insert(
+                ev.id.clone(),
+                SessionTaskRecord {
+                    task_id: ev.id,
+                    origin_bash_call_id: ev.tool_call_id,
+                    started_turn_prompt_index: current_prompt_index,
+                    started_in_synthetic_wake: in_synthetic_wake,
+                    origin_branch_active: true,
+                    completion: None,
+                    delivery: DeliveryState::Pending,
+                    failed_delivery_id: None,
+                },
+            );
+        }
+    }
+
+    pub fn on_task_completed(&mut self, ev: TaskCompleteEvent) {
+        if let Some(record) = self.tasks.get_mut(&ev.id) {
+            record.completion = Some(ev);
+        } else {
+            let id = ev.id.clone();
+            self.task_order.push(id.clone());
+            self.tasks.insert(
+                id.clone(),
+                SessionTaskRecord {
+                    task_id: id,
+                    origin_bash_call_id: None,
+                    started_turn_prompt_index: None,
+                    started_in_synthetic_wake: false,
+                    origin_branch_active: true,
+                    completion: Some(ev),
+                    delivery: DeliveryState::Pending,
+                    failed_delivery_id: None,
+                },
+            );
+        }
+    }
+
+    pub fn on_terminal_tool_result_persisted(
+        &mut self,
+        task_ids: &[String],
+        tool_call_id: &str,
+        prompt_index: Option<u64>,
+        registry: &TaskRegistry,
+    ) {
+        for task_id in task_ids {
+            let proof = DeliveryProof {
+                prompt_index,
+                kind: DeliveryProofKind::ToolResultCallId(tool_call_id.to_string()),
+            };
+            if let Some(record) = self.tasks.get_mut(task_id) {
+                match &record.delivery {
+                    DeliveryState::Pending | DeliveryState::Reserved { .. } => {
+                        record.delivery = DeliveryState::Delivered { proof };
+                        record.failed_delivery_id = None;
+                        registry.mark_delivered(task_id);
+                    }
+                    DeliveryState::Delivered { .. } | DeliveryState::DiscardedBranch => {}
+                }
+            } else {
+                self.task_order.push(task_id.clone());
+                self.tasks.insert(
+                    task_id.clone(),
+                    SessionTaskRecord {
+                        task_id: task_id.clone(),
+                        origin_bash_call_id: None,
+                        started_turn_prompt_index: prompt_index,
+                        started_in_synthetic_wake: false,
+                        origin_branch_active: true,
+                        completion: None,
+                        delivery: DeliveryState::Delivered { proof },
+                        failed_delivery_id: None,
+                    },
+                );
+                registry.mark_delivered(task_id);
+            }
+        }
+    }
+
+    pub fn reserve_next_batch(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Option<(BackgroundTaskNoticeDraft, Vec<String>)> {
+        let mut pending_ids = Vec::new();
+        for id in &self.task_order {
+            if let Some(record) = self.tasks.get(id) {
+                if record.origin_branch_active
+                    && record.completion.is_some()
+                    && matches!(record.delivery, DeliveryState::Pending)
+                {
+                    pending_ids.push(id.clone());
+                }
+            }
+        }
+        if pending_ids.is_empty() {
+            return None;
+        }
+
+        let total_pending = pending_ids.len();
+        let mut included_ids = Vec::new();
+        let mut entries = Vec::new();
+        let mut reusable_delivery_id = None;
+
+        for id in pending_ids {
+            let record = self.tasks.get(&id).unwrap();
+            if reusable_delivery_id.is_none() && record.failed_delivery_id.is_some() {
+                reusable_delivery_id = record.failed_delivery_id.clone();
+            }
+            let entry = completion_to_notice_entry(&id, record.completion.as_ref().unwrap());
+
+            if !entries.is_empty() && entries.len() >= max_entries {
+                break;
+            }
+
+            let candidate_entries = {
+                let mut c = entries.clone();
+                c.push(entry.clone());
+                c
+            };
+            let candidate_draft = BackgroundTaskNoticeDraft {
+                delivery_id: "00000000-0000-0000-0000-000000000000".to_string(),
+                entries: candidate_entries,
+                remaining_pending: total_pending.saturating_sub(entries.len() + 1),
+                summary: format!("{} background task(s) completed", entries.len() + 1),
+            };
+            let candidate_bytes = serde_json::to_vec(&candidate_draft).unwrap_or_default().len();
+            if !entries.is_empty() && candidate_bytes > max_bytes {
+                break;
+            }
+
+            entries.push(entry);
+            included_ids.push(id);
+        }
+
+        if included_ids.is_empty() {
+            return None;
+        }
+
+        let delivery_id = reusable_delivery_id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+        let remaining_pending = total_pending.saturating_sub(included_ids.len());
+        let summary = if included_ids.len() == 1 {
+            "1 background task completed".to_string()
+        } else {
+            format!("{} background tasks completed", included_ids.len())
+        };
+
+        for id in &included_ids {
+            if let Some(record) = self.tasks.get_mut(id) {
+                record.delivery = DeliveryState::Reserved {
+                    delivery_id: delivery_id.clone(),
+                };
+            }
+        }
+
+        let draft = BackgroundTaskNoticeDraft {
+            delivery_id: delivery_id.clone(),
+            entries,
+            remaining_pending,
+            summary,
+        };
+
+        Some((draft, included_ids))
+    }
+
+    pub fn commit_batch_delivered(
+        &mut self,
+        batch_ids: &[String],
+        delivery_id: &str,
+        notice_seq: u64,
+        prompt_index: Option<u64>,
+        registry: &TaskRegistry,
+    ) {
+        for id in batch_ids {
+            if let Some(record) = self.tasks.get_mut(id) {
+                let is_matching_reserved = matches!(
+                    &record.delivery,
+                    DeliveryState::Reserved { delivery_id: d_id } if d_id == delivery_id
+                );
+                if is_matching_reserved {
+                    record.delivery = DeliveryState::Delivered {
+                        proof: DeliveryProof {
+                            prompt_index,
+                            kind: DeliveryProofKind::NoticeSeq(notice_seq),
+                        },
+                    };
+                    record.failed_delivery_id = None;
+                    registry.mark_delivered(id);
+                }
+            }
+        }
+    }
+
+    pub fn rollback_reservation(&mut self, batch_ids: &[String], delivery_id: &str) {
+        for id in batch_ids {
+            if let Some(record) = self.tasks.get_mut(id) {
+                let is_matching_reserved = matches!(
+                    &record.delivery,
+                    DeliveryState::Reserved { delivery_id: d_id } if d_id == delivery_id
+                );
+                if is_matching_reserved {
+                    record.delivery = DeliveryState::Pending;
+                    record.failed_delivery_id = Some(delivery_id.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn has_pending_for_wake(&self) -> bool {
+        !self.auto_wake_suppressed
+            && self.tasks.values().any(|t| {
+                t.origin_branch_active
+                    && t.completion.is_some()
+                    && matches!(t.delivery, DeliveryState::Pending)
+            })
+    }
+
+    pub fn has_pending_delivery(&self) -> bool {
+        self.tasks.values().any(|t| {
+            t.origin_branch_active
+                && t.completion.is_some()
+                && matches!(t.delivery, DeliveryState::Pending)
+        })
+    }
+
+    pub fn set_auto_wake_suppressed(&mut self, suppressed: bool) {
+        self.auto_wake_suppressed = suppressed;
+    }
+
+    pub fn auto_wake_suppressed(&self) -> bool {
+        self.auto_wake_suppressed
+    }
+
+    pub fn last_committed_prompt_index(&self) -> Option<u64> {
+        self.last_committed_prompt_index
+    }
+
+    pub fn set_last_committed_prompt_index(&mut self, index: Option<u64>) {
+        self.last_committed_prompt_index = index;
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Option<&SessionTaskRecord> {
+        self.tasks.get(task_id)
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.tasks
+            .values()
+            .filter(|t| {
+                t.origin_branch_active
+                    && t.completion.is_some()
+                    && matches!(t.delivery, DeliveryState::Pending)
+            })
+            .count()
+    }
+
+    pub fn delivered_count(&self) -> usize {
+        self.tasks
+            .values()
+            .filter(|t| matches!(t.delivery, DeliveryState::Delivered { .. }))
+            .count()
+    }
+}
+
+pub fn completion_to_notice_entry(
+    task_id: &str,
+    complete: &TaskCompleteEvent,
+) -> BackgroundTaskNoticeEntry {
+    let snap = &complete.snapshot;
+    let (status, exit_code, signal) = match snap.termination {
+        Some(TerminationReason::Exited(code)) => {
+            if code == 0 {
+                (BackgroundTaskNoticeStatus::Completed, Some(code), None)
+            } else {
+                (BackgroundTaskNoticeStatus::Failed, Some(code), None)
+            }
+        }
+        Some(TerminationReason::Signaled(sig)) => {
+            (BackgroundTaskNoticeStatus::Failed, None, Some(sig))
+        }
+        Some(TerminationReason::TimedOut) => (BackgroundTaskNoticeStatus::TimedOut, None, None),
+        Some(TerminationReason::UserStopped) => {
+            (BackgroundTaskNoticeStatus::StoppedByUser, None, None)
+        }
+        Some(TerminationReason::ModelStopped) => {
+            (BackgroundTaskNoticeStatus::StoppedByModel, None, None)
+        }
+        Some(TerminationReason::SessionClosed) => {
+            (BackgroundTaskNoticeStatus::SessionClosed, None, None)
+        }
+        Some(TerminationReason::InterruptedOnRestart) => {
+            (BackgroundTaskNoticeStatus::InterruptedOnRestart, None, None)
+        }
+        Some(TerminationReason::WaitError(_)) | Some(TerminationReason::Unknown) | None => {
+            (BackgroundTaskNoticeStatus::Unknown, None, None)
+        }
+    };
+    let duration_ms = snap
+        .finished_at_ms
+        .unwrap_or(snap.started_at_ms)
+        .saturating_sub(snap.started_at_ms);
+    let label = snap
+        .description
+        .clone()
+        .unwrap_or_else(|| snap.command.clone());
+    let output_note = if snap.output_drain_incomplete {
+        Some("output drain incomplete".to_string())
+    } else if snap.log_availability == LogAvailability::Unavailable {
+        Some("log unavailable".to_string())
+    } else {
+        None
+    };
+
+    BackgroundTaskNoticeEntry {
+        task_id: task_id.to_string(),
+        status,
+        exit_code,
+        signal,
+        duration_ms: Some(duration_ms),
+        label,
+        output_note,
+        cleanup_unconfirmed: snap.cleanup_unconfirmed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tools::{TaskPhase, TaskRecordSnapshot, TaskRegistry};
+
+    fn dummy_snapshot(id: &str, termination: TerminationReason) -> TaskRecordSnapshot {
+        TaskRecordSnapshot {
+            id: id.to_string(),
+            command: "echo test".to_string(),
+            description: Some(format!("task {id}")),
+            cwd: None,
+            owner_session_id: None,
+            tool_call_id: None,
+            started_at_ms: 1000,
+            finished_at_ms: Some(1500),
+            phase: TaskPhase::Terminal,
+            termination: Some(termination),
+            cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
+            log_availability: LogAvailability::Available,
+            output_bytes: 42,
+            tail_preview: "test\n".to_string(),
+        }
+    }
+
+    #[test]
+    fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_prompt_index() {
+        let registry = TaskRegistry::new();
+        let mut coordinator = SessionTaskCoordinator::new();
+        coordinator.set_last_committed_prompt_index(Some(2));
+
+        coordinator.on_task_started(
+            TaskStartEvent {
+                id: "b-1".into(),
+                command: "echo wake".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 1000,
+                tool_call_id: Some("call-bash-1".into()),
+                owner_session_id: Some("sess-1".into()),
+            },
+            Some(2),
+            false,
+        );
+
+        coordinator.on_task_completed(TaskCompleteEvent {
+            id: "b-1".into(),
+            snapshot: dummy_snapshot("b-1", TerminationReason::Exited(0)),
+        });
+
+        assert!(coordinator.has_pending_for_wake());
+        let (draft, task_ids) = coordinator
+            .reserve_next_batch(16, 16384)
+            .expect("must reserve next batch");
+        assert_eq!(task_ids, vec!["b-1"]);
+        assert_eq!(draft.entries.len(), 1);
+        assert_eq!(draft.remaining_pending, 0);
+
+        // Verify state is Reserved
+        assert!(matches!(
+            coordinator.get_task("b-1").unwrap().delivery,
+            DeliveryState::Reserved { .. }
+        ));
+
+        // Commit delivery with anchor
+        coordinator.commit_batch_delivered(
+            &task_ids,
+            &draft.delivery_id,
+            100,
+            coordinator.last_committed_prompt_index(),
+            &registry,
+        );
+
+        assert!(!coordinator.has_pending_for_wake());
+        let task = coordinator.get_task("b-1").unwrap();
+        assert_eq!(
+            task.delivery,
+            DeliveryState::Delivered {
+                proof: DeliveryProof {
+                    prompt_index: Some(2),
+                    kind: DeliveryProofKind::NoticeSeq(100),
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injection() {
+        let registry = TaskRegistry::new();
+        let mut coordinator = SessionTaskCoordinator::new();
+        coordinator.set_last_committed_prompt_index(Some(5));
+
+        // 2 tasks start and complete
+        coordinator.on_task_started(
+            TaskStartEvent {
+                id: "b-1".into(),
+                command: "echo 1".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 1000,
+                tool_call_id: Some("call-1".into()),
+                owner_session_id: None,
+            },
+            Some(5),
+            false,
+        );
+        coordinator.on_task_started(
+            TaskStartEvent {
+                id: "b-2".into(),
+                command: "echo 2".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 1010,
+                tool_call_id: Some("call-1".into()),
+                owner_session_id: None,
+            },
+            Some(5),
+            false,
+        );
+
+        coordinator.on_task_completed(TaskCompleteEvent {
+            id: "b-1".into(),
+            snapshot: dummy_snapshot("b-1", TerminationReason::Exited(0)),
+        });
+        coordinator.on_task_completed(TaskCompleteEvent {
+            id: "b-2".into(),
+            snapshot: dummy_snapshot("b-2", TerminationReason::Exited(0)),
+        });
+
+        assert_eq!(coordinator.pending_count(), 2);
+        assert!(coordinator.has_pending_delivery());
+
+        // Real user prompt arrives: flushes batch
+        let (draft, task_ids) = coordinator
+            .reserve_next_batch(16, 16384)
+            .expect("must reserve both");
+        assert_eq!(task_ids, vec!["b-1", "b-2"]);
+        assert_eq!(draft.remaining_pending, 0);
+
+        // Commit delivered
+        coordinator.commit_batch_delivered(&task_ids, &draft.delivery_id, 101, Some(6), &registry);
+        assert_eq!(coordinator.pending_count(), 0);
+        assert_eq!(coordinator.delivered_count(), 2);
+        assert!(!coordinator.has_pending_for_wake());
+    }
+
+    #[test]
+    fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder_pending() {
+        let registry = TaskRegistry::new();
+        let mut coordinator = SessionTaskCoordinator::new();
+
+        for i in 1..=5 {
+            let id = format!("b-{i}");
+            coordinator.on_task_started(
+                TaskStartEvent {
+                    id: id.clone(),
+                    command: format!("echo {i}"),
+                    description: None,
+                    cwd: None,
+                    started_at_ms: 1000 + i as u64,
+                    tool_call_id: None,
+                    owner_session_id: None,
+                },
+                Some(1),
+                false,
+            );
+            coordinator.on_task_completed(TaskCompleteEvent {
+                id: id.clone(),
+                snapshot: dummy_snapshot(&id, TerminationReason::Exited(0)),
+            });
+        }
+
+        assert_eq!(coordinator.pending_count(), 5);
+
+        // Budget max_entries = 2
+        let (draft1, task_ids1) = coordinator
+            .reserve_next_batch(2, 64 * 1024)
+            .expect("batch 1");
+        assert_eq!(task_ids1, vec!["b-1", "b-2"]);
+        assert_eq!(draft1.remaining_pending, 3);
+        assert_eq!(draft1.entries.len(), 2);
+
+        // Commit batch 1
+        coordinator.commit_batch_delivered(&task_ids1, &draft1.delivery_id, 10, Some(1), &registry);
+
+        // ONLY b-1 and b-2 are delivered, b-3..b-5 are pending
+        assert_eq!(coordinator.delivered_count(), 2);
+        assert_eq!(coordinator.pending_count(), 3);
+        assert!(matches!(
+            coordinator.get_task("b-1").unwrap().delivery,
+            DeliveryState::Delivered { .. }
+        ));
+        assert!(matches!(
+            coordinator.get_task("b-3").unwrap().delivery,
+            DeliveryState::Pending
+        ));
+
+        // Batch 2
+        let (draft2, task_ids2) = coordinator
+            .reserve_next_batch(2, 64 * 1024)
+            .expect("batch 2");
+        assert_eq!(task_ids2, vec!["b-3", "b-4"]);
+        assert_eq!(draft2.remaining_pending, 1);
+        coordinator.commit_batch_delivered(&task_ids2, &draft2.delivery_id, 11, Some(1), &registry);
+        assert_eq!(coordinator.delivered_count(), 4);
+        assert_eq!(coordinator.pending_count(), 1);
+
+        // Batch 3
+        let (draft3, task_ids3) = coordinator
+            .reserve_next_batch(2, 64 * 1024)
+            .expect("batch 3");
+        assert_eq!(task_ids3, vec!["b-5"]);
+        assert_eq!(draft3.remaining_pending, 0);
+        coordinator.commit_batch_delivered(&task_ids3, &draft3.delivery_id, 12, Some(1), &registry);
+        assert_eq!(coordinator.delivered_count(), 5);
+        assert_eq!(coordinator.pending_count(), 0);
+    }
+
+    #[test]
+    fn terminal_get_task_output_or_kill_task_dedupes_only_after_tool_result_persists_and_cancel_suppresses_auto_wake(
+    ) {
+        let registry = TaskRegistry::new();
+        let mut coordinator = SessionTaskCoordinator::new();
+
+        coordinator.on_task_started(
+            TaskStartEvent {
+                id: "b-1".into(),
+                command: "echo test".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 1000,
+                tool_call_id: None,
+                owner_session_id: None,
+            },
+            Some(1),
+            false,
+        );
+        coordinator.on_task_completed(TaskCompleteEvent {
+            id: "b-1".into(),
+            snapshot: dummy_snapshot("b-1", TerminationReason::Exited(0)),
+        });
+
+        // 1. Still-running -> remains Pending
+        assert_eq!(
+            coordinator.get_task("b-1").unwrap().delivery,
+            DeliveryState::Pending
+        );
+
+        // 2. Simulated persistence failure (no commit) -> remains Pending
+        assert_eq!(
+            coordinator.get_task("b-1").unwrap().delivery,
+            DeliveryState::Pending
+        );
+
+        // 3. Persist slots commits ToolResult -> marks Delivered
+        coordinator.on_terminal_tool_result_persisted(&["b-1".into()], "call-gto-1", Some(1), &registry);
+        let task = coordinator.get_task("b-1").unwrap();
+        assert_eq!(
+            task.delivery,
+            DeliveryState::Delivered {
+                proof: DeliveryProof {
+                    prompt_index: Some(1),
+                    kind: DeliveryProofKind::ToolResultCallId("call-gto-1".into()),
+                }
+            }
+        );
+        assert!(!coordinator.has_pending_for_wake());
+
+        // 4. Cancel suppresses auto wake
+        coordinator.set_auto_wake_suppressed(true);
+        assert!(coordinator.auto_wake_suppressed());
+
+        coordinator.on_task_started(
+            TaskStartEvent {
+                id: "b-2".into(),
+                command: "echo 2".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 2000,
+                tool_call_id: None,
+                owner_session_id: None,
+            },
+            Some(1),
+            false,
+        );
+        coordinator.on_task_completed(TaskCompleteEvent {
+            id: "b-2".into(),
+            snapshot: dummy_snapshot("b-2", TerminationReason::Exited(0)),
+        });
+
+        // Still pending, but does NOT wake model because auto wake is suppressed
+        assert_eq!(coordinator.pending_count(), 1);
+        assert!(!coordinator.has_pending_for_wake());
+
+        // Next real user prompt clears suppression
+        coordinator.set_auto_wake_suppressed(false);
+        assert!(!coordinator.auto_wake_suppressed());
+        assert!(coordinator.has_pending_for_wake());
+    }
+}

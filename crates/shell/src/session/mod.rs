@@ -14,6 +14,7 @@ mod route_tests;
 mod spawn;
 mod stationarity;
 mod steer;
+pub mod tasks;
 pub mod tool_calls;
 pub mod turn;
 
@@ -40,6 +41,9 @@ pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
 };
 pub use rewind_state::RewindState;
+pub use tasks::{
+    DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,
+};
 pub(crate) use route_bind::{
     bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts, publish_in_effect,
     thinking_for_snapshot, RouteMemoryState,
@@ -423,6 +427,8 @@ pub struct TurnCtx {
     pub change_turn: Arc<Mutex<String>>,
     /// Whether background task completion triggers synthetic wake turns.
     pub background_task_auto_wake: bool,
+    /// Shared background task delivery coordinator.
+    pub tasks_coordinator: Arc<Mutex<SessionTaskCoordinator>>,
 }
 
 pub struct RunningTurn {
@@ -438,9 +444,14 @@ pub struct RunningTurn {
     pub injection_closed: bool,
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,
+    pub is_synthetic_wake: bool,
 }
 
 impl TurnCtx {
+    pub fn idle_tasks_coordinator() -> Arc<Mutex<SessionTaskCoordinator>> {
+        Arc::new(Mutex::new(SessionTaskCoordinator::new()))
+    }
+
     pub fn idle_inject_pause() -> Arc<Mutex<Option<InjectTestPause>>> {
         Arc::new(Mutex::new(None))
     }

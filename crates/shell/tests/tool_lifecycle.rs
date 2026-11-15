@@ -340,6 +340,7 @@ async fn turn_ctx(
         executor_session_id: String::new(),
         change_turn: shell::TurnCtx::idle_change_turn(),
         background_task_auto_wake: true,
+        tasks_coordinator: shell::TurnCtx::idle_tasks_coordinator(),
     };
     (ctx, chat, rx)
 }

@@ -43,6 +43,7 @@ pub enum TurnRequest {
         original_input: String,
         image_spans: Vec<ImageSpan>,
     },
+    BackgroundWake,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

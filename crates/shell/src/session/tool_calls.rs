@@ -1398,6 +1398,23 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
             }
             return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
         }
+        let terminal_ids = terminal_task_ids_from_slot(slot);
+        if !terminal_ids.is_empty() {
+            let prompt_index = ctx
+                .change_turn
+                .lock()
+                .ok()
+                .and_then(|t| t.parse::<u64>().ok());
+            ctx.tasks_coordinator
+                .lock()
+                .unwrap()
+                .on_terminal_tool_result_persisted(
+                    &terminal_ids,
+                    &slot.id,
+                    prompt_index,
+                    &ctx.bridge.tasks,
+                );
+        }
     }
     if let Err(error) = persist_agents_md_reminder(ctx, &discovered).await {
         return ToolBatch::Stop(persistence_outcome(&ctx.events, error));
@@ -1546,6 +1563,27 @@ async fn push_tool_result(
             outcome: Some(outcome),
         })
         .await
+}
+
+fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
+    let mut terminal_ids = Vec::new();
+    if slot.name == "get_task_output" || slot.name == "kill_task" {
+        if let Some(executed) = slot.outcome.as_ref() {
+            if executed.ok {
+                if let Some(tools::ToolDisplayData::Task(display)) = &executed.display {
+                    for item in &display.tasks {
+                        if !matches!(
+                            item.status,
+                            tools::ToolDisplayStatus::Running | tools::ToolDisplayStatus::NotFound
+                        ) {
+                            terminal_ids.push(item.id.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    terminal_ids
 }
 
 #[cfg(test)]
@@ -1827,6 +1865,7 @@ mod tests {
             executor_session_id: String::new(),
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
         };
         (ctx, chat, rx)
     }

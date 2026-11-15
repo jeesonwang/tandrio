@@ -92,6 +92,7 @@ async fn turn_ctx(cwd: PathBuf, bridge: Arc<ToolBridge>) -> (TurnCtx, ChatStateH
         executor_session_id: String::new(),
         change_turn: shell::TurnCtx::idle_change_turn(),
         background_task_auto_wake: true,
+        tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
     };
     (ctx, chat)
 }

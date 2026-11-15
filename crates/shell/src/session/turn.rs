@@ -22,7 +22,7 @@ use tools::{
 
 use super::compact::{CompactFailKind, CompactOutcome};
 use super::compact_policy::{CompactTrigger, CompactTurnState};
-use super::mentions::{attach_mentions, emit_attach_skip_notices};
+use super::mentions::{attach_mentions, emit_attach_skip_notices, AttachResult};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
@@ -439,6 +439,7 @@ async fn load_user_skill(
         content: skill_user_content(&loaded, args),
         images: Vec::new(),
         skill_invocation: Some(display),
+        is_background_wake: false,
     })
 }
 
@@ -553,6 +554,7 @@ pub(crate) struct PreparedTurnInput {
     content: String,
     images: Vec<ImageRef>,
     skill_invocation: Option<SkillInvocationDisplay>,
+    is_background_wake: bool,
 }
 
 async fn inject_at_safe_point(
@@ -576,17 +578,33 @@ pub(crate) async fn process_conversation_turn(
     exec: TurnExecution,
     target: TurnKey,
 ) -> TurnOutcome {
-    let prompt_index = match input.persisted_prompt_index {
-        Some(index) => index,
-        None => match ctx.chat.reserve_prompt_index().await {
-            Ok(index) => index,
-            Err(error) => return persistence_outcome(&ctx.events, error),
-        },
+    let prompt_index = if input.is_background_wake {
+        input.persisted_prompt_index
+    } else {
+        match input.persisted_prompt_index {
+            Some(index) => Some(index),
+            None => match ctx.chat.reserve_prompt_index().await {
+                Ok(index) => Some(index),
+                Err(error) => return persistence_outcome(&ctx.events, error),
+            },
+        }
     };
-    if let Ok(mut turn) = ctx.change_turn.lock() {
-        *turn = prompt_index.to_string();
+    if let Some(index) = prompt_index {
+        if let Ok(mut turn) = ctx.change_turn.lock() {
+            *turn = index.to_string();
+        }
+        if !input.is_background_wake {
+            ctx.tasks_coordinator
+                .lock()
+                .unwrap()
+                .set_last_committed_prompt_index(Some(index));
+            ctx.rewind.begin_prompt(index);
+        }
+    } else {
+        if let Ok(mut turn) = ctx.change_turn.lock() {
+            *turn = String::new();
+        }
     }
-    ctx.rewind.begin_prompt(prompt_index);
     if ctx.rewind.agents_are_open() {
         ctx.rewind.mark_taint(CheckpointTaint::Subagent {
             reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
@@ -596,33 +614,38 @@ pub(crate) async fn process_conversation_turn(
         ctx.rewind.mark_taint(CheckpointTaint::BackgroundTask);
     }
     ctx.compact.begin_prompt();
-    let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
-    if input.persisted_prompt_index.is_none() {
-        if let Err(error) = ctx
-            .chat
-            .push_item(ConversationItem::User(UserItem {
-                content: input.content,
-                images: input.images,
-                prompt_index: Some(prompt_index),
-                skill_invocation: input.skill_invocation,
-                created_at: None,
-                interjection: false,
-            }))
-            .await
-        {
-            ctx.rewind
-                .mark_taint(CheckpointTaint::IncompleteCheckpoint {
-                    reason: "indexed user persistence failed".into(),
-                });
-            if let Err(rewind_error) = ctx.rewind.finalize().await {
-                return TurnOutcome::Error {
-                    message: rewind_error.to_string(),
-                };
+    let attached = if !input.is_background_wake {
+        let attached = attach_mentions(&ctx.cwd, &ctx.policy, &input.content);
+        if input.persisted_prompt_index.is_none() {
+            if let Err(error) = ctx
+                .chat
+                .push_item(ConversationItem::User(UserItem {
+                    content: input.content,
+                    images: input.images,
+                    prompt_index,
+                    skill_invocation: input.skill_invocation,
+                    created_at: None,
+                    interjection: false,
+                }))
+                .await
+            {
+                ctx.rewind
+                    .mark_taint(CheckpointTaint::IncompleteCheckpoint {
+                        reason: "indexed user persistence failed".into(),
+                    });
+                if let Err(rewind_error) = ctx.rewind.finalize().await {
+                    return TurnOutcome::Error {
+                        message: rewind_error.to_string(),
+                    };
+                }
+                return persistence_outcome(&ctx.events, error);
             }
-            return persistence_outcome(&ctx.events, error);
         }
-    }
-    emit_attach_skip_notices(&ctx.events, &attached.skips);
+        emit_attach_skip_notices(&ctx.events, &attached.skips);
+        attached
+    } else {
+        AttachResult::default()
+    };
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
     let mut tool_turn_count = 1u32;
@@ -668,7 +691,9 @@ pub(crate) async fn process_conversation_turn(
         };
         let sample_anchor = chat_request.anchor.clone();
         let mut req = chat_request.request;
-        apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
+        if let Some(index) = prompt_index {
+            apply_current_user_attachments(&mut req.items, index, &attached.blocks);
+        }
         let (token_estimate, images_omitted) =
             budget_filtered_request(&mut req, ctx.accepts_images);
         let estimated_input_tokens = super::compact::compact_decision_tokens(
@@ -867,7 +892,9 @@ pub(crate) async fn process_conversation_turn(
                 Err(error) => return persistence_outcome(&ctx.events, error),
             };
             let mut req = chat_request.request;
-            apply_current_user_attachments(&mut req.items, prompt_index, &attached.blocks);
+            if let Some(index) = prompt_index {
+                apply_current_user_attachments(&mut req.items, index, &attached.blocks);
+            }
             let (token_estimate, _images_omitted) =
                 budget_filtered_request(&mut req, ctx.accepts_images);
             let ledger_effective = chat_request
@@ -1207,6 +1234,7 @@ pub(crate) fn spawn_turn_supervisor(
                 content: text,
                 images: super::commands::image_refs_in_span_order(&image_spans),
                 skill_invocation: None,
+                is_background_wake: false,
             },
             TurnRequest::Skill {
                 name,
@@ -1226,11 +1254,19 @@ pub(crate) fn spawn_turn_supervisor(
                 {
                     Ok(input) => PreparedTurnInput {
                         images: super::commands::image_refs_in_span_order(&image_spans),
+                        is_background_wake: false,
                         ..input
                     },
                     Err(outcome) => return outcome,
                 }
             }
+            TurnRequest::BackgroundWake => PreparedTurnInput {
+                persisted_prompt_index,
+                content: String::new(),
+                images: Vec::new(),
+                skill_invocation: None,
+                is_background_wake: true,
+            },
         };
         if cancel.is_cancelled() {
             return TurnOutcome::Cancelled;

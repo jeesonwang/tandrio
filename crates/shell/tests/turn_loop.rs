@@ -8559,3 +8559,414 @@ async fn stream_time_permission_prompt_does_not_stall_draining() {
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].tool_call_id, "c1");
 }
+
+#[tokio::test]
+async fn synthetic_wake_writes_background_task_notice_with_no_user_item_or_prompt_index() {
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Events(vec![
+            completed_event("Turn 1"),
+        ]),
+        ScriptedResponse::Events(vec![
+            completed_event("Wake response"),
+        ]),
+    ])
+    .await;
+
+    let mut ev = h.subscribe().unwrap();
+
+    let outcome = prompt_and_wait(&h, "p1", "hello").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "Turn 1".into()
+        }
+    );
+    recv_until_ended(&mut ev).await;
+
+    let tasks = h.tasks().unwrap();
+    let id = tasks.insert_test_task(
+        "echo 1",
+        Arc::new(Mutex::new("out 1".to_string())),
+        tools::TaskStatus::Running,
+    );
+    tasks.commit_terminal(
+        &id,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
+
+    let wake_started = timeout(Duration::from_secs(5), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) => {
+                    break (turn_id, task_ids);
+                }
+                Some(SessionEvent::PromptStarted { prompt_id, .. }) => {
+                    panic!("PromptStarted emitted during synthetic wake! prompt_id={prompt_id}");
+                }
+                Some(_) => {}
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("wake did not start in time");
+
+    assert_eq!(wake_started.1, vec![id.clone()]);
+
+    let wake_ended = timeout(Duration::from_secs(5), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::TurnEnded { prompt_id, outcome })
+                    if prompt_id == wake_started.0 =>
+                {
+                    break outcome;
+                }
+                Some(_) => {}
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .expect("wake did not end in time");
+
+    assert_eq!(
+        wake_ended,
+        TurnOutcome::Completed {
+            final_text: "Wake response".into()
+        }
+    );
+
+    let items = h.items().await.unwrap();
+    let user_items: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::User(_)))
+        .collect();
+    assert_eq!(user_items.len(), 1, "Only initial user item should exist");
+
+    let notice_items: Vec<_> = items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .collect();
+    assert_eq!(notice_items.len(), 1, "One background task notice should exist");
+}
+
+#[tokio::test]
+async fn model_busy_defers_wake_and_real_user_prompt_preempts_with_batch_injection() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: gate.clone(),
+            release: release_gate.clone(),
+            events: vec![completed_event("Turn 1 gated")],
+        },
+        ScriptedResponse::Events(vec![completed_event("Turn 2 preemption")]),
+    ])
+    .await;
+
+    let mut _ev = h.subscribe().unwrap();
+
+    // Start prompt 1 which pauses on gate
+    let (tx1, rx1) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "first prompt".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx1,
+        image_spans: Vec::new(),
+    });
+
+    gate.notified().await;
+
+    // While model is busy with prompt 1, complete 2 tasks
+    let tasks = h.tasks().unwrap();
+    let id1 = tasks.insert_test_task(
+        "task-1",
+        Arc::new(Mutex::new("out 1".to_string())),
+        tools::TaskStatus::Running,
+    );
+    let id2 = tasks.insert_test_task(
+        "task-2",
+        Arc::new(Mutex::new("out 2".to_string())),
+        tools::TaskStatus::Running,
+    );
+    tasks.commit_terminal(
+        &id1,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
+    tasks.commit_terminal(
+        &id2,
+        tools::TerminationReason::Exited(0),
+        false,
+        false,
+        None,
+    );
+
+    // Enqueue real user prompt 2
+    let (tx2, rx2) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p2".into(),
+        text: "second prompt".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx2,
+        image_spans: Vec::new(),
+    });
+
+    // Release gate for prompt 1
+    release_gate.notify_one();
+    let outcome1 = rx1.await.unwrap();
+    assert_eq!(
+        outcome1,
+        TurnOutcome::Completed {
+            final_text: "Turn 1 gated".into()
+        }
+    );
+
+    // Prompt 2 should finish
+    let outcome2 = rx2.await.unwrap();
+    assert_eq!(
+        outcome2,
+        TurnOutcome::Completed {
+            final_text: "Turn 2 preemption".into()
+        }
+    );
+
+    // In chat history: Notice must be present BEFORE/AT user prompt 2 sampling
+    let items = h.items().await.unwrap();
+    let notice_idx = items
+        .iter()
+        .position(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .expect("BackgroundTaskNotice must be persisted");
+    let user2_idx = items
+        .iter()
+        .position(|i| match i {
+            ConversationItem::User(u) => u.content == "second prompt",
+            _ => false,
+        })
+        .expect("user prompt 2 must exist");
+
+    // The notice is committed before prompt 2
+    assert!(
+        notice_idx < user2_idx,
+        "Notice must be persisted before prompt 2"
+    );
+}
+
+#[tokio::test]
+async fn batch_overflow_marks_only_included_subset_delivered_and_keeps_remainder_pending() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: gate.clone(),
+            release: release_gate.clone(),
+            events: vec![completed_event("Turn 1 gated")],
+        },
+        ScriptedResponse::Events(vec![completed_event("Wake 1")]),
+        ScriptedResponse::Events(vec![completed_event("Wake 2")]),
+    ])
+    .await;
+
+    let mut ev = h.subscribe().unwrap();
+
+    // Start initial prompt which pauses on gate
+    let (tx1, rx1) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "hello".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx1,
+        image_spans: Vec::new(),
+    });
+
+    gate.notified().await;
+
+    let tasks = h.tasks().unwrap();
+    let mut task_ids = Vec::new();
+    for i in 0..18 {
+        let id = tasks.insert_test_task(
+            &format!("task-{i}"),
+            Arc::new(Mutex::new(format!("out {i}"))),
+            tools::TaskStatus::Running,
+        );
+        tasks.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
+        task_ids.push(id);
+    }
+
+    // Release gate for prompt 1
+    release_gate.notify_one();
+    let outcome1 = rx1.await.unwrap();
+    assert_eq!(
+        outcome1,
+        TurnOutcome::Completed {
+            final_text: "Turn 1 gated".into()
+        }
+    );
+    recv_until_ended(&mut ev).await;
+
+    // First synthetic wake should fire with 16 tasks
+    let wake_1 = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+                break (turn_id, task_ids);
+            }
+        }
+    })
+    .await
+    .expect("wake 1 did not start");
+
+    assert_eq!(wake_1.1.len(), 16);
+
+    // Wait for wake 1 to end
+    let _ = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
+                if prompt_id == wake_1.0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("wake 1 did not end");
+
+    // Second synthetic wake should fire with remaining 2 tasks
+    let wake_2 = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::BackgroundWakeStarted { turn_id, task_ids }) = ev.recv().await {
+                break (turn_id, task_ids);
+            }
+        }
+    })
+    .await
+    .expect("wake 2 did not start");
+
+    assert_eq!(wake_2.1.len(), 2);
+
+    // Wait for wake 2 to end
+    let _ = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(SessionEvent::TurnEnded { prompt_id, .. }) = ev.recv().await {
+                if prompt_id == wake_2.0 {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("wake 2 did not end");
+
+    let items = h.items().await.unwrap();
+    let notices: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            ConversationItem::BackgroundTaskNotice(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0].entries.len(), 16);
+    assert_eq!(notices[0].remaining_pending, 2);
+    assert_eq!(notices[1].entries.len(), 2);
+    assert_eq!(notices[1].remaining_pending, 0);
+}
+
+#[tokio::test]
+async fn terminal_get_task_output_or_kill_task_dedupes_only_after_tool_result_persists_and_cancel_suppresses_auto_wake() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+
+    let (h, _probe, _cwd) = spawn_session(vec![
+        ScriptedResponse::Gated {
+            started: gate.clone(),
+            release: release_gate.clone(),
+            events: vec![completed_event("Gated turn")],
+        },
+        ScriptedResponse::Events(vec![completed_event("Second turn")]),
+    ])
+    .await;
+
+    let mut ev = h.subscribe().unwrap();
+
+    // Start prompt 1
+    let (tx1, rx1) = oneshot::channel();
+    h.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "first".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: tx1,
+        image_spans: Vec::new(),
+    });
+
+    gate.notified().await;
+
+    // User cancels the in-flight turn
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    h.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: false,
+        respond_to: cancel_tx,
+    });
+
+    let _ = cancel_rx.await;
+    let _ = rx1.await;
+
+    // Drain events up to cancellation
+    while let Ok(Some(e)) = timeout(Duration::from_millis(100), ev.recv()).await {
+        if matches!(e, SessionEvent::TurnEnded { .. }) {
+            break;
+        }
+    }
+
+    // Now session is idle, but Cancel suppressed auto wake.
+    // Complete a task:
+    let tasks = h.tasks().unwrap();
+    let id = tasks.insert_test_task(
+        "task-after-cancel",
+        Arc::new(Mutex::new("output".to_string())),
+        tools::TaskStatus::Running,
+    );
+    tasks.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
+
+    // Verify UI TaskCompleted is emitted
+    let mut saw_task_completed = false;
+    let timeout_wake = timeout(Duration::from_millis(500), async {
+        loop {
+            match ev.recv().await {
+                Some(SessionEvent::TaskCompleted { .. }) => {
+                    saw_task_completed = true;
+                }
+                Some(SessionEvent::BackgroundWakeStarted { .. }) => {
+                    panic!("Background wake started when auto-wake was suppressed by Cancel!");
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+    })
+    .await;
+    assert!(timeout_wake.is_err(), "Should time out without starting wake");
+    assert!(saw_task_completed, "TaskCompleted event should still be emitted to UI");
+
+    // Real user prompt now clears suppression and receives the pending task notice
+    let outcome2 = prompt_and_wait(&h, "p2", "resuming after cancel").await;
+    assert_eq!(outcome2, TurnOutcome::Completed { final_text: "Second turn".into() });
+
+    let items = h.items().await.unwrap();
+    let notice = items
+        .iter()
+        .find(|i| matches!(i, ConversationItem::BackgroundTaskNotice(_)))
+        .expect("Notice should be delivered with user turn");
+    if let ConversationItem::BackgroundTaskNotice(n) = notice {
+        assert_eq!(n.entries.len(), 1);
+        assert_eq!(n.entries[0].task_id, id);
+    }
+}

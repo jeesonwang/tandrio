@@ -114,6 +114,8 @@ pub(crate) struct SessionActor {
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_finished: bool,
     task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
+    coordinator: Arc<Mutex<super::tasks::SessionTaskCoordinator>>,
+    max_turns_exhausted: bool,
 }
 
 impl SessionActor {
@@ -139,6 +141,7 @@ impl SessionActor {
             .startup_route
             .as_ref()
             .and_then(|route| origins.providers.get(&route.route_name).cloned());
+        let coordinator = Arc::clone(&turn_ctx.tasks_coordinator);
         let mut actor = Self {
             agent,
             turn_ctx,
@@ -172,6 +175,8 @@ impl SessionActor {
             shutdown_replies: Vec::new(),
             shutdown_finished: false,
             task_event_rx,
+            coordinator,
+            max_turns_exhausted: false,
         };
         actor.prime_initialize();
         actor
@@ -229,10 +234,39 @@ impl SessionActor {
         }
     }
 
+    fn handle_task_event_sync(&mut self, event: tools::TaskLifecycleEvent) {
+        self.forward_task_lifecycle_event(event.clone());
+        match event {
+            tools::TaskLifecycleEvent::Started(start) => {
+                let current_prompt_index = self
+                    .running
+                    .as_ref()
+                    .and_then(|_run| self.turn_ctx.change_turn.lock().unwrap().parse::<u64>().ok());
+                let in_synthetic_wake = self
+                    .running
+                    .as_ref()
+                    .is_some_and(|run| run.is_synthetic_wake);
+                self.coordinator.lock().unwrap().on_task_started(
+                    start,
+                    current_prompt_index,
+                    in_synthetic_wake,
+                );
+            }
+            tools::TaskLifecycleEvent::Completed(complete) => {
+                self.coordinator.lock().unwrap().on_task_completed(complete);
+            }
+        }
+    }
+
     fn drain_task_events(&mut self) {
         while let Ok(event) = self.task_event_rx.try_recv() {
-            self.forward_task_lifecycle_event(event);
+            self.handle_task_event_sync(event);
         }
+    }
+
+    async fn handle_task_event(&mut self, event: tools::TaskLifecycleEvent) {
+        self.handle_task_event_sync(event);
+        self.maybe_trigger_synthetic_wake().await;
     }
 
     fn publish_queue_state(&self) {
@@ -335,7 +369,7 @@ impl SessionActor {
         self.cancel_skills_reload();
     }
 
-    fn handle_prompt(
+    async fn handle_prompt(
         &mut self,
         prompt_id: String,
         text: String,
@@ -344,6 +378,7 @@ impl SessionActor {
         respond_to: oneshot::Sender<TurnOutcome>,
         start_if_idle: bool,
     ) {
+        self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
         if self.cancel_episode.is_some() {
             self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
             return;
@@ -359,7 +394,7 @@ impl SessionActor {
             self.enqueue_prompt(prompt_id, request, respond_to, inject_target);
             return;
         }
-        if self.start_turn(prompt_id, request, respond_to) {
+        if self.start_turn(prompt_id, request, respond_to).await {
             self.publish_queue_state();
         }
     }
@@ -702,12 +737,15 @@ impl SessionActor {
         true
     }
 
-    fn start_turn(
+    async fn start_turn(
         &mut self,
         prompt_id: String,
         request: TurnRequest,
         respond_to: oneshot::Sender<TurnOutcome>,
     ) -> bool {
+        if !matches!(request, TurnRequest::BackgroundWake) {
+            self.flush_pending_task_notices_before_user_turn().await;
+        }
         self.start_turn_input(
             prompt_id,
             TurnStart {
@@ -738,19 +776,23 @@ impl SessionActor {
             });
             return false;
         }
-        let (text, skill_name) = match request {
-            TurnRequest::Prompt { text, .. } => (text.clone(), None),
-            TurnRequest::Skill {
-                name,
-                original_input,
-                ..
-            } => (original_input.clone(), Some(name.clone())),
-        };
-        let _ = self.turn_ctx.events.send(SessionEvent::PromptStarted {
-            prompt_id: prompt_id.clone(),
-            text,
-            skill_name,
-        });
+        let is_synthetic_wake = matches!(request, TurnRequest::BackgroundWake);
+        if !is_synthetic_wake {
+            let (text, skill_name) = match request {
+                TurnRequest::Prompt { text, .. } => (text.clone(), None),
+                TurnRequest::Skill {
+                    name,
+                    original_input,
+                    ..
+                } => (original_input.clone(), Some(name.clone())),
+                TurnRequest::BackgroundWake => (String::new(), None),
+            };
+            let _ = self.turn_ctx.events.send(SessionEvent::PromptStarted {
+                prompt_id: prompt_id.clone(),
+                text,
+                skill_name,
+            });
+        }
         self.hub.admission.note_prompt_started(&prompt_id);
         if let Some(hook) = self
             .hub
@@ -790,12 +832,13 @@ impl SessionActor {
             injection_closed: false,
             pending: None,
             finished_outcome: None,
+            is_synthetic_wake,
         });
         let _ = start_tx.send(());
         true
     }
 
-    fn start_next_queued(&mut self) {
+    async fn start_next_queued(&mut self) {
         if self.turn_ctx.sampling_blocked {
             self.fail_blocked_queue();
             return;
@@ -808,12 +851,114 @@ impl SessionActor {
             self.queued.push_front(next);
             return;
         }
-        self.start_turn(next.prompt_id, next.request, next.respond_to);
+        self.start_turn(next.prompt_id, next.request, next.respond_to).await;
     }
 
-    fn maybe_start_next(&mut self) {
+    async fn maybe_start_next(&mut self) {
         if self.queue_edit_hold.is_none() && self.running.is_none() {
-            self.start_next_queued();
+            if !self.queued.is_empty() {
+                self.start_next_queued().await;
+            } else {
+                self.maybe_trigger_synthetic_wake().await;
+            }
+        }
+    }
+
+    fn max_turns_exhausted(&self) -> bool {
+        self.max_turns_exhausted
+    }
+
+    async fn flush_pending_task_notices_before_user_turn(&mut self) {
+        self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
+        if !self.coordinator.lock().unwrap().has_pending_delivery() {
+            return;
+        }
+        let reservation = self.coordinator.lock().unwrap().reserve_next_batch(
+            super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
+            super::tasks::DEFAULT_MAX_NOTICE_BYTES,
+        );
+        let Some((draft, task_ids)) = reservation else {
+            return;
+        };
+        let delivery_id = draft.delivery_id.clone();
+        match self.turn_ctx.chat.append_background_task_notice(draft).await {
+            Ok(receipt) => {
+                let anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
+                self.coordinator.lock().unwrap().commit_batch_delivered(
+                    &task_ids,
+                    &delivery_id,
+                    receipt.notice_seq,
+                    anchor,
+                    &self.turn_ctx.bridge.tasks,
+                );
+            }
+            Err(err) => {
+                self.coordinator.lock().unwrap().rollback_reservation(&task_ids, &delivery_id);
+                let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                    message: format!("failed to append background task notice: {err}"),
+                });
+            }
+        }
+    }
+
+    async fn maybe_trigger_synthetic_wake(&mut self) {
+        if self.running.is_some()
+            || !self.queued.is_empty()
+            || self.queue_edit_hold.is_some()
+            || self.cancel_episode.is_some()
+            || self.exit_after_transition
+            || self.shutdown_finished
+            || !self.shutdown_replies.is_empty()
+            || !self.turn_ctx.background_task_auto_wake
+            || self.max_turns_exhausted()
+        {
+            return;
+        }
+
+        if !self.coordinator.lock().unwrap().has_pending_for_wake() {
+            return;
+        }
+
+        let reservation = self.coordinator.lock().unwrap().reserve_next_batch(
+            super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
+            super::tasks::DEFAULT_MAX_NOTICE_BYTES,
+        );
+        let Some((draft, task_ids)) = reservation else {
+            return;
+        };
+        let delivery_id = draft.delivery_id.clone();
+        match self.turn_ctx.chat.append_background_task_notice(draft).await {
+            Ok(receipt) => {
+                let anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
+                self.coordinator.lock().unwrap().commit_batch_delivered(
+                    &task_ids,
+                    &delivery_id,
+                    receipt.notice_seq,
+                    anchor,
+                    &self.turn_ctx.bridge.tasks,
+                );
+                let turn_id = format!("wake-{}", uuid::Uuid::now_v7());
+                let _ = self.turn_ctx.events.send(SessionEvent::BackgroundWakeStarted {
+                    turn_id: turn_id.clone(),
+                    task_ids,
+                });
+                let (dummy_tx, _) = oneshot::channel();
+                self.start_turn_input(
+                    turn_id,
+                    TurnStart {
+                        request: TurnRequest::BackgroundWake,
+                        persisted_prompt_index: anchor,
+                    },
+                    dummy_tx,
+                );
+                self.publish_queue_state();
+            }
+            Err(err) => {
+                self.coordinator.lock().unwrap().rollback_reservation(&task_ids, &delivery_id);
+                let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                    message: format!("failed to append background task notice: {err}"),
+                });
+            }
         }
     }
 
@@ -845,6 +990,7 @@ impl SessionActor {
         let preview = match &request {
             TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
             TurnRequest::Skill { original_input, .. } => first_line_truncated(original_input, 80),
+            TurnRequest::BackgroundWake => "Background task wake".to_string(),
         };
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
             prompt_id: prompt_id.clone(),
@@ -879,7 +1025,7 @@ impl SessionActor {
         taken
     }
 
-    fn queue_remove(&mut self, prompt_id: String) {
+    async fn queue_remove(&mut self, prompt_id: String) {
         if self.row_is_leased(&prompt_id) {
             return;
         }
@@ -888,13 +1034,13 @@ impl SessionActor {
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
             if was_held {
-                self.maybe_start_next();
+                self.maybe_start_next().await;
                 self.publish_queue_state();
             }
         }
     }
 
-    fn queue_take(&mut self, prompt_id: String, respond_to: oneshot::Sender<Option<String>>) {
+    async fn queue_take(&mut self, prompt_id: String, respond_to: oneshot::Sender<Option<String>>) {
         if self.row_is_leased(&prompt_id) {
             let _ = respond_to.send(None);
             return;
@@ -905,7 +1051,7 @@ impl SessionActor {
             self.complete_queued(queued, TurnOutcome::Cancelled);
             self.publish_queue_state();
             if was_held {
-                self.maybe_start_next();
+                self.maybe_start_next().await;
                 self.publish_queue_state();
             }
             let _ = respond_to.send(Some(text));
@@ -953,7 +1099,7 @@ impl SessionActor {
         true
     }
 
-    fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
+    async fn queue_send_now(&mut self, prompt_id: String, start_if_idle: bool) {
         if self.queue_edit_hold.as_deref() == Some(prompt_id.as_str()) {
             self.queue_edit_hold = None;
         }
@@ -979,7 +1125,7 @@ impl SessionActor {
             self.cancel_running(tx);
         } else if start_if_idle {
             self.move_queued_to_front(&prompt_id);
-            self.start_next_queued();
+            self.start_next_queued().await;
             self.publish_queue_state();
         }
     }
@@ -994,15 +1140,15 @@ impl SessionActor {
         }
     }
 
-    fn queue_abort_edit(&mut self, drain: bool) {
+    async fn queue_abort_edit(&mut self, drain: bool) {
         self.queue_edit_hold = None;
         if drain {
-            self.maybe_start_next();
+            self.maybe_start_next().await;
         }
         self.publish_queue_state();
     }
 
-    fn queue_edit(
+    async fn queue_edit(
         &mut self,
         prompt_id: String,
         text: String,
@@ -1025,7 +1171,7 @@ impl SessionActor {
             let _ = self.turn_ctx.events.send(SessionEvent::Notice {
                 text: "queued prompt was steered before the edit could be saved".into(),
             });
-            self.maybe_start_next();
+            self.maybe_start_next().await;
             self.publish_queue_state();
             return;
         }
@@ -1039,7 +1185,7 @@ impl SessionActor {
                 self.queue_edit_hold = None;
             }
             if drain || released_hold {
-                self.maybe_start_next();
+                self.maybe_start_next().await;
                 self.publish_queue_state();
             }
             return;
@@ -1063,11 +1209,12 @@ impl SessionActor {
                 *original_input = text;
                 *spans = image_spans;
             }
+            TurnRequest::BackgroundWake => {}
         }
         self.publish_queue_state();
         self.queue_edit_hold = None;
         if drain {
-            self.maybe_start_next();
+            self.maybe_start_next().await;
             self.publish_queue_state();
         }
     }
@@ -1092,6 +1239,7 @@ impl SessionActor {
         quiet_drop: bool,
         respond_to: oneshot::Sender<Vec<RestoredQueueItem>>,
     ) {
+        self.coordinator.lock().unwrap().set_auto_wake_suppressed(true);
         let quiet_drop = drop_queue && quiet_drop;
         if !drop_queue {
             self.queue_edit_hold = None;
@@ -1214,6 +1362,9 @@ impl SessionActor {
             prompt_id: run.prompt_id,
             outcome: outcome.clone(),
         });
+        if matches!(outcome, TurnOutcome::MaxTurnsReached { .. }) {
+            self.max_turns_exhausted = true;
+        }
         if let Some(reply) = run.prompt_reply.take() {
             let _ = reply.send(outcome);
         }
@@ -1228,19 +1379,21 @@ impl SessionActor {
         }
         self.flush_pending_skills_reload();
         match pending {
-            PendingTurnTransition::QueueSendNow { .. } => self.start_next_queued(),
+            PendingTurnTransition::QueueSendNow { .. } => {
+                self.start_next_queued().await;
+            }
             PendingTurnTransition::Cancel {
                 drop_queue: false, ..
             } => {
                 if self.turn_ctx.resume_queue_after_cancel {
-                    self.maybe_start_next();
+                    self.maybe_start_next().await;
                 }
             }
             PendingTurnTransition::Cancel {
                 drop_queue: true, ..
             } => {}
             PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => {
-                self.maybe_start_next();
+                self.maybe_start_next().await;
             }
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete => {}
         }
@@ -2652,19 +2805,19 @@ impl SessionActor {
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
-                        self.queue_remove(prompt_id);
+                        self.queue_remove(prompt_id).await;
                     }
                     Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
                         self.queue_reorder(prompt_id, delta);
                     }
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
-                        self.queue_take(prompt_id, respond_to);
+                        self.queue_take(prompt_id, respond_to).await;
                     }
                     Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                         self.queue_begin_edit(prompt_id);
                     }
                     Some(SessionCommand::QueueAbortEdit { drain }) => {
-                        self.queue_abort_edit(drain);
+                        self.queue_abort_edit(drain).await;
                     }
                     Some(SessionCommand::QueueEdit {
                         prompt_id,
@@ -2672,10 +2825,10 @@ impl SessionActor {
                         image_spans,
                         drain,
                     }) => {
-                        self.queue_edit(prompt_id, text, image_spans, drain);
+                        self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false);
+                        self.queue_send_now(prompt_id, false).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -2703,7 +2856,7 @@ impl SessionActor {
                         route,
                         respond_to,
                     }) => {
-                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false);
+                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false).await;
                     }
                     Some(SessionCommand::SkillPrompt {
                         prompt_id,
@@ -2816,7 +2969,7 @@ impl SessionActor {
             self.shutdown_session().await;
             return (true, report);
         }
-        self.maybe_start_next();
+        self.maybe_start_next().await;
         self.publish_queue_state();
         (false, report)
     }
@@ -2918,19 +3071,19 @@ impl SessionActor {
                         cancel_acks.push(respond_to);
                     }
                     Some(SessionCommand::QueueRemove { prompt_id }) => {
-                        self.queue_remove(prompt_id);
+                        self.queue_remove(prompt_id).await;
                     }
                     Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
                         self.queue_reorder(prompt_id, delta);
                     }
                     Some(SessionCommand::QueueTake { prompt_id, respond_to }) => {
-                        self.queue_take(prompt_id, respond_to);
+                        self.queue_take(prompt_id, respond_to).await;
                     }
                     Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                         self.queue_begin_edit(prompt_id);
                     }
                     Some(SessionCommand::QueueAbortEdit { drain }) => {
-                        self.queue_abort_edit(drain);
+                        self.queue_abort_edit(drain).await;
                     }
                     Some(SessionCommand::QueueEdit {
                         prompt_id,
@@ -2938,10 +3091,10 @@ impl SessionActor {
                         image_spans,
                         drain,
                     }) => {
-                        self.queue_edit(prompt_id, text, image_spans, drain);
+                        self.queue_edit(prompt_id, text, image_spans, drain).await;
                     }
                     Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                        self.queue_send_now(prompt_id, false);
+                        self.queue_send_now(prompt_id, false).await;
                     }
                     Some(SessionCommand::QueueSteer { prompt_id, expected_target }) => {
                         self.queue_steer(prompt_id, expected_target);
@@ -2970,7 +3123,7 @@ impl SessionActor {
                         route,
                         respond_to,
                     }) => {
-                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false);
+                        self.handle_prompt(prompt_id, text, image_spans, route, respond_to, false).await;
                     }
                     Some(SessionCommand::SkillPrompt {
                         prompt_id,
@@ -3097,7 +3250,7 @@ impl SessionActor {
             self.shutdown_session().await;
             return true;
         }
-        self.maybe_start_next();
+        self.maybe_start_next().await;
         self.publish_queue_state();
         false
     }
@@ -3132,7 +3285,7 @@ impl SessionActor {
                     }
                     task_event = self.task_event_rx.recv() => {
                         if let Some(event) = task_event {
-                            self.forward_task_lifecycle_event(event);
+                            self.handle_task_event(event).await;
                         }
                         continue;
                     }
@@ -3157,7 +3310,7 @@ impl SessionActor {
                     route,
                     respond_to,
                 }) => {
-                    self.handle_prompt(prompt_id, text, image_spans, route, respond_to, true);
+                    self.handle_prompt(prompt_id, text, image_spans, route, respond_to, true).await;
                 }
                 Some(SessionCommand::SkillPrompt {
                     prompt_id,
@@ -3186,7 +3339,7 @@ impl SessionActor {
                         self.enqueue_prompt(prompt_id, request, respond_to, None);
                         continue;
                     }
-                    if self.start_turn(prompt_id, request, respond_to) {
+                    if self.start_turn(prompt_id, request, respond_to).await {
                         self.publish_queue_state();
                     }
                 }
@@ -3252,7 +3405,7 @@ impl SessionActor {
                     self.handle_cancel(drop_queue, quiet_drop, respond_to);
                 }
                 Some(SessionCommand::QueueRemove { prompt_id }) => {
-                    self.queue_remove(prompt_id);
+                    self.queue_remove(prompt_id).await;
                 }
                 Some(SessionCommand::QueueReorder { prompt_id, delta }) => {
                     self.queue_reorder(prompt_id, delta);
@@ -3261,13 +3414,13 @@ impl SessionActor {
                     prompt_id,
                     respond_to,
                 }) => {
-                    self.queue_take(prompt_id, respond_to);
+                    self.queue_take(prompt_id, respond_to).await;
                 }
                 Some(SessionCommand::QueueBeginEdit { prompt_id }) => {
                     self.queue_begin_edit(prompt_id);
                 }
                 Some(SessionCommand::QueueAbortEdit { drain }) => {
-                    self.queue_abort_edit(drain);
+                    self.queue_abort_edit(drain).await;
                 }
                 Some(SessionCommand::QueueEdit {
                     prompt_id,
@@ -3275,10 +3428,10 @@ impl SessionActor {
                     image_spans,
                     drain,
                 }) => {
-                    self.queue_edit(prompt_id, text, image_spans, drain);
+                    self.queue_edit(prompt_id, text, image_spans, drain).await;
                 }
                 Some(SessionCommand::QueueSendNow { prompt_id }) => {
-                    self.queue_send_now(prompt_id, true);
+                    self.queue_send_now(prompt_id, true).await;
                 }
                 Some(SessionCommand::QueueSteer {
                     prompt_id,
@@ -3477,6 +3630,7 @@ fn queued_text(prompt: &QueuedPrompt) -> String {
     match &prompt.request {
         TurnRequest::Prompt { text, .. } => text.clone(),
         TurnRequest::Skill { original_input, .. } => original_input.clone(),
+        TurnRequest::BackgroundWake => String::new(),
     }
 }
 
@@ -3484,6 +3638,7 @@ fn queued_image_spans(prompt: &QueuedPrompt) -> Vec<ImageSpan> {
     match &prompt.request {
         TurnRequest::Prompt { image_spans, .. } => image_spans.clone(),
         TurnRequest::Skill { image_spans, .. } => image_spans.clone(),
+        TurnRequest::BackgroundWake => Vec::new(),
     }
 }
 
@@ -3497,6 +3652,7 @@ fn turn_request_spans_ok(request: &TurnRequest) -> bool {
             image_spans,
             ..
         } => protocol::validate_image_spans(original_input, image_spans).is_ok(),
+        TurnRequest::BackgroundWake => true,
     }
 }
 
@@ -3573,6 +3729,7 @@ fn queued_prompt_view(prompt: &QueuedPrompt) -> QueuedPromptView {
     let kind = match &prompt.request {
         TurnRequest::Prompt { .. } => QueuedKind::Prompt,
         TurnRequest::Skill { .. } => QueuedKind::Skill,
+        TurnRequest::BackgroundWake => QueuedKind::Prompt,
     };
     QueuedPromptView {
         prompt_id: prompt.prompt_id.clone(),

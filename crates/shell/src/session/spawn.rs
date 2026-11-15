@@ -87,6 +87,7 @@ pub(crate) fn prepare_session(
     .with_subagent_taint_hold(Arc::clone(&subagent_taint_hold))
     .with_subagent_accept_send_hold(Arc::clone(&accept_send_hold))
     .with_hub(hub.clone())
+    .with_tasks_coordinator(Arc::clone(&turn_ctx.tasks_coordinator))
     .with_changes(turn_ctx.changes.clone());
     let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
     turn_ctx.bridge.tasks.set_event_sink(task_sink);
