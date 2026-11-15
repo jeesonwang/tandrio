@@ -869,6 +869,8 @@ impl SessionActor {
     }
 
     async fn flush_pending_task_notices_before_user_turn(&mut self) {
+        self.drain_task_events();
+        self.max_turns_exhausted = false;
         self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
         if !self.coordinator.lock().unwrap().has_pending_delivery() {
             return;
@@ -915,6 +917,7 @@ impl SessionActor {
             return;
         }
 
+        self.drain_task_events();
         if !self.coordinator.lock().unwrap().has_pending_for_wake() {
             return;
         }
@@ -3329,6 +3332,8 @@ impl SessionActor {
                         );
                         continue;
                     }
+                    self.max_turns_exhausted = false;
+                    self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
                     let request = TurnRequest::Skill {
                         name,
                         args,
