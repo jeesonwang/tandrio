@@ -323,6 +323,10 @@ impl SessionRuntime {
                     view.echo_user(text);
                 }
             }
+            SessionEvent::BackgroundWakeStarted { turn_id, .. } => {
+                self.queue.unconfirmed.retain(|id| id != turn_id);
+                view.begin_turn();
+            }
             _ => {}
         }
     }
@@ -477,6 +481,27 @@ impl SessionRuntime {
                 }
                 let last = picks.last().expect("non-empty rewind picks").prompt_index;
                 self.pending_rewind = Some(last);
+                let has_bg_taint = self
+                    .handle
+                    .open_checkpoint_taints()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|t| matches!(t, chat::rewind::CheckpointTaint::BackgroundTask));
+                let has_live_or_unconfirmed_tasks = !self.handle.running_tasks().is_empty()
+                    || self
+                        .handle
+                        .tasks()
+                        .map(|t| {
+                            t.snapshots().iter().any(|s| s.status.is_running())
+                                || t.undelivered_count() > 0
+                        })
+                        .unwrap_or(false);
+                let warning = if has_bg_taint || has_live_or_unconfirmed_tasks {
+                    Some("files modified by background tasks are not rolled back".to_string())
+                } else {
+                    None
+                };
+                view.set_rewind_background_warning(warning);
                 let _ = view.overlay(OverlayCommand::Open(OverlayOpen::RewindPicker {
                     points: picks,
                 }));

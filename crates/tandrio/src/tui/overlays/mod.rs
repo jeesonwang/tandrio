@@ -82,6 +82,7 @@ pub(crate) struct OverlayHost {
     pub(crate) queue_yielded: bool,
     pub queue_prev_len: usize,
     pub rewind: Option<RewindState>,
+    pub rewind_background_warning: Option<String>,
     pub delete: Option<DeleteState>,
     pub settings: Option<SettingsSnapshot>,
     pub modal_list: ModalListState,
@@ -108,6 +109,7 @@ impl Default for OverlayHost {
             queue_yielded: false,
             queue_prev_len: 0,
             rewind: None,
+            rewind_background_warning: None,
             delete: None,
             settings: None,
             modal_list: ModalListState::new(),
@@ -288,7 +290,10 @@ impl OverlayHost {
             OverlayKind::Effort => self.effort = None,
             OverlayKind::Rename => self.rename = None,
             OverlayKind::Queue => self.hide_queue(),
-            OverlayKind::Rewind => self.rewind = None,
+            OverlayKind::Rewind => {
+                self.rewind = None;
+                self.rewind_background_warning = None;
+            }
             OverlayKind::Delete => self.delete = None,
             OverlayKind::Settings => self.settings = None,
         }
@@ -318,6 +323,7 @@ impl OverlayHost {
         self.rename = None;
         self.hide_queue();
         self.rewind = None;
+        self.rewind_background_warning = None;
         self.delete = None;
         self.settings = None;
         self.modal_list = ModalListState::new();
@@ -426,6 +432,7 @@ impl OverlayHost {
                 Some(InputEvent::RewindConfirm { .. } | InputEvent::RewindCancel)
             ) {
                 self.rewind = None;
+                self.rewind_background_warning = None;
             }
             return event;
         }
@@ -728,7 +735,13 @@ impl OverlayHost {
             rewind_rows: self
                 .rewind
                 .as_ref()
-                .map(RewindState::row_count)
+                .map(|s| {
+                    s.row_count()
+                        + usize::from(
+                            self.rewind_background_warning.is_some()
+                                && matches!(s, RewindState::Confirm { .. }),
+                        )
+                })
                 .unwrap_or(0),
             delete_rows: self.delete.as_ref().map(|_| 2).unwrap_or(0),
         }

@@ -492,6 +492,10 @@ impl SessionView for TuiView {
         self.replace_running_tasks(tasks);
     }
 
+    fn set_rewind_background_warning(&mut self, warning: Option<String>) {
+        self.overlays.rewind_background_warning = warning;
+    }
+
     fn bind_changes(&mut self, session_id: &str) {
         TuiView::bind_changes(self, session_id);
     }

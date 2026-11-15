@@ -61,6 +61,9 @@ pub fn session_wiring_from_app_config(
     let policy = session_policy_from_app_config(cfg, cwd)?;
     let (startup, routes) = route_snapshots(cfg);
     let live = Arc::new(Mutex::new(startup.clone()));
+    let auto_wake = cfg.background_task_auto_wake.unwrap_or(true);
+    let task_limit_bytes = cfg.task_log_limit_mib.map(|mib| mib.saturating_mul(1024 * 1024));
+    let session_limit_bytes = cfg.task_log_session_limit_mib.map(|mib| mib.saturating_mul(1024 * 1024));
     Ok(SessionWiring::new(provider_scope)
         .with_policy(policy)
         .with_mcp_servers(cfg.mcp_servers.clone())
@@ -70,7 +73,9 @@ pub fn session_wiring_from_app_config(
         .with_active_route(startup)
         .with_persisted_routes(true)
         .with_child_config_resolver(cfg.child_config_resolver())
-        .with_subagent_origins(cfg.subagent_origins().clone()))
+        .with_subagent_origins(cfg.subagent_origins().clone())
+        .with_background_task_auto_wake(auto_wake)
+        .with_task_log_limits(task_limit_bytes, session_limit_bytes))
 }
 
 fn route_snapshots(cfg: &AppConfig) -> (RouteSnapshot, Vec<RouteSnapshot>) {

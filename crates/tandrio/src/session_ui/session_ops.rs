@@ -410,7 +410,22 @@ pub(crate) async fn install_prepared_session(
         clear_replace_ui(view);
         return;
     };
-    handle.send(SessionCommand::Shutdown);
+    match handle.shutdown_with_report().await {
+        Ok(report) => {
+            if !report.cleanup_unconfirmed_task_ids.is_empty() {
+                view.system(
+                    &format!(
+                        "background task cleanup unconfirmed: {}",
+                        report.cleanup_unconfirmed_task_ids.join(", ")
+                    ),
+                    SystemKind::Error,
+                );
+            }
+        }
+        Err(err) => {
+            view.system(&format!("session shutdown failed: {err}"), SystemKind::Error);
+        }
+    }
     *handle = new_handle;
     *events = prepared.events;
     *queue = PromptQueueView::default();
@@ -565,7 +580,19 @@ where
     let new_handle = guard
         .take()
         .ok_or_else(|| "replacement handle missing".to_string())?;
-    handle.send(SessionCommand::Shutdown);
+    match handle.shutdown_with_report().await {
+        Ok(report) => {
+            if !report.cleanup_unconfirmed_task_ids.is_empty() {
+                eprintln!(
+                    "background task cleanup unconfirmed: {}",
+                    report.cleanup_unconfirmed_task_ids.join(", ")
+                );
+            }
+        }
+        Err(err) => {
+            eprintln!("session shutdown failed: {err}");
+        }
+    }
     Ok((new_handle, events))
 }
 

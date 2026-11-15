@@ -68,6 +68,9 @@ pub struct AppConfig {
     pub thinking_map: BTreeMap<ThinkingLevel, String>,
     /// Set when an endpoint override touched `default` but startup selected another route.
     pub endpoint_override_notice: Option<&'static str>,
+    pub background_task_auto_wake: Option<bool>,
+    pub task_log_limit_mib: Option<u64>,
+    pub task_log_session_limit_mib: Option<u64>,
     pub(crate) subagent_origins: SubagentOrigins,
 }
 
@@ -396,6 +399,10 @@ struct FileConfig {
     run_edit_cards: Option<toml::Value>,
     #[serde(default)]
     show_timestamps: Option<toml::Value>,
+    #[serde(default)]
+    background_task_auto_wake: Option<bool>,
+    task_log_limit_mib: Option<u64>,
+    task_log_session_limit_mib: Option<u64>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -2412,6 +2419,9 @@ pub fn load_config_with_dir(
         thinking_level,
         thinking_map,
         endpoint_override_notice: notice,
+        background_task_auto_wake: file.background_task_auto_wake,
+        task_log_limit_mib: file.task_log_limit_mib,
+        task_log_session_limit_mib: file.task_log_session_limit_mib,
         subagent_origins,
     })
 }
@@ -2970,6 +2980,38 @@ id = "qwen-default"
         let caps_default = model_from_entry(file.models[2].clone(), true, &mut warnings).unwrap();
         assert_eq!(caps_default.parallel_tool_calls, None);
     }
+
+    #[test]
+    fn parses_background_task_config_and_maps_to_wiring() {
+        let toml = r#"
+api_key = "k"
+background_task_auto_wake = false
+task_log_limit_mib = 10
+task_log_session_limit_mib = 100
+"#;
+        let file: FileConfig = toml::from_str(toml).expect("parse toml");
+        assert_eq!(file.background_task_auto_wake, Some(false));
+        assert_eq!(file.task_log_limit_mib, Some(10));
+        assert_eq!(file.task_log_session_limit_mib, Some(100));
+
+        let cli = Cli::parse_from(["tandrio"]);
+        let env = EnvSnapshot::default();
+        let app_cfg = load_config(&cli, &env, Some(toml)).expect("load_config");
+        assert_eq!(app_cfg.background_task_auto_wake, Some(false));
+        assert_eq!(app_cfg.task_log_limit_mib, Some(10));
+        assert_eq!(app_cfg.task_log_session_limit_mib, Some(100));
+
+        let wiring = crate::session_wiring_from_app_config(
+            &app_cfg,
+            Path::new("/tmp"),
+            protocol::ProviderScope::new(ApiBackend::ChatCompletions, "test", "grok-4"),
+        )
+        .expect("session_wiring");
+        assert_eq!(wiring.background_task_auto_wake, false);
+        assert_eq!(wiring.task_log_limit_bytes, Some(10 * 1024 * 1024));
+        assert_eq!(wiring.session_log_limit_bytes, Some(100 * 1024 * 1024));
+    }
+
 
     #[test]
     fn follow_up_behavior_defaults_to_queue() {

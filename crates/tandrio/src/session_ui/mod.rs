@@ -85,6 +85,8 @@ pub(crate) use session_ops::{
     UninstalledHandleGuard,
 };
 pub use session_ops::{handle_clear, handle_exit};
+#[allow(unused_imports)]
+pub(crate) use overlay_build::show_rewind_report;
 
 pub(crate) trait TerminalEvents {
     fn handle_terminal(&mut self, event: crossterm::event::Event) -> Option<InputEvent> {
@@ -2443,6 +2445,7 @@ id = "grok-3"
     #[tokio::test]
     async fn status_overlay_cold_resume_header_uses_live_context_window() {
         let (handle, _cmd_rx) = dummy_session_handle();
+        drop(_cmd_rx);
         let (event_tx, events) = session_event_channel();
         drop(event_tx);
         let (permission, asks_rx) = InteractivePermission::pair();
@@ -2922,7 +2925,8 @@ id = "grok-3"
         live.store(90, Ordering::SeqCst);
         let prepared = factory(Some(resume)).await.expect("prepare replacement");
         // Guard handle is private; install, then read the spawned sampler.
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        drop(cmd_rx);
         let (_event_tx, mut events) = session_event_channel();
         let (_dummy_tx, dummy_rx) = session_event_channel();
         let mut handle = SessionHandle::from_parts(

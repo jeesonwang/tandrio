@@ -282,6 +282,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         follow_up,
         running_key: None,
         echoed: HashSet::new(),
+        reported_completed_tasks: HashSet::new(),
         startup_choices: vec![startup_model.clone()],
         startup_model,
         startup_writes: Vec::new(),
@@ -292,6 +293,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         live_auto_compact_threshold,
         route_memory,
     };
+    if let Ok(items) = rt.handle.items().await {
+        rt.seed_completed_tasks(&items);
+    }
     rt.sync_status_from_live();
     // TUI views coalesce dirty state on their frame clock; idle frames do not redraw.
     let mut ticks = tokio::time::interval(view.frame_interval());
@@ -358,6 +362,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 Some(event) => {
                     publish_running_tasks(view, &rt.handle);
                     view.apply_event(&event);
+                    rt.apply_task_event(&event, view);
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
                         let drop_permissions = match rt.handle.subagents().await {
                             Ok(rows) => {
@@ -736,6 +741,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         )
                         .await;
                         rt.echoed.clear();
+                        rt.reported_completed_tasks.clear();
+                        if let Ok(items) = rt.handle.items().await {
+                            rt.seed_completed_tasks(&items);
+                        }
                         rt.running_key = None;
                         rt.status.used_tokens = None;
                         refresh_route_chrome(&mut rt, view);

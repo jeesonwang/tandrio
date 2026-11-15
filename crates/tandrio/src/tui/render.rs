@@ -518,6 +518,14 @@ pub(crate) fn render_entry_painted_with_timestamps(
             Some(0),
             false,
         ),
+        TranscriptEntry::BackgroundTaskNotice { summary, .. } => wrap_plain(
+            summary,
+            width,
+            SpanStyle::default(),
+            LineStyle::System(SystemKind::Info),
+            Some(0),
+            false,
+        ),
         TranscriptEntry::SubagentNotice {
             agent_id,
             status,

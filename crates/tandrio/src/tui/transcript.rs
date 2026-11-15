@@ -95,6 +95,11 @@ pub enum TranscriptEntry {
         result_truncated: bool,
         reload_reason: Option<String>,
     },
+    BackgroundTaskNotice {
+        id: EntryId,
+        notice_seq: u64,
+        summary: String,
+    },
     SubagentRow {
         id: EntryId,
         call_id: Option<String>,
@@ -151,6 +156,7 @@ impl TranscriptEntry {
             | Self::Worked { id, .. }
             | Self::System { id, .. }
             | Self::SubagentNotice { id, .. }
+            | Self::BackgroundTaskNotice { id, .. }
             | Self::SubagentRow { id, .. }
             | Self::SubagentWait { id, .. }
             | Self::SubagentSlot { id, .. } => *id,
@@ -861,8 +867,38 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_)
-                | ConversationItem::BackgroundTaskNotice(_) => {}
+                | ConversationItem::Route(_) => {}
+                ConversationItem::BackgroundTaskNotice(notice) => {
+                    let summary = if !notice.summary.trim().is_empty() {
+                        notice.summary.trim().to_string()
+                    } else {
+                        let mut lines = Vec::new();
+                        for entry in &notice.entries {
+                            let mut parts = Vec::new();
+                            parts.push(format!("Task {}", entry.task_id));
+                            if !entry.label.is_empty() {
+                                parts.push(format!("({})", entry.label));
+                            }
+                            parts.push(format!("status: {:?}", entry.status));
+                            if let Some(code) = entry.exit_code {
+                                parts.push(format!("exit code: {code}"));
+                            }
+                            if let Some(sig) = entry.signal {
+                                parts.push(format!("signal: {sig}"));
+                            }
+                            if let Some(duration) = entry.duration_ms {
+                                parts.push(format!("duration: {duration}ms"));
+                            }
+                            lines.push(parts.join(" "));
+                        }
+                        lines.join("\n")
+                    };
+                    entries.push(TranscriptEntry::BackgroundTaskNotice {
+                        id: self.alloc_id(),
+                        notice_seq: notice.notice_seq,
+                        summary,
+                    });
+                }
                 ConversationItem::SubagentNotice(notice) => {
                     let hist = agents
                         .entry(notice.agent_id.clone())
@@ -2532,6 +2568,7 @@ mod tests {
             | TranscriptEntry::Worked { id, .. }
             | TranscriptEntry::System { id, .. }
             | TranscriptEntry::SubagentNotice { id, .. }
+            | TranscriptEntry::BackgroundTaskNotice { id, .. }
             | TranscriptEntry::SubagentRow { id, .. }
             | TranscriptEntry::SubagentWait { id, .. }
             | TranscriptEntry::SubagentSlot { id, .. } => *id,

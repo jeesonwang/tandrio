@@ -4,12 +4,12 @@ use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
 
 use mcp::McpServerInfo;
-use protocol::ThinkingLevel;
+use protocol::{ConversationItem, ThinkingLevel};
 use sampler::SamplerConfig;
 use shell::session::{LiveRouteConfig, RouteCatalogOrigins, RouteOriginBinding};
 use shell::{
     route_snapshot_from_sampler, ProviderOrigin, RestoredQueueItem, RewindReport, RouteSnapshot,
-    SessionHandle, SessionWiring, SubagentOrigins, TurnKey,
+    SessionEvent, SessionHandle, SessionWiring, SubagentOrigins, TurnKey,
 };
 use skills::SkillInfo;
 use tokio::sync::oneshot;
@@ -20,7 +20,7 @@ use crate::config::{
 };
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
-use crate::tui::model_status_label;
+use crate::tui::{model_status_label, SystemKind};
 use crate::ui::{PromptQueueView, SessionView};
 
 use super::restore::RestoreCapture;
@@ -295,6 +295,7 @@ pub(crate) struct SessionRuntime {
     pub follow_up: FollowUpBehavior,
     pub running_key: Option<TurnKey>,
     pub echoed: HashSet<String>,
+    pub reported_completed_tasks: HashSet<String>,
     pub startup_model: String,
     pub startup_choices: Vec<String>,
     pub startup_writes: Vec<StartupWrite>,
@@ -341,6 +342,109 @@ impl SessionRuntime {
             self.status.base_url = live.endpoint.base_url;
         }
     }
+
+    pub(crate) fn seed_completed_tasks(&mut self, items: &[ConversationItem]) {
+        for item in items {
+            if let ConversationItem::BackgroundTaskNotice(notice) = item {
+                for entry in &notice.entries {
+                    self.reported_completed_tasks.insert(entry.task_id.clone());
+                }
+            }
+        }
+        if let Some(tasks) = self.handle.tasks() {
+            for snapshot in tasks.snapshots() {
+                if !snapshot.status.is_running() {
+                    self.reported_completed_tasks.insert(snapshot.id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply_task_event(&mut self, event: &SessionEvent, view: &mut dyn SessionView) {
+        if let SessionEvent::TaskCompleted {
+            task_id,
+            label,
+            termination,
+            output_drain_incomplete,
+            cleanup_unconfirmed,
+            log_availability,
+            ..
+        } = event
+        {
+            if self.reported_completed_tasks.insert(task_id.clone()) {
+                let is_err = *cleanup_unconfirmed
+                    || *output_drain_incomplete
+                    || matches!(
+                        termination,
+                        tools::TerminationReason::TimedOut
+                            | tools::TerminationReason::Signaled(_)
+                            | tools::TerminationReason::WaitError(_)
+                    )
+                    || matches!(termination, tools::TerminationReason::Exited(code) if *code != 0)
+                    || matches!(
+                        log_availability,
+                        tools::LogAvailability::Evicted | tools::LogAvailability::Incomplete(_)
+                    );
+                let kind = if is_err {
+                    SystemKind::Error
+                } else {
+                    SystemKind::Info
+                };
+                let msg = format_task_completion_line(
+                    task_id,
+                    label,
+                    termination,
+                    *output_drain_incomplete,
+                    *cleanup_unconfirmed,
+                    log_availability,
+                );
+                view.system(&msg, kind);
+            }
+        }
+    }
+}
+
+pub(crate) fn format_task_completion_line(
+    task_id: &str,
+    label: &str,
+    termination: &tools::TerminationReason,
+    output_drain_incomplete: bool,
+    cleanup_unconfirmed: bool,
+    log_availability: &tools::LogAvailability,
+) -> String {
+    let status_str = if cleanup_unconfirmed {
+        "cleanup unconfirmed".to_string()
+    } else {
+        match termination {
+            tools::TerminationReason::Exited(0) => "completed (exit 0)".to_string(),
+            tools::TerminationReason::Exited(code) => format!("failed (exit {code})"),
+            tools::TerminationReason::Signaled(sig) => format!("failed (signal {sig})"),
+            tools::TerminationReason::TimedOut => "timed out".to_string(),
+            tools::TerminationReason::UserStopped => "stopped by user".to_string(),
+            tools::TerminationReason::ModelStopped => "stopped by model".to_string(),
+            tools::TerminationReason::SessionClosed => "session closed".to_string(),
+            tools::TerminationReason::InterruptedOnRestart => "interrupted on restart".to_string(),
+            tools::TerminationReason::WaitError(err) => format!("wait error: {err}"),
+            tools::TerminationReason::Unknown => "unknown".to_string(),
+        }
+    };
+    let mut qualifiers = String::new();
+    if output_drain_incomplete {
+        qualifiers.push_str(" [drain incomplete]");
+    }
+    match log_availability {
+        tools::LogAvailability::Incomplete(reason) => {
+            qualifiers.push_str(&format!(" [log incomplete: {reason}]"));
+        }
+        tools::LogAvailability::Evicted => {
+            qualifiers.push_str(" [log evicted]");
+        }
+        tools::LogAvailability::Unavailable => {
+            qualifiers.push_str(" [log unavailable]");
+        }
+        tools::LogAvailability::Available => {}
+    }
+    format!("background task {task_id} ({label}): {status_str}{qualifiers}")
 }
 
 /// Paint the status bar from the live model id. One provider stays a bare id.

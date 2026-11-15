@@ -96,7 +96,11 @@ impl TuiView {
             let vis = layout_card(screen.card, 0, n, 0, 0).body.height as usize;
             let content_w = inner_w.saturating_sub(usize::from(n > vis));
             card_title = rewind_overlay::title(overlay, inner_w);
-            card_body_lines = rewind_overlay::render(overlay, content_w);
+            card_body_lines = rewind_overlay::render(
+                overlay,
+                content_w,
+                self.overlays.rewind_background_warning.as_deref(),
+            );
             let probe = layout_card(screen.card, 0, card_body_lines.len(), 0, 0);
             let vis = probe.body.height as usize;
             let scroll = if vis > 0 && selected >= vis {

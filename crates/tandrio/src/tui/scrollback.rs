@@ -1110,6 +1110,7 @@ mod tests {
                 Some(TranscriptEntry::System { .. }) => "system",
                 Some(TranscriptEntry::Worked { .. }) => "worked",
                 Some(TranscriptEntry::SubagentNotice { .. }) => "notice",
+                Some(TranscriptEntry::BackgroundTaskNotice { .. }) => "bg_notice",
                 Some(TranscriptEntry::SubagentRow { .. }) => "subagent",
                 Some(TranscriptEntry::SubagentWait { .. }) => "wait",
                 Some(TranscriptEntry::SubagentSlot { .. }) => "slot",

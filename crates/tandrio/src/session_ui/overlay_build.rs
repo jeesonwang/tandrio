@@ -1029,6 +1029,16 @@ pub(crate) fn show_rewind_report(view: &mut dyn SessionView, report: &RewindRepo
             SystemKind::Info,
         );
     }
+    if report
+        .taints
+        .iter()
+        .any(|t| matches!(t, chat::rewind::CheckpointTaint::BackgroundTask))
+    {
+        view.system(
+            "files modified by background tasks are not rolled back",
+            SystemKind::Info,
+        );
+    }
 }
 
 pub(crate) fn resume_picker_entries(current: &Path) -> Result<Vec<SessionPickerEntry>, String> {

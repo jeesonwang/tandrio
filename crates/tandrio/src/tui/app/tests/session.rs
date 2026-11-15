@@ -1140,3 +1140,49 @@ async fn oversize_file_list_fails_without_unbounded_decode() {
         v.test_backend()
     );
 }
+
+#[test]
+fn rewind_with_background_task_warns_user_without_blocking_confirm_and_shows_report_advisory() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    v.set_rewind_background_warning(Some(
+        "files modified by background tasks are not rolled back".into(),
+    ));
+    v.overlay(OverlayCommand::Open(OverlayOpen::RewindConfirm {
+        target: 2,
+        preview: "latest turn".into(),
+    }));
+    let _ = v.draw();
+    let text = buffer_text(&v);
+    assert!(
+        text.contains("files modified by background tasks are not rolled back"),
+        "confirm overlay must contain background task warning: {text}"
+    );
+    assert!(
+        matches!(
+            v.handle_crossterm(key('y')),
+            Some(InputEvent::RewindConfirm { target: 2 })
+        ),
+        "advisory warning must not block confirmation"
+    );
+
+    let mut v2 = TuiView::headless_for_test(80, 24);
+    let report = shell::RewindReport {
+        target: Some(2),
+        message: "rewound".into(),
+        taints: vec![chat::rewind::CheckpointTaint::BackgroundTask],
+        ..Default::default()
+    };
+    crate::session_ui::show_rewind_report(&mut v2, &report);
+    let entries = v2.transcript.entries();
+    assert!(
+        entries.iter().any(|e| match e {
+            crate::tui::TranscriptEntry::System { text, .. } => {
+                text.contains("files modified by background tasks are not rolled back")
+            }
+            _ => false,
+        }),
+        "show_rewind_report must emit background task taint advisory, got: {entries:?}"
+    );
+}
+
+

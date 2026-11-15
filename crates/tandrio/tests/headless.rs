@@ -443,3 +443,70 @@ async fn bash_output_delta_goes_to_stderr_not_stdout() {
     );
     assert!(!out.contains("hello"));
 }
+
+#[tokio::test]
+async fn headless_waits_for_session_shutdown_and_sets_exit_code_1_on_cleanup_unconfirmed() {
+    let (handle, _) = spawn_headless(
+        vec![completed_text("all done")],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let tasks = handle.tasks().expect("tasks registry");
+    let task_id = tasks.insert_test_task(
+        "sleep 100",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Running,
+    );
+    tasks.mark_cleanup_unconfirmed(&task_id);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let code = run_headless(
+        handle,
+        "run".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(code, 1, "exit code 0 must map to 1 when cleanup_unconfirmed is non-empty");
+    assert_eq!(String::from_utf8_lossy(&stdout), "all done\n");
+    let err = String::from_utf8_lossy(&stderr);
+    assert!(
+        err.contains(&task_id),
+        "stderr must include unconfirmed task id {task_id}, got: {err}"
+    );
+
+    let (handle2, _) = spawn_headless(
+        vec![completed_text("cancelled turn")],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let tasks2 = handle2.tasks().expect("tasks registry");
+    let task_id2 = tasks2.insert_test_task(
+        "sleep 200",
+        Arc::new(std::sync::Mutex::new(String::new())),
+        tools::TaskStatus::Running,
+    );
+    tasks2.mark_cleanup_unconfirmed(&task_id2);
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut stdout2 = Vec::new();
+    let mut stderr2 = Vec::new();
+    let code2 = run_headless(
+        handle2,
+        "run".into(),
+        &mut stdout2,
+        &mut stderr2,
+        cancel,
+    )
+    .await;
+    assert_eq!(code2, 1, "non-zero exit code stays non-zero");
+    let err2 = String::from_utf8_lossy(&stderr2);
+    assert!(
+        err2.contains(&task_id2),
+        "stderr must include unconfirmed task id {task_id2}, got: {err2}"
+    );
+}
+

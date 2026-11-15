@@ -2120,6 +2120,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         .expect("prepared");
 
     let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(_cmd_rx);
     let (_event_tx, event_rx) = shell::session_event_channel();
     let mut handle = SessionHandle::from_parts(
         cmd_tx,

@@ -380,7 +380,8 @@ fn live_host_factory(
 }
 
 fn dummy_handle() -> SessionHandle {
-    let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    drop(cmd_rx);
     let (_event_tx, event_rx) = session_event_channel();
     SessionHandle::from_parts(
         cmd_tx,
@@ -442,6 +443,7 @@ pub(crate) fn test_runtime() -> SessionRuntime {
         follow_up: FollowUpBehavior::Queue,
         running_key: None,
         echoed: HashSet::new(),
+        reported_completed_tasks: HashSet::new(),
         startup_model: "grok-4".into(),
         startup_choices: vec!["grok-4".into()],
         startup_writes: Vec::new(),
@@ -8064,3 +8066,236 @@ async fn no_ledger_changes_subscription_stays_pending() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn session_replacement_and_clear_await_outgoing_shutdown_before_installing_next_session() {
+    // 1. handle_clear awaits ConfirmShutdownWithReport
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let old_handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "old-clear".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/old-clear.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let clear_task = tokio::spawn(async move {
+        handle_clear(&old_handle, false, || async {
+            Ok(dummy_handle())
+        })
+        .await
+    });
+
+    let mut saw_confirm_shutdown = false;
+    let mut respond_to_clear = None;
+    for _ in 0..10 {
+        match timeout(Duration::from_millis(100), cmd_rx.recv()).await {
+            Ok(Some(SessionCommand::ConfirmShutdownWithReport { respond_to })) => {
+                saw_confirm_shutdown = true;
+                respond_to_clear = Some(respond_to);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_confirm_shutdown, "handle_clear must send ConfirmShutdownWithReport to outgoing session");
+    sleep(Duration::from_millis(50)).await;
+    assert!(!clear_task.is_finished(), "handle_clear must await outgoing session shutdown before completing");
+    let _ = respond_to_clear.unwrap().send(Ok(tools::ShutdownCleanupReport {
+        cleanup_unconfirmed_task_ids: vec!["orphan-clear-task".into()],
+        timed_out: false,
+    }));
+    let res = timeout(Duration::from_secs(2), clear_task)
+        .await
+        .expect("clear_task within timeout")
+        .expect("clear task join");
+    assert!(res.is_ok(), "handle_clear succeeded");
+
+    // 2. install_prepared_session awaits ConfirmShutdownWithReport
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let mut old_handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "old-replace".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/old-replace.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let (new_cmd_tx, new_cmd_rx) = mpsc::unbounded_channel();
+    drop(new_cmd_rx);
+    let (_new_event_tx, new_event_rx) = session_event_channel();
+    let new_handle = SessionHandle::from_parts(
+        new_cmd_tx,
+        new_event_rx,
+        "new-session".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/new-session.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let (_dummy_tx, dummy_rx) = session_event_channel();
+    let prepared = PreparedSession {
+        guard: crate::session_ui::UninstalledHandleGuard::capture(new_handle),
+        events: dummy_rx,
+        items: vec![],
+    };
+
+    let mut view = RecordingView::new();
+    let (_asks_tx, mut asks_rx) = mpsc::unbounded_channel();
+    let mut queue = PromptQueueView::default();
+    let mut active_ask = None;
+    let mut cancel_ack = None;
+    let mut compact_rx = None;
+    let mut rewind_rx = None;
+    let mut mcp_rx = None;
+    let mut mcp_cache = Vec::new();
+    let mut skills_rx = None;
+    let mut skill_toggle_rx = None;
+    let mut skills_cache = Vec::new();
+    let mut delete_rx = None;
+    let mut pending_line = None;
+    let mut pending_rewind = None;
+    let mut after_cancel = AfterCancel::None;
+    let (_event_tx2, mut events) = session_event_channel();
+
+    let install_task = tokio::spawn(async move {
+        crate::session_ui::install_prepared_session(
+            &mut old_handle,
+            &mut events,
+            &mut asks_rx,
+            &mut queue,
+            &mut active_ask,
+            &mut cancel_ack,
+            &mut compact_rx,
+            &mut rewind_rx,
+            &mut mcp_rx,
+            &mut mcp_cache,
+            &mut skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills_cache,
+            &mut delete_rx,
+            &mut pending_line,
+            &mut pending_rewind,
+            &mut after_cancel,
+            &mut view,
+            prepared,
+            None,
+        )
+        .await;
+        (old_handle, view)
+    });
+
+    let mut saw_confirm_shutdown = false;
+    let mut respond_to_replace = None;
+    for _ in 0..10 {
+        match timeout(Duration::from_millis(100), cmd_rx.recv()).await {
+            Ok(Some(SessionCommand::ConfirmShutdownWithReport { respond_to })) => {
+                saw_confirm_shutdown = true;
+                respond_to_replace = Some(respond_to);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_confirm_shutdown, "install_prepared_session must send ConfirmShutdownWithReport to outgoing session");
+    sleep(Duration::from_millis(50)).await;
+    assert!(!install_task.is_finished(), "install_prepared_session must await outgoing session shutdown");
+    let _ = respond_to_replace.unwrap().send(Ok(tools::ShutdownCleanupReport {
+        cleanup_unconfirmed_task_ids: vec!["orphan-replace-task".into()],
+        timed_out: false,
+    }));
+    let (final_handle, final_view) = timeout(Duration::from_secs(2), install_task)
+        .await
+        .expect("install_task within timeout")
+        .expect("join install_task");
+    assert_eq!(final_handle.session_id(), "new-session");
+    let systems = final_view.systems.lock().unwrap();
+    assert!(
+        systems.iter().any(|s| s.contains("orphan-replace-task")),
+        "view must receive warning about orphan-replace-task, got {systems:?}"
+    );
+}
+
+#[tokio::test]
+async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_not_echo_fake_user_on_wake() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+
+    let event = SessionEvent::TaskCompleted {
+        session_id: "test".into(),
+        task_id: "bg-task-1".into(),
+        tool_call_id: None,
+        label: "build".into(),
+        duration_ms: 120,
+        termination: tools::TerminationReason::Exited(0),
+        output_drain_incomplete: false,
+        cleanup_unconfirmed: false,
+        log_availability: tools::LogAvailability::Available,
+        summary: "build: Exited(0)".into(),
+    };
+
+    rt.apply_task_event(&event, &mut view);
+    let count1 = view.systems.lock().unwrap().len();
+    assert_eq!(count1, 1, "first TaskCompleted must emit one system line");
+
+    rt.apply_task_event(&event, &mut view);
+    let count2 = view.systems.lock().unwrap().len();
+    assert_eq!(count2, 1, "duplicate TaskCompleted must be deduplicated by reported_completed_tasks");
+
+    let restored_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+        notice_seq: 1,
+        delivery_id: "del-1".into(),
+        remaining_pending: 0,
+        summary: "bg-task-restored completed".into(),
+        entries: vec![protocol::BackgroundTaskNoticeEntry {
+            task_id: "bg-task-restored".into(),
+            label: "test".into(),
+            status: protocol::BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(50),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+    });
+    rt.seed_completed_tasks(&[restored_item.clone()]);
+    assert!(rt.reported_completed_tasks.contains("bg-task-restored"));
+
+    let event_restored = SessionEvent::TaskCompleted {
+        session_id: "test".into(),
+        task_id: "bg-task-restored".into(),
+        tool_call_id: None,
+        label: "test".into(),
+        duration_ms: 50,
+        termination: tools::TerminationReason::Exited(0),
+        output_drain_incomplete: false,
+        cleanup_unconfirmed: false,
+        log_availability: tools::LogAvailability::Available,
+        summary: "test: Exited(0)".into(),
+    };
+    rt.apply_task_event(&event_restored, &mut view);
+    assert_eq!(view.systems.lock().unwrap().len(), 1, "restored task must not emit completion line again");
+
+    let mut transcript = crate::tui::TranscriptModel::default();
+    transcript.replace_items(&[restored_item]);
+    let entries = transcript.entries();
+    assert_eq!(entries.len(), 1);
+    assert!(
+        matches!(entries[0], crate::tui::TranscriptEntry::BackgroundTaskNotice { .. }),
+        "restored BackgroundTaskNotice must become TranscriptEntry::BackgroundTaskNotice"
+    );
+    assert!(
+        !matches!(entries[0], crate::tui::TranscriptEntry::User { .. }),
+        "BackgroundTaskNotice must never be TranscriptEntry::User"
+    );
+
+    let wake_event = SessionEvent::BackgroundWakeStarted {
+        turn_id: "wake-turn-1".into(),
+        task_ids: vec!["bg-task-1".into()],
+    };
+    rt.apply_prompt_lifecycle(&wake_event, &mut view);
+    assert_eq!(view.turn_begun.load(Ordering::SeqCst), 1, "wake must begin turn");
+    assert!(view.users.lock().unwrap().is_empty(), "wake must NOT call echo_user");
+}
+

@@ -136,16 +136,25 @@ pub(crate) fn title(state: &RewindState, width: usize) -> String {
     }
 }
 
-pub(crate) fn render(state: &RewindState, inner_width: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(
+    state: &RewindState,
+    inner_width: usize,
+    warning: Option<&str>,
+) -> Vec<Line<'static>> {
     match state {
         RewindState::Picker { points, .. } => points
             .iter()
             .map(|pick| plain_selection_row(&pick.preview, inner_width))
             .collect(),
-        RewindState::Confirm { selected, .. } => vec![
-            selection_row("Yes", "", *selected == 0, inner_width, false),
-            selection_row("No", "", *selected == 1, inner_width, false),
-        ],
+        RewindState::Confirm { selected, .. } => {
+            let mut rows = Vec::new();
+            if let Some(w) = warning {
+                rows.push(plain_selection_row(w, inner_width));
+            }
+            rows.push(selection_row("Yes", "", *selected == 0, inner_width, false));
+            rows.push(selection_row("No", "", *selected == 1, inner_width, false));
+            rows
+        }
     }
 }
 
@@ -178,7 +187,7 @@ mod tests {
         }])
         .expect("rewind picker");
 
-        let rows = render(&overlay, 3);
+        let rows = render(&overlay, 3, None);
         let text: String = rows[0]
             .spans
             .iter()

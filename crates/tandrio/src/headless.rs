@@ -120,15 +120,35 @@ pub async fn run_headless(
             let _ = writeln!(stderr, "subagent {} {:?}", row.agent_id, row.status);
         }
     }
+    let mut exit_code = code;
     if let Err(err) = handle.shutdown_subagents().await {
         let target = crate::session_ui::subagent_failure_target(&err);
         let _ = writeln!(stderr, "subagent cleanup failed: {target}");
-        if code == 0 {
-            return 1;
+        if exit_code == 0 {
+            exit_code = 1;
         }
-        return code;
     }
-    code
+    match handle.shutdown_with_report().await {
+        Ok(report) => {
+            if !report.cleanup_unconfirmed_task_ids.is_empty() {
+                let _ = writeln!(
+                    stderr,
+                    "background task cleanup unconfirmed: {}",
+                    report.cleanup_unconfirmed_task_ids.join(", ")
+                );
+                if exit_code == 0 {
+                    exit_code = 1;
+                }
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "session shutdown failed: {err}");
+            if exit_code == 0 {
+                exit_code = 1;
+            }
+        }
+    }
+    exit_code
 }
 
 fn write_headless_event(
@@ -186,6 +206,9 @@ fn write_headless_event(
                 snapshot.agent_id, snapshot.status
             )?;
         }
+        SessionEvent::TaskStarted { .. }
+        | SessionEvent::TaskCompleted { .. }
+        | SessionEvent::BackgroundWakeStarted { .. } => {}
         // SubagentTranscript stays in this arm. Do not print the inner text or agent id.
         _ => {}
     }

@@ -64,6 +64,9 @@ pub trait SessionView: Send {
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
         let _ = tasks;
     }
+    fn set_rewind_background_warning(&mut self, warning: Option<String>) {
+        let _ = warning;
+    }
     fn bind_changes(&mut self, session_id: &str) {
         let _ = session_id;
     }
