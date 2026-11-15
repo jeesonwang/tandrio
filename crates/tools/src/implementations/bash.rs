@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::AtomicU64;
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -554,17 +553,16 @@ impl BashTool {
             completed_seq.clone(),
             self.tasks.clone(),
         );
-        let id = self.tasks.insert(BackgroundTask {
-            command: args.command.clone(),
+        let id = self.tasks.insert(BackgroundTask::new_with_handles(
+            args.command.clone(),
             pgid,
-            output: output.clone(),
+            output.clone(),
             status,
             notify,
-            waiter: Mutex::new(Some(waiter)),
-            pump: Mutex::new(None),
+            Some(waiter),
+            None,
             completed_seq,
-            active_waiters: Arc::new(AtomicUsize::new(0)),
-        });
+        ));
         let existing = output.lock().expect("task output").clone();
         ToolRunResult::new(true, background_prompt(&existing, &id), summary)
             .with_display(execute_display(&args.command, Some(id)))

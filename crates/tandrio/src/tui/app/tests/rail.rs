@@ -859,18 +859,7 @@ fn assert_following_bottom(v: &TuiView, bottom: &str, hidden: &str) {
 }
 
 fn registry_task(command: &str, output: Arc<Mutex<String>>, status: TaskStatus) -> BackgroundTask {
-    use std::sync::atomic::{AtomicU64, AtomicUsize};
-    BackgroundTask {
-        command: command.to_string(),
-        pgid: 1,
-        output,
-        status: Arc::new(Mutex::new(status)),
-        notify: Arc::new(tokio::sync::Notify::new()),
-        waiter: Mutex::new(None),
-        pump: Mutex::new(None),
-        completed_seq: Arc::new(AtomicU64::new(0)),
-        active_waiters: Arc::new(AtomicUsize::new(0)),
-    }
+    BackgroundTask::new_test(command.to_string(), 1, output, status)
 }
 
 #[test]

@@ -9,6 +9,7 @@ mod paths;
 mod permission;
 mod presentation;
 mod preview;
+pub mod process_group;
 mod registry;
 pub mod rules;
 mod schema;
@@ -67,6 +68,10 @@ pub use rules::{
     PolicyCompileError, PolicyEvaluation, PolicyVerdict, ReadGuardPhase, ReadPathGuard, RuleAction,
     RuleTool, SessionPolicy, ToolAccess, WritePathGuard,
 };
+pub use process_group::{
+    pgid_has_live_members, reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,
+    wait_leader_unreaped, ChildOwnershipGuard, LeaderExit, PgidCleanupOutcome,
+};
 pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, ShellState};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
@@ -76,7 +81,12 @@ pub use subagents::{
     SubagentWaitResult,
 };
 pub use tasks::{
-    BackgroundTask, KillOutcome, RunningTaskSnapshot, TaskRegistry, TaskSnapshot, TaskStatus,
+    BackgroundTask, CapacityError, KillOutcome, LogAvailability, OutputDrainState,
+    RunningTaskSnapshot, ShutdownCleanupReport, StopOrigin, TaskCompleteEvent, TaskEventSink,
+    TaskLifecycleEvent, TaskPhase, TaskRecordSnapshot, TaskRegistry, TaskReservation,
+    TaskSnapshot, TaskStartEvent, TaskStatus, TerminationReason, DEFAULT_PIPE_DRAIN,
+    MAX_ACTIVE_TASKS, MAX_COMPLETED_TASKS, MAX_UNDELIVERED_TASKS, REAP_TIMEOUT,
+    SHUTDOWN_BUDGET, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 pub use tool::{
     mutation_intent_for, permission_denied, CaptureStatus, ImageStore, MutationIntent,

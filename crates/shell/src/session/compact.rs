@@ -1796,17 +1796,11 @@ mod tests {
             test_wiring(),
         );
         let bridge = handle.test_bridge().expect("session bridge");
-        let id = bridge.tasks.insert(tools::BackgroundTask {
-            command: "cargo test".into(),
-            pgid: 1,
-            output: Arc::new(std::sync::Mutex::new(String::new())),
-            status: Arc::new(std::sync::Mutex::new(tools::TaskStatus::Running)),
-            notify: Arc::new(Notify::new()),
-            waiter: std::sync::Mutex::new(None),
-            pump: std::sync::Mutex::new(None),
-            completed_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            active_waiters: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        });
+        let id = bridge.tasks.insert_test_task(
+            "cargo test",
+            Arc::new(std::sync::Mutex::new(String::new())),
+            tools::TaskStatus::Running,
+        );
         seed_user_turns(&chat, 1, "a1").await;
         let (tx, rx) = oneshot::channel();
         handle.send(SessionCommand::Compact {
