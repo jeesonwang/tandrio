@@ -465,7 +465,7 @@ async fn background_bash_checkpoint_has_no_file_taint() {
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"sleep 30","background":true}"#,
+                r#"{"command":"sleep 30","block_until_ms":0}"#,
             )],
         ),
         completed_text("bg"),

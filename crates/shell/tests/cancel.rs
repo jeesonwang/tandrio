@@ -507,7 +507,7 @@ async fn cancel_persist_failure_is_error_not_cancelled() {
 async fn idle_shutdown_kills_and_reaps_background_tasks() {
     let args = serde_json::json!({
         "command": "printf '%s\\n' \"$$\" > bg.pid; sleep 30",
-        "background": true
+        "block_until_ms": 0
     })
     .to_string();
     let (sampler, _probe) = scripted_handle(vec![

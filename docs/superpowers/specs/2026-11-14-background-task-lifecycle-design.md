@@ -114,16 +114,15 @@ bash / 用户转后台
 
 | 输入 | 建议行为 |
 | --- | --- |
-| 未提供 `background`、`block_until_ms` 和正 `timeout` | 前台执行，默认总超时 120000ms；超时终止。 |
-| `background=true`，或 `block_until_ms=0`，未提供正 `timeout` | 立即返回任务 ID，默认没有总运行 deadline；受显式停止和会话关闭约束。 |
+| 未提供 `block_until_ms` 和正 `timeout` | 前台执行，默认总超时 120000ms；超时终止。 |
+| `block_until_ms=0`，未提供正 `timeout` | 立即返回任务 ID，默认没有总运行 deadline；受显式停止和会话关闭约束。 |
 | `block_until_ms>0`，未提供正 `timeout` | 最多前台等待该时间；仍在运行则返回任务 ID，不继承前台默认 120 秒 deadline。 |
 | 任一模式显式提供正 `timeout` | 从启动起计时，直到任务终态，包含转后台和输出收尾；最大 300000ms。deadline 先于等待期结束时终止并返回超时。 |
 | `timeout=0` | 与该行未提供正 `timeout` 相同：纯前台使用默认值；选择后台或等待后转后台时不设置总 deadline。 |
-| `background=true` 且 `block_until_ms>0` | 保持现有优先级：立即后台执行；工具说明明确写出该优先级。 |
 
 这是对现有 `block_until_ms>0` 隐式 deadline 的有意行为变更；需同步更新 `BashArgs` 的 `timeout` schema 描述（移除旧的“仅针对前台生效”文案）、模型提示、文档及依赖旧语义的测试。显式正 `timeout` 的含义不变。纯前台默认仍为 120 秒，本设计不引入 Grok `current` 的 30 秒默认自动转后台，也不把 15 秒预算说成超时前警告。
 
-为兼容已有调用习惯，`BashArgs` 通过自定义反序列化接收 `is_background` 作为 `background` 的输入别名，同时**公开 JSON Schema（`schemars`）只暴露 `background`、不泄露 `is_background` 别名**（对齐 `TaskOutputArgs` 已有别名隐藏约束测试）。同一次请求 JSON 对象中只要同时包含 `background` 和 `is_background` 键（即使其中一者显式为 `null`），即返回可理解的参数冲突错误，不静默二选一。其他已支持的参数别名（如 `get_task_output` 的 `task_id`、`timeout_ms`）保持同样策略。
+为保持调用接口简洁，`BashArgs` 不保留 `background` 参数及 `is_background` 别名，公开 JSON Schema 只保留 `block_until_ms`（`0` 即等价于立即后台，正值先等待再转后台）。其他已支持的参数别名（如 `get_task_output` 的 `task_id`、`timeout_ms`）保持各自策略。
 
 后台默认无总 deadline 是产品选择，不等于无资源限制：日志和任务数量按第 6、9 节受限；未来如增加后台运行时上限，必须单独命名并显式告知，不能把前台等待时间复用为该上限。
 
@@ -223,7 +222,7 @@ TUI 仅在同时满足以下条件时，精确匹配的 `Ctrl+B`（即无多余�
 
 第一阶段至少覆盖：
 
-1. 显式后台、`block_until_ms=0`、正等待值、纯前台、`timeout` 缺省／0／正数／上限、`is_background` 别名（含同时传 `null` 冲突报错与公开 Schema 隐藏别名）；用短时长证明转后台无隐式 120 秒 deadline、显式 deadline 仍生效。更新旧的“转后台保留默认 deadline”与旧 `timeout` Schema 文案预期。
+1. `block_until_ms=0`、正等待值、纯前台、`timeout` 缺省／0／正数／上限，以及公开 Schema 不包含 `background`/`is_background` 字段；用短时长证明转后台无隐式 120 秒 deadline、显式 deadline 仍生效。更新旧的“转后台保留默认 deadline”与旧 `timeout` Schema 文案预期。
 2. 成功、非零退出、信号、超时（明确 `TimedOut` 而非 `Killed`）、模型停止、UI 停止、关闭和 wait 错误分别产生唯一正确终态；快速完成先于启动结果时仍保证 `TaskStarted` 先于 `TaskCompleted`、`ToolOutputDelta` 不截断、自然退出与 `kill_task`/timeout 并发只由唯一收敛点产生一次终态和完成事件。
 3. 后代继承管道的前台／后台复现：deadline 在主 shell 退出后仍有效，2 秒收尾上限生效，`UserStopped`/`SessionClosed` 并发受控收尾不拖成 32×2 秒；reader、pump、取消、所有权意外失效和 `setsid` 脱离进程组不造成无限等待或误报已清理。另以前台和后台运行 `sleep 600 >/dev/null 2>&1 &`，验证主 shell 退出且管道立即 EOF 时，未提前收尸的 PGID 锚点保证同进程组剩余后代在完成事件和容量释放前被有界清理，最后才 `wait()` 回收 leader；所有权意外提前失效时不向失去可靠归属的旧 PGID 发信号并标记 `cleanup_unconfirmed`。
 4. 每个会话的任务完成行一次；模型空闲唤醒（不写伪 `User`、不分配 `prompt_index`）、忙时排队、多任务分批合并（仅实际列入者转 `Delivered`，溢出保持 `Pending` 分批续传）、真实用户优先、auto-wake 关闭后的下次输入交付；终态查询或 kill 结果已持久化时不重复唤醒，不破坏并发工具组配对。

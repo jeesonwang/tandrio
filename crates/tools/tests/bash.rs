@@ -62,7 +62,6 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
             command: command.to_string(),
             timeout,
             description: None,
-            background: None,
             block_until_ms: None,
         },
     )
@@ -222,7 +221,6 @@ async fn second_call_sees_cd_and_exported_var() {
                 command: format!("cd '{}' && export FOO=bar", nested.display()),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -235,7 +233,6 @@ async fn second_call_sees_cd_and_exported_var() {
                 command: "pwd; printf '%s' \"$FOO\"".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -319,7 +316,7 @@ async fn background_returns_task_id_without_waiting() {
         .call(
             ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
             "bash",
-            serde_json::json!({"command": "sleep 30", "background": true}),
+            serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
             "c-bg",
         )
         .await;
@@ -337,7 +334,7 @@ async fn background_bash_finished_display_includes_task_id() {
         .call(
             ToolContext::new(dir.path().to_path_buf(), CancellationToken::new()),
             "bash",
-            serde_json::json!({"command": "sleep 30", "background": true}),
+            serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
             "call-bg",
         )
         .await;
@@ -391,7 +388,7 @@ async fn get_task_output_snapshot_and_unknown() {
         .call(
             ctx(dir.path()),
             "bash",
-            serde_json::json!({"command":"sleep 30","background":true}),
+            serde_json::json!({"command":"sleep 30","block_until_ms":0}),
             "c",
         )
         .await;
@@ -449,7 +446,7 @@ async fn get_task_output_sees_output_while_background_task_still_running() {
             "bash",
             serde_json::json!({
                 "command": "printf 'hello-from-bg\\n'; sleep 30",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-live",
         )
@@ -488,7 +485,7 @@ async fn explicit_timeout_still_kills_immediate_background_task() {
         .call(
             ctx(dir.path()),
             "bash",
-            serde_json::json!({"command":"sleep 30","background":true,"timeout":200}),
+            serde_json::json!({"command":"sleep 30","block_until_ms":0,"timeout":200}),
             "c-timeout",
         )
         .await;
@@ -541,7 +538,6 @@ async fn bash_emits_output_deltas() {
                 command: "printf 'hello\\nworld\\n'".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -567,7 +563,6 @@ async fn bash_flushes_pending_bytes_at_eof() {
                 command: "printf 'no-newline'".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -593,7 +588,6 @@ async fn bash_emits_when_pending_reaches_512_bytes() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"a\"*600); sys.stdout.flush(); import time; time.sleep(0.2)'".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -622,7 +616,6 @@ async fn bash_streaming_preserves_utf8_across_512_byte_boundary() {
                 command: "python3 -c 'import sys; sys.stdout.write(\"a\"*511+\"中\")'".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -649,7 +642,6 @@ async fn bash_streaming_drops_chunks_instead_of_growing_a_slow_queue() {
                 command: "python3 -c 'print(\"x\\n\"*10000, end=\"\")'".into(),
                 timeout: Some(5_000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -674,7 +666,7 @@ async fn background_bash_keeps_emitting_after_returning_task_id() {
             "bash",
             serde_json::json!({
                 "command": "printf 'first\\n'; sleep 0.4; printf 'second\\n'",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-stream-bg",
         )
@@ -709,7 +701,7 @@ async fn get_task_output_does_not_replay_already_streamed_chunks() {
             "bash",
             serde_json::json!({
                 "command": "printf 'hello-streamed\\n'; sleep 30",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-no-replay",
         )
@@ -784,7 +776,7 @@ async fn kill_task_terminates_running_background_process() {
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > bg.pid; sleep 30",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-kill",
         )
@@ -849,7 +841,7 @@ async fn kill_task_already_exited() {
         .call(
             ctx(dir.path()),
             "bash",
-            serde_json::json!({"command": "true", "background": true}),
+            serde_json::json!({"command": "true", "block_until_ms": 0}),
             "c-done",
         )
         .await;
@@ -891,7 +883,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > first.pid; sleep 30",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-first",
         )
@@ -902,7 +894,7 @@ async fn kill_task_leaves_other_background_tasks_running() {
             "bash",
             serde_json::json!({
                 "command": "printf '%s\\n' \"$$\" > second.pid; sleep 30",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-second",
         )
@@ -953,7 +945,7 @@ async fn kill_task_unblocks_waiting_get_task_output() {
         .call(
             ctx(dir.path()),
             "bash",
-            serde_json::json!({"command": "sleep 30", "background": true}),
+            serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
             "c-wait",
         )
         .await;
@@ -1008,7 +1000,7 @@ async fn kill_task_wait_unblocks_only_after_sigkill_when_term_ignored() {
             "bash",
             serde_json::json!({
                 "command": "trap '' TERM; printf '%s\\n' \"$$\" > bg.pid; while true; do sleep 1; done",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-trap",
         )
@@ -1092,7 +1084,7 @@ async fn get_task_output_accepts_grok_build_aliases() {
         .call(
             ctx(dir.path()),
             "bash",
-            serde_json::json!({"command": "sleep 30", "background": true}),
+            serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
             "c-alias",
         )
         .await;
@@ -1140,7 +1132,7 @@ async fn get_task_output_wait_all_multiple_task_ids() {
             "bash",
             serde_json::json!({
                 "command": "printf one",
-                "background": true
+                "block_until_ms": 0
             }),
             "w-multi-a",
         )
@@ -1151,7 +1143,7 @@ async fn get_task_output_wait_all_multiple_task_ids() {
             "bash",
             serde_json::json!({
                 "command": "printf two",
-                "background": true
+                "block_until_ms": 0
             }),
             "w-multi-b",
         )
@@ -1258,7 +1250,7 @@ mod task_display {
             .call(
                 ctx(session.dir.path()),
                 "bash",
-                serde_json::json!({"command": command, "background": true}),
+                serde_json::json!({"command": command, "block_until_ms": 0}),
                 "c-task-display",
             )
             .await
@@ -1340,7 +1332,7 @@ mod task_display {
             .call(
                 ctx(dir.path()),
                 "bash",
-                serde_json::json!({"command": "sleep 30", "background": true}),
+                serde_json::json!({"command": "sleep 30", "block_until_ms": 0}),
                 "c-kill-display",
             )
             .await;
@@ -1363,7 +1355,7 @@ mod task_display {
             .call(
                 ctx(dir.path()),
                 "bash",
-                serde_json::json!({"command": "true", "background": true}),
+                serde_json::json!({"command": "true", "block_until_ms": 0}),
                 "c-exited-display",
             )
             .await;
@@ -1394,13 +1386,20 @@ mod task_display {
 }
 
 #[test]
-fn bash_schema_hides_is_background_alias_and_rejects_dual_key_including_null() {
+fn bash_schema_omits_background_and_is_background_exposes_block_until_ms() {
     let schema = tools::generate_schema::<BashArgs>();
     let props = schema
         .get("properties")
         .and_then(|p| p.as_object())
         .expect("properties");
-    assert!(props.contains_key("background"), "schema must contain 'background'");
+    assert!(
+        props.contains_key("block_until_ms"),
+        "schema must contain 'block_until_ms'"
+    );
+    assert!(
+        !props.contains_key("background"),
+        "schema must NOT contain 'background'"
+    );
     assert!(
         !props.contains_key("is_background"),
         "schema must NOT contain 'is_background'"
@@ -1411,38 +1410,6 @@ fn bash_schema_hides_is_background_alias_and_rejects_dual_key_including_null() {
         !timeout_desc.contains("enforced for foreground commands only"),
         "timeout description must remove legacy foreground-only phrasing: {timeout_desc}"
     );
-
-    // Reject when both 'background' and 'is_background' appear, even if one is null:
-    let dual1 = serde_json::json!({
-        "command": "x",
-        "background": true,
-        "is_background": null
-    });
-    let err1 = serde_json::from_value::<BashArgs>(dual1).unwrap_err();
-    assert!(
-        err1.to_string().to_lowercase().contains("background"),
-        "expected conflict error: {err1}"
-    );
-
-    let dual2 = serde_json::json!({
-        "command": "x",
-        "background": null,
-        "is_background": false
-    });
-    let err2 = serde_json::from_value::<BashArgs>(dual2).unwrap_err();
-    assert!(
-        err2.to_string().to_lowercase().contains("background"),
-        "expected conflict error: {err2}"
-    );
-
-    // Accept is_background alone:
-    let single = serde_json::json!({
-        "command": "x",
-        "is_background": true
-    });
-    let parsed: BashArgs =
-        serde_json::from_value(single).expect("is_background should deserialize");
-    assert_eq!(parsed.background, Some(true));
 }
 
 #[tokio::test]
@@ -1542,7 +1509,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         out_fg.prompt_text
     );
 
-    // 2. Background mode: sh -c 'sleep 1.2 &' with background: true, timeout: 100
+    // 2. Background mode: sh -c 'sleep 1.2 &' with block_until_ms: 0, timeout: 100
     let start_bg = Instant::now();
     let started_bg = bridge
         .call(
@@ -1550,7 +1517,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
             "bash",
             serde_json::json!({
                 "command": "sh -c 'sleep 1.2 &'",
-                "background": true,
+                "block_until_ms": 0,
                 "timeout": 100
             }),
             "c-bg-descendant",
@@ -1599,7 +1566,6 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
                 command: "trap '' TERM; (while true; do sleep 1; done) & exit 0".to_string(),
                 timeout: Some(5000),
                 description: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -1651,7 +1617,7 @@ async fn bash_natural_exit_eof_with_detached_pgid_grandchild_terminates_sleep_be
         .call(
             ctx(dir.path()),
             "bash",
-            serde_json::json!({"command": cmd_bg, "background": true}),
+            serde_json::json!({"command": cmd_bg, "block_until_ms": 0}),
             "c-bg-detached",
         )
         .await;
@@ -1720,7 +1686,7 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
             "bash",
             serde_json::json!({
                 "command": "python3 -c 'import sys; sys.stdout.write(\"A\" * 70000 + \"\\n\" + \"B\" * 50000 + \"\\n\")'",
-                "background": true
+                "block_until_ms": 0
             }),
             "c-large-output",
         )

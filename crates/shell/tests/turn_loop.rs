@@ -4564,7 +4564,7 @@ async fn background_bash_deltas_keep_name_bash_after_task_id() {
                 vec![tool_call(
                     "c1",
                     "bash",
-                    r#"{"command":"printf 'first-chunk\n'; sleep 0.5; printf 'later-chunk\n'","background":true}"#,
+                    r#"{"command":"printf 'first-chunk\n'; sleep 0.5; printf 'later-chunk\n'","block_until_ms":0}"#,
                 )],
             ),
             completed_text("done"),
@@ -4629,7 +4629,7 @@ async fn structured_display_on_background_bash_tool_finished() {
                 vec![tool_call(
                     "c1",
                     "bash",
-                    r#"{"command":"sleep 30","background":true}"#,
+                    r#"{"command":"sleep 30","block_until_ms":0}"#,
                 )],
             ),
             completed_text("done"),

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -30,17 +29,8 @@ fn schema_default_timeout_ms() -> Option<u64> {
     Some(120_000)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 pub struct BashArgs {
-    pub command: String,
-    pub timeout: Option<u64>,
-    pub description: Option<String>,
-    pub background: Option<bool>,
-    pub block_until_ms: Option<u64>,
-}
-
-#[derive(Deserialize, JsonSchema)]
-struct CanonicalBashArgs {
     #[schemars(description = "The bash command to run.")]
     pub command: String,
     #[serde(
@@ -57,63 +47,15 @@ struct CanonicalBashArgs {
         description = "One sentence explanation as to why this command needs to be run and how it contributes to the goal."
     )]
     pub description: Option<String>,
-    #[serde(default)]
-    #[schemars(
-        description = "Set to true for long-running commands that should run in the background (e.g., dev servers, long builds). Returns a task id immediately while the command keeps running in the background. Check on it later with the get_task_output tool. You do not need to use '&' at the end of the command when using this parameter."
-    )]
-    pub background: Option<bool>,
     #[serde(
         default,
         deserialize_with = "crate::serde_lenient::deserialize_lenient_option_u64"
     )]
     #[schemars(
         with = "crate::schema::IntegerSchema",
-        description = "Wait this long then background if running. 0 is same as background=true. If background=true is set, immediate background takes priority."
+        description = "Wait up to this many milliseconds before moving the command to the background if it is still running. Set to 0 to start in the background immediately without waiting (returns a task id; check it later with get_task_output). Do not append '&' to the command."
     )]
     pub block_until_ms: Option<u64>,
-}
-
-impl<'de> Deserialize<'de> for BashArgs {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let mut value = serde_json::Value::deserialize(deserializer)?;
-        let obj = value
-            .as_object_mut()
-            .ok_or_else(|| serde::de::Error::custom("expected a JSON object for BashArgs"))?;
-
-        if obj.contains_key("background") && obj.contains_key("is_background") {
-            return Err(serde::de::Error::custom(
-                "cannot specify both 'background' and 'is_background'",
-            ));
-        }
-
-        if let Some(bg) = obj.remove("is_background") {
-            obj.insert("background".to_string(), bg);
-        }
-
-        let canonical: CanonicalBashArgs = serde_json::from_value(value)
-            .map_err(|e| serde::de::Error::custom(e.to_string()))?;
-
-        Ok(BashArgs {
-            command: canonical.command,
-            timeout: canonical.timeout,
-            description: canonical.description,
-            background: canonical.background,
-            block_until_ms: canonical.block_until_ms,
-        })
-    }
-}
-
-impl JsonSchema for BashArgs {
-    fn schema_name() -> Cow<'static, str> {
-        CanonicalBashArgs::schema_name()
-    }
-
-    fn json_schema(gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        CanonicalBashArgs::json_schema(gen)
-    }
 }
 
 pub struct BashTool {
@@ -704,15 +646,14 @@ impl Tool for BashTool {
          - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks have no implicit timeout; explicit positive timeout applies end-to-end.\n\
          - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
          - Output exceeding 32768 bytes is truncated in the middle.\n\
-         - `background=true`: returns task id immediately, manages lifetime without '&'. Check with get_task_output.\n\
-         - `block_until_ms`: waits then backgrounds if still running. 0 is same as background=true. If both are set, immediate background takes priority.\n\
+         - `block_until_ms`: set to 0 to return task id immediately and manage lifetime in the background without '&', or a positive value to wait first then background if still running. Check with get_task_output.\n\
          - Concurrency: background tasks release execution lock; subsequent tools run concurrently."
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let summary = summary(&args);
-        let immediate_bg = args.background == Some(true) || args.block_until_ms == Some(0);
-        let has_wait = !immediate_bg && args.block_until_ms.is_some_and(|ms| ms > 0);
+        let immediate_bg = args.block_until_ms == Some(0);
+        let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);
         let timeout_ms = match args.timeout {
             Some(t) if t > 0 => Some(t.min(300_000)),
             _ if !immediate_bg && !has_wait => Some(120_000),

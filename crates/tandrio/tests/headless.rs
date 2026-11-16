@@ -522,7 +522,7 @@ async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout()
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"printf 'headless-bg-done\n'","background":true}"#,
+                r#"{"command":"printf 'headless-bg-done\n'","block_until_ms":0}"#,
             )],
         ),
         completed_text("background task launched successfully"),

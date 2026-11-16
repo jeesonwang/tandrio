@@ -2946,7 +2946,7 @@ mod tests {
     }
 
     fn bash_background_script(command: &str, call_id: &str) -> ScriptedResponse {
-        let arguments = serde_json::json!({ "command": command, "background": true }).to_string();
+        let arguments = serde_json::json!({ "command": command, "block_until_ms": 0 }).to_string();
         ScriptedResponse::Events(vec![SamplingEvent::Completed {
             request_id: String::new(),
             response: ConversationResponse::assistant(

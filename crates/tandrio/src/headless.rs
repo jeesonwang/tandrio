@@ -442,7 +442,7 @@ mod tests {
         .to_string();
         let bash = serde_json::json!({
             "command": "sleep 30",
-            "background": true,
+            "block_until_ms": 0,
         })
         .to_string();
         vec![

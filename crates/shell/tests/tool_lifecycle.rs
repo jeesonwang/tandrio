@@ -1096,7 +1096,7 @@ async fn background_bash_finishes_while_pump_still_emits_deltas() {
     let calls = vec![tool_call(
         "a",
         "bash",
-        r#"{"command":"printf 'one\n'; sleep 0.4; printf 'two\n'","background":true}"#,
+        r#"{"command":"printf 'one\n'; sleep 0.4; printf 'two\n'","block_until_ms":0}"#,
     )];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut events = Vec::new();
@@ -1258,7 +1258,7 @@ async fn fast_background_command_emits_task_started_before_task_completed_and_pr
     let calls = vec![tool_call(
         "call-1",
         "bash",
-        r#"{"command":"printf 'fast-out\\n'","background":true}"#,
+        r#"{"command":"printf 'fast-out\\n'","block_until_ms":0}"#,
     )];
     let exec = tokio::spawn(async move { run_tool_calls(calls, &ctx, &cancel).await });
     let mut saw_started = false;
@@ -1310,7 +1310,7 @@ async fn background_bash_marks_checkpoint_taint_background_task() {
     .await;
     let cancel = CancellationToken::new();
 
-    // 1. Explicit background=true
+    // 1. Immediate background via block_until_ms=0
     ctx.rewind.begin_prompt(1);
     assert!(
         !ctx.rewind.open_taints().unwrap_or_default().contains(&CheckpointTaint::BackgroundTask),
@@ -1319,7 +1319,7 @@ async fn background_bash_marks_checkpoint_taint_background_task() {
     let calls = vec![tool_call(
         "call-bg",
         "bash",
-        r#"{"command":"sleep 0.2","background":true}"#,
+        r#"{"command":"sleep 0.2","block_until_ms":0}"#,
     )];
     let _ = run_tool_calls(calls, &ctx, &cancel).await;
     assert!(

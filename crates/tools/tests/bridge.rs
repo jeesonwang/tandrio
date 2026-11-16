@@ -214,7 +214,6 @@ async fn bash_registry_transfer_hands_over_process_output_and_private_state_file
                     command: "cd /tmp && echo step1 && sleep 60".into(),
                     description: Some("slow foreground".into()),
                     timeout: None,
-                    background: None,
                     block_until_ms: None,
                 },
             )
@@ -344,7 +343,6 @@ async fn transfer_rejects_cleanly_on_capacity_limit_without_killing_foreground()
                     command: "sleep 0.2 && echo cap_ok".into(),
                     description: None,
                     timeout: None,
-                    background: None,
                     block_until_ms: None,
                 },
             )
@@ -411,7 +409,6 @@ async fn transfer_race_with_exit_and_post_transfer_foreground_cancel_isolated() 
                 command: "echo fast_exit".into(),
                 description: None,
                 timeout: None,
-                background: None,
                 block_until_ms: None,
             },
         )
@@ -453,7 +450,6 @@ async fn transfer_race_with_exit_and_post_transfer_foreground_cancel_isolated() 
                     command: "sleep 60".into(),
                     description: None,
                     timeout: None,
-                    background: None,
                     block_until_ms: None,
                 },
             )
@@ -524,7 +520,6 @@ async fn foreground_bash_timeout_and_cancel_emit_foreground_cleared() {
                     command: "sleep 30".into(),
                     description: None,
                     timeout: None,
-                    background: None,
                     block_until_ms: None,
                 },
             )
@@ -559,7 +554,6 @@ async fn foreground_bash_timeout_and_cancel_emit_foreground_cleared() {
                 command: "sleep 30".into(),
                 description: None,
                 timeout: Some(50),
-                background: None,
                 block_until_ms: None,
             },
         )

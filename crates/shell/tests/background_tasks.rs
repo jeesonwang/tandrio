@@ -1,7 +1,7 @@
 //! Phase 1 End-to-End Integration Verification Suite for Background Task Lifecycle.
 //!
 //! Covers all 8 shell/E2E milestone scenarios from Task 10 brief Step 1:
-//! 1. Mode matrix (background=true, block_until_ms=0, block_until_ms>0, timeout, is_background conflict)
+//! 1. Mode matrix (block_until_ms=0, block_until_ms>0, timeout, schema excludes background/is_background)
 //! 2. All terminal reasons & natural exit vs kill_task race
 //! 3. Descendant pipe hold, drain cap, UserStopped drain, concurrent shutdown, sleep 600 & setsid
 //! 4. TaskStarted before TaskCompleted + zero lost ToolOutputDelta on fast background commands
@@ -136,18 +136,18 @@ async fn spawn_session_with_wiring(
 
 // ============================================================================
 // Group 1: Mode matrix
-// (background=true, block_until_ms=0, block_until_ms>0, timeout, is_background conflict)
+// (block_until_ms=0, block_until_ms>0, timeout, schema excludes background/is_background)
 // ============================================================================
 
 #[tokio::test]
-async fn item1_mode_matrix_background_true() {
+async fn item1_mode_matrix_block_until_zero_events() {
     let s = spawn_session(vec![
         completed_with_calls(
             "",
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"printf 'bg-ok\n'; sleep 0.05","background":true}"#,
+                r#"{"command":"printf 'bg-ok\n'; sleep 0.05","block_until_ms":0}"#,
             )],
         ),
         completed_text("started bg"),
@@ -267,7 +267,7 @@ async fn item1_mode_matrix_explicit_timeout() {
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"sleep 10","background":true,"timeout":100}"#,
+                r#"{"command":"sleep 10","block_until_ms":0,"timeout":100}"#,
             )],
         ),
         completed_text("started with timeout"),
@@ -293,53 +293,16 @@ async fn item1_mode_matrix_explicit_timeout() {
     assert!(saw_timed_out, "TaskCompleted must report TimedOut when timeout exceeded");
 }
 
-#[tokio::test]
-async fn item1_mode_matrix_is_background_conflict_error() {
-    let s = spawn_session(vec![
-        completed_with_calls(
-            "",
-            vec![tool_call(
-                "c1",
-                "bash",
-                r#"{"command":"echo test","background":true,"is_background":true}"#,
-            )],
-        ),
-        completed_text("handled conflict"),
-    ])
-    .await;
-
-    let outcome = prompt_and_wait(&s.handle, "p1", "test conflict").await;
-    assert_eq!(outcome, TurnOutcome::Completed { final_text: "handled conflict".into() });
-
-    let items = s.handle.items().await.unwrap();
-    let tool_res = items
-        .iter()
-        .find(|item| matches!(item, ConversationItem::ToolResult(_)))
-        .expect("ToolResult should be present");
-
-    if let ConversationItem::ToolResult(tr) = tool_res {
-        assert_eq!(tr.ok, Some(false), "Parameter conflict must return tool error");
-        assert_eq!(tr.content, "invalid arguments");
-    }
-
-    // Direct serde error provides detailed dual-key conflict message
-    let err = serde_json::from_str::<tools::implementations::bash::BashArgs>(
-        r#"{"command":"echo test","background":true,"is_background":true}"#,
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string().contains("both 'background' and 'is_background'"),
-        "Error message must specify dual key collision: {err}"
-    );
-
-    let err_null = serde_json::from_str::<tools::implementations::bash::BashArgs>(
-        r#"{"command":"echo test","background":true,"is_background":null}"#,
-    )
-    .unwrap_err();
-    assert!(
-        err_null.to_string().contains("both 'background' and 'is_background'"),
-        "Error message must reject null dual key collision: {err_null}"
-    );
+#[test]
+fn item1_mode_matrix_schema_omits_background_and_is_background() {
+    let schema = tools::generate_schema::<tools::implementations::bash::BashArgs>();
+    let props = schema
+        .get("properties")
+        .and_then(|p| p.as_object())
+        .expect("BashArgs schema must have properties");
+    assert!(props.contains_key("block_until_ms"), "schema must expose block_until_ms");
+    assert!(!props.contains_key("background"), "schema must omit background");
+    assert!(!props.contains_key("is_background"), "schema must omit is_background");
 }
 
 // ============================================================================
@@ -353,7 +316,7 @@ async fn item2_all_terminal_reasons_exited_zero() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c1", "bash", r#"{"command":"exit 0","background":true}"#)],
+                vec![tool_call("c1", "bash", r#"{"command":"exit 0","block_until_ms":0}"#)],
             ),
             completed_text("t1 started"),
         ],
@@ -385,7 +348,7 @@ async fn item2_all_terminal_reasons_exited_nonzero() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c2", "bash", r#"{"command":"exit 42","background":true}"#)],
+                vec![tool_call("c2", "bash", r#"{"command":"exit 42","block_until_ms":0}"#)],
             ),
             completed_text("t2 started"),
         ],
@@ -417,7 +380,7 @@ async fn item2_all_terminal_reasons_signaled() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c_sig", "bash", r#"{"command":"kill -9 $$","background":true}"#)],
+                vec![tool_call("c_sig", "bash", r#"{"command":"kill -9 $$","block_until_ms":0}"#)],
             ),
             completed_text("sig started"),
         ],
@@ -449,7 +412,7 @@ async fn item2_all_terminal_reasons_user_stopped() {
         vec![
             completed_with_calls(
                 "",
-                vec![tool_call("c3", "bash", r#"{"command":"sleep 30","background":true}"#)],
+                vec![tool_call("c3", "bash", r#"{"command":"sleep 30","block_until_ms":0}"#)],
             ),
             completed_text("t3 started"),
         ],
@@ -489,7 +452,7 @@ async fn item2_model_stopped_via_kill_task_tool() {
     let s = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "bash", r#"{"command":"sleep 30","background":true}"#)],
+            vec![tool_call("c1", "bash", r#"{"command":"sleep 30","block_until_ms":0}"#)],
         ),
         completed_text("bg started"),
     ])
@@ -514,7 +477,7 @@ async fn item2_natural_exit_vs_kill_task_race_single_convergence_and_already_exi
     let s = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "bash", r#"{"command":"printf 'fast\n'","background":true}"#)],
+            vec![tool_call("c1", "bash", r#"{"command":"printf 'fast\n'","block_until_ms":0}"#)],
         ),
         completed_text("fast started"),
     ])
@@ -564,7 +527,7 @@ async fn item3_descendant_pipe_hold_respects_drain_cap() {
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"sh -c '(sleep 0.1) & exit 0'","background":true}"#,
+                r#"{"command":"sh -c '(sleep 0.1) & exit 0'","block_until_ms":0}"#,
             )],
         ),
         completed_text("pipe hold started"),
@@ -597,7 +560,7 @@ async fn item3_user_stopped_drain_completes_within_budget() {
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"sh -c 'trap \"\" TERM; sleep 10'","background":true}"#,
+                r#"{"command":"sh -c 'trap \"\" TERM; sleep 10'","block_until_ms":0}"#,
             )],
         ),
         completed_text("trap started"),
@@ -670,7 +633,7 @@ async fn item3_natural_exit_terminates_pgid_descendant_sleep_600() {
     let s2 = spawn_session(vec![
         completed_with_calls(
             "",
-            vec![tool_call("c1", "bash", &serde_json::json!({"command": cmd, "background": true}).to_string())],
+            vec![tool_call("c1", "bash", &serde_json::json!({"command": cmd, "block_until_ms": 0}).to_string())],
         ),
         completed_text("sleep launched"),
     ])
@@ -743,7 +706,7 @@ async fn item4_task_started_before_task_completed_and_zero_lost_deltas() {
             vec![tool_call(
                 "c1",
                 "bash",
-                r#"{"command":"printf 'delta-line-1\ndelta-line-2\n'","background":true}"#,
+                r#"{"command":"printf 'delta-line-1\ndelta-line-2\n'","block_until_ms":0}"#,
             )],
         ),
         completed_text("fast done"),
