@@ -31,7 +31,7 @@ use self::selection::*;
 pub(crate) use self::style::compose_style;
 use self::style::*;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, stdout, Stdout};
 use std::panic;
 use std::path::{Path, PathBuf};
@@ -351,6 +351,7 @@ pub struct TuiView {
     subagent_view: Option<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::SubagentControl>>,
     modal_pointer_capture: bool,
+    pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
     #[cfg(test)]
     draw_count: usize,
 }
@@ -492,6 +493,7 @@ impl TuiView {
             subagent_view: None,
             subagent_reader: None,
             modal_pointer_capture: false,
+            active_spawned_foreground_bashes: BTreeSet::new(),
             #[cfg(test)]
             draw_count: 0,
         }

@@ -21,6 +21,12 @@ impl TuiView {
     }
 
     pub(super) fn handle_input_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        let is_exact_ctrl_b = (key.code == KeyCode::Char('\u{0002}') && key.modifiers.is_empty())
+            || (matches!(key.code, KeyCode::Char('b' | 'B'))
+                && key.modifiers == KeyModifiers::CONTROL);
+        if is_exact_ctrl_b && self.can_ctrl_b_background() {
+            return Some(InputEvent::BackgroundActiveBash);
+        }
         if self.apply_readline_key(&key) {
             return None;
         }

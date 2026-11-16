@@ -396,6 +396,25 @@ impl SessionRuntime {
                 }
                 None
             }
+            InputEvent::BackgroundActiveBash => {
+                match self.handle.background_active_bash().await {
+                    Ok(task_id) => {
+                        view.toast(
+                            &format!("backgrounded task {task_id}"),
+                            Duration::from_secs(3),
+                            ToastKind::Info,
+                        );
+                    }
+                    Err(err) => {
+                        view.toast(
+                            &format!("failed to background bash: {err}"),
+                            Duration::from_secs(3),
+                            ToastKind::Danger,
+                        );
+                    }
+                }
+                None
+            }
             InputEvent::CtrlC {
                 queue_edit_aborted,
                 editing_prompt_id,

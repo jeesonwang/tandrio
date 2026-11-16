@@ -18,7 +18,8 @@ use crate::session_ui::{
     StatusSnapshot, TerminalEvents, UiOperation,
 };
 use crate::settings_menu::SettingId;
-use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind};
+use crate::tui::{NullView, SessionView, SkillSlashEntry, SystemKind, ToastKind, TuiView};
+use crossterm::event::{KeyCode, KeyModifiers};
 use crate::ui::{
     ComposerDraft, OverlayAck, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
 };
@@ -8632,5 +8633,116 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     // When panel is closed, TaskStarted does NOT trigger overlay refresh
     rt.apply_task_lifecycle_event(&start_event, &mut view).await;
     assert_eq!(view.tasks_overlays.lock().unwrap().len(), count_refreshes, "TaskStarted while panel closed must not refresh overlay");
+}
+
+#[tokio::test]
+async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill() {
+    let mut rt = test_runtime();
+    let mut view = TuiView::headless_for_test(100, 24);
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let active_session_id = "session-ctrl-b";
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        active_session_id.into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    rt.handle = handle;
+
+    let killed = Arc::new(Mutex::new(Vec::new()));
+    let killed_clone = killed.clone();
+    let transfer_called = Arc::new(AtomicBool::new(false));
+    let transfer_clone = transfer_called.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    transfer_clone.store(true, Ordering::SeqCst);
+                    let _ = respond_to.send(Ok("task-ctrl-b-1".into()));
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(vec![tools::TaskRecordSnapshot {
+                        id: "task-ctrl-b-1".into(),
+                        tool_call_id: Some("call-bg-1".into()),
+                        owner_session_id: Some("session-ctrl-b".into()),
+                        command: "sleep 600".into(),
+                        description: Some("Slow task".into()),
+                        cwd: None,
+                        started_at_ms: 1000,
+                        finished_at_ms: None,
+                        phase: tools::TaskPhase::Running,
+                        termination: None,
+                        cleanup_unconfirmed: false,
+                        output_drain_incomplete: false,
+                        log_availability: tools::LogAvailability::Available,
+                        output_bytes: 128,
+                        tail_preview: "running...".into(),
+                        needs_model_delivery: false,
+                        origin_branch_active: true,
+                    }]));
+                }
+                SessionCommand::ReadTaskLogPage { task_id, offset, length: _, respond_to } => {
+                    let _ = respond_to.send(Ok(tools::TaskLogPage {
+                        task_id,
+                        offset,
+                        next_offset: offset + 128,
+                        total_log_bytes: 128,
+                        total_stream_bytes: 128,
+                        content: "task output live".into(),
+                        eof: false,
+                        completed: false,
+                        log_availability: tools::LogAvailability::Available,
+                        integrity_note: None,
+                    }));
+                }
+                SessionCommand::KillSessionTask { task_id, respond_to } => {
+                    killed_clone.lock().unwrap().push(task_id);
+                    let _ = respond_to.send(Ok(tools::KillOutcome::Killed));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // 1. Simulate foreground bash spawning
+    let spawn_ev = SessionEvent::ForegroundBashSpawned {
+        call_id: "call-bg-1".into(),
+    };
+    view.apply_event(&spawn_ev);
+
+    // 2. Drive real TuiView keystroke Ctrl+B
+    let ev = view.handle_crossterm(crate::tui::test_support::key_mod(
+        KeyCode::Char('b'),
+        KeyModifiers::CONTROL,
+    ));
+    assert_eq!(ev, Some(InputEvent::BackgroundActiveBash));
+
+    // 3. Dispatch BackgroundActiveBash in SessionUI
+    let res = rt.dispatch_input(ev.unwrap(), &mut view).await;
+    assert_eq!(res, None);
+    assert!(transfer_called.load(Ordering::SeqCst), "SessionHandle::background_active_bash must be called");
+
+    // Simulate ForegroundBashCleared after transfer
+    let clear_ev = SessionEvent::ForegroundBashCleared {
+        call_id: "call-bg-1".into(),
+    };
+    view.apply_event(&clear_ev);
+    assert!(!view.can_ctrl_b_background(), "can_ctrl_b_background is false once cleared");
+
+    // 4. Inspect via /tasks overlay
+    let _ = rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
+    assert!(view.overlay_open(OverlayKind::Tasks));
+
+    // 5. Select log page
+    let _ = rt.dispatch_input(InputEvent::TasksSelectPage { task_id: "task-ctrl-b-1".into(), offset: 0 }, &mut view).await;
+
+    // 6. Kill task from overlay
+    let _ = rt.dispatch_input(InputEvent::TasksKill { task_id: "task-ctrl-b-1".into() }, &mut view).await;
+    assert!(killed.lock().unwrap().contains(&"task-ctrl-b-1".to_string()));
 }
 

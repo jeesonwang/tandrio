@@ -222,6 +222,12 @@ impl SessionView for TuiView {
             upsert_subagent(&mut self.subagents, snapshot.clone());
             self.note_subagent_unloaded(snapshot);
         }
+        if let SessionEvent::ForegroundBashSpawned { call_id } = event {
+            self.foreground_bash_spawned(call_id);
+        }
+        if let SessionEvent::ForegroundBashCleared { call_id } = event {
+            self.foreground_bash_cleared(call_id);
+        }
         let now = Instant::now();
         let child_permission = self
             .permission
@@ -528,6 +534,22 @@ impl SessionView for TuiView {
         self.geometry.header_hits.clear();
         self.geometry.body_hits.clear();
         self.anchor = None;
+        self.active_spawned_foreground_bashes.clear();
+        self.dirty = true;
+    }
+
+    fn foreground_bash_spawned(&mut self, call_id: &str) {
+        self.active_spawned_foreground_bashes.insert(call_id.to_string());
+        self.dirty = true;
+    }
+
+    fn foreground_bash_cleared(&mut self, call_id: &str) {
+        self.active_spawned_foreground_bashes.remove(call_id);
+        self.dirty = true;
+    }
+
+    fn reset_for_session(&mut self) {
+        self.active_spawned_foreground_bashes.clear();
         self.dirty = true;
     }
 

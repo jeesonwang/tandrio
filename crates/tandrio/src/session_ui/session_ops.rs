@@ -687,6 +687,7 @@ pub(crate) fn apply_replaced_session_to_view(
     view.clear_todos();
     view.replace_items(items);
     view.reset_usage();
+    view.reset_for_session();
     view.set_ui_operation(None);
     view.set_session_replace_pending(false);
 }

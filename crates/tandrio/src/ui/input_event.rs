@@ -94,6 +94,7 @@ pub enum InputEvent {
     TasksKill {
         task_id: String,
     },
+    BackgroundActiveBash,
     CtrlC {
         queue_edit_aborted: bool,
         editing_prompt_id: Option<String>,

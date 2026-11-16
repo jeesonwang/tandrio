@@ -19,7 +19,7 @@ mod sticky;
 mod syntax_highlight;
 mod terminal_output;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 mod text_element;
 mod text_selection;
 mod theme;

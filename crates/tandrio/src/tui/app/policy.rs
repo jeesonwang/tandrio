@@ -147,4 +147,29 @@ impl TuiView {
         self.sync_queue_card_slot();
         self.dirty = true;
     }
+
+    pub(crate) fn can_ctrl_b_background(&self) -> bool {
+        if self.modal_overlay_open() || self.permission.is_some() {
+            return false;
+        }
+        if self.focus != Focus::Input {
+            return false;
+        }
+        if self.slash_card_open() || self.mention_card_open() {
+            return false;
+        }
+        if self.editing_queue.is_some() {
+            return false;
+        }
+        if !self.input.is_empty() {
+            return false;
+        }
+        if self.subagent_view.is_some() {
+            return false;
+        }
+        if self.active_spawned_foreground_bashes.len() != 1 {
+            return false;
+        }
+        true
+    }
 }

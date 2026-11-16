@@ -2629,3 +2629,203 @@ async fn clipboard_read_timeout_does_not_store() {
         "a late read must not store after timeout"
     );
 }
+
+#[test]
+fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_left_otherwise() {
+    let mut v = TuiView::headless_for_test(80, 24);
+
+    let action_str = |view: &TuiView| -> String {
+        let line = view.prepare_action_line(80, view.slash_card_open(), view.mention_card_open());
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    };
+
+    // Precondition 9: 0 spawned foreground bashes -> fails
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+
+    // Spawn 2 foreground bashes -> Precondition 7 fails (len == 2 != 1)
+    v.apply_event(&SessionEvent::ForegroundBashSpawned {
+        call_id: "call-1".into(),
+    });
+    v.apply_event(&SessionEvent::ForegroundBashSpawned {
+        call_id: "call-2".into(),
+    });
+    assert_eq!(v.active_spawned_foreground_bashes.len(), 2);
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+
+    // Clear one bash so len == 1
+    v.apply_event(&SessionEvent::ForegroundBashCleared {
+        call_id: "call-2".into(),
+    });
+    assert_eq!(v.active_spawned_foreground_bashes.len(), 1);
+
+    // Now test each of the remaining preconditions failing while active_spawned == 1:
+
+    // 1. Scrollback focus
+    v.focus = Focus::Scrollback;
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.focus = Focus::Input;
+
+    // 2. Modal overlay open (/tasks)
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    assert!(v.modal_overlay_open());
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.close_modal();
+    assert!(!v.modal_overlay_open());
+
+    // 3. Permission prompt open
+    v.set_permission_ask(Some(("bash", "echo prompt")));
+    assert!(v.permission.is_some());
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.set_permission_ask(None);
+    assert!(v.permission.is_none());
+
+    // 4. Slash card open
+    v.handle_crossterm(key('/'));
+    assert!(v.slash_card_open());
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.clear_input();
+    assert!(!v.slash_card_open());
+
+    // 5. Mention card open
+    v.handle_crossterm(key('@'));
+    assert!(v.mention_card_open());
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.clear_input();
+    assert!(!v.mention_card_open());
+
+    // 6. editing_queue is some
+    v.editing_queue = Some(QueueEditSession {
+        prompt_id: "q1".into(),
+        stash: None,
+    });
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.editing_queue = None;
+
+    // 7. Non-empty input buffer -> must fall back to cursor left (move_left)
+    v.input.set_text("hello");
+    assert_eq!(v.input.cursor(), 5);
+    assert!(!v.can_ctrl_b_background());
+    assert!(!action_str(&v).contains("Ctrl+B Background"));
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    assert_eq!(v.input.cursor(), 4, "Ctrl+B must fall back cleanly to move_left");
+    v.clear_input();
+
+    // 8. Subagent transcript view open
+    v.open_live_subagent("child-agent".into());
+    assert!(v.subagent_view.is_some());
+    assert!(!v.can_ctrl_b_background());
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+    v.close_subagent_view();
+    assert!(v.subagent_view.is_none());
+
+    // Extra modifier keys: Ctrl+Alt+B, Super+B, Ctrl+Shift+B must NOT trigger transfer
+    assert_eq!(
+        v.handle_crossterm(key_mod(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT
+        )),
+        None
+    );
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::SUPER)),
+        None
+    );
+    assert_eq!(
+        v.handle_crossterm(key_mod(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )),
+        None
+    );
+
+    // WHEN ALL 7 CONDITIONS HOLD:
+    assert!(v.can_ctrl_b_background(), "all 7 conditions now hold");
+    let act = action_str(&v);
+    assert!(
+        act.contains("Ctrl+B Background"),
+        "footer hint must include 'Ctrl+B Background': {act}"
+    );
+
+    // Exact Ctrl+b
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        Some(InputEvent::BackgroundActiveBash)
+    );
+
+    // Exact Ctrl+B
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('B'), KeyModifiers::CONTROL)),
+        Some(InputEvent::BackgroundActiveBash)
+    );
+
+    // Exact \u{0002} with empty modifiers
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('\u{0002}'), KeyModifiers::NONE)),
+        Some(InputEvent::BackgroundActiveBash)
+    );
+
+    // Clearing foreground bash disables Ctrl+B transfer
+    v.apply_event(&SessionEvent::ForegroundBashCleared {
+        call_id: "call-1".into(),
+    });
+    assert!(!v.can_ctrl_b_background());
+    assert_eq!(
+        v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+        None
+    );
+
+    // Resetting session clears active_spawned_foreground_bashes
+    v.apply_event(&SessionEvent::ForegroundBashSpawned {
+        call_id: "call-3".into(),
+    });
+    assert!(v.can_ctrl_b_background());
+    v.reset_for_session();
+    assert!(v.active_spawned_foreground_bashes.is_empty());
+    assert!(!v.can_ctrl_b_background());
+}

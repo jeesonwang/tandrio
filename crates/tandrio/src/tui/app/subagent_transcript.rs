@@ -338,7 +338,7 @@ impl TuiView {
         self.subagent_mirrors.remove(agent_id);
     }
 
-    fn open_live_subagent(&mut self, agent_id: String) {
+    pub(crate) fn open_live_subagent(&mut self, agent_id: String) {
         let events = self
             .subagent_mirrors
             .get(&agent_id)
@@ -398,7 +398,7 @@ impl TuiView {
         transcript
     }
 
-    fn close_subagent_view(&mut self) {
+    pub(crate) fn close_subagent_view(&mut self) {
         let Some(view) = self.subagent_view.take() else {
             return;
         };

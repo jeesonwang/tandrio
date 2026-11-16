@@ -471,3 +471,45 @@ fn permission_hint_hides_allow_when_the_command_cannot_be_reviewed() {
         Some(InputEvent::Line(line)) if line == "n"
     ));
 }
+
+#[test]
+fn ctrl_b_hint_shows_only_when_can_ctrl_b_background() {
+    let mut v = TuiView::headless_for_test(80, 24);
+
+    // Idle: no active foreground bash
+    assert_no_actions(&v, &["Ctrl+B Background"]);
+
+    // Exactly one active spawned foreground bash
+    v.apply_event(&SessionEvent::ForegroundBashSpawned {
+        call_id: "c1".into(),
+    });
+    assert!(
+        action_text(&v, 80).contains("Ctrl+B Background"),
+        "hint must show when can_ctrl_b_background is true: {}",
+        action_text(&v, 80)
+    );
+
+    // Non-empty draft hides hint
+    v.input.set_text("draft");
+    assert_no_actions(&v, &["Ctrl+B Background"]);
+    v.clear_input();
+    assert!(action_text(&v, 80).contains("Ctrl+B Background"));
+
+    // Scrollback focus hides hint
+    v.focus = Focus::Scrollback;
+    assert_no_actions(&v, &["Ctrl+B Background"]);
+    v.focus = Focus::Input;
+    assert!(action_text(&v, 80).contains("Ctrl+B Background"));
+
+    // Modal open hides hint
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    assert_no_actions(&v, &["Ctrl+B Background"]);
+    v.close_modal();
+    assert!(action_text(&v, 80).contains("Ctrl+B Background"));
+
+    // Foreground cleared hides hint
+    v.apply_event(&SessionEvent::ForegroundBashCleared {
+        call_id: "c1".into(),
+    });
+    assert_no_actions(&v, &["Ctrl+B Background"]);
+}

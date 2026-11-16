@@ -83,6 +83,13 @@ pub trait SessionView: Send {
         let _ = items;
     }
     fn clear_todos(&mut self) {}
+    fn foreground_bash_spawned(&mut self, call_id: &str) {
+        let _ = call_id;
+    }
+    fn foreground_bash_cleared(&mut self, call_id: &str) {
+        let _ = call_id;
+    }
+    fn reset_for_session(&mut self) {}
     fn reset_usage(&mut self);
     fn frame_interval(&self) -> Duration {
         Duration::from_millis(100)
