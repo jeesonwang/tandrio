@@ -28,6 +28,7 @@ pub enum TasksViewMode {
 pub struct TasksState {
     pub tasks: Vec<TaskRecordSnapshot>,
     pub selected: usize,
+    pub list_scroll: std::cell::Cell<usize>,
     pub mode: TasksViewMode,
 }
 
@@ -37,6 +38,7 @@ impl TasksState {
         Self {
             tasks,
             selected: 0,
+            list_scroll: std::cell::Cell::new(0),
             mode: TasksViewMode::List,
         }
     }
@@ -210,13 +212,18 @@ fn handle_log_page_key(
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
 ) -> Option<InputEvent> {
+    let max_scroll = page
+        .as_ref()
+        .map(|p| p.content.lines().count())
+        .unwrap_or(0)
+        .saturating_sub(1);
     match key.code {
         KeyCode::Up | KeyCode::Char('k' | 'K') => {
             *scroll = scroll.saturating_sub(1);
             None
         }
         KeyCode::Down | KeyCode::Char('j' | 'J') => {
-            *scroll = scroll.saturating_add(1);
+            *scroll = scroll.saturating_add(1).min(max_scroll);
             None
         }
         KeyCode::PageUp => {
@@ -224,7 +231,17 @@ fn handle_log_page_key(
             None
         }
         KeyCode::PageDown => {
-            *scroll = scroll.saturating_add(ctx.page_step.max(1) as usize);
+            *scroll = scroll
+                .saturating_add(ctx.page_step.max(1) as usize)
+                .min(max_scroll);
+            None
+        }
+        KeyCode::Home => {
+            *scroll = 0;
+            None
+        }
+        KeyCode::End => {
+            *scroll = max_scroll;
             None
         }
         KeyCode::Char('n' | 'N') | KeyCode::Right => {
@@ -483,11 +500,19 @@ fn render_list_view(buf: &mut ratatui::buffer::Buffer, content: Rect, state: &Ta
     }
 
     let visible_rows = content.height as usize;
-    let scroll = if selected_visual_idx >= visible_rows {
-        selected_visual_idx.saturating_sub(visible_rows - 1)
-    } else {
+    let mut scroll = if state.selected == 0 {
         0
+    } else {
+        state.list_scroll.get()
     };
+    let max_scroll = all_lines.len().saturating_sub(visible_rows);
+    scroll = scroll.min(max_scroll);
+    if selected_visual_idx < scroll {
+        scroll = selected_visual_idx;
+    } else if visible_rows > 0 && selected_visual_idx >= scroll + visible_rows {
+        scroll = selected_visual_idx.saturating_sub(visible_rows - 1);
+    }
+    state.list_scroll.set(scroll);
 
     for (i, line) in all_lines
         .into_iter()
@@ -536,7 +561,7 @@ fn render_log_page_view(
     };
 
     let eof_str = if page.eof { "EOF" } else { "more" };
-    let range_end = page.offset + page.content.len() as u64;
+    let range_end = page.offset.saturating_add(page.content.len() as u64);
     lines.push(Line::from(vec![Span::styled(
         format!(
             "Offset {}..{} / {} bytes ({})",
