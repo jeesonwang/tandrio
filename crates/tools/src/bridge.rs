@@ -31,9 +31,15 @@ pub enum ActiveBashCallState {
         pgid: i32,
         transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
     },
-    Transferring,
-    Transferred,
-    Finishing,
+    Transferring {
+        call_id: String,
+    },
+    Transferred {
+        call_id: String,
+    },
+    Finishing {
+        call_id: String,
+    },
 }
 
 impl Default for ActiveBashCallState {
@@ -93,7 +99,9 @@ impl ForegroundBashGuard {
 
 impl Drop for ForegroundBashGuard {
     fn drop(&mut self) {
-        if !self.transferred {
+        if self.transferred {
+            self.registry.finish_transferred(&self.call_id);
+        } else {
             self.registry.clear_foreground(&self.call_id);
         }
     }
@@ -165,7 +173,9 @@ impl BashRegistry {
         } = *state
         {
             if active_id == call_id {
-                *state = ActiveBashCallState::Finishing;
+                *state = ActiveBashCallState::Finishing {
+                    call_id: call_id.to_string(),
+                };
                 return true;
             }
         }
@@ -179,18 +189,48 @@ impl BashRegistry {
         new_transfer_tx: tokio::sync::oneshot::Sender<TransferRequest>,
     ) {
         let mut state = self.state.lock().expect("bash registry");
-        if matches!(*state, ActiveBashCallState::Transferring) {
-            *state = ActiveBashCallState::Spawned {
-                call_id: call_id.to_string(),
-                pgid,
-                transfer_tx: new_transfer_tx,
-            };
+        if let ActiveBashCallState::Transferring { call_id: ref id } = *state {
+            if id == call_id {
+                *state = ActiveBashCallState::Spawned {
+                    call_id: call_id.to_string(),
+                    pgid,
+                    transfer_tx: new_transfer_tx,
+                };
+            }
         }
     }
 
-    pub fn mark_transferred(&self, _call_id: &str) {
+    pub fn mark_transferred(&self, call_id: &str) {
+        let should_emit = {
+            let mut state = self.state.lock().expect("bash registry");
+            match &*state {
+                ActiveBashCallState::Transferring { call_id: id } if id == call_id => {
+                    *state = ActiveBashCallState::Transferred {
+                        call_id: call_id.to_string(),
+                    };
+                    true
+                }
+                ActiveBashCallState::Spawned { call_id: id, .. } if id == call_id => {
+                    *state = ActiveBashCallState::Transferred {
+                        call_id: call_id.to_string(),
+                    };
+                    true
+                }
+                _ => false,
+            }
+        };
+        if should_emit {
+            self.emit_cleared(call_id);
+        }
+    }
+
+    pub fn finish_transferred(&self, call_id: &str) {
         let mut state = self.state.lock().expect("bash registry");
-        *state = ActiveBashCallState::Transferred;
+        if let ActiveBashCallState::Transferred { call_id: ref id } = *state {
+            if id == call_id {
+                *state = ActiveBashCallState::Idle;
+            }
+        }
     }
 
     pub fn clear_foreground(&self, call_id: &str) {
@@ -203,11 +243,11 @@ impl BashRegistry {
                     *state = ActiveBashCallState::Idle;
                     true
                 }
-                ActiveBashCallState::Finishing => {
+                ActiveBashCallState::Finishing { call_id: id } if id == call_id => {
                     *state = ActiveBashCallState::Idle;
                     true
                 }
-                ActiveBashCallState::Transferring => {
+                ActiveBashCallState::Transferring { call_id: id } if id == call_id => {
                     *state = ActiveBashCallState::Idle;
                     true
                 }
@@ -230,16 +270,30 @@ impl BashRegistry {
     }
 
     pub fn clear(&self, pgid: i32) {
-        let mut state = self.state.lock().expect("bash registry");
-        if let ActiveBashCallState::Spawned {
-            pgid: current_pgid, ..
-        } = *state
-        {
-            if current_pgid == pgid {
-                *state = ActiveBashCallState::Idle;
+        let cleared_call_id = {
+            let mut state = self.state.lock().expect("bash registry");
+            match &*state {
+                ActiveBashCallState::Spawned {
+                    pgid: current_pgid,
+                    call_id,
+                    ..
+                } if *current_pgid == pgid => {
+                    let id = call_id.clone();
+                    *state = ActiveBashCallState::Idle;
+                    Some(id)
+                }
+                ActiveBashCallState::Finishing { call_id } => {
+                    let id = call_id.clone();
+                    *state = ActiveBashCallState::Idle;
+                    Some(id)
+                }
+                _ => None,
             }
-        } else if matches!(*state, ActiveBashCallState::Finishing) {
-            *state = ActiveBashCallState::Idle;
+        };
+        if let Some(id) = cleared_call_id {
+            if !id.is_empty() {
+                self.emit_cleared(&id);
+            }
         }
     }
 
@@ -290,27 +344,29 @@ impl BashRegistry {
                     *state = ActiveBashCallState::Idle;
                     return Err(TransferError::NoActiveSpawnedBash);
                 }
-                ActiveBashCallState::Finishing => {
-                    *state = ActiveBashCallState::Finishing;
+                ActiveBashCallState::Finishing { call_id } => {
+                    *state = ActiveBashCallState::Finishing { call_id };
                     return Err(TransferError::AlreadyFinishing);
                 }
-                ActiveBashCallState::Transferring => {
-                    *state = ActiveBashCallState::Transferring;
+                ActiveBashCallState::Transferring { call_id } => {
+                    *state = ActiveBashCallState::Transferring { call_id };
                     return Err(TransferError::AlreadyTransferred);
                 }
-                ActiveBashCallState::Transferred => {
-                    *state = ActiveBashCallState::Transferred;
+                ActiveBashCallState::Transferred { call_id } => {
+                    *state = ActiveBashCallState::Transferred { call_id };
                     return Err(TransferError::AlreadyTransferred);
                 }
                 ActiveBashCallState::Spawned {
-                    call_id: _,
+                    call_id,
                     pgid: _,
                     transfer_tx,
                 } => {
-                    *state = ActiveBashCallState::Transferring;
+                    *state = ActiveBashCallState::Transferring {
+                        call_id: call_id.clone(),
+                    };
                     let req = TransferRequest { reply_to: tx };
                     if transfer_tx.send(req).is_err() {
-                        *state = ActiveBashCallState::Finishing;
+                        *state = ActiveBashCallState::Finishing { call_id };
                         return Err(TransferError::AlreadyFinishing);
                     }
                 }

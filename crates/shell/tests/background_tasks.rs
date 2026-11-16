@@ -1567,6 +1567,14 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
     let task_id = s.handle.background_active_bash().await.expect("background_active_bash ok");
     assert!(!task_id.is_empty());
 
+    let cleared_call_id = loop {
+        match timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout") {
+            Some(SessionEvent::ForegroundBashCleared { call_id }) => break call_id,
+            _ => continue,
+        }
+    };
+    assert_eq!(cleared_call_id, "call-ui-123", "ForegroundBashCleared must be emitted on transfer");
+
     let list = s.handle.list_tasks().await.expect("list_tasks ok");
     assert!(list.iter().any(|t| t.id == task_id));
 
@@ -1589,5 +1597,12 @@ async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_cal
         TurnOutcome::Completed {
             final_text: "done".into()
         }
+    );
+
+    let post_turn_transfer = s.handle.background_active_bash().await;
+    assert_eq!(
+        post_turn_transfer,
+        Err(tools::TransferError::NoActiveSpawnedBash),
+        "after foreground call completes, background_active_bash must return NoActiveSpawnedBash"
     );
 }

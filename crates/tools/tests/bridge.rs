@@ -256,12 +256,26 @@ async fn bash_registry_transfer_hands_over_process_output_and_private_state_file
 
     let task_id = bridge.bash.transfer().await.expect("transfer must succeed");
 
+    let cleared_call_id = loop {
+        match rx.recv().await {
+            Some(tools::TaskLifecycleEvent::ForegroundCleared { call_id }) => break call_id,
+            _ => continue,
+        }
+    };
+    assert_eq!(cleared_call_id, "call-trans-1", "transfer must emit ForegroundCleared");
+
     let res = bash_handle.await.expect("bash tool join");
     assert!(res.ok, "tool run result should be ok: {:?}", res.prompt_text);
     assert!(
         res.prompt_text.contains(&task_id),
         "prompt text must contain task_id: {}",
         res.prompt_text
+    );
+
+    assert_eq!(
+        bridge.bash.transfer().await,
+        Err(tools::TransferError::NoActiveSpawnedBash),
+        "transfer after completed foreground bash must return NoActiveSpawnedBash"
     );
 
     let snap = bridge.tasks.snapshot(&task_id).expect("task in registry");
@@ -356,6 +370,20 @@ async fn transfer_rejects_cleanly_on_capacity_limit_without_killing_foreground()
     assert!(res.ok);
     assert!(res.prompt_text.contains("cap_ok"));
 
+    let cleared_call_id = loop {
+        match rx.recv().await {
+            Some(tools::TaskLifecycleEvent::ForegroundCleared { call_id }) => break call_id,
+            _ => continue,
+        }
+    };
+    assert_eq!(cleared_call_id, "call-cap-1", "normal exit must emit ForegroundCleared");
+
+    assert_eq!(
+        bridge.bash.transfer().await,
+        Err(tools::TransferError::NoActiveSpawnedBash),
+        "transfer after completed foreground bash must return NoActiveSpawnedBash"
+    );
+
     for id in reservations {
         bridge.tasks.commit_terminal(&id, tools::TerminationReason::Exited(0), false, false, None);
     }
@@ -370,6 +398,9 @@ async fn transfer_race_with_exit_and_post_transfer_foreground_cancel_isolated() 
         std::sync::Arc::clone(&state),
         std::sync::Arc::clone(&bridge.tasks),
     );
+    let (sink, mut rx) = tools::TaskEventSink::channel();
+    bridge.tasks.set_event_sink(sink.clone());
+    bridge.bash.set_event_sink(sink);
 
     let cancel = CancellationToken::new();
     let ctx = ToolContext::new(std::env::temp_dir(), cancel).with_call_id("call-race-1");
@@ -386,15 +417,24 @@ async fn transfer_race_with_exit_and_post_transfer_foreground_cancel_isolated() 
         )
         .await;
     assert!(res.ok);
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundSpawned {
+            call_id: "call-race-1".into()
+        })
+    );
+    assert_eq!(
+        rx.recv().await,
+        Some(tools::TaskLifecycleEvent::ForegroundCleared {
+            call_id: "call-race-1".into()
+        })
+    );
     let trans = bridge.bash.transfer().await;
-    assert!(
-        matches!(trans, Err(tools::TransferError::NoActiveSpawnedBash | tools::TransferError::AlreadyFinishing)),
+    assert_eq!(
+        trans,
+        Err(tools::TransferError::NoActiveSpawnedBash),
         "got: {trans:?}"
     );
-
-    let (sink, mut rx) = tools::TaskEventSink::channel();
-    bridge.tasks.set_event_sink(sink.clone());
-    bridge.bash.set_event_sink(sink);
 
     let cancel = CancellationToken::new();
     let cancel_for_foreground = cancel.clone();
@@ -430,8 +470,20 @@ async fn transfer_race_with_exit_and_post_transfer_foreground_cancel_isolated() 
     }
 
     let task_id = bridge.bash.transfer().await.expect("transfer ok");
+    let cleared_call_id = loop {
+        match rx.recv().await {
+            Some(tools::TaskLifecycleEvent::ForegroundCleared { call_id }) => break call_id,
+            _ => continue,
+        }
+    };
+    assert_eq!(cleared_call_id, "call-race-2", "transfer must emit ForegroundCleared");
+
     let res = bash_handle.await.expect("join");
     assert!(res.ok);
+    assert_eq!(
+        bridge.bash.transfer().await,
+        Err(tools::TransferError::NoActiveSpawnedBash)
+    );
 
     cancel.cancel();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -440,4 +492,93 @@ async fn transfer_race_with_exit_and_post_transfer_foreground_cancel_isolated() 
     assert_eq!(snap.status, tools::TaskStatus::Running, "background task must not be killed by foreground cancel");
 
     bridge.tasks.kill(&task_id).await;
+}
+
+#[tokio::test]
+async fn foreground_bash_timeout_and_cancel_emit_foreground_cleared() {
+    let bridge = ToolBridge::new();
+    let state = std::sync::Arc::new(std::sync::Mutex::new(tools::ShellState::new(std::env::temp_dir())));
+    let bash_tool = tools::implementations::bash::BashTool::new(
+        std::sync::Arc::clone(&bridge.bash),
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&bridge.tasks),
+    );
+    let (sink, mut rx) = tools::TaskEventSink::channel();
+    bridge.tasks.set_event_sink(sink.clone());
+    bridge.bash.set_event_sink(sink);
+
+    // Cancel test
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    let ctx = ToolContext::new(std::env::temp_dir(), cancel).with_call_id("call-cancel-1");
+    let handle = tokio::spawn({
+        let tool = tools::implementations::bash::BashTool::new(
+            std::sync::Arc::clone(&bridge.bash),
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::clone(&bridge.tasks),
+        );
+        async move {
+            tool.run(
+                &ctx,
+                tools::implementations::bash::BashArgs {
+                    command: "sleep 30".into(),
+                    description: None,
+                    timeout: None,
+                    background: None,
+                    block_until_ms: None,
+                },
+            )
+            .await
+        }
+    });
+
+    loop {
+        match rx.recv().await {
+            Some(tools::TaskLifecycleEvent::ForegroundSpawned { call_id }) if call_id == "call-cancel-1" => break,
+            _ => continue,
+        }
+    }
+    cancel_trigger.cancel();
+    let res = handle.await.expect("join");
+    assert!(!res.ok);
+    loop {
+        match rx.recv().await {
+            Some(tools::TaskLifecycleEvent::ForegroundCleared { call_id }) if call_id == "call-cancel-1" => break,
+            _ => continue,
+        }
+    }
+    assert_eq!(bridge.bash.transfer().await, Err(tools::TransferError::NoActiveSpawnedBash));
+
+    // Timeout test
+    let cancel = CancellationToken::new();
+    let ctx = ToolContext::new(std::env::temp_dir(), cancel).with_call_id("call-timeout-1");
+    let res = bash_tool
+        .run(
+            &ctx,
+            tools::implementations::bash::BashArgs {
+                command: "sleep 30".into(),
+                description: None,
+                timeout: Some(50),
+                background: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(!res.ok);
+    let mut saw_spawned = false;
+    let mut saw_cleared = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            tools::TaskLifecycleEvent::ForegroundSpawned { call_id } if call_id == "call-timeout-1" => {
+                saw_spawned = true;
+            }
+            tools::TaskLifecycleEvent::ForegroundCleared { call_id } if call_id == "call-timeout-1" => {
+                saw_cleared = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_spawned, "timeout bash must emit ForegroundSpawned");
+    assert!(saw_cleared, "timeout bash must emit ForegroundCleared");
+    assert_eq!(bridge.bash.transfer().await, Err(tools::TransferError::NoActiveSpawnedBash));
 }

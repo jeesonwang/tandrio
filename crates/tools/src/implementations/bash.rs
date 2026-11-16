@@ -861,6 +861,7 @@ impl Tool for BashTool {
         if has_wait {
             let reservation = reservation.unwrap();
             let block_dur = Duration::from_millis(args.block_until_ms.unwrap());
+            let mut transfer_rx_active = true;
             let wait = loop {
                 tokio::select! {
                     biased;
@@ -872,73 +873,78 @@ impl Tool for BashTool {
                         self.registry.mark_finishing(&call_id);
                         break WaitHandoff::TimedOut;
                     }
-                    req = &mut transfer_rx => {
-                        if let Ok(req) = req {
-                            self.registry.mark_transferred(&call_id);
-                            foreground_guard.mark_transferred();
+                    req = &mut transfer_rx, if transfer_rx_active => {
+                        match req {
+                            Ok(req) => {
+                                self.registry.mark_transferred(&call_id);
+                                foreground_guard.mark_transferred();
 
-                            let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
-                            let explicit_deadline = if has_explicit_timeout {
-                                deadline_at
-                            } else {
-                                None
-                            };
+                                let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
+                                let explicit_deadline = if has_explicit_timeout {
+                                    deadline_at
+                                } else {
+                                    None
+                                };
 
-                            let pump_handle = ctx
-                                .output_pump_slot
-                                .as_ref()
-                                .and_then(|slot| slot.lock().ok()?.take());
-                            let id = self.tasks.register_reserved_full(
-                                reservation,
-                                args.command.clone(),
-                                pgid,
-                                output.clone(),
-                                args.description.clone(),
-                                ctx.call_id.clone(),
-                                Some(ctx.cwd.to_string_lossy().to_string()),
-                            );
-                            {
-                                let mut sink = log_sink.lock().unwrap();
-                                if let LogSink::Buffer(buf) = std::mem::replace(
-                                    &mut *sink,
-                                    LogSink::Attached(self.tasks.clone(), id.clone()),
-                                ) {
-                                    if !buf.is_empty() {
-                                        self.tasks.append_log_chunk(&id, &buf);
+                                let pump_handle = ctx
+                                    .output_pump_slot
+                                    .as_ref()
+                                    .and_then(|slot| slot.lock().ok()?.take());
+                                let id = self.tasks.register_reserved_full(
+                                    reservation,
+                                    args.command.clone(),
+                                    pgid,
+                                    output.clone(),
+                                    args.description.clone(),
+                                    ctx.call_id.clone(),
+                                    Some(ctx.cwd.to_string_lossy().to_string()),
+                                );
+                                {
+                                    let mut sink = log_sink.lock().unwrap();
+                                    if let LogSink::Buffer(buf) = std::mem::replace(
+                                        &mut *sink,
+                                        LogSink::Attached(self.tasks.clone(), id.clone()),
+                                    ) {
+                                        if !buf.is_empty() {
+                                            self.tasks.append_log_chunk(&id, &buf);
+                                        }
                                     }
                                 }
-                            }
-                            let existing = output.lock().expect("task output").clone();
+                                let existing = output.lock().expect("task output").clone();
 
-                            let tasks_clone = self.tasks.clone();
-                            let pipe_drain_timeout = self.pipe_drain_timeout;
-                            let out_tx = ctx.output.clone();
-                            let waiter_id = id.clone();
-                            let waiter_output = output.clone();
-                            tokio::spawn(async move {
-                                run_background_waiter(
-                                    waiter_id,
-                                    guard,
-                                    stdout_task,
-                                    stderr_task,
-                                    waiter_output,
-                                    explicit_deadline,
-                                    tasks_clone,
-                                    pipe_drain_timeout,
-                                    pump_handle,
-                                    out_tx,
-                                    Some(state_file),
+                                let tasks_clone = self.tasks.clone();
+                                let pipe_drain_timeout = self.pipe_drain_timeout;
+                                let out_tx = ctx.output.clone();
+                                let waiter_id = id.clone();
+                                let waiter_output = output.clone();
+                                tokio::spawn(async move {
+                                    run_background_waiter(
+                                        waiter_id,
+                                        guard,
+                                        stdout_task,
+                                        stderr_task,
+                                        waiter_output,
+                                        explicit_deadline,
+                                        tasks_clone,
+                                        pipe_drain_timeout,
+                                        pump_handle,
+                                        out_tx,
+                                        Some(state_file),
+                                    )
+                                    .await;
+                                });
+
+                                let _ = req.reply_to.send(Ok(id.clone()));
+                                return ToolRunResult::new(
+                                    true,
+                                    background_prompt(&existing, &id),
+                                    summary,
                                 )
-                                .await;
-                            });
-
-                            let _ = req.reply_to.send(Ok(id.clone()));
-                            return ToolRunResult::new(
-                                true,
-                                background_prompt(&existing, &id),
-                                summary,
-                            )
-                            .with_display(execute_display(&args.command, Some(id)));
+                                .with_display(execute_display(&args.command, Some(id)));
+                            }
+                            Err(_) => {
+                                transfer_rx_active = false;
+                            }
                         }
                     }
                     res = wait_leader_unreaped(&mut guard, None) => {
@@ -954,7 +960,6 @@ impl Tool for BashTool {
             match wait {
                 WaitHandoff::Leader(leader_exit) => {
                     reservation.release_foreground_completed();
-                    self.registry.clear(pgid);
 
                     let drain_cap = self.pipe_drain_timeout;
                     let remaining = deadline_at
@@ -1031,7 +1036,6 @@ impl Tool for BashTool {
                 }
                 WaitHandoff::TimedOut => {
                     reservation.release_foreground_completed();
-                    self.registry.clear(pgid);
                     unsafe {
                         libc::kill(-pgid, libc::SIGTERM);
                     }
@@ -1070,7 +1074,6 @@ impl Tool for BashTool {
                 }
                 WaitHandoff::Cancelled => {
                     reservation.release_foreground_completed();
-                    self.registry.clear(pgid);
                     unsafe {
                         libc::kill(-pgid, libc::SIGTERM);
                     }
@@ -1107,7 +1110,6 @@ impl Tool for BashTool {
                 WaitHandoff::Background => {
                     self.registry.mark_transferred(&call_id);
                     foreground_guard.mark_transferred();
-                    self.registry.clear(pgid);
                     let pump_handle = ctx
                         .output_pump_slot
                         .as_ref()
@@ -1162,6 +1164,7 @@ impl Tool for BashTool {
             }
         }
 
+        let mut transfer_rx_active = true;
         let exit = loop {
             tokio::select! {
                 biased;
@@ -1173,82 +1176,88 @@ impl Tool for BashTool {
                     self.registry.mark_finishing(&call_id);
                     break ForegroundExit::TimedOut;
                 }
-                req = &mut transfer_rx => {
-                    if let Ok(req) = req {
-                        match self.tasks.reserve_capacity() {
-                            Ok(reservation) => {
-                                self.registry.mark_transferred(&call_id);
-                                foreground_guard.mark_transferred();
+                req = &mut transfer_rx, if transfer_rx_active => {
+                    match req {
+                        Ok(req) => {
+                            match self.tasks.reserve_capacity() {
+                                Ok(reservation) => {
+                                    self.registry.mark_transferred(&call_id);
+                                    foreground_guard.mark_transferred();
 
-                                let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
-                                let explicit_deadline = if has_explicit_timeout {
-                                    deadline_at
-                                } else {
-                                    None
-                                };
+                                    let has_explicit_timeout = args.timeout.is_some_and(|t| t > 0);
+                                    let explicit_deadline = if has_explicit_timeout {
+                                        deadline_at
+                                    } else {
+                                        None
+                                    };
 
-                                let pump_handle = ctx
-                                    .output_pump_slot
-                                    .as_ref()
-                                    .and_then(|slot| slot.lock().ok()?.take());
-                                let id = self.tasks.register_reserved_full(
-                                    reservation,
-                                    args.command.clone(),
-                                    pgid,
-                                    output.clone(),
-                                    args.description.clone(),
-                                    ctx.call_id.clone(),
-                                    Some(ctx.cwd.to_string_lossy().to_string()),
-                                );
-                                {
-                                    let mut sink = log_sink.lock().unwrap();
-                                    if let LogSink::Buffer(buf) = std::mem::replace(
-                                        &mut *sink,
-                                        LogSink::Attached(self.tasks.clone(), id.clone()),
-                                    ) {
-                                        if !buf.is_empty() {
-                                            self.tasks.append_log_chunk(&id, &buf);
+                                    let pump_handle = ctx
+                                        .output_pump_slot
+                                        .as_ref()
+                                        .and_then(|slot| slot.lock().ok()?.take());
+                                    let id = self.tasks.register_reserved_full(
+                                        reservation,
+                                        args.command.clone(),
+                                        pgid,
+                                        output.clone(),
+                                        args.description.clone(),
+                                        ctx.call_id.clone(),
+                                        Some(ctx.cwd.to_string_lossy().to_string()),
+                                    );
+                                    {
+                                        let mut sink = log_sink.lock().unwrap();
+                                        if let LogSink::Buffer(buf) = std::mem::replace(
+                                            &mut *sink,
+                                            LogSink::Attached(self.tasks.clone(), id.clone()),
+                                        ) {
+                                            if !buf.is_empty() {
+                                                self.tasks.append_log_chunk(&id, &buf);
+                                            }
                                         }
                                     }
-                                }
-                                let existing = output.lock().expect("task output").clone();
+                                    let existing = output.lock().expect("task output").clone();
 
-                                let tasks_clone = self.tasks.clone();
-                                let pipe_drain_timeout = self.pipe_drain_timeout;
-                                let out_tx = ctx.output.clone();
-                                let waiter_id = id.clone();
-                                let waiter_output = output.clone();
-                                tokio::spawn(async move {
-                                    run_background_waiter(
-                                        waiter_id,
-                                        guard,
-                                        stdout_task,
-                                        stderr_task,
-                                        waiter_output,
-                                        explicit_deadline,
-                                        tasks_clone,
-                                        pipe_drain_timeout,
-                                        pump_handle,
-                                        out_tx,
-                                        Some(state_file),
+                                    let tasks_clone = self.tasks.clone();
+                                    let pipe_drain_timeout = self.pipe_drain_timeout;
+                                    let out_tx = ctx.output.clone();
+                                    let waiter_id = id.clone();
+                                    let waiter_output = output.clone();
+                                    tokio::spawn(async move {
+                                        run_background_waiter(
+                                            waiter_id,
+                                            guard,
+                                            stdout_task,
+                                            stderr_task,
+                                            waiter_output,
+                                            explicit_deadline,
+                                            tasks_clone,
+                                            pipe_drain_timeout,
+                                            pump_handle,
+                                            out_tx,
+                                            Some(state_file),
+                                        )
+                                        .await;
+                                    });
+
+                                    let _ = req.reply_to.send(Ok(id.clone()));
+                                    return ToolRunResult::new(
+                                        true,
+                                        background_prompt(&existing, &id),
+                                        summary,
                                     )
-                                    .await;
-                                });
-
-                                let _ = req.reply_to.send(Ok(id.clone()));
-                                return ToolRunResult::new(
-                                    true,
-                                    background_prompt(&existing, &id),
-                                    summary,
-                                )
-                                .with_display(execute_display(&args.command, Some(id)));
+                                    .with_display(execute_display(&args.command, Some(id)));
+                                }
+                                Err(cap_err) => {
+                                    let (new_tx, new_rx) = tokio::sync::oneshot::channel();
+                                    transfer_rx = new_rx;
+                                    transfer_rx_active = true;
+                                    self.registry.rollback_transfer(&call_id, pgid, new_tx);
+                                    let _ = req.reply_to.send(Err(crate::bridge::TransferError::CapacityFull(cap_err.to_string())));
+                                }
                             }
-                            Err(cap_err) => {
-                                let (new_tx, new_rx) = tokio::sync::oneshot::channel();
-                                transfer_rx = new_rx;
-                                self.registry.rollback_transfer(&call_id, pgid, new_tx);
-                                let _ = req.reply_to.send(Err(crate::bridge::TransferError::CapacityFull(cap_err.to_string())));
-                            }
+                        }
+                        Err(_) => {
+                            transfer_rx_active = false;
                         }
                     }
                 }
@@ -1261,8 +1270,6 @@ impl Tool for BashTool {
 
         match exit {
             ForegroundExit::Leader(leader_exit) => {
-                self.registry.clear(pgid);
-
                 let drain_cap = self.pipe_drain_timeout;
                 let remaining = deadline_at
                     .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
@@ -1337,7 +1344,6 @@ impl Tool for BashTool {
                 }
             }
             ForegroundExit::TimedOut => {
-                self.registry.clear(pgid);
                 unsafe {
                     libc::kill(-pgid, libc::SIGTERM);
                 }
@@ -1375,7 +1381,6 @@ impl Tool for BashTool {
                 )
             }
             ForegroundExit::Cancelled => {
-                self.registry.clear(pgid);
                 unsafe {
                     libc::kill(-pgid, libc::SIGTERM);
                 }
