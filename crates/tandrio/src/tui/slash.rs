@@ -435,7 +435,7 @@ mod tests {
         assert!(!slash_commands().iter().any(|e| e.command == "/quit"));
         assert_eq!(slash_matches("/exz").len(), 0);
         assert!(!slash_visible("/resume "));
-        assert_eq!(slash_matches("/").len(), 20);
+        assert_eq!(slash_matches("/").len(), 21);
     }
 
     #[test]
@@ -470,6 +470,7 @@ mod tests {
             .iter()
             .position(|c| *c == "/settings")
             .expect("/settings");
+        let tasks = names.iter().position(|c| *c == "/tasks").expect("/tasks");
         let exit = names.iter().position(|c| *c == "/exit").expect("/exit");
         assert!(
             skills < copy
@@ -480,10 +481,11 @@ mod tests {
                 && rename < queue
                 && queue < steer
                 && steer < settings
-                && settings < exit,
+                && settings < tasks
+                && tasks < exit,
             "{names:?}"
         );
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 21);
     }
 
     #[test]
@@ -688,6 +690,12 @@ mod tests {
                 ("/queue", "Review queued prompts", "/queue ", ""),
                 ("/steer", "Toggle mid-turn queue vs steer", "/steer ", ""),
                 ("/settings", "Change session preferences", "/settings ", ""),
+                (
+                    "/tasks",
+                    "List and manage background tasks",
+                    "/tasks ",
+                    ""
+                ),
                 ("/exit", "Quit the application", "/exit ", ""),
             ]
         );
