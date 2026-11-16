@@ -16,6 +16,7 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
+            || self.overlays.tasks.is_some()
     }
 
     pub(super) fn modal_overlay_open(&self) -> bool {
@@ -132,6 +133,7 @@ impl TuiView {
             || self.overlays.mcps.is_some()
             || self.overlays.skills.is_some()
             || self.overlays.resume.is_some()
+            || self.overlays.tasks.is_some()
     }
 
     pub(super) fn close_modal(&mut self) {
@@ -140,6 +142,7 @@ impl TuiView {
         self.overlays.close(OverlayKind::Mcps);
         self.overlays.close(OverlayKind::Skills);
         self.overlays.close(OverlayKind::Resume);
+        self.overlays.close(OverlayKind::Tasks);
         self.geometry.modal_row_hits.clear();
         self.sync_queue_card_slot();
         self.dirty = true;

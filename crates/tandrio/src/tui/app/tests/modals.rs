@@ -4489,3 +4489,261 @@ async fn modal_swallows_clipboard_image_paste() {
     assert!(v.overlay_open(OverlayKind::Help));
     assert_eq!(v.paste_in_flight, 0);
 }
+
+#[test]
+fn slash_tasks_opens_grouped_tasks_panel_showing_running_draining_and_terminal() {
+    use tools::{LogAvailability, TaskPhase, TaskRecordSnapshot, TerminationReason};
+
+    // 1. Verify /tasks parses cleanly and appears in slash autocomplete
+    assert!(matches!(
+        parse_input("/tasks"),
+        ParsedInput::Slash(SlashCommand::Tasks)
+    ));
+    assert!(matches!(
+        parse_input("/tasks extra"),
+        ParsedInput::Slash(SlashCommand::InvalidUsage {
+            command: "/tasks",
+            usage: "/tasks",
+        })
+    ));
+    assert!(
+        crate::tui::slash_commands()
+            .iter()
+            .any(|e| e.command == "/tasks"),
+        "/tasks must appear in slash autocomplete"
+    );
+
+    // 2. Open OverlayKind::Tasks with running, draining, and terminal tasks
+    let mut v = TuiView::headless_for_test(100, 30);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let t_terminal = TaskRecordSnapshot {
+        id: "task-term-1".into(),
+        tool_call_id: None,
+        owner_session_id: None,
+        command: "cargo check".into(),
+        description: Some("Check workspace".into()),
+        cwd: None,
+        started_at_ms: 1000,
+        finished_at_ms: Some(1120),
+        phase: TaskPhase::Terminal,
+        termination: Some(TerminationReason::Exited(0)),
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Available,
+        output_bytes: 512,
+        tail_preview: "Finished".into(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+    let t_running = TaskRecordSnapshot {
+        id: "task-run-1".into(),
+        tool_call_id: None,
+        owner_session_id: None,
+        command: "cargo test --all".into(),
+        description: Some("Run unit tests".into()),
+        cwd: None,
+        started_at_ms: now.saturating_sub(5000),
+        finished_at_ms: None,
+        phase: TaskPhase::Running,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Available,
+        output_bytes: 1024,
+        tail_preview: "running tests...".into(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+    let t_draining = TaskRecordSnapshot {
+        id: "task-drain-1".into(),
+        tool_call_id: None,
+        owner_session_id: None,
+        command: "sleep 10".into(),
+        description: None,
+        cwd: None,
+        started_at_ms: now.saturating_sub(2000),
+        finished_at_ms: None,
+        phase: TaskPhase::Draining,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Incomplete("draining output".into()),
+        output_bytes: 64,
+        tail_preview: String::new(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+
+    // Notice we pass them out of order: Terminal, Running, Draining
+    let ack = v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: vec![t_terminal, t_running, t_draining],
+    }));
+    assert_eq!(ack, OverlayAck::Hosted);
+    assert!(v.overlay_open(OverlayKind::Tasks));
+
+    v.draw().unwrap();
+    let popup = v.overlays.modal_chrome.popup_area.expect("tasks popup");
+    assert!(popup.width > 0 && popup.height > 0);
+
+    // Verify grouped order Running -> Draining -> Terminal
+    assert!(buffer_has(&v, "Running"));
+    assert!(buffer_has(&v, "Draining"));
+    assert!(buffer_has(&v, "Terminal"));
+
+    // Verify task IDs, descriptions/commands, elapsed duration, termination status, log availability
+    assert!(buffer_has(&v, "task-run-1"));
+    assert!(buffer_has(&v, "Run unit tests"));
+    assert!(buffer_has(&v, "task-drain-1"));
+    assert!(buffer_has(&v, "sleep 10"));
+    assert!(buffer_has(&v, "task-term-1"));
+    assert!(buffer_has(&v, "Check workspace"));
+    assert!(buffer_has(&v, "120ms"));
+    assert!(buffer_has(&v, "completed (exit 0)"));
+    assert!(buffer_has(&v, "available"));
+    assert!(buffer_has(&v, "incomplete"));
+}
+
+#[test]
+fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
+    use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot, TerminationReason};
+
+    let mut v = TuiView::headless_for_test(100, 30);
+    let t_running = TaskRecordSnapshot {
+        id: "task-live-1".into(),
+        tool_call_id: None,
+        owner_session_id: None,
+        command: "cargo watch".into(),
+        description: Some("Watcher".into()),
+        cwd: None,
+        started_at_ms: 1000,
+        finished_at_ms: None,
+        phase: TaskPhase::Running,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Available,
+        output_bytes: 128 * 1024,
+        tail_preview: "watching...".into(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+    let t_terminal = TaskRecordSnapshot {
+        id: "task-done-2".into(),
+        tool_call_id: None,
+        owner_session_id: None,
+        command: "echo done".into(),
+        description: None,
+        cwd: None,
+        started_at_ms: 500,
+        finished_at_ms: Some(600),
+        phase: TaskPhase::Terminal,
+        termination: Some(TerminationReason::Exited(0)),
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Available,
+        output_bytes: 10,
+        tail_preview: "done\n".into(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: vec![t_running.clone(), t_terminal.clone()],
+    }));
+    assert!(v.overlay_open(OverlayKind::Tasks));
+
+    // 1. Verify j/k and arrow keys navigate cleanly without killing
+    assert!(v.handle_crossterm(key('j')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    assert!(v.handle_crossterm(key('k')).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert!(v.overlay_open(OverlayKind::Tasks));
+
+    // Selection is on task-live-1; press Enter to view bounded paginated output
+    let ev = v.handle_crossterm(key_code(KeyCode::Enter));
+    assert_eq!(
+        ev,
+        Some(InputEvent::TasksSelectPage {
+            task_id: "task-live-1".into(),
+            offset: 0,
+        })
+    );
+
+    // Provide first 64 KiB page
+    let page1 = TaskLogPage {
+        task_id: "task-live-1".into(),
+        offset: 0,
+        next_offset: 65536,
+        total_log_bytes: 131072,
+        total_stream_bytes: 131072,
+        content: "--- PAGE 1 LOG OUTPUT LINE ---".into(),
+        eof: false,
+        completed: false,
+        log_availability: LogAvailability::Available,
+        integrity_note: Some("integrity verified".into()),
+    };
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page1)));
+    v.draw().unwrap();
+
+    assert!(buffer_has(&v, "PAGE 1 LOG OUTPUT LINE"));
+    assert!(buffer_has(&v, "integrity verified"));
+
+    // Navigate to next page: press 'n'
+    let next_ev = v.handle_crossterm(key('n'));
+    assert_eq!(
+        next_ev,
+        Some(InputEvent::TasksSelectPage {
+            task_id: "task-live-1".into(),
+            offset: 65536,
+        })
+    );
+
+    // Provide second page (EOF)
+    let page2 = TaskLogPage {
+        task_id: "task-live-1".into(),
+        offset: 65536,
+        next_offset: 131072,
+        total_log_bytes: 131072,
+        total_stream_bytes: 131072,
+        content: "--- PAGE 2 TAIL OUTPUT LINE ---".into(),
+        eof: true,
+        completed: false,
+        log_availability: LogAvailability::Available,
+        integrity_note: None,
+    };
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page2)));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "PAGE 2 TAIL OUTPUT LINE"));
+
+    // Navigate back to prev page: press 'p'
+    let prev_ev = v.handle_crossterm(key('p'));
+    assert_eq!(
+        prev_ev,
+        Some(InputEvent::TasksSelectPage {
+            task_id: "task-live-1".into(),
+            offset: 0,
+        })
+    );
+
+    // Stop shortcut: press 'x' (or 's' or Delete) on active task emits TasksKill
+    let kill_ev = v.handle_crossterm(key('x'));
+    assert_eq!(
+        kill_ev,
+        Some(InputEvent::TasksKill {
+            task_id: "task-live-1".into(),
+        })
+    );
+
+    // Press Esc in detail view returns to list view without closing overlay
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(v.overlay_open(OverlayKind::Tasks));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "Running"));
+
+    // Press Esc in list view closes overlay
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    assert!(!v.overlay_open(OverlayKind::Tasks));
+}

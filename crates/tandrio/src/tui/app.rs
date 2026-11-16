@@ -81,7 +81,8 @@ use super::overlays::{
     mcps as mcps_overlay, model as model_overlay, overlay_blocks_modified_char,
     permission as permission_overlay, queue as queue_overlay, rename as rename_overlay,
     resume as resume_overlay, rewind as rewind_overlay, settings as settings_overlay,
-    skills as skills_overlay, status as status_overlay, subagents as subagents_overlay, OverlayCtx,
+    skills as skills_overlay, status as status_overlay, subagents as subagents_overlay,
+    tasks as tasks_overlay, OverlayCtx,
     OverlayHost, OverlayLayout, QueueState, RewindState,
 };
 use super::scrollback::ScrollbackCache;

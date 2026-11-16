@@ -4,8 +4,8 @@ use crate::tui::{
     cycle_permission_mode, permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind,
 };
 use crate::ui::{
-    ComposerDraft, InputEvent, OverlayCommand, OverlayKind, OverlayRefresh, QueueEditThen,
-    SessionView,
+    ComposerDraft, InputEvent, OverlayCommand, OverlayKind, OverlayOpen, OverlayRefresh,
+    QueueEditThen, SessionView,
 };
 use shell::SessionCommand;
 
@@ -359,6 +359,41 @@ impl SessionRuntime {
             }
             InputEvent::CycleSetting(id) => {
                 apply_setting_cycle(self, id, view);
+                None
+            }
+            InputEvent::OpenTasks => {
+                let tasks = self.handle.list_tasks().await.unwrap_or_default();
+                let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks }));
+                None
+            }
+            InputEvent::TasksSelectPage { task_id, offset } => {
+                match self
+                    .handle
+                    .read_task_log_page(&task_id, offset, tools::MAX_LOG_PAGE_BYTES)
+                    .await
+                {
+                    Ok(page) => {
+                        let _ = view
+                            .overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page)));
+                    }
+                    Err(err) => {
+                        view.system(&format!("task log page error: {err}"), SystemKind::Error);
+                    }
+                }
+                None
+            }
+            InputEvent::TasksKill { task_id } => {
+                match self.handle.kill_task_from_ui(&task_id).await {
+                    Ok(_outcome) => {
+                        if let Ok(tasks) = self.handle.list_tasks().await {
+                            let _ = view
+                                .overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
+                        }
+                    }
+                    Err(err) => {
+                        view.system(&format!("kill task error: {err}"), SystemKind::Error);
+                    }
+                }
                 None
             }
             InputEvent::CtrlC {

@@ -86,6 +86,14 @@ pub enum InputEvent {
     SteerSubmit,
     CyclePermission,
     CycleSetting(SettingId),
+    OpenTasks,
+    TasksSelectPage {
+        task_id: String,
+        offset: u64,
+    },
+    TasksKill {
+        task_id: String,
+    },
     CtrlC {
         queue_edit_aborted: bool,
         editing_prompt_id: Option<String>,

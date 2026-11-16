@@ -355,6 +355,8 @@ impl TuiView {
         }
         let resume_state = self.overlays.resume.clone();
         let draw_resume = resume_state.is_some() && self.permission.is_none();
+        let tasks_state = self.overlays.tasks.clone();
+        let draw_tasks = tasks_state.is_some() && self.permission.is_none();
         let resume_cwd = self.cwd.clone();
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
@@ -644,6 +646,15 @@ impl TuiView {
                                 home: resume_home.as_deref(),
                                 now: resume_now,
                             },
+                        );
+                    }
+                }
+                if draw_tasks {
+                    if let Some(state) = tasks_state.as_ref() {
+                        tasks_overlay::render(
+                            f,
+                            chrome,
+                            state,
                         );
                     }
                 }

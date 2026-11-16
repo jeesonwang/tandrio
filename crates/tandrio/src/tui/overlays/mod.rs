@@ -13,6 +13,7 @@ pub(crate) mod settings;
 pub(crate) mod skills;
 pub(crate) mod status;
 pub(crate) mod subagents;
+pub(crate) mod tasks;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -43,6 +44,7 @@ pub(crate) use rewind::RewindState;
 pub(crate) use skills::SkillsState;
 pub(crate) use status::StatusState;
 pub(crate) use subagents::AgentsState;
+pub(crate) use tasks::TasksState;
 
 pub(crate) const SEARCH_MODAL_SHORTCUTS: &[&str] = &["Esc clear", "↓ results"];
 
@@ -85,6 +87,7 @@ pub(crate) struct OverlayHost {
     pub rewind_background_warning: Option<String>,
     pub delete: Option<DeleteState>,
     pub settings: Option<SettingsSnapshot>,
+    pub tasks: Option<TasksState>,
     pub modal_list: ModalListState,
     pub modal_chrome: ModalWindowState,
     clipboard_copy: Option<(CopyKind, String)>,
@@ -112,6 +115,7 @@ impl Default for OverlayHost {
             rewind_background_warning: None,
             delete: None,
             settings: None,
+            tasks: None,
             modal_list: ModalListState::new(),
             modal_chrome: ModalWindowState::new(),
             clipboard_copy: None,
@@ -232,6 +236,12 @@ impl OverlayHost {
                 self.modal_chrome = ModalWindowState::new();
                 OverlayAck::Hosted
             }
+            OverlayOpen::Tasks { tasks } => {
+                self.tasks = Some(TasksState::new(tasks));
+                self.modal_list = ModalListState::new();
+                self.modal_chrome = ModalWindowState::new();
+                OverlayAck::Hosted
+            }
         }
     }
 
@@ -274,6 +284,18 @@ impl OverlayHost {
                 self.settings = Some(snapshot);
                 OverlayAck::Hosted
             }
+            OverlayRefresh::Tasks { tasks } => {
+                if let Some(state) = self.tasks.as_mut() {
+                    state.refresh_tasks(tasks);
+                }
+                OverlayAck::Hosted
+            }
+            OverlayRefresh::TaskLogPage(page) => {
+                if let Some(state) = self.tasks.as_mut() {
+                    state.receive_log_page(page);
+                }
+                OverlayAck::Hosted
+            }
         }
     }
 
@@ -296,6 +318,7 @@ impl OverlayHost {
             }
             OverlayKind::Delete => self.delete = None,
             OverlayKind::Settings => self.settings = None,
+            OverlayKind::Tasks => self.tasks = None,
         }
         if matches!(
             kind,
@@ -304,6 +327,7 @@ impl OverlayHost {
                 | OverlayKind::Mcps
                 | OverlayKind::Skills
                 | OverlayKind::Settings
+                | OverlayKind::Tasks
         ) {
             self.modal_list = ModalListState::new();
             self.modal_chrome = ModalWindowState::new();
@@ -326,6 +350,7 @@ impl OverlayHost {
         self.rewind_background_warning = None;
         self.delete = None;
         self.settings = None;
+        self.tasks = None;
         self.modal_list = ModalListState::new();
         self.modal_chrome = ModalWindowState::new();
     }
@@ -411,10 +436,19 @@ impl OverlayHost {
             OverlayKind::Rewind => self.rewind.is_some(),
             OverlayKind::Delete => self.delete.is_some(),
             OverlayKind::Settings => self.settings.is_some(),
+            OverlayKind::Tasks => self.tasks.is_some(),
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
+        if self.tasks.is_some() {
+            let was_list = self.tasks.as_ref().is_some_and(|s| s.is_list_view());
+            let event = tasks::handle_key(self.tasks.as_mut().unwrap(), key, ctx);
+            if matches!(key.code, KeyCode::Esc) && was_list {
+                self.close(OverlayKind::Tasks);
+            }
+            return event;
+        }
         if self.delete.is_some() {
             let event = delete::handle_key(self.delete.as_mut().unwrap(), key, ctx);
             if matches!(
@@ -762,6 +796,9 @@ impl OverlayHost {
         }
         if keep != OverlayKind::Settings {
             self.settings = None;
+        }
+        if keep != OverlayKind::Tasks {
+            self.tasks = None;
         }
         self.copy = None;
         self.status = None;

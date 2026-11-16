@@ -21,7 +21,7 @@ use crate::config::{
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::settings_menu::StartupWrite;
 use crate::tui::{model_status_label, SystemKind};
-use crate::ui::{PromptQueueView, SessionView};
+use crate::ui::{OverlayCommand, OverlayKind, OverlayRefresh, PromptQueueView, SessionView};
 
 use super::restore::RestoreCapture;
 use super::session_ops::{SessionFactory, SessionReplacePhase};
@@ -399,6 +399,24 @@ impl SessionRuntime {
                     log_availability,
                 );
                 view.system(&msg, kind);
+            }
+        }
+    }
+
+    pub(crate) async fn apply_task_lifecycle_event(
+        &mut self,
+        event: &SessionEvent,
+        view: &mut dyn SessionView,
+    ) {
+        self.apply_task_event(event, view);
+        if matches!(
+            event,
+            SessionEvent::TaskStarted { .. } | SessionEvent::TaskCompleted { .. }
+        ) {
+            if view.overlay_open(OverlayKind::Tasks) {
+                if let Ok(tasks) = self.handle.list_tasks().await {
+                    let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
+                }
             }
         }
     }

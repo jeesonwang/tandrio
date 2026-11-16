@@ -124,6 +124,9 @@ struct RecordingView {
     hosted: bool,
     cancelling: Arc<AtomicUsize>,
     toast_kinds: Arc<Mutex<Vec<ToastKind>>>,
+    tasks_overlays: Arc<Mutex<Vec<Vec<tools::TaskRecordSnapshot>>>>,
+    task_log_pages: Arc<Mutex<Vec<tools::TaskLogPage>>>,
+    tasks_open: Arc<AtomicBool>,
 }
 
 impl RecordingView {
@@ -149,6 +152,9 @@ impl RecordingView {
             hosted: false,
             cancelling: Arc::new(AtomicUsize::new(0)),
             toast_kinds: Arc::new(Mutex::new(Vec::new())),
+            tasks_overlays: Arc::new(Mutex::new(Vec::new())),
+            task_log_pages: Arc::new(Mutex::new(Vec::new())),
+            tasks_open: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -317,7 +323,34 @@ impl SessionView for RecordingView {
                 *self.delete_overlay.lock().expect("delete_overlay") = None;
                 OverlayAck::Unhosted
             }
+            OverlayCommand::Open(OverlayOpen::Tasks { tasks }) => {
+                self.tasks_open.store(true, Ordering::SeqCst);
+                self.tasks_overlays
+                    .lock()
+                    .expect("tasks_overlays")
+                    .push(tasks);
+                OverlayAck::Hosted
+            }
+            OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }) => {
+                self.tasks_overlays
+                    .lock()
+                    .expect("tasks_overlays")
+                    .push(tasks);
+                OverlayAck::Hosted
+            }
+            OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page)) => {
+                self.task_log_pages
+                    .lock()
+                    .expect("task_log_pages")
+                    .push(page);
+                OverlayAck::Hosted
+            }
+            OverlayCommand::Close(OverlayKind::Tasks) => {
+                self.tasks_open.store(false, Ordering::SeqCst);
+                OverlayAck::Hosted
+            }
             OverlayCommand::CloseAll => {
+                self.tasks_open.store(false, Ordering::SeqCst);
                 *self.delete_overlay.lock().expect("delete_overlay") = None;
                 self.session_pickers
                     .lock()
@@ -327,6 +360,12 @@ impl SessionView for RecordingView {
             }
             other => self.inner.overlay(other),
         }
+    }
+    fn overlay_open(&self, kind: OverlayKind) -> bool {
+        if kind == OverlayKind::Tasks {
+            return self.tasks_open.load(Ordering::SeqCst);
+        }
+        self.inner.overlay_open(kind)
     }
     fn hosts_overlays(&self) -> bool {
         self.hosted
@@ -8477,5 +8516,121 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
     rt.apply_prompt_lifecycle(&wake_event, &mut view);
     assert_eq!(view.turn_begun.load(Ordering::SeqCst), 1, "wake must begin turn");
     assert!(view.users.lock().unwrap().is_empty(), "wake must NOT call echo_user");
+}
+
+#[tokio::test]
+async fn tasks_panel_reflects_session_isolation_only_showing_active_session_tasks() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let active_session_id = "session-active";
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        active_session_id.into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/dummy.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    rt.handle = handle;
+
+    let active_task = tools::TaskRecordSnapshot {
+        id: "task-active-1".into(),
+        tool_call_id: None,
+        owner_session_id: Some(active_session_id.into()),
+        command: "cargo build".into(),
+        description: Some("Build active".into()),
+        cwd: None,
+        started_at_ms: 1000,
+        finished_at_ms: None,
+        phase: tools::TaskPhase::Running,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: tools::LogAvailability::Available,
+        output_bytes: 100,
+        tail_preview: String::new(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+    let active_task_clone = active_task.clone();
+    let killed_tasks = Arc::new(Mutex::new(Vec::new()));
+    let killed_clone = killed_tasks.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(vec![active_task_clone.clone()]));
+                }
+                SessionCommand::KillSessionTask { task_id, respond_to } => {
+                    killed_clone.lock().unwrap().push(task_id.clone());
+                    if task_id == "task-active-1" {
+                        let _ = respond_to.send(Ok(tools::KillOutcome::Killed));
+                    } else {
+                        let _ = respond_to.send(Err(format!("task {task_id} not found in active session")));
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // 1. Verify dispatching InputEvent::OpenTasks lists tasks from active session handle
+    let res = rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
+    assert_eq!(res, None);
+
+    // Verify view received OverlayCommand::Open(OverlayOpen::Tasks { .. })
+    let opens = view.tasks_overlays.lock().unwrap();
+    assert_eq!(opens.len(), 1, "OpenTasks must open tasks overlay");
+    assert_eq!(opens[0].len(), 1);
+    assert_eq!(opens[0][0].id, "task-active-1");
+    assert_eq!(opens[0][0].owner_session_id.as_deref(), Some(active_session_id));
+    assert!(opens[0].iter().all(|t| t.id != "subagent-task"));
+    drop(opens);
+    assert!(view.overlay_open(OverlayKind::Tasks));
+
+    // 2. Verify subagent tasks are isolated: only tasks for the active session are listed
+    let tasks = rt.handle.list_tasks().await.unwrap_or_default();
+    assert_eq!(tasks.len(), 1);
+    for t in &tasks {
+        if let Some(owner) = &t.owner_session_id {
+            assert_eq!(owner, &rt.handle.session_id(), "tasks must only belong to active session");
+        }
+    }
+
+    // 3. Verify kill task from ui only targets active session tasks
+    let kill_res = rt.dispatch_input(InputEvent::TasksKill { task_id: "subagent-task".into() }, &mut view).await;
+    assert_eq!(kill_res, None);
+    assert!(killed_tasks.lock().unwrap().contains(&"subagent-task".to_string()));
+    assert!(view.systems.lock().unwrap().iter().any(|s| s.contains("kill task error")));
+
+    let kill_active = rt.dispatch_input(InputEvent::TasksKill { task_id: "task-active-1".into() }, &mut view).await;
+    assert_eq!(kill_active, None);
+    assert!(killed_tasks.lock().unwrap().contains(&"task-active-1".to_string()));
+
+    // 4. Verify live overlay refresh on TaskStarted / TaskCompleted when panel is open
+    let start_event = SessionEvent::TaskStarted {
+        session_id: rt.handle.session_id(),
+        task_id: "task-active-1".into(),
+        command: "cargo build".into(),
+        description: None,
+        tool_call_id: None,
+        cwd: None,
+        started_at_ms: 1000,
+    };
+    rt.apply_task_lifecycle_event(&start_event, &mut view).await;
+    let count_refreshes = view.tasks_overlays.lock().unwrap().len();
+    assert!(count_refreshes >= 2, "TaskStarted while Tasks panel is open must trigger live refresh");
+
+    // Close tasks overlay
+    let _ = view.overlay(OverlayCommand::Close(OverlayKind::Tasks));
+    assert!(!view.overlay_open(OverlayKind::Tasks));
+
+    // When panel is closed, TaskStarted does NOT trigger overlay refresh
+    rt.apply_task_lifecycle_event(&start_event, &mut view).await;
+    assert_eq!(view.tasks_overlays.lock().unwrap().len(), count_refreshes, "TaskStarted while panel closed must not refresh overlay");
 }
 

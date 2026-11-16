@@ -186,6 +186,12 @@ const COMMANDS: &[SlashEntry] = &[
         ghost: "",
     },
     SlashEntry {
+        command: "/tasks",
+        help: "List and manage background tasks",
+        tab: "/tasks ",
+        ghost: "",
+    },
+    SlashEntry {
         command: "/exit",
         help: "Quit the application",
         tab: "/exit ",

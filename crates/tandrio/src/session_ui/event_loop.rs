@@ -362,7 +362,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 Some(event) => {
                     publish_running_tasks(view, &rt.handle);
                     view.apply_event(&event);
-                    rt.apply_task_event(&event, view);
+                    rt.apply_task_lifecycle_event(&event, view).await;
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
                         let drop_permissions = match rt.handle.subagents().await {
                             Ok(rows) => {

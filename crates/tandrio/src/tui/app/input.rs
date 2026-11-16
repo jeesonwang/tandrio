@@ -168,6 +168,7 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
+            || self.overlays.tasks.is_some()
             || queue_was_focused
         {
             self.cancel_esc_arm();

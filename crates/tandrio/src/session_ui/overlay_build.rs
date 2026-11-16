@@ -1258,6 +1258,26 @@ pub(crate) fn open_mcps_overlay(
     }
 }
 
+pub(crate) async fn open_tasks_overlay(handle: &SessionHandle, view: &mut dyn SessionView) {
+    let tasks = handle.list_tasks().await.unwrap_or_default();
+    if view.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: tasks.clone(),
+    })) == OverlayAck::Unhosted
+    {
+        if tasks.is_empty() {
+            view.system("no background tasks", SystemKind::Info);
+        } else {
+            for t in &tasks {
+                let desc = t.description.as_deref().unwrap_or(&t.command);
+                view.system(
+                    &format!("{}: {} [{:?}]", t.id, desc, t.phase),
+                    SystemKind::Info,
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn refresh_mcps_overlay(
     view: &mut dyn SessionView,
     servers: &[McpServerInfo],

@@ -26,6 +26,7 @@ pub enum OverlayKind {
     Rewind,
     Delete,
     Settings,
+    Tasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +91,9 @@ pub enum OverlayOpen {
     Settings {
         snapshot: SettingsSnapshot,
     },
+    Tasks {
+        tasks: Vec<tools::TaskRecordSnapshot>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,4 +102,6 @@ pub enum OverlayRefresh {
     Skills { items: Vec<SkillsOverlayItem> },
     Resume { entries: Vec<SessionPickerEntry> },
     Settings { snapshot: SettingsSnapshot },
+    Tasks { tasks: Vec<tools::TaskRecordSnapshot> },
+    TaskLogPage(tools::TaskLogPage),
 }

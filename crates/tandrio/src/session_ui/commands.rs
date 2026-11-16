@@ -27,8 +27,8 @@ use super::overlay_build::{
     cached_skill, ephemeral_info, handle_copy_command, handle_effort_command, handle_model_command,
     handle_queue_command, handle_rename_command, handle_status_command, is_removed_skill_slash,
     mcp_tools_map, model_notice, open_mcps_overlay, open_session_picker, open_skills_overlay,
-    rewind_picks_from_items, show_help, start_mcp_reconnect, start_skills_reload, try_invoke_skill,
-    unknown_skill_parts,
+    open_tasks_overlay, rewind_picks_from_items, show_help, start_mcp_reconnect,
+    start_skills_reload, try_invoke_skill, unknown_skill_parts,
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
@@ -675,6 +675,9 @@ impl SessionRuntime {
             }
             ParsedInput::Slash(SlashCommand::Settings) => {
                 show_settings(self, view);
+            }
+            ParsedInput::Slash(SlashCommand::Tasks) => {
+                open_tasks_overlay(&self.handle, view).await;
             }
             ParsedInput::Slash(SlashCommand::InvalidUsage { command, usage }) => {
                 view.system(

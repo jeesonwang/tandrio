@@ -150,6 +150,14 @@ impl TuiView {
                     self.dirty = true;
                     ack
                 }
+                OverlayOpen::Tasks { tasks } => {
+                    self.cancel_esc_arm();
+                    let ack = self.overlays.open(OverlayOpen::Tasks { tasks });
+                    self.dismiss_peer_modals(OverlayKind::Tasks);
+                    self.focus = Focus::Input;
+                    self.dirty = true;
+                    ack
+                }
             },
             OverlayCommand::Refresh(refresh) => {
                 let hosted = match &refresh {
@@ -157,6 +165,9 @@ impl TuiView {
                     OverlayRefresh::Skills { .. } => self.overlays.skills.is_some(),
                     OverlayRefresh::Resume { .. } => self.overlays.resume.is_some(),
                     OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),
+                    OverlayRefresh::Tasks { .. } | OverlayRefresh::TaskLogPage(_) => {
+                        self.overlays.tasks.is_some()
+                    }
                 };
                 if !hosted {
                     return OverlayAck::Hosted;
@@ -256,6 +267,12 @@ impl TuiView {
                     OverlayKind::Settings => {
                         self.cancel_esc_arm();
                         self.overlays.close(OverlayKind::Settings);
+                        self.focus = Focus::Input;
+                        self.dirty = true;
+                    }
+                    OverlayKind::Tasks => {
+                        self.cancel_esc_arm();
+                        self.overlays.close(OverlayKind::Tasks);
                         self.focus = Focus::Input;
                         self.dirty = true;
                     }
