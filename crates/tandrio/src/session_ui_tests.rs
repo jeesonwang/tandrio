@@ -567,6 +567,18 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -674,6 +686,18 @@ fn spawn_latched_handle_at(
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Compact {
@@ -2118,6 +2142,18 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
@@ -2271,6 +2307,18 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
@@ -2452,6 +2500,18 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
@@ -4496,6 +4556,18 @@ fn spawn_latched_compact_handle(
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
@@ -4818,6 +4890,18 @@ fn spawn_latched_rewind_handle_at(
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
@@ -5616,6 +5700,18 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -5719,6 +5815,18 @@ fn spawn_latched_counted_handle(
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
@@ -5828,6 +5936,18 @@ fn spawn_gated_delete_handle(
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
                     break;
@@ -5934,6 +6054,18 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -6032,6 +6164,18 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => {
                     shutdown.fetch_add(1, Ordering::SeqCst);
@@ -6454,6 +6598,18 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
                 }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -6649,6 +6805,18 @@ fn spawn_hanging_reconnect_handle() -> (
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
@@ -7055,6 +7223,18 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                 SessionCommand::ConfirmShutdownWithReport { respond_to } => {
                     let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
                     break;
+                }
+                SessionCommand::ListTasks { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::KillSessionTask { respond_to, .. } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {

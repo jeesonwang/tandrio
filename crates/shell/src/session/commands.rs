@@ -336,6 +336,22 @@ pub enum SessionCommand {
     ConfirmShutdownWithReport {
         respond_to: oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>,
     },
+    ListTasks {
+        respond_to: oneshot::Sender<Result<Vec<tools::TaskRecordSnapshot>, String>>,
+    },
+    ReadTaskLogPage {
+        task_id: String,
+        offset: u64,
+        length: usize,
+        respond_to: oneshot::Sender<Result<tools::TaskLogPage, String>>,
+    },
+    KillSessionTask {
+        task_id: String,
+        respond_to: oneshot::Sender<Result<tools::KillOutcome, String>>,
+    },
+    BackgroundActiveBash {
+        respond_to: oneshot::Sender<Result<String, tools::TransferError>>,
+    },
     Shutdown,
 }
 

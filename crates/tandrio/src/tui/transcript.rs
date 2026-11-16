@@ -452,7 +452,9 @@ impl TranscriptModel {
             | SessionEvent::ModelWindows { .. }
             | SessionEvent::TaskStarted { .. }
             | SessionEvent::TaskCompleted { .. }
-            | SessionEvent::BackgroundWakeStarted { .. } => {}
+            | SessionEvent::BackgroundWakeStarted { .. }
+            | SessionEvent::ForegroundBashSpawned { .. }
+            | SessionEvent::ForegroundBashCleared { .. } => {}
             SessionEvent::CompactionCompleted {
                 elapsed,
                 before_tokens,

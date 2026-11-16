@@ -1533,3 +1533,61 @@ async fn item8_concurrent_workspace_write_and_kill_task_mutation_lock_none() {
         .expect("unblocks after write guard dropped");
     drop(guard2);
 }
+
+#[tokio::test]
+async fn session_handle_ui_task_apis_enforce_session_isolation_and_propagate_call_id() {
+    let s = spawn_session(vec![
+        completed_with_calls(
+            "",
+            vec![tool_call("call-ui-123", "bash", r#"{"command":"sleep 30"}"#)],
+        ),
+        completed_text("done"),
+    ])
+    .await;
+
+    let mut rx = s.handle.subscribe().expect("subscribe ok");
+
+    let (prompt_tx, prompt_rx) = oneshot::channel();
+    s.handle.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "start slow bash".into(),
+        route: FollowUpRoute::Queue,
+        respond_to: prompt_tx,
+        image_spans: Vec::new(),
+    });
+
+    let spawned_call_id = loop {
+        match timeout(Duration::from_secs(5), rx.recv()).await.expect("event timeout") {
+            Some(SessionEvent::ForegroundBashSpawned { call_id }) => break call_id,
+            _ => continue,
+        }
+    };
+    assert_eq!(spawned_call_id, "call-ui-123", "ForegroundBashSpawned must carry real call_id");
+
+    let task_id = s.handle.background_active_bash().await.expect("background_active_bash ok");
+    assert!(!task_id.is_empty());
+
+    let list = s.handle.list_tasks().await.expect("list_tasks ok");
+    assert!(list.iter().any(|t| t.id == task_id));
+
+    let fake_child_task_id = "task-child-session-999";
+    let kill_res = s.handle.kill_task_from_ui(fake_child_task_id).await.expect("kill ok");
+    assert_eq!(kill_res, tools::KillOutcome::NotFound);
+
+    let log_res = s.handle.read_task_log_page(fake_child_task_id, 0, 1024).await;
+    assert!(log_res.is_err(), "cannot read task log for child/foreign session");
+
+    let kill_own = s.handle.kill_task_from_ui(&task_id).await.expect("kill own ok");
+    assert_eq!(kill_own, tools::KillOutcome::Killed);
+
+    let outcome = timeout(Duration::from_secs(8), prompt_rx)
+        .await
+        .expect("prompt timeout")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        TurnOutcome::Completed {
+            final_text: "done".into()
+        }
+    );
+}

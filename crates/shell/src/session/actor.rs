@@ -235,6 +235,18 @@ impl SessionActor {
                     summary,
                 });
             }
+            tools::TaskLifecycleEvent::ForegroundSpawned { call_id } => {
+                let _ = self
+                    .turn_ctx
+                    .events
+                    .send(SessionEvent::ForegroundBashSpawned { call_id });
+            }
+            tools::TaskLifecycleEvent::ForegroundCleared { call_id } => {
+                let _ = self
+                    .turn_ctx
+                    .events
+                    .send(SessionEvent::ForegroundBashCleared { call_id });
+            }
         }
     }
 
@@ -259,6 +271,8 @@ impl SessionActor {
             tools::TaskLifecycleEvent::Completed(complete) => {
                 self.coordinator.lock().unwrap().on_task_completed(complete);
             }
+            tools::TaskLifecycleEvent::ForegroundSpawned { .. }
+            | tools::TaskLifecycleEvent::ForegroundCleared { .. } => {}
         }
     }
 
@@ -2010,6 +2024,18 @@ impl SessionActor {
             SessionCommand::AppendSubagentNotice { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
+            SessionCommand::ListTasks { respond_to } => {
+                let _ = respond_to.send(Ok(Vec::new()));
+            }
+            SessionCommand::ReadTaskLogPage { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::KillSessionTask { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::BackgroundActiveBash { respond_to } => {
+                let _ = respond_to.send(Err(tools::TransferError::Other("session shut down".into())));
+            }
             _ => {}
         }
     }
@@ -2992,6 +3018,40 @@ impl SessionActor {
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::ListTasks { respond_to }) => {
+                        let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
+                        let _ = respond_to.send(Ok(snapshots));
+                    }
+                    Some(SessionCommand::ReadTaskLogPage {
+                        task_id,
+                        offset,
+                        length,
+                        respond_to,
+                    }) => {
+                        let result = self
+                            .turn_ctx
+                            .bridge
+                            .tasks
+                            .read_task_log_page(&task_id, offset, length);
+                        let _ = respond_to.send(result);
+                    }
+                    Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
+                        let tasks = self.turn_ctx.bridge.tasks.clone();
+                        tokio::spawn(async move {
+                            if tasks.snapshot(&task_id).is_none()
+                                && tasks.record_snapshot(&task_id).is_none()
+                            {
+                                let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
+                                return;
+                            }
+                            let outcome =
+                                tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
+                            let _ = respond_to.send(Ok(outcome));
+                        });
+                    }
+                    Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
+                        let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
+                    }
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
                         epoch,
@@ -3272,6 +3332,40 @@ impl SessionActor {
                             .send(self.turn_ctx.sampler.auto_compact_threshold_percent());
                     }
                     Some(SessionCommand::SkillsReloadCompleted { .. }) => {}
+                    Some(SessionCommand::ListTasks { respond_to }) => {
+                        let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
+                        let _ = respond_to.send(Ok(snapshots));
+                    }
+                    Some(SessionCommand::ReadTaskLogPage {
+                        task_id,
+                        offset,
+                        length,
+                        respond_to,
+                    }) => {
+                        let result = self
+                            .turn_ctx
+                            .bridge
+                            .tasks
+                            .read_task_log_page(&task_id, offset, length);
+                        let _ = respond_to.send(result);
+                    }
+                    Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
+                        let tasks = self.turn_ctx.bridge.tasks.clone();
+                        tokio::spawn(async move {
+                            if tasks.snapshot(&task_id).is_none()
+                                && tasks.record_snapshot(&task_id).is_none()
+                            {
+                                let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
+                                return;
+                            }
+                            let outcome =
+                                tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
+                            let _ = respond_to.send(Ok(outcome));
+                        });
+                    }
+                    Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
+                        let _ = respond_to.send(Err(tools::TransferError::NoActiveSpawnedBash));
+                    }
                     Some(SessionCommand::ExtensionCompleted {
                         operation_id,
                         epoch,
@@ -3691,6 +3785,44 @@ impl SessionActor {
                     if self.begin_shutdown_or_delete(None).await {
                         stop = true;
                     }
+                }
+                Some(SessionCommand::ListTasks { respond_to }) => {
+                    let snapshots = self.turn_ctx.bridge.tasks.record_snapshots();
+                    let _ = respond_to.send(Ok(snapshots));
+                }
+                Some(SessionCommand::ReadTaskLogPage {
+                    task_id,
+                    offset,
+                    length,
+                    respond_to,
+                }) => {
+                    let result = self
+                        .turn_ctx
+                        .bridge
+                        .tasks
+                        .read_task_log_page(&task_id, offset, length);
+                    let _ = respond_to.send(result);
+                }
+                Some(SessionCommand::KillSessionTask { task_id, respond_to }) => {
+                    let tasks = self.turn_ctx.bridge.tasks.clone();
+                    tokio::spawn(async move {
+                        if tasks.snapshot(&task_id).is_none()
+                            && tasks.record_snapshot(&task_id).is_none()
+                        {
+                            let _ = respond_to.send(Ok(tools::KillOutcome::NotFound));
+                            return;
+                        }
+                        let outcome =
+                            tasks.kill_with_origin(&task_id, tools::StopOrigin::User).await;
+                        let _ = respond_to.send(Ok(outcome));
+                    });
+                }
+                Some(SessionCommand::BackgroundActiveBash { respond_to }) => {
+                    let bash = self.turn_ctx.bridge.bash.clone();
+                    tokio::spawn(async move {
+                        let result = bash.transfer().await;
+                        let _ = respond_to.send(result);
+                    });
                 }
                 Some(SessionCommand::Shutdown) => {
                     if self.begin_shutdown_or_delete(None).await {

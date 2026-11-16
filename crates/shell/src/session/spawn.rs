@@ -90,7 +90,8 @@ pub(crate) fn prepare_session(
     .with_tasks_coordinator(Arc::clone(&turn_ctx.tasks_coordinator))
     .with_changes(turn_ctx.changes.clone());
     let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
-    turn_ctx.bridge.tasks.set_event_sink(task_sink);
+    turn_ctx.bridge.tasks.set_event_sink(task_sink.clone());
+    turn_ctx.bridge.bash.set_event_sink(task_sink);
     PreparedSession {
         agent,
         turn_ctx,

@@ -28,7 +28,10 @@ pub use anchored::{
     copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, relative_to_root,
     rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
 };
-pub use bridge::{BashRegistry, ToolBridge};
+pub use bridge::{
+    ActiveBashCallState, BashRegistry, ForegroundBashGuard, ToolBridge, TransferError,
+    TransferRequest,
+};
 pub use changes::{
     inject_write_fault, text_line_delta, ChangesAvailability, FileChangeCall, FileChangeObserver,
     FileChangeSnapshot, FileChangeStatus, FileChangeToken, SessionChangesSnapshot,

@@ -139,6 +139,8 @@ pub struct TaskCompleteEvent {
 pub enum TaskLifecycleEvent {
     Started(TaskStartEvent),
     Completed(TaskCompleteEvent),
+    ForegroundSpawned { call_id: String },
+    ForegroundCleared { call_id: String },
 }
 
 #[derive(Clone)]
@@ -162,6 +164,14 @@ impl TaskEventSink {
 
     pub fn emit_completed(&self, event: TaskCompleteEvent) {
         let _ = self.sender.send(TaskLifecycleEvent::Completed(event));
+    }
+
+    pub fn emit_foreground_spawned(&self, call_id: String) {
+        let _ = self.sender.send(TaskLifecycleEvent::ForegroundSpawned { call_id });
+    }
+
+    pub fn emit_foreground_cleared(&self, call_id: String) {
+        let _ = self.sender.send(TaskLifecycleEvent::ForegroundCleared { call_id });
     }
 }
 
@@ -439,6 +449,23 @@ impl TaskRegistry {
 
     pub fn log_store(&self) -> Option<Arc<TaskLogStore>> {
         self.inner.lock().expect("task registry").log_store.clone()
+    }
+
+    pub fn read_task_log_page(
+        &self,
+        task_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<crate::task_logs::TaskLogPage, String> {
+        if self.snapshot(task_id).is_none() && self.record_snapshot(task_id).is_none() {
+            return Err(format!("task '{task_id}' not found in current session"));
+        }
+        let store = self.log_store().ok_or_else(|| {
+            format!("task log unavailable for {task_id} (no log storage configured)")
+        })?;
+        store
+            .read_log_page(task_id, offset, length)
+            .map_err(|e| e.to_string())
     }
 
     pub fn append_log_chunk(&self, id: &str, chunk: &[u8]) {
@@ -1579,6 +1606,8 @@ mod tests {
                             break;
                         }
                     }
+                    TaskLifecycleEvent::ForegroundSpawned { .. }
+                    | TaskLifecycleEvent::ForegroundCleared { .. } => {}
                 }
             }
             completed_count

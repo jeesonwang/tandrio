@@ -478,6 +478,52 @@ impl SessionHandle {
         self.shutdown_with_report().await.map(|_| ())
     }
 
+    pub async fn list_tasks(&self) -> Result<Vec<tools::TaskRecordSnapshot>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::ListTasks { respond_to: tx })
+            .map_err(|_| "session actor closed".to_string())?;
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub async fn read_task_log_page(
+        &self,
+        task_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<tools::TaskLogPage, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::ReadTaskLogPage {
+                task_id: task_id.to_string(),
+                offset,
+                length,
+                respond_to: tx,
+            })
+            .map_err(|_| "session actor closed".to_string())?;
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub async fn kill_task_from_ui(&self, task_id: &str) -> Result<tools::KillOutcome, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::KillSessionTask {
+                task_id: task_id.to_string(),
+                respond_to: tx,
+            })
+            .map_err(|_| "session actor closed".to_string())?;
+        rx.await.map_err(|_| "session actor closed".to_string())?
+    }
+
+    pub async fn background_active_bash(&self) -> Result<String, tools::TransferError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::BackgroundActiveBash { respond_to: tx })
+            .map_err(|_| tools::TransferError::Other("session actor closed".to_string()))?;
+        rx.await
+            .map_err(|_| tools::TransferError::Other("session actor closed".to_string()))?
+    }
+
     /// Callers that arrive while stopping, or after `STOPPED`, share the
     /// receipt the collector task stored. An empty watch is waited on; `Ok(())`
     /// is not invented for a value that is about to be published.

@@ -185,7 +185,9 @@ impl TurnStatus {
             | SessionEvent::ImagesOmitted
             | SessionEvent::ModelWindows { .. }
             | SessionEvent::TaskStarted { .. }
-            | SessionEvent::TaskCompleted { .. } => {}
+            | SessionEvent::TaskCompleted { .. }
+            | SessionEvent::ForegroundBashSpawned { .. }
+            | SessionEvent::ForegroundBashCleared { .. } => {}
             SessionEvent::BackgroundWakeStarted { .. } => {
                 self.begin_turn(now);
             }

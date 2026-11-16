@@ -198,6 +198,12 @@ pub enum SessionEvent {
         turn_id: String,
         task_ids: Vec<String>,
     },
+    ForegroundBashSpawned {
+        call_id: String,
+    },
+    ForegroundBashCleared {
+        call_id: String,
+    },
 }
 
 impl SessionEvent {
