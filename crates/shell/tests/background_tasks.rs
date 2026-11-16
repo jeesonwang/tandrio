@@ -411,6 +411,38 @@ async fn item2_all_terminal_reasons_exited_nonzero() {
 }
 
 #[tokio::test]
+async fn item2_all_terminal_reasons_signaled() {
+    let wiring = test_wiring().with_background_task_auto_wake(false);
+    let s = spawn_session_with_wiring(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call("c_sig", "bash", r#"{"command":"kill -9 $$","background":true}"#)],
+            ),
+            completed_text("sig started"),
+        ],
+        wiring,
+    )
+    .await;
+
+    let mut ev = s.handle.subscribe().unwrap();
+    prompt_and_wait(&s.handle, "p_sig", "run kill self").await;
+
+    let mut saw_sig = false;
+    let _ = timeout(Duration::from_secs(5), async {
+        while let Some(event) = ev.recv().await {
+            if let SessionEvent::TaskCompleted { termination, .. } = event {
+                assert_eq!(termination, TerminationReason::Signaled(libc::SIGKILL));
+                saw_sig = true;
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(saw_sig, "must observe Signaled(SIGKILL) completion");
+}
+
+#[tokio::test]
 async fn item2_all_terminal_reasons_user_stopped() {
     let wiring = test_wiring().with_background_task_auto_wake(false);
     let s = spawn_session_with_wiring(
@@ -615,15 +647,23 @@ async fn item3_concurrent_32_tasks_shutdown_under_budget() {
     );
     assert_eq!(tasks.running_snapshots().len(), 0);
     assert_eq!(report.timed_out, false);
+    let snaps = tasks.record_snapshots();
+    assert_eq!(snaps.len(), 32);
+    assert!(
+        snaps
+            .iter()
+            .all(|s| s.termination == Some(TerminationReason::SessionClosed)),
+        "all shutdown tasks must terminate with SessionClosed: {snaps:?}"
+    );
 }
 
 #[tokio::test]
 async fn item3_natural_exit_terminates_pgid_descendant_sleep_600() {
-    let s = spawn_session(vec![completed_text("ok")]).await;
-    let pid_file = s.cwd.join("descendant.pid");
+    let pid_dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = pid_dir.path().join("descendant.pid");
 
     let cmd = format!(
-        "sh -c '(sleep 600 & echo $! > \"{}\") >/dev/null 2>&1 & exit 0'",
+        "sleep 600 >/dev/null 2>&1 & echo $! > \"{}\" ; exit 0",
         pid_file.display()
     );
 
@@ -652,18 +692,20 @@ async fn item3_natural_exit_terminates_pgid_descendant_sleep_600() {
     .await;
 
     assert!(saw_completed, "TaskCompleted must arrive");
-
-    if pid_file.exists() {
-        if let Ok(content) = std::fs::read_to_string(&pid_file) {
-            if let Ok(pid) = content.trim().parse::<i32>() {
-                let is_alive = unsafe { libc::kill(pid, 0) == 0 };
-                if is_alive {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-                assert!(!is_alive, "Detached sleep 600 descendant must be terminated before TaskCompleted commits");
-            }
-        }
+    assert!(
+        pid_file.exists(),
+        "pid_file must be written by background descendant before exit 0"
+    );
+    let content = std::fs::read_to_string(&pid_file).expect("read pid_file");
+    let pid: i32 = content.trim().parse().expect("parse descendant pid");
+    let is_alive = unsafe { libc::kill(pid, 0) == 0 };
+    if is_alive {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
     }
+    assert!(
+        !is_alive,
+        "Detached sleep 600 descendant must be terminated before TaskCompleted commits"
+    );
 }
 
 #[tokio::test]

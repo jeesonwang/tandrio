@@ -33,6 +33,7 @@ pub enum TaskPhase {
 pub enum StopOrigin {
     Model,
     User,
+    SessionClosed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +657,7 @@ impl TaskRegistry {
                 let final_reason = match stop_intent {
                     Some(StopOrigin::User) => TerminationReason::UserStopped,
                     Some(StopOrigin::Model) => TerminationReason::ModelStopped,
+                    Some(StopOrigin::SessionClosed) => TerminationReason::SessionClosed,
                     None => candidate_reason,
                 };
 
@@ -1039,6 +1041,7 @@ impl TaskRegistry {
             let candidate = match origin {
                 StopOrigin::User => TerminationReason::UserStopped,
                 StopOrigin::Model => TerminationReason::ModelStopped,
+                StopOrigin::SessionClosed => TerminationReason::SessionClosed,
             };
             self.commit_terminal(id, candidate, true, true, None);
             KillOutcome::Killed
@@ -1067,7 +1070,7 @@ impl TaskRegistry {
                     if phase != TaskPhase::Terminal {
                         let mut intent = task.stop_intent.lock().expect("stop intent");
                         if intent.is_none() {
-                            *intent = Some(StopOrigin::User);
+                            *intent = Some(StopOrigin::SessionClosed);
                         }
                         Some((
                             id.clone(),
