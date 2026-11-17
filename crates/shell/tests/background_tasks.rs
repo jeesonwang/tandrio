@@ -589,12 +589,17 @@ async fn item3_concurrent_32_tasks_shutdown_under_budget() {
     let s = spawn_session(vec![completed_text("ok")]).await;
     let tasks = s.handle.tasks().unwrap();
 
-    for i in 0..32 {
-        tasks.insert_test_task(
-            &format!("sleep 30 (task {i})"),
-            Arc::new(Mutex::new(String::new())),
-            TaskStatus::Running,
-        );
+    let tool = tools::implementations::bash::BashTool::new(
+        Arc::new(tools::BashRegistry::new()),
+        Arc::new(Mutex::new(tools::ShellState::new(s.cwd.clone()))),
+        tasks.clone(),
+    );
+    let ctx = tools::ToolContext::new(s.cwd.clone(), tokio_util::sync::CancellationToken::new());
+    for _ in 0..32 {
+        let result = tools::Tool::run(&tool, &ctx, tools::implementations::bash::BashArgs {
+            command: "sleep 30".into(), timeout: None, description: None, block_until_ms: Some(0),
+        }).await;
+        assert!(result.ok, "{}", result.prompt_text);
     }
 
     assert_eq!(tasks.running_snapshots().len(), 32);
@@ -1273,8 +1278,6 @@ async fn item7_session_restart_marks_interrupted_on_restart() {
     store1.register_task(&task_id, None);
     store1.append_chunk(&task_id, b"partial logs before crash\n");
     store1.sync_meta().await.unwrap();
-    store1.quiesce_for_delete().await;
-
     h1.shutdown().await.unwrap();
 
     let recovered = tools::task_logs::TaskLogStore::recover_persisted_tasks(&session_path)
@@ -1705,4 +1708,37 @@ async fn e2e_ctrl_b_transfers_live_bash_and_tasks_panel_inspects_and_kills() {
     // Turn outcome completes normally
     let outcome = timeout(Duration::from_secs(5), prompt_rx).await.expect("prompt timeout").unwrap();
     assert_eq!(outcome, TurnOutcome::Completed { final_text: "done".into() });
+}
+
+#[tokio::test]
+async fn reopening_session_restores_tasks_and_log_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let path = cwd.join("restore-session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let first = AgentHost::new_session_with_handles(cwd.clone(), AgentDefinition::builtin(), sampler, chat,
+        Arc::new(AtomicPermission::allow_all()), test_wiring());
+    let registry = first.tasks().unwrap();
+    let id = registry.insert_test_task("completed job", Arc::new(Mutex::new("hello".into())), TaskStatus::Running);
+    registry.append_log_chunk(&id, b"durable output");
+    registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+    registry.mark_delivered(&id);
+    first.shutdown().await.unwrap();
+
+    let chat = ChatStateHandle::load(path.clone(), "sys".into()).await.unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let second = AgentHost::new_session_with_handles(cwd, AgentDefinition::builtin(), sampler, chat,
+        Arc::new(AtomicPermission::allow_all()), test_wiring());
+    let entries = second.list_tasks().await.unwrap();
+    assert_eq!(entries.iter().find(|entry| entry.id == id).unwrap().termination, Some(TerminationReason::Exited(0)));
+    let page = second.read_task_log_page(&id, 0, 100).await.unwrap();
+    assert_eq!(page.content, "durable output");
+    // A subsequent metadata write must retain the recovered task.
+    let second_registry = second.tasks().unwrap();
+    let other = second_registry.insert_test_task("other", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
+    second_registry.commit_terminal(&other, TerminationReason::Exited(0), false, false, None);
+    second.shutdown().await.unwrap();
+    let saved = tools::TaskLogStore::recover_persisted_tasks(&path).unwrap();
+    assert!(saved.iter().any(|entry| entry.id == id));
 }

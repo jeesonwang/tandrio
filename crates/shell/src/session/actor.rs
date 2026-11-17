@@ -196,9 +196,9 @@ impl SessionActor {
                     session_id,
                     task_id: start.id,
                     tool_call_id: start.tool_call_id,
-                    command: start.command,
-                    description: start.description,
-                    cwd: start.cwd,
+                    command: tools::clamp_display_text(&start.command, 4096),
+                    description: start.description.map(|text| tools::clamp_display_text(&text, 4096)),
+                    cwd: start.cwd.map(|text| tools::clamp_display_text(&text, 4096)),
                     started_at_ms: start.started_at_ms,
                 });
             }
@@ -212,6 +212,7 @@ impl SessionActor {
                     .description
                     .clone()
                     .unwrap_or_else(|| complete.snapshot.command.clone());
+                let label = tools::clamp_display_text(&label, 4096);
                 let termination = complete
                     .snapshot
                     .termination
@@ -2083,6 +2084,11 @@ impl SessionActor {
         self.discard_unprocessed();
 
         if let Some(store) = self.turn_ctx.bridge.tasks.log_store() {
+            if let Err(error) = store.sync_meta().await {
+                if failure.is_none() {
+                    failure = Some(format!("failed to persist task metadata: {error}"));
+                }
+            }
             store.quiesce_for_delete().await;
         }
 

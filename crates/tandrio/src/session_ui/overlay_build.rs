@@ -563,13 +563,17 @@ pub(crate) async fn handle_model_command(
                 let mut routes = route_snapshots_from_catalog(catalog);
                 preserve_startup_windows(&mut routes, &memory.startup, &inputs);
                 let default_level = catalog.default_thinking_level;
-                handle
+                if let Err(err) = handle
                     .replace_routes_with_provider_origins(
                         routes.clone(),
                         default_level,
                         memory.route_catalog_origins(origins.clone(), None),
                     )
-                    .await;
+                    .await
+                {
+                    model_notice(view, &format!("failed to update routes: {err}"));
+                    return;
+                }
                 memory.set_catalog_with_provider_origins(routes, default_level, origins);
                 if !catalog_has_model(catalog, &status.route_name, &status.model_id) {
                     model_notice(view, "current model missing");
@@ -893,7 +897,7 @@ async fn save_model_effort(
     }
     let default_level = memory.default_thinking_level();
     memory.set_routes(routes.clone(), default_level);
-    handle.replace_routes(routes, default_level).await;
+    handle.replace_routes(routes, default_level).await.map_err(crate::config::ConfigWriteError::Session)?;
     Ok(())
 }
 

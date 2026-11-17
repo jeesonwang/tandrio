@@ -524,7 +524,7 @@ pub(crate) fn host_session_factory(
                     config.default_thinking_level,
                     memory.route_catalog_origins(config.catalog_provider_origins, bind_active),
                 )
-                .await;
+                .await?;
             Ok(prepared)
         })
     })

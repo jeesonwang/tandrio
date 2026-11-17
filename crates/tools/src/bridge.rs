@@ -237,9 +237,7 @@ impl BashRegistry {
         let cleared = {
             let mut state = self.state.lock().expect("bash registry");
             match &*state {
-                ActiveBashCallState::Spawned {
-                    call_id: id, ..
-                } if id == call_id => {
+                ActiveBashCallState::Spawned { call_id: id, .. } if id == call_id => {
                     *state = ActiveBashCallState::Idle;
                     true
                 }
@@ -298,32 +296,20 @@ impl BashRegistry {
     }
 
     pub fn kill(&self) {
-        let pgid = {
-            let state = self.state.lock().expect("bash registry");
-            match &*state {
-                ActiveBashCallState::Spawned { pgid, .. } => Some(*pgid),
-                _ => None,
-            }
-        };
-        if let Some(pgid) = pgid {
-            // Safety: `pgid` is a process group this registry created. `kill(-pgid, …)`
-            // signals that group only; it does not wait and does not take call() locks.
-            let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
+        let state = self.state.lock().expect("bash registry");
+        if let ActiveBashCallState::Spawned { pgid, .. } = &*state {
+            // Keep the state lock through the signal: the owner must acquire it
+            // before it can enter Finishing and reap the process-group leader.
+            let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
         }
     }
 
     pub fn kill_active_call(&self, target_call_id: &str) {
-        let pgid = {
-            let state = self.state.lock().expect("bash registry");
-            match &*state {
-                ActiveBashCallState::Spawned {
-                    call_id, pgid, ..
-                } if call_id == target_call_id => Some(*pgid),
-                _ => None,
+        let state = self.state.lock().expect("bash registry");
+        if let ActiveBashCallState::Spawned { call_id, pgid, .. } = &*state {
+            if call_id == target_call_id {
+                let _ = unsafe { libc::kill(-*pgid, libc::SIGTERM) };
             }
-        };
-        if let Some(pgid) = pgid {
-            let _ = unsafe { libc::kill(-pgid, libc::SIGTERM) };
         }
     }
 
@@ -502,6 +488,7 @@ impl ToolBridge {
             registry: bash,
             state,
             tasks: tasks.clone(),
+            background_max_runtime: crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
             pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
         });
         b.register(crate::implementations::task_output::TaskOutputTool {

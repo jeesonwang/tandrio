@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
-use tools::implementations::bash::{clamp_timeout, BashArgs, BashTool};
+use tools::implementations::bash::{
+    clamp_timeout, BashArgs, BashTool, DEFAULT_BACKGROUND_MAX_RUNTIME,
+};
 use tools::{
     BashRegistry, TaskRegistry, Tool, ToolBridge, ToolContext, ToolDisplayData, ToolDisplayStatus,
     ToolRunResult,
@@ -20,6 +22,7 @@ fn fg_tool() -> BashTool {
         registry: Arc::new(BashRegistry::new()),
         state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd))),
         tasks: Arc::new(TaskRegistry::new()),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     }
 }
@@ -54,6 +57,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         registry: Arc::new(BashRegistry::new()),
         state: Arc::new(std::sync::Mutex::new(tools::ShellState::new(cwd.clone()))),
         tasks: Arc::new(TaskRegistry::new()),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     };
     tool.run(
@@ -95,6 +99,7 @@ async fn cancel_kills_process_group() {
         registry,
         state,
         tasks,
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     });
     let bridge = Arc::new(bridge);
@@ -211,6 +216,7 @@ async fn second_call_sees_cd_and_exported_var() {
         registry,
         state: state.clone(),
         tasks: Arc::new(TaskRegistry::new()),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
@@ -1413,7 +1419,8 @@ fn bash_schema_omits_background_and_is_background_exposes_block_until_ms() {
 }
 
 #[tokio::test]
-async fn bash_block_until_ms_positive_without_timeout_has_no_implicit_120s_deadline_and_respects_explicit_timeout() {
+async fn bash_block_until_ms_positive_without_timeout_has_no_implicit_120s_deadline_and_respects_explicit_timeout(
+) {
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
 
@@ -1480,7 +1487,8 @@ async fn bash_block_until_ms_positive_without_timeout_has_no_implicit_120s_deadl
 }
 
 #[tokio::test]
-async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foreground_and_background() {
+async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foreground_and_background()
+{
     let dir = tempfile::tempdir().unwrap();
     let bridge = live_bridge(dir.path());
 
@@ -1502,7 +1510,11 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         elapsed_fg < Duration::from_millis(600),
         "foreground must expire near ~100ms, elapsed {elapsed_fg:?}"
     );
-    assert!(!out_fg.ok, "timeout should report failure: {}", out_fg.prompt_text);
+    assert!(
+        !out_fg.ok,
+        "timeout should report failure: {}",
+        out_fg.prompt_text
+    );
     assert!(
         out_fg.prompt_text.to_lowercase().contains("timeout"),
         "{}",
@@ -1556,6 +1568,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         registry,
         state,
         tasks: tasks.clone(),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: Duration::from_millis(100),
     };
 
@@ -1672,6 +1685,7 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
         registry: bash,
         state,
         tasks: tasks.clone(),
+        background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
@@ -1763,7 +1777,10 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
             "w-multi-err",
         )
         .await;
-    assert!(!multi_err.ok, "multi-ID with pagination must fail validation");
+    assert!(
+        !multi_err.ok,
+        "multi-ID with pagination must fail validation"
+    );
     assert!(
         multi_err.prompt_text.to_lowercase().contains("pagination")
             || multi_err.prompt_text.to_lowercase().contains("single"),
@@ -1772,4 +1789,399 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
     );
 
     bridge.kill_all_background().await;
+}
+
+#[tokio::test]
+async fn default_background_limit_expires_and_releases_capacity() {
+    for block in [0, 10] {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = fg_tool().with_background_max_runtime(Duration::from_millis(150));
+        let (sink, mut events) = tools::TaskEventSink::channel();
+        tool.tasks.set_event_sink(sink);
+        let reservations: Vec<_> = (0..31)
+            .map(|_| tool.tasks.reserve_capacity().unwrap())
+            .collect();
+        let result = tool
+            .run(
+                &ctx(dir.path()),
+                BashArgs {
+                    command: "sleep 30".into(),
+                    timeout: None,
+                    description: None,
+                    block_until_ms: Some(block),
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        let id = task_id(&result.prompt_text);
+        assert!(tool.tasks.reserve_capacity().is_err());
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(record) = tool.tasks.record_snapshot(&id) {
+                    if record.termination.is_some() {
+                        assert_eq!(record.termination, Some(tools::TerminationReason::TimedOut));
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background task did not time out");
+        assert!(matches!(
+            events.recv().await,
+            Some(tools::TaskLifecycleEvent::Started(_))
+        ));
+        match events.recv().await {
+            Some(tools::TaskLifecycleEvent::Completed(event)) => {
+                assert_eq!(event.id, id);
+                assert_eq!(
+                    event.snapshot.termination,
+                    Some(tools::TerminationReason::TimedOut)
+                );
+            }
+            other => panic!("expected timeout completion, got {other:?}"),
+        }
+        let reservation = tool.tasks.reserve_capacity().expect("slot released");
+        drop(reservation);
+        drop(reservations);
+    }
+}
+
+#[tokio::test]
+async fn foreground_transfer_uses_background_runtime_from_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = Arc::new(fg_tool().with_background_max_runtime(Duration::from_millis(250)));
+    let runner = tool.clone();
+    let context = ctx(dir.path());
+    let running = tokio::spawn(async move {
+        runner
+            .run(
+                &context,
+                BashArgs {
+                    command: "sleep 30".into(),
+                    timeout: None,
+                    description: None,
+                    block_until_ms: None,
+                },
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tool.registry.active_calls().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let id = tool.registry.transfer().await.unwrap();
+    assert!(running.await.unwrap().ok);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(record) = tool.tasks.record_snapshot(&id) {
+                if record.termination.is_some() {
+                    assert_eq!(record.termination, Some(tools::TerminationReason::TimedOut));
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("transferred task did not time out");
+}
+
+#[tokio::test]
+async fn expired_background_tasks_free_all_32_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fg_tool().with_background_max_runtime(Duration::from_secs(3));
+    let mut ids = Vec::new();
+    for _ in 0..32 {
+        let result = tool
+            .run(
+                &ctx(dir.path()),
+                BashArgs {
+                    command: "sleep 30".into(),
+                    timeout: None,
+                    description: None,
+                    block_until_ms: Some(0),
+                },
+            )
+            .await;
+        assert!(result.ok, "{}", result.prompt_text);
+        ids.push(task_id(&result.prompt_text));
+    }
+    let full = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: None,
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    assert!(
+        !full.ok,
+        "33rd task must be rejected while the slots are full"
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if ids.iter().all(|id| {
+                tool.tasks
+                    .record_snapshot(id)
+                    .is_some_and(|s| s.termination == Some(tools::TerminationReason::TimedOut))
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background tasks did not expire");
+    let admitted = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "true".into(),
+                timeout: None,
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    assert!(admitted.ok, "{}", admitted.prompt_text);
+    tool.tasks
+        .shutdown_all_bounded(Duration::from_secs(3))
+        .await;
+}
+
+#[tokio::test]
+async fn background_multibyte_tail_does_not_poison_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fg_tool();
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: format!("printf 'x{}'", "中".repeat(167)),
+                timeout: Some(2000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if tool
+                .tasks
+                .record_snapshot(&id)
+                .is_some_and(|s| s.phase == tools::TaskPhase::Terminal)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        tool.tasks.record_snapshot(&id).unwrap().termination,
+        Some(tools::TerminationReason::Exited(0))
+    );
+}
+
+#[tokio::test]
+async fn deadline_covers_descendant_cleanup_after_pipe_eof() {
+    let dir = tempfile::tempdir().unwrap();
+    for background in [false, true] {
+        let ready = dir
+            .path()
+            .join(if background { "bg-ready" } else { "fg-ready" });
+        let command = format!("sh -c 'trap \"\" TERM; touch \"{}\"; sleep 5' >/dev/null 2>&1 & while [ ! -f \"{}\" ]; do sleep 0.005; done", ready.display(), ready.display());
+        let tool = fg_tool();
+        let result = tool
+            .run(
+                &ctx(dir.path()),
+                BashArgs {
+                    command,
+                    timeout: Some(100),
+                    description: None,
+                    block_until_ms: background.then_some(0),
+                },
+            )
+            .await;
+        if background {
+            let id = task_id(&result.prompt_text);
+            let snap = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let snap = tool.tasks.record_snapshot(&id).unwrap();
+                    if snap.phase == tools::TaskPhase::Terminal {
+                        break snap;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(snap.termination, Some(tools::TerminationReason::TimedOut));
+        } else {
+            assert!(!result.ok, "{}", result.prompt_text);
+            assert!(
+                result.prompt_text.contains("timeout"),
+                "{}",
+                result.prompt_text
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_interrupts_drain_and_waits_for_owner_to_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fg_tool();
+    let started = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "python3 -c 'import os,time; os.setsid(); time.sleep(2)' & sleep .1"
+                    .into(),
+                timeout: Some(5000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    let id = task_id(&started.prompt_text);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if tool.tasks.record_snapshot(&id).unwrap().phase == tools::TaskPhase::Draining {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let now = Instant::now();
+    assert_eq!(tool.tasks.kill(&id).await, tools::KillOutcome::Killed);
+    assert!(now.elapsed() < Duration::from_secs(1));
+    let snap = tool.tasks.record_snapshot(&id).unwrap();
+    assert_eq!(
+        snap.termination,
+        Some(tools::TerminationReason::UserStopped)
+    );
+    assert!(!snap.cleanup_unconfirmed);
+    assert!(snap.output_drain_incomplete);
+}
+
+#[tokio::test]
+async fn foreground_reports_incomplete_pipe_drain() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fg_tool().with_pipe_drain_timeout(Duration::from_millis(50));
+    let result = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "python3 -c 'import os,time; os.setsid(); time.sleep(1)' & sleep .1"
+                    .into(),
+                timeout: Some(3000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    assert!(
+        result.prompt_text.contains("output_drain_incomplete"),
+        "{}",
+        result.prompt_text
+    );
+}
+
+#[tokio::test]
+async fn promotion_buffer_loss_is_reported_and_keeps_a_contiguous_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("session.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    let tool = fg_tool();
+    tool.tasks.set_log_store(store.clone());
+    let started = tool.run(&ctx(dir.path()), BashArgs {
+        command: "python3 -c 'import sys,time; sys.stdout.write(\"a\"*5000000); sys.stdout.flush(); time.sleep(1); print(\"AFTER\")'".into(),
+        timeout: Some(5000), description: None, block_until_ms: Some(500),
+    }).await;
+    let id = task_id(&started.prompt_text);
+    let snap = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = tool.tasks.record_snapshot(&id).unwrap();
+            if snap.phase == tools::TaskPhase::Terminal {
+                break snap;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        snap.log_availability,
+        tools::LogAvailability::Incomplete("pre_promotion_limit".into())
+    );
+    let page = tool.tasks.read_task_log_page(&id, 0, 100).unwrap();
+    assert!(matches!(
+        page.log_availability,
+        tools::LogAvailability::Incomplete(_)
+    ));
+    assert!(page.total_stream_bytes >= 5_000_000);
+    assert_eq!(page.total_log_bytes, 4 * 1024 * 1024);
+    assert!(page.content.bytes().all(|byte| byte == b'a'));
+    store.quiesce_for_delete().await;
+}
+
+#[tokio::test]
+async fn background_completion_reports_writer_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        tools::TaskLogStore::new_persistent(
+            dir.path().join("session.jsonl"),
+            tools::TaskLogConfig::default(),
+        )
+        .unwrap(),
+    );
+    store.simulate_write_error(true);
+    let tool = fg_tool();
+    tool.tasks.set_log_store(store.clone());
+    let result = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "printf log-data".into(),
+                timeout: Some(3000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    let id = task_id(&result.prompt_text);
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = tool.tasks.record_snapshot(&id).unwrap();
+            if snap.phase == tools::TaskPhase::Terminal {
+                break snap;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        snapshot.log_availability,
+        tools::LogAvailability::Incomplete("disk_write_error".into())
+    );
+    store.quiesce_for_delete().await;
 }

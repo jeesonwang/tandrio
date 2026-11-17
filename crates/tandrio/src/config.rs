@@ -1324,6 +1324,8 @@ pub fn write_config_atomic(path: &Path, contents: &str, has_key: bool) -> std::i
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ConfigWriteError {
     #[error("{0}")]
+    Session(String),
+    #[error("{0}")]
     Io(String),
     #[error("config is not valid TOML")]
     InvalidToml,

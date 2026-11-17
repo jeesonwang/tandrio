@@ -190,7 +190,7 @@ impl SessionTaskCoordinator {
             if reusable_delivery_id.is_none() && record.failed_delivery_id.is_some() {
                 reusable_delivery_id = record.failed_delivery_id.clone();
             }
-            let entry = completion_to_notice_entry(&id, record.completion.as_ref().unwrap());
+            let mut entry = completion_to_notice_entry(&id, record.completion.as_ref().unwrap());
 
             if !entries.is_empty() && entries.len() >= max_entries {
                 break;
@@ -207,9 +207,38 @@ impl SessionTaskCoordinator {
                 remaining_pending: total_pending.saturating_sub(entries.len() + 1),
                 summary: format!("{} background task(s) completed", entries.len() + 1),
             };
-            let candidate_bytes = serde_json::to_vec(&candidate_draft).unwrap_or_default().len();
-            if !entries.is_empty() && candidate_bytes > max_bytes {
-                break;
+            let candidate_bytes = serde_json::to_vec(&candidate_draft)
+                .unwrap_or_default()
+                .len();
+            if candidate_bytes > max_bytes {
+                if !entries.is_empty() {
+                    break;
+                }
+                // A single long command must not bypass the batch limit. Account
+                // for JSON escaping as well as UTF-8 when shortening its label.
+                let original = entry.label.clone();
+                let boundaries: Vec<usize> = original
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(original.len()))
+                    .collect();
+                let mut low = 0;
+                let mut high = boundaries.len();
+                while low < high {
+                    let mid = (low + high) / 2;
+                    entry.label = format!("{}…", &original[..boundaries[mid]]);
+                    let mut draft = candidate_draft.clone();
+                    draft.entries = vec![entry.clone()];
+                    if serde_json::to_vec(&draft).unwrap_or_default().len() <= max_bytes {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
+                    }
+                }
+                if low == 0 {
+                    return None;
+                }
+                entry.label = format!("{}…", &original[..boundaries[low - 1]]);
             }
 
             entries.push(entry);
@@ -465,13 +494,17 @@ pub fn completion_to_notice_entry(
         .description
         .clone()
         .unwrap_or_else(|| snap.command.clone());
-    let output_note = if snap.output_drain_incomplete {
-        Some("output drain incomplete".to_string())
-    } else if snap.log_availability == LogAvailability::Unavailable {
-        Some("log unavailable".to_string())
-    } else {
-        None
-    };
+    let mut notes = Vec::new();
+    if snap.output_drain_incomplete {
+        notes.push("output drain incomplete".to_string());
+    }
+    match &snap.log_availability {
+        LogAvailability::Unavailable => notes.push("log unavailable".to_string()),
+        LogAvailability::Incomplete(reason) => notes.push(format!("log incomplete: {reason}")),
+        LogAvailability::Evicted => notes.push("log evicted".to_string()),
+        LogAvailability::Available => {}
+    }
+    let output_note = (!notes.is_empty()).then(|| notes.join("; "));
 
     BackgroundTaskNoticeEntry {
         task_id: task_id.to_string(),
@@ -742,7 +775,12 @@ mod tests {
         );
 
         // 3. Persist slots commits ToolResult -> marks Delivered
-        coordinator.on_terminal_tool_result_persisted(&["b-1".into()], "call-gto-1", Some(1), &registry);
+        coordinator.on_terminal_tool_result_persisted(
+            &["b-1".into()],
+            "call-gto-1",
+            Some(1),
+            &registry,
+        );
         let task = coordinator.get_task("b-1").unwrap();
         assert_eq!(
             task.delivery,
@@ -785,5 +823,39 @@ mod tests {
         coordinator.set_auto_wake_suppressed(false);
         assert!(!coordinator.auto_wake_suppressed());
         assert!(coordinator.has_pending_for_wake());
+    }
+}
+
+#[cfg(test)]
+mod notice_budget_regression {
+    use super::*;
+    #[test]
+    fn oversized_label_is_truncated_to_serialized_budget() {
+        let registry = TaskRegistry::new();
+        let id = registry.insert_test_task(
+            &"中\\\"".repeat(10000),
+            std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            tools::TaskStatus::Running,
+        );
+        let start = TaskStartEvent {
+            id: id.clone(),
+            command: "cmd".into(),
+            description: None,
+            cwd: None,
+            started_at_ms: 0,
+            tool_call_id: None,
+            owner_session_id: None,
+        };
+        let snapshot = registry
+            .commit_terminal(&id, TerminationReason::Exited(0), false, false, None)
+            .unwrap();
+        let mut coordinator = SessionTaskCoordinator::new();
+        coordinator.on_task_started(start, Some(1), false);
+        coordinator.on_task_completed(TaskCompleteEvent { id, snapshot });
+        let (draft, _) = coordinator
+            .reserve_next_batch(16, DEFAULT_MAX_NOTICE_BYTES)
+            .unwrap();
+        assert!(serde_json::to_vec(&draft).unwrap().len() <= DEFAULT_MAX_NOTICE_BYTES);
+        assert!(draft.entries[0].label.ends_with('…'));
     }
 }

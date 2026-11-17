@@ -16,9 +16,9 @@ Tandrio 已支持 `bash` 的 `background=true` 和 `block_until_ms`、后台任�
 
 1. 后台 Bash 返回任务 ID 时产生的 `ToolFinished` 表示工具调用结束，不表示进程已经退出。任务真正完成后，运行列表会更新，但没有单独的完成事件主动通知用户和模型。
 2. 主 shell 退出后仍无界等待 stdout／stderr EOF。后代继承管道时，已有的命令 deadline 可能不再约束这段等待。使用实际 `BashTool` 的定向复现中，`sleep 1.2 &` 配置 100ms 前台超时，却约 1.2 秒后返回成功。
-3. `background=true` 默认无任务超时；`block_until_ms>0` 转后台后却继承启动时的默认 120 秒 deadline，两者容易被当成同一语义。
+3. 立即后台（`block_until_ms=0`）过去默认无任务超时，一旦后台命令死锁就会永久占住 1 个活跃槽位；而 `block_until_ms>0` 转后台后却继承启动时的前台默认 120 秒 deadline，两者容易混淆且缺乏统一的后台总运行上限（如 Grok 的 10 小时后台上限 `BACKGROUND_MAX_RUNTIME`）。
 4. 输出主要是有限的内存头尾快照；增量是尽力发送，长日志的中间部分不能可靠找回。
-5. 任务元数据、停止原因、通知去重、历史分支和恢复语义不足；后台进程释放工具锁后仍可能写工作区。
+5. 任务元数据、停止原因、通知去重、历史分支和恢复语义不足；后台进程释放工具锁后仍可能写工作区；此外 `SessionHandle` 在等待 `oneshot` 回执时缺乏默认超时，若对端既不回复也不关闭通道会导致调用方永久挂起。
 
 目标是让一次后台命令从启动到终止都可识别、可查询、可停止，并在适当时机让用户和模型知道结果。保留长任务与后续工作的并发能力，不靠周期性让模型轮询维持流程。
 
@@ -96,7 +96,7 @@ bash / 用户转后台
 - 在正常会话关闭／删除时，先停止准入，再并发清理该会话任务并等待有界收尾；后台进程不得因 UI 先退出而丢失清理路径。进程完成、关闭和任务停止竞争时遵守单次终态规则。
 - 主 shell 已退出且 stdout／stderr 均已 EOF，并不代表同进程组的后代已经退出：例如 `sleep 600 >/dev/null 2>&1 &`。**自然退出也必须处理剩余受控后代**：完成事件与终态容量释放前，对仍在原受控进程组中的后代执行有界终止／回收；不能因主 shell 成功或管道 EOF 直接丢弃进程组管理责任。
 - **跨平台可验证 PGID 所有权（退出感知与 `wait` 收尸分离）**：在 macOS／Unix 上（无通用 `PR_SET_CHILD_SUBREAPER` 且孙子进程退出后过继给 PID 1），只要主 shell（`pid == pgid`）被 `wait()` 回收，内核即可复用该 `pgid`；另一方面，任何“辅助锚点进程”若自身位于同一 `-pgid` 内，会在 `kill(-pgid, SIGKILL)` 时连带自杀而引发误判。因此进程执行器应脱离 `tokio::process::Command::kill_on_drop(true)` 隐式收割器，改用受控 `std::process::Command` + 非阻塞异步管道，并在**不释放 PID 的方式下等待/感知主 shell 退出状态**（如在阻塞等待线程中使用带 `EINTR` 重试的 `waitid(P_PID, pid, ..., WEXITED | WNOWAIT)` 获知退出码并暂不回收僵尸 `Child` 句柄）；在此期间由未收尸的 leader 僵尸句柄在内核层面持续锚定该 `pgid` 的唯一归属，再按平台核验受控后代清零状态（macOS XNU 下仅有僵尸 leader 时 `kill(-pgid, 0)` 返回 `EPERM`；Linux 结合 `/proc/<pid>/stat` 末个 `)` 后的状态字符排除 zombie 成员），确认向 `-pgid` 完成有界 `SIGTERM -> SIGKILL` 及残留清零核验**之后**，才最终 `wait()` 回收主 shell 释放 PID 并确认 `ESRCH`。所有相关操作必须约束在不可因 panic/abort 提前泄露的 `Child` 所有权守卫内；若运行期间发现主进程句柄意外提前消失、所有权失效或 `SIGKILL` 后仍无法确认组内残留成员已清空，标记 `cleanup_unconfirmed` 并记录诊断，绝不在失去所有权后按旧 PGID 发送延迟信号。
-- 这是有意的托管语义：命令不能通过在 shell 内追加 `&` 和重定向来让同进程组的后代在任务完成后继续运行。需要长期运行时，应将实际长任务直接作为命令并使用 `background=true`；已脱离受控进程组的后代仍只按上述公开限制处理。
+- 这是有意的托管语义：命令不能通过在 shell 内追加 `&` 和重定向来让同进程组的后代在任务完成后继续运行。需要长期运行时，应将实际长任务直接作为命令并使用 `block_until_ms=0`；已脱离受控进程组的后代仍只按上述公开限制处理。
 
 ### 4.3 退出后的管道收尾
 
@@ -104,27 +104,27 @@ bash / 用户转后台
 
 **停止与关闭时的收尾预算区分**：触发 `UserStopped` 或 `SessionClosed` 并对进程组升级 `SIGKILL` 后（此时可能存在已 `setsid` 的脱离后代永久持有管道写端），不再按每个任务额外苦等 2 秒管道读完：`UserStopped` 下 `SIGKILL` 后仅保留极短读取收尾窗口（如不超过 200ms），`SessionClosed` 下全会话所有运行中任务**并发**执行终止与收尾、共享有界会话关闭预算，避免 32 个任务串行拖长关闭退出时间。
 
-若后代仍可确认属于该任务的受控进程组，收尾超限时走同一有界终止与回收路径；不能确认时记录“后代清理未确认”。即使主 shell 的退出码为 0，也要在任务结果和用户完成行中保留该诊断，不能把它呈现为无条件的完整成功。`background=true` 已负责后台化；模型提示仍告知通常不需要额外使用 shell `&`。
+若后代仍可确认属于该任务的受控进程组，收尾超限时走同一有界终止与回收路径；不能确认时记录“后代清理未确认”。即使主 shell 的退出码为 0，也要在任务结果和用户完成行中保留该诊断，不能把它呈现为无条件的完整成功。`block_until_ms` 已负责后台化；模型提示仍告知通常不需要额外使用 shell `&`。
 
-前台、显式后台和先等待后转后台共用这套收尾规则。`sleep 1.2 &` 配合 `timeout=100ms` 必须在有界时间内返回超时，而不是等待 1.2 秒后报告成功。后台任务在同样条件下也必须最终进入 `TimedOut`，不能永久停在 `Running`。
+前台、立即后台（`block_until_ms=0`）和先等待后转后台（`block_until_ms>0`）共用这套收尾规则。`sleep 1.2 &` 配合 `timeout=100ms` 必须在有界时间内返回超时，而不是等待 1.2 秒后报告成功。后台任务在同样条件下也必须最终进入 `TimedOut`，不能永久停在 `Running`。
 
 ## 5. 参数与超时合同
 
-`timeout` 表示从进程启动起的总运行 deadline，单位毫秒；`block_until_ms` 表示调用最多在前台等待多久。两者独立。正的 `timeout` 无论最终处于前台还是后台都生效，仍沿用目前 300000ms 上限。
+`timeout` 表示从进程启动起的总运行 deadline，单位毫秒；`block_until_ms` 表示调用最多在前台等待多久。两者独立。正的 `timeout` 无论最终处于前台还是后台都生效，仍沿用目前 300000ms 上限。当后台任务未提供正 `timeout` 时，参考 `grok-build` 的 `BACKGROUND_MAX_RUNTIME = Duration::from_secs(36_000)`（10 小时，`36_000_000ms`），为其施加**后台默认总运行上限**（`DEFAULT_BACKGROUND_MAX_RUNTIME = 10h`，测试可注入短值），避免死锁后台任务永久占用 32 个活跃槽位之一。
 
 | 输入 | 建议行为 |
 | --- | --- |
 | 未提供 `block_until_ms` 和正 `timeout` | 前台执行，默认总超时 120000ms；超时终止。 |
-| `block_until_ms=0`，未提供正 `timeout` | 立即返回任务 ID，默认没有总运行 deadline；受显式停止和会话关闭约束。 |
-| `block_until_ms>0`，未提供正 `timeout` | 最多前台等待该时间；仍在运行则返回任务 ID，不继承前台默认 120 秒 deadline。 |
+| `block_until_ms=0`，未提供正 `timeout` | 立即返回任务 ID；不套用前台 120s 默认值，而是受**后台默认总运行上限 `DEFAULT_BACKGROUND_MAX_RUNTIME = 10h`（从进程启动起计时）**、显式停止和会话关闭约束。到达上限时按超时终止（`TimedOut`）、释放活跃槽位并通知模型。 |
+| `block_until_ms>0`，未提供正 `timeout` | 最多前台等待该时间；仍在运行则返回任务 ID，不继承前台默认 120 秒 deadline，转后台后同样受**后台默认总运行上限 `DEFAULT_BACKGROUND_MAX_RUNTIME = 10h`（从进程启动起计时）**约束。 |
 | 任一模式显式提供正 `timeout` | 从启动起计时，直到任务终态，包含转后台和输出收尾；最大 300000ms。deadline 先于等待期结束时终止并返回超时。 |
-| `timeout=0` | 与该行未提供正 `timeout` 相同：纯前台使用默认值；选择后台或等待后转后台时不设置总 deadline。 |
+| `timeout=0` | 与该行未提供正 `timeout` 相同：纯前台使用默认值 120000ms；选择后台（`block_until_ms=0`）、等待后转后台（`block_until_ms>0`）或 `Ctrl+B` 转后台时使用后台默认总运行上限 `10h`。 |
 
-这是对现有 `block_until_ms>0` 隐式 deadline 的有意行为变更；需同步更新 `BashArgs` 的 `timeout` schema 描述（移除旧的“仅针对前台生效”文案）、模型提示、文档及依赖旧语义的测试。显式正 `timeout` 的含义不变。纯前台默认仍为 120 秒，本设计不引入 Grok `current` 的 30 秒默认自动转后台，也不把 15 秒预算说成超时前警告。
+这是对现有 `block_until_ms>0` 隐式 120s deadline 与无界后台任务的有意行为变更；需同步更新 `BashArgs` 的 `timeout` schema 描述（移除旧的“仅针对前台生效”文案并写明后台 10h 默认总上限）、模型提示、工具描述、文档及依赖旧语义的测试。显式正 `timeout` 的含义不变。纯前台默认仍为 120 秒，本设计不引入 Grok `current` 的 30 秒默认自动转后台，也不把 15 秒预算说成超时前警告。
 
-为保持调用接口简洁，`BashArgs` 不保留 `background` 参数及 `is_background` 别名，公开 JSON Schema 只保留 `block_until_ms`（`0` 即等价于立即后台，正值先等待再转后台）。其他已支持的参数别名（如 `get_task_output` 的 `task_id`、`timeout_ms`）保持各自策略。
+为保持调用接口简洁（对齐 Grok `current` 单旋钮 `block_until_ms` 思路），`BashArgs` 不保留 `background` 参数及 `is_background` 别名，公开 JSON Schema 只保留 `block_until_ms`（`0` 即立即后台，正值先等待再转后台）。其他已支持的参数别名（如 `get_task_output` 的 `task_id`、`timeout_ms`）保持各自策略。
 
-后台默认无总 deadline 是产品选择，不等于无资源限制：日志和任务数量按第 6、9 节受限；未来如增加后台运行时上限，必须单独命名并显式告知，不能把前台等待时间复用为该上限。
+**后台默认总运行上限（`DEFAULT_BACKGROUND_MAX_RUNTIME = 10h`）**：每个后台任务（无论是 `block_until_ms=0` 启动、`block_until_ms>0` 等待期满转后台，还是纯前台在无显式正 `timeout` 下经 `Ctrl+B` 转入后台）即使未传显式 `timeout`，都具备从进程启动起算的总运行上限（默认 10 小时 = `36_000s`，`BashTool` 支持注入自定义 `background_max_runtime` 以便单测用毫秒级阈值快速验证）。一旦死锁任务跑满该上限，立即走统一超时收尾路径（`SIGTERM -> SIGKILL` + 有界管道排空 + 受控进程组回收 + 唯一终态收敛为 `TerminationReason::TimedOut`），**释放其占用的活跃槽位（`active_count -= 1`）**，并通过完成事件与 `BackgroundTaskNotice` 通知模型与用户，绝不永久泄漏活跃槽位。
 
 ## 6. 日志和输出读取
 
@@ -176,7 +176,7 @@ TUI 主会话默认开启自动唤醒；其配置应可关闭。只为当前会�
 
 ## 8. 回退、压缩和工作区并发
 
-后台任务释放 Bash 工具调用的 `Exclusive` 锁后仍可运行；这是现有 `FileOpLock` 设计的明确边界。后续 `read_file`／`write_file` 与后台进程可能并发，Tandrio 无法从任意 shell 命令准确推导读写路径。`get_task_output` 与 `kill_task` 在 `FileOpLock` 读写栅栏中继续保持 `MutationLockKey::None`，确保前序或运行中操作持锁时仍可随时查询输出与终止任务。模型提示、工具描述和任务界面必须说明：对依赖写入结果的操作，先等待相应任务；不要将后台任务运行中的工作区视为静态快照（即使同一批工具调用内同时发出 `bash(background=true)` 与 `read_file`／`write_file`，后者也会在 `bash` 返回 `task_id` 释放锁后立即执行）。不得让长驻服务持有全局工具锁到退出。
+后台任务释放 Bash 工具调用的 `Exclusive` 锁后仍可运行；这是现有 `FileOpLock` 设计的明确边界。后续 `read_file`／`write_file` 与后台进程可能并发，Tandrio 无法从任意 shell 命令准确推导读写路径。`get_task_output` 与 `kill_task` 在 `FileOpLock` 读写栅栏中继续保持 `MutationLockKey::None`，确保前序或运行中操作持锁时仍可随时查询输出与终止任务。模型提示、工具描述和任务界面必须说明：对依赖写入结果的操作，先等待相应任务；不要将后台任务运行中的工作区视为静态快照（即使同一批工具调用内同时发出 `bash(block_until_ms=0)` 与 `read_file`／`write_file`，后者也会在 `bash` 返回 `task_id` 释放锁后立即执行）。不得让长驻服务持有全局工具锁到退出。
 
 `/rewind` 沿用现有“只回退会话历史、不恢复工作区文件”的语义，也不隐式停止后台进程。**正式启用现有的 `CheckpointTaint::BackgroundTask`**：当某用户回合内启动了后台 Bash（含转后台成功）或该回合期间仍有活跃后台 Bash 运行时，为该回退点记录 `CheckpointTaint::BackgroundTask`；与 `CheckpointTaint::Subagent` 不同，`BackgroundTask` **不阻断 `/rewind` 执行会话历史回退**，而是作为 `/rewind` 确认提示与结果报告中的明确警示依据，提醒用户关联后台任务可能已修改或仍在修改工作区。回退提交后：
 
@@ -199,6 +199,7 @@ TUI 主会话默认开启自动唤醒；其配置应可关闭。只为当前会�
 - 会话正常关闭时记录可确认的停止原因；再次打开时仅恢复历史与记录，不恢复进程句柄。异常退出后没有可信终态的记录标记 `InterruptedOnRestart`／状态未知，并保留可读取的已有日志；不根据旧 PID 猜测或终止当前系统进程，也不自动唤醒模型或重跑命令。
 - 存储写入失败时保持内存内可操作并显示持久化失败；不能因记录失败而停止读取管道或遗失进程清理责任。会话删除须按第 6.2 节顺序（终止并发任务 → quiesce 日志 writer → 清理 sidecar → 删主会话文件），删除失败返回可诊断错误并保留可重试清理入口。
 - 单次事件和通知都设有界大小；排队已满、日志不完整、元数据未持久化和无法确认进程清理分别有可观察状态，不能统统显示成成功。
+- **`SessionHandle` 回执等待默认超时（防控制面永久挂起）**：参考 `grok-build` 对会话回执设置 `ONESHOT_TIMEOUT`／`PERSIST_ACK_TIMEOUT` 的思路，并将其推广至 `SessionHandle`（`crates/shell/src/session/handle.rs`）中**所有等待 `oneshot`（或 `ShutdownGate` watch）回执的方法**（含 `list_tasks`、`read_task_log_page`、`kill_task_from_ui`、`background_active_bash`、`snapshot_for_subagent`、`items`、`delete`、`set_model`、`replace_routes`、`replace_routes_with_provider_origins`、`set_route`、`set_effort`、`auto_compact_threshold_percent`、`shutdown`、`shutdown_with_report`）。每个方法均设置默认等待时间上限（普通状态/配置回执默认 `DEFAULT_HANDLE_RECEIPT_TIMEOUT = 5s`；涉及有界进程组回收、日志 quiesce 与子会话关闭的 `kill_task_from_ui`、`delete`、`shutdown_with_report` 默认 `DEFAULT_HANDLE_CLEANUP_TIMEOUT = 15s`，并支持在 `SessionHandle` 上通过 `with_receipt_timeout`／`set_receipt_timeout` 覆写以便测试快速验证）。当对端既不 drop 通道又不回复时，调用不再永久挂起，而是在时限内响亮失败并返回明确的超时错误（如 `"session actor timed out waiting for <op> receipt after ..."`，`background_active_bash` 返回 `TransferError::Other(...)`）。
 
 ## 10. 第二阶段：任务面板与前台转后台
 
@@ -210,8 +211,8 @@ TUI 仅在同时满足以下条件时，精确匹配的 `Ctrl+B`（即无多余�
 
 ## 11. 兼容与变更点
 
-- `crates/tools`：统一终态与唯一终态收敛提交、基于 `std::process::Child` 的跨平台未收尸 PGID 所有权锚点（含开启 `tools` 所需的 Tokio 非阻塞管道特性）、管道收尾上限与 `SessionClosed`/`UserStopped`/`ModelStopped` 短宽限、`BashArgs` 自定义别名与冲突错误（保留现有 `pub` 字段与结构体字面量构造兼容）、分页 `get_task_output`、透传通用 `call_id` 的 `ToolContext`/`ToolBridge`，以及 `BashRegistry` 可转移句柄与 RAII 守卫。
-- `crates/shell`：后台事件桥接与 `TaskStarted`/`TaskCompleted` 序列化、`SessionActor` 交付状态机与无 `prompt_index` 合成唤醒 turn 入口（含 `PromptQueueState` 同步及 rewind/compact 期间串行化）、基于稳定持久化标识的 `/rewind` 跨分支交付重置与 `CheckpointTaint::BackgroundTask`、优先排序的活动任务压缩摘要、经 `tool_calls.rs` 向 `ToolContext` 注入真实 `call_id`，以及保留 `SessionHandle::shutdown() -> Result<(), String>` 兼容签名并新增 `shutdown_with_report()` 的并发清理（所有会话关闭均 quiesce 日志 writer）。
+- `crates/tools`：统一终态与唯一终态收敛提交、基于 `std::process::Child` 的跨平台未收尸 PGID 所有权锚点（含开启 `tools` 所需的 Tokio 非阻塞管道特性）、管道收尾上限与 `SessionClosed`/`UserStopped`/`ModelStopped` 短宽限、移除 `BashArgs` 的 `background`/`is_background` 统一为 `block_until_ms`、后台任务默认总运行上限 `DEFAULT_BACKGROUND_MAX_RUNTIME = 10h`（防死锁任务永久占满活跃槽位）、分页 `get_task_output`、透传通用 `call_id` 的 `ToolContext`/`ToolBridge`，以及 `BashRegistry` 可转移句柄与 RAII 守卫。
+- `crates/shell`：后台事件桥接与 `TaskStarted`/`TaskCompleted` 序列化、`SessionActor` 交付状态机与无 `prompt_index` 合成唤醒 turn 入口（含 `PromptQueueState` 同步及 rewind/compact 期间串行化）、基于稳定持久化标识的 `/rewind` 跨分支交付重置与 `CheckpointTaint::BackgroundTask`、优先排序的活动任务压缩摘要、经 `tool_calls.rs` 向 `ToolContext` 注入真实 `call_id`、保留 `SessionHandle::shutdown() -> Result<(), String>` 兼容签名并新增 `shutdown_with_report()` 的并发清理（所有会话关闭均 quiesce 日志 writer），以及 **`SessionHandle` 全方法 `oneshot`／`ShutdownGate` 回执默认超时（对端既不 drop 又不回复时有界超时响亮报错）**。
 - `crates/protocol`、`crates/sampler` & `crates/chat`：新增或区分非 `ConversationItem::User` 的持久化后台任务通知项，补齐 `sampler/budget.rs`、`chat/usage.rs`、`chat/actor.rs`（含全部 `notice_seq`／快照校验／聚合助手）、`chat/persist.rs`（`repair_unfinished_tool_calls`）及 `compact.rs`/`merge_rewind_history` 的一等处理；会话任务 sidecar 存储、异步 writer quiesce 与删净顺序。
 - `crates/tandrio`：TUI 完成行、配置与第二阶段任务面板／精确 `Ctrl+B` 完整前置条件；`/new`、`/resume`、`/clear` 切换/清空会话时同样显式等待旧会话有界清理确认，不再 fire-and-forget `Shutdown`；headless `-p` 保持首轮结束即返回，在现有 `shutdown_subagents().await` 之后（无论子代理清理是否报错）**仍必须显式调用并等待 `SessionHandle::shutdown_with_report()` 完成有界后台任务清理**；当后台清理出现 `cleanup_unconfirmed` 时，与现有 `subagent cleanup failed` 对齐——向 `stderr` 输出含任务 ID 的诊断并在原退出码为 `0` 时返回 `1`（非零退出码保持原值）。
 - 旧会话没有任务元数据或日志时正常恢复；不从历史文本猜测完整日志或活进程。当前 `get_task_output` 和 `kill_task` 常见参数与返回用途保持兼容。
@@ -222,14 +223,14 @@ TUI 仅在同时满足以下条件时，精确匹配的 `Ctrl+B`（即无多余�
 
 第一阶段至少覆盖：
 
-1. `block_until_ms=0`、正等待值、纯前台、`timeout` 缺省／0／正数／上限，以及公开 Schema 不包含 `background`/`is_background` 字段；用短时长证明转后台无隐式 120 秒 deadline、显式 deadline 仍生效。更新旧的“转后台保留默认 deadline”与旧 `timeout` Schema 文案预期。
+1. `block_until_ms=0`、正等待值、纯前台、`timeout` 缺省／0／正数／上限，以及公开 Schema 不包含 `background`/`is_background` 字段；用短时长证明转后台无隐式 120 秒前台 deadline、显式正 `timeout` 仍生效，且未传显式 `timeout` 的后台任务（含 `block_until_ms=0`、`block_until_ms>0` 转后台及 `Ctrl+B` 转后台）受后台默认总运行上限 `DEFAULT_BACKGROUND_MAX_RUNTIME`（默认 10h，测试注入短阈值）约束，到期自动杀掉进程组、收敛为 `TimedOut`、释放活跃槽位并通知模型。更新旧的“转后台保留默认 120s deadline”与旧 `timeout` Schema 文案预期。
 2. 成功、非零退出、信号、超时（明确 `TimedOut` 而非 `Killed`）、模型停止、UI 停止、关闭和 wait 错误分别产生唯一正确终态；快速完成先于启动结果时仍保证 `TaskStarted` 先于 `TaskCompleted`、`ToolOutputDelta` 不截断、自然退出与 `kill_task`/timeout 并发只由唯一收敛点产生一次终态和完成事件。
 3. 后代继承管道的前台／后台复现：deadline 在主 shell 退出后仍有效，2 秒收尾上限生效，`UserStopped`/`SessionClosed` 并发受控收尾不拖成 32×2 秒；reader、pump、取消、所有权意外失效和 `setsid` 脱离进程组不造成无限等待或误报已清理。另以前台和后台运行 `sleep 600 >/dev/null 2>&1 &`，验证主 shell 退出且管道立即 EOF 时，未提前收尸的 PGID 锚点保证同进程组剩余后代在完成事件和容量释放前被有界清理，最后才 `wait()` 回收 leader；所有权意外提前失效时不向失去可靠归属的旧 PGID 发信号并标记 `cleanup_unconfirmed`。
 4. 每个会话的任务完成行一次；模型空闲唤醒（不写伪 `User`、不分配 `prompt_index`）、忙时排队、多任务分批合并（仅实际列入者转 `Delivered`，溢出保持 `Pending` 分批续传）、真实用户优先、auto-wake 关闭后的下次输入交付；终态查询或 kill 结果已持久化时不重复唤醒，不破坏并发工具组配对。
 5. 查询超时、查询结果未持久化、通知写入失败、用户取消、Send now、回退、关闭与完成同时发生时不丢失可交付结果、不恢复旧工作。测试真实的 actor／chat 提交边界，而不是只测格式化字符串。
 6. 远超内存预算的输出可在配额内按 offset 找回（含多 ID + 分页冲突与 Schema 检查）；单任务／会话超额、慢磁盘、写入错误、无持久化路径、清理和多任务并发均明确报告日志完整性，输出管道始终可收尾；异步日志 writer 在会话删除前 quiesce 完成且删除按先 sidecar 后主会话顺序支持失败重试。
-7. 会话关闭／删除、异常重开、旧历史、子会话隔离、任务上限（32）与未交付上限（256），且验证 `MAX_COMPLETED_TASKS = 64` 内存裁剪不会逐出 `Pending`/`Reserved` 项；不重新执行旧命令，不以旧 PID 清理新进程。
+7. 会话关闭／删除、异常重开、旧历史、子会话隔离、任务上限（32）与未交付上限（256），验证后台任务默认总运行上限到期后正确释放 32 个活跃槽位以允许第 33 个任务准入，且验证 `MAX_COMPLETED_TASKS = 64` 内存裁剪不会逐出 `Pending`/`Reserved` 项；不重新执行旧命令，不以旧 PID 清理新进程。
 8. `/rewind` 裁去分支任务（含在合成唤醒 turn 启动及 `started_turn_prompt_index` 为 `None` 的任务）不再唤醒、保留分支任务若交付凭证已被 `/rewind` 裁出保留历史则重置 `Pending` 并重新交付（含达到 256 边界时 `/rewind` 不失败且阻塞新准入）；验证 `CheckpointTaint::BackgroundTask` 记录并在提示中警示但不阻断回退；验证压缩优先保留运行中／未交付任务且 `merge_rewind_history`/工作尾与 `sampler` 配额计算均保留后台任务通知；验证后台进程仍可能写工作区，不把历史回退当文件恢复。
-9. headless `-p` 保持首轮返回与 stdout 格式，完成通知不启动额外 turn，退出时显式等待 `SessionHandle::shutdown_with_report()` 完成有界后台清理，并在 `cleanup_unconfirmed` 时打印 `stderr` 诊断且将 `0` 退出码转为 `1`；`/new`／`/resume`／`/clear` 切换会话前等待有界清理；TUI 切换／重连不重复完成行。
+9. headless `-p` 保持首轮返回与 stdout 格式，完成通知不启动额外 turn，退出时显式等待 `SessionHandle::shutdown_with_report()` 完成有界后台清理，并在 `cleanup_unconfirmed` 时打印 `stderr` 诊断且将 `0` 退出码转为 `1`；`/new`／`/resume`／`/clear` 切换会话前等待有界清理；TUI 切换／重连不重复完成行；**验证 `SessionHandle` 各回执等待方法在对端持有通道但既不回复也不 drop 时，均在默认超时内返回明确超时错误而不永久挂起**。
 
 第二阶段至少覆盖面板状态、日志分页和停止（含 `x`/`s` 停止快捷键不冲突 `j`/`k`）；`Ctrl+B` 的焦点（`Input` vs `Scrollback`）／精确修饰键（排除 `Ctrl+Alt+B`）／补全浮层／`editing_queue`／`AwaitingPermission`／`SubagentTranscript`／空输入条件、原有光标左移、成功转移（含 `BashRegistry` 状态机、`ToolContext`/`ToolBridge` `call_id` 透传、RAII 防泄露与 `private_state_file` 句柄移交并跳过 `apply_state_dump`）、容量不足、退出／超时／取消竞态及不重复执行。测试使用事件、barrier 和短的可控 deadline，避免依赖长时间 sleep。

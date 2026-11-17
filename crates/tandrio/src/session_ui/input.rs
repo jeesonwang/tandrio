@@ -384,6 +384,9 @@ impl SessionRuntime {
             }
             InputEvent::TasksKill { task_id } => {
                 match self.handle.kill_task_from_ui(&task_id).await {
+                    Ok(tools::KillOutcome::Unconfirmed) => {
+                        view.system("task stop requested, but cleanup is not yet confirmed", SystemKind::Error);
+                    }
                     Ok(_outcome) => {
                         if let Ok(tasks) = self.handle.list_tasks().await {
                             let _ = view

@@ -41,7 +41,11 @@ impl Tool for KillTaskTool {
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let id = args.task_id.as_str();
-        match self.tasks.kill_with_origin(id, crate::tasks::StopOrigin::Model).await {
+        match self
+            .tasks
+            .kill_with_origin(id, crate::tasks::StopOrigin::Model)
+            .await
+        {
             KillOutcome::Killed => with_kill_display(
                 ToolRunResult::new(
                     true,
@@ -61,6 +65,11 @@ impl Tool for KillTaskTool {
                 id,
                 ToolDisplayStatus::AlreadyExited,
                 String::new(),
+            ),
+            KillOutcome::Unconfirmed => ToolRunResult::new(
+                false,
+                "stop requested; task cleanup has not yet been confirmed",
+                format!("kill_task {id}"),
             ),
             KillOutcome::NotFound => {
                 let message = self.tasks.not_found_message(id, true);

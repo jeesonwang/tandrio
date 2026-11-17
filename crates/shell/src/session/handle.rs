@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chat::rewind::CheckpointTaint;
 use chat::ChatStateHandle;
@@ -23,6 +24,9 @@ use super::{
     TurnOutcome,
 };
 use crate::subagents::ChildSessionConfig;
+
+pub const DEFAULT_HANDLE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_HANDLE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 const SHUTDOWN_IDLE: u8 = 0;
 const SHUTDOWN_STOPPING: u8 = 1;
@@ -103,6 +107,8 @@ pub struct SessionHandle {
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     shutdown_gate: ShutdownGate,
+    receipt_timeout: Duration,
+    cleanup_timeout: Duration,
     changes: Option<Arc<super::ChangesLedger>>,
     /// Keeps a no-ledger subscription pending. A dropped sender would make
     /// `recv` ready forever and spin the session loop.
@@ -151,10 +157,41 @@ impl SessionHandle {
             accept_send_hold: Arc::new(Mutex::new(None)),
             hub: SessionHub::new(),
             shutdown_gate: ShutdownGate::new(),
+            receipt_timeout: DEFAULT_HANDLE_RECEIPT_TIMEOUT,
+            cleanup_timeout: DEFAULT_HANDLE_CLEANUP_TIMEOUT,
             changes: None,
             changes_keepalive: Mutex::new(Vec::new()),
             tasks_coordinator: Arc::new(Mutex::new(super::SessionTaskCoordinator::new())),
         }
+    }
+
+    pub fn with_receipt_timeout(mut self, timeout: Duration) -> Self {
+        self.set_receipt_timeout(timeout);
+        self
+    }
+
+    pub fn set_receipt_timeout(&mut self, timeout: Duration) {
+        self.receipt_timeout = timeout;
+        self.cleanup_timeout = timeout;
+    }
+
+    async fn receipt<T>(
+        &self,
+        rx: oneshot::Receiver<T>,
+        op: &str,
+        cleanup: bool,
+    ) -> Result<T, String> {
+        let timeout = if cleanup {
+            self.cleanup_timeout
+        } else {
+            self.receipt_timeout
+        };
+        tokio::time::timeout(timeout, rx)
+            .await
+            .map_err(|_| {
+                format!("session actor timed out waiting for {op} receipt after {timeout:?}")
+            })?
+            .map_err(|_| "session actor closed".to_string())
     }
 
     pub(crate) fn with_tasks_coordinator(
@@ -443,7 +480,10 @@ impl SessionHandle {
                     .is_err()
                 {
                     let default_report = tools::ShutdownCleanupReport::default();
-                    let _ = self.shutdown_gate.result.send(Some(Ok(default_report.clone())));
+                    let _ = self
+                        .shutdown_gate
+                        .result
+                        .send(Some(Ok(default_report.clone())));
                     self.shutdown_gate
                         .phase
                         .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
@@ -451,24 +491,17 @@ impl SessionHandle {
                 }
                 let result_tx = self.shutdown_gate.result.clone();
                 let phase = Arc::clone(&self.shutdown_gate.phase);
+                let timeout = self.cleanup_timeout;
                 tokio::spawn(async move {
-                    let result = rx.await.unwrap_or_else(|_| Ok(tools::ShutdownCleanupReport::default()));
+                    let result = match tokio::time::timeout(timeout, rx).await {
+                        Ok(Ok(result)) => result,
+                        Ok(Err(_)) => Ok(tools::ShutdownCleanupReport::default()),
+                        Err(_) => Err(format!("session actor timed out waiting for shutdown_with_report receipt after {timeout:?}")),
+                    };
                     let _ = result_tx.send(Some(result));
                     phase.store(SHUTDOWN_STOPPED, Ordering::SeqCst);
                 });
-                let mut wait = self.shutdown_gate.wait.clone();
-                let result = loop {
-                    if let Some(result) = wait.borrow().clone() {
-                        break result;
-                    }
-                    if wait.changed().await.is_err() {
-                        break Ok(tools::ShutdownCleanupReport::default());
-                    }
-                };
-                self.shutdown_gate
-                    .phase
-                    .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
-                result
+                self.await_shutdown_receipt().await
             }
             Err(_) => self.await_shutdown_receipt().await,
         }
@@ -483,7 +516,7 @@ impl SessionHandle {
         self.cmd_tx
             .send(SessionCommand::ListTasks { respond_to: tx })
             .map_err(|_| "session actor closed".to_string())?;
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "list_tasks", false).await?
     }
 
     pub async fn read_task_log_page(
@@ -501,7 +534,7 @@ impl SessionHandle {
                 respond_to: tx,
             })
             .map_err(|_| "session actor closed".to_string())?;
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "read_task_log_page", false).await?
     }
 
     pub async fn kill_task_from_ui(&self, task_id: &str) -> Result<tools::KillOutcome, String> {
@@ -512,7 +545,7 @@ impl SessionHandle {
                 respond_to: tx,
             })
             .map_err(|_| "session actor closed".to_string())?;
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "kill_task_from_ui", true).await?
     }
 
     pub async fn background_active_bash(&self) -> Result<String, tools::TransferError> {
@@ -520,8 +553,9 @@ impl SessionHandle {
         self.cmd_tx
             .send(SessionCommand::BackgroundActiveBash { respond_to: tx })
             .map_err(|_| tools::TransferError::Other("session actor closed".to_string()))?;
-        rx.await
-            .map_err(|_| tools::TransferError::Other("session actor closed".to_string()))?
+        self.receipt(rx, "background_active_bash", false)
+            .await
+            .map_err(tools::TransferError::Other)?
     }
 
     /// Callers that arrive while stopping, or after `STOPPED`, share the
@@ -529,14 +563,13 @@ impl SessionHandle {
     /// is not invented for a value that is about to be published.
     async fn await_shutdown_receipt(&self) -> Result<tools::ShutdownCleanupReport, String> {
         let mut wait = self.shutdown_gate.wait.clone();
-        loop {
-            if let Some(result) = wait.borrow().clone() {
-                return result;
+        let timeout = self.cleanup_timeout;
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(result) = wait.borrow().clone() { return result; }
+                if wait.changed().await.is_err() { return Err("session actor closed".to_string()); }
             }
-            if wait.changed().await.is_err() {
-                return wait.borrow().clone().unwrap_or_else(|| Ok(tools::ShutdownCleanupReport::default()));
-            }
-        }
+        }).await.map_err(|_| format!("session actor timed out waiting for shutdown_with_report receipt after {timeout:?}"))?
     }
 
     pub async fn snapshot_for_subagent(&self) -> Result<ChildSessionConfig, String> {
@@ -544,7 +577,7 @@ impl SessionHandle {
         self.cmd_tx
             .send(SessionCommand::SnapshotForSubagent { respond_to: tx })
             .map_err(|_| "session actor closed".to_string())?;
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "snapshot_for_subagent", false).await?
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {
@@ -649,7 +682,7 @@ impl SessionHandle {
     pub async fn items(&self) -> Result<Vec<ConversationItem>, String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::GetItems { respond_to: tx });
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "items", false).await?
     }
 
     pub async fn rewind_history(&self) -> Result<Vec<ConversationItem>, String> {
@@ -670,7 +703,7 @@ impl SessionHandle {
     pub async fn delete(&self) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::Delete { respond_to: tx });
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "delete", true).await?
     }
 
     pub async fn set_model(
@@ -686,14 +719,14 @@ impl SessionHandle {
             max_completion_tokens,
             respond_to: tx,
         });
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "set_model", false).await?
     }
 
     pub async fn replace_routes(
         &self,
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,
-    ) {
+    ) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::ReplaceRoutes {
             routes,
@@ -701,7 +734,7 @@ impl SessionHandle {
             origins: None,
             respond_to: tx,
         });
-        let _ = rx.await;
+        self.receipt(rx, "replace_routes", false).await
     }
 
     pub async fn replace_routes_with_provider_origins(
@@ -709,7 +742,7 @@ impl SessionHandle {
         routes: Vec<RouteSnapshot>,
         default_thinking_level: ThinkingLevel,
         origins: RouteCatalogOrigins,
-    ) {
+    ) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::ReplaceRoutes {
             routes,
@@ -717,7 +750,8 @@ impl SessionHandle {
             origins: Some(origins),
             respond_to: tx,
         });
-        let _ = rx.await;
+        self.receipt(rx, "replace_routes_with_provider_origins", false)
+            .await
     }
 
     pub async fn set_route(&self, route_name: String, model_id: String) -> Result<(), String> {
@@ -727,7 +761,7 @@ impl SessionHandle {
             model_id,
             respond_to: tx,
         });
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "set_route", false).await?
     }
 
     pub async fn set_effort(&self, level: ThinkingLevel) -> Result<(), String> {
@@ -736,7 +770,7 @@ impl SessionHandle {
             level,
             respond_to: tx,
         });
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        self.receipt(rx, "set_effort", false).await?
     }
 
     pub fn set_auto_compact_threshold(&self, percent: u8) {
@@ -746,7 +780,8 @@ impl SessionHandle {
     pub async fn auto_compact_threshold_percent(&self) -> Result<u8, String> {
         let (tx, rx) = oneshot::channel();
         self.send(SessionCommand::ReadAutoCompactThreshold { respond_to: tx });
-        rx.await.map_err(|_| "session actor closed".to_string())
+        self.receipt(rx, "auto_compact_threshold_percent", false)
+            .await
     }
 
     pub fn extension_snapshot(&self) -> ExtensionSnapshot {

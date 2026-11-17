@@ -1348,7 +1348,7 @@ async fn set_model_clears_compact_sticky() {
             vec![route_snapshot("grok-3", 3000, 8)],
             ThinkingLevel::Medium,
         )
-        .await;
+        .await.expect("replace routes");
     handle
         .set_route("switched".into(), "grok-3".into())
         .await
@@ -4679,7 +4679,7 @@ async fn set_model_updates_next_prompt_model_id() {
         )],
         ThinkingLevel::Medium,
     )
-    .await;
+    .await.expect("replace routes");
     h.set_route("switched".into(), "grok-3".into())
         .await
         .expect("idle set_route");

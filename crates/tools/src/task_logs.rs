@@ -157,9 +157,9 @@ fn open_log_file_read(path: &Path) -> io::Result<File> {
 #[cfg(unix)]
 fn write_atomic_private(path: &Path, content: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
     let tmp_name = format!(
         ".tmp.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("meta"),
@@ -187,9 +187,9 @@ fn write_atomic_private(path: &Path, content: &[u8]) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn write_atomic_private(path: &Path, content: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory")
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent directory"))?;
     let tmp_name = format!(
         ".tmp.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("meta"),
@@ -341,6 +341,8 @@ pub struct TaskLogStore {
     backend: StoreBackend,
     ledger: Arc<Mutex<Ledger>>,
     session_used: Arc<AtomicU64>,
+    meta_sync_lock: tokio::sync::Mutex<()>,
+    metadata_error: AtomicBool,
 }
 
 impl TaskLogStore {
@@ -351,6 +353,7 @@ impl TaskLogStore {
         let session_path = session_path.into();
         let sidecar_dir = task_dir_for(&session_path);
         create_private_dir(&sidecar_dir)?;
+        let recovered = Self::recover_persisted_tasks(&session_path)?;
 
         let (writer_tx, mut writer_rx) =
             mpsc::channel::<WriterMsg>(config.writer_queue_capacity.max(1));
@@ -361,11 +364,31 @@ impl TaskLogStore {
         let sidecar_dir_worker = sidecar_dir.clone();
         let session_path_worker = session_path.clone();
 
-        let ledger = Arc::new(Mutex::new(Ledger {
+        let mut restored = Ledger {
             tasks: HashMap::new(),
             order: Vec::new(),
-        }));
-        let session_used = Arc::new(AtomicU64::new(0));
+        };
+        let mut restored_bytes = 0u64;
+        for mut snapshot in recovered {
+            // Recovered records are historical; never re-run or wake the model for them.
+            snapshot.needs_model_delivery = false;
+            let id = snapshot.id.clone();
+            let total_stream_bytes = snapshot.output_bytes;
+            let mut entry = TaskEntry::new(&id, Some(snapshot));
+            let bytes = log_file_path(&sidecar_dir, &id)
+                .and_then(|path| std::fs::symlink_metadata(path).ok())
+                .filter(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            entry.total_log_bytes = bytes;
+            entry.total_stream_bytes = total_stream_bytes.max(bytes);
+            entry.delivered = true;
+            restored_bytes = restored_bytes.saturating_add(bytes);
+            restored.order.push(id.clone());
+            restored.tasks.insert(id, entry);
+        }
+        let ledger = Arc::new(Mutex::new(restored));
+        let session_used = Arc::new(AtomicU64::new(restored_bytes));
 
         let ledger_worker = ledger.clone();
         let session_used_worker = session_used.clone();
@@ -378,6 +401,19 @@ impl TaskLogStore {
                 }
                 match msg {
                     WriterMsg::Write { task_id, data } => {
+                        {
+                            let mut ledger = ledger_worker.lock().unwrap();
+                            if let Some(task) = ledger.tasks.get_mut(&task_id) {
+                                if matches!(&task.log_availability, LogAvailability::Incomplete(reason) if reason == "disk_write_error")
+                                {
+                                    task.total_log_bytes =
+                                        task.total_log_bytes.saturating_sub(data.len() as u64);
+                                    session_used_worker
+                                        .fetch_sub(data.len() as u64, Ordering::AcqRel);
+                                    continue;
+                                }
+                            }
+                        }
                         if simulate_write_error_worker.load(Ordering::Acquire) {
                             open_files.remove(&task_id);
                             let mut l = ledger_worker.lock().unwrap();
@@ -409,16 +445,19 @@ impl TaskLogStore {
                                         let mut l = ledger_worker.lock().unwrap();
                                         if let Some(task) = l.tasks.get_mut(&task_id) {
                                             task.writer_stopped = true;
-                                            task.log_availability =
-                                                LogAvailability::Incomplete("disk_write_error".to_string());
+                                            task.log_availability = LogAvailability::Incomplete(
+                                                "disk_write_error".to_string(),
+                                            );
                                             if let Some(ref mut snap) = task.snapshot {
-                                                snap.log_availability =
-                                                    LogAvailability::Incomplete("disk_write_error".to_string());
+                                                snap.log_availability = LogAvailability::Incomplete(
+                                                    "disk_write_error".to_string(),
+                                                );
                                             }
                                             session_used_worker
                                                 .fetch_sub(data.len() as u64, Ordering::AcqRel);
-                                            task.total_log_bytes =
-                                                task.total_log_bytes.saturating_sub(data.len() as u64);
+                                            task.total_log_bytes = task
+                                                .total_log_bytes
+                                                .saturating_sub(data.len() as u64);
                                         }
                                         continue;
                                     }
@@ -459,10 +498,13 @@ impl TaskLogStore {
                         let _ = ack.send(res);
                     }
                     WriterMsg::Flush { ack } => {
+                        let mut result = Ok(());
                         for f in open_files.values_mut() {
-                            let _ = f.flush();
+                            if let Err(error) = f.flush() {
+                                result = Err(error);
+                            }
                         }
-                        let _ = ack.send(Ok(()));
+                        let _ = ack.send(result);
                     }
                     WriterMsg::FlushAndStop { ack } => {
                         for f in open_files.values_mut() {
@@ -501,6 +543,8 @@ impl TaskLogStore {
             },
             ledger,
             session_used,
+            meta_sync_lock: tokio::sync::Mutex::new(()),
+            metadata_error: AtomicBool::new(false),
         })
     }
 
@@ -513,6 +557,8 @@ impl TaskLogStore {
                 order: Vec::new(),
             })),
             session_used: Arc::new(AtomicU64::new(0)),
+            meta_sync_lock: tokio::sync::Mutex::new(()),
+            metadata_error: AtomicBool::new(false),
         }
     }
 
@@ -526,13 +572,52 @@ impl TaskLogStore {
     pub fn register_task(&self, task_id: &str, snapshot: Option<TaskRecordSnapshot>) {
         let mut ledger = self.ledger.lock().unwrap();
         if !ledger.tasks.contains_key(task_id) {
-            ledger
-                .tasks
-                .insert(task_id.to_string(), TaskEntry::new(task_id, snapshot));
+            let mut entry = TaskEntry::new(task_id, snapshot);
+            if matches!(self.backend, StoreBackend::InMemory) {
+                entry.log_availability = LogAvailability::Unavailable;
+            }
+            ledger.tasks.insert(task_id.to_string(), entry);
             ledger.order.push(task_id.to_string());
         } else if let Some(task) = ledger.tasks.get_mut(task_id) {
             if let Some(s) = snapshot {
                 task.snapshot = Some(s);
+            }
+        }
+    }
+
+    pub fn record_snapshot(&self, task_id: &str) -> Option<TaskRecordSnapshot> {
+        let ledger = self.ledger.lock().unwrap();
+        let entry = ledger.tasks.get(task_id)?;
+        let mut snapshot = entry.snapshot.clone()?;
+        snapshot.log_availability = entry.log_availability.clone();
+        if self.metadata_error.load(Ordering::Acquire) {
+            snapshot.log_availability = LogAvailability::Incomplete("metadata_write_error".into());
+        }
+        snapshot.output_bytes = entry.total_stream_bytes;
+        Some(snapshot)
+    }
+
+    pub fn record_snapshots(&self) -> Vec<TaskRecordSnapshot> {
+        let ids = self.ledger.lock().unwrap().order.clone();
+        ids.iter()
+            .filter_map(|id| self.record_snapshot(id))
+            .collect()
+    }
+
+    pub fn mark_pre_promotion_loss(&self, task_id: &str, dropped: u64) {
+        let mut ledger = self.ledger.lock().unwrap();
+        if let Some(task) = ledger.tasks.get_mut(task_id) {
+            task.total_stream_bytes = task.total_stream_bytes.saturating_add(dropped);
+            task.writer_stopped = true;
+            task.log_availability = LogAvailability::Incomplete("pre_promotion_limit".into());
+        }
+    }
+
+    pub fn mark_incomplete(&self, task_id: &str, reason: &str) {
+        let mut ledger = self.ledger.lock().unwrap();
+        if let Some(task) = ledger.tasks.get_mut(task_id) {
+            if task.log_availability == LogAvailability::Available {
+                task.log_availability = LogAvailability::Incomplete(reason.to_string());
             }
         }
     }
@@ -568,10 +653,8 @@ impl TaskLogStore {
                     .task_limit_bytes
                     .saturating_sub(task.total_log_bytes);
                 let session_used = self.session_used.load(Ordering::Acquire);
-                let session_remaining = self
-                    .config
-                    .session_limit_bytes
-                    .saturating_sub(session_used);
+                let session_remaining =
+                    self.config.session_limit_bytes.saturating_sub(session_used);
                 let allowed = (chunk.len() as u64)
                     .min(task_remaining)
                     .min(session_remaining) as usize;
@@ -604,8 +687,7 @@ impl TaskLogStore {
                     {
                         self.session_used
                             .fetch_sub(fit_len as u64, Ordering::AcqRel);
-                        task.total_log_bytes =
-                            task.total_log_bytes.saturating_sub(fit_len as u64);
+                        task.total_log_bytes = task.total_log_bytes.saturating_sub(fit_len as u64);
                         task.log_availability =
                             LogAvailability::Incomplete("slow_disk_backpressure".to_string());
                     }
@@ -627,8 +709,7 @@ impl TaskLogStore {
                     {
                         self.session_used
                             .fetch_sub(to_write as u64, Ordering::AcqRel);
-                        task.total_log_bytes =
-                            task.total_log_bytes.saturating_sub(to_write as u64);
+                        task.total_log_bytes = task.total_log_bytes.saturating_sub(to_write as u64);
                         task.writer_stopped = true;
                         task.log_availability =
                             LogAvailability::Incomplete("slow_disk_backpressure".to_string());
@@ -644,13 +725,18 @@ impl TaskLogStore {
             writer_tx
                 .send(WriterMsg::Flush { ack: ack_tx })
                 .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "task log writer stopped"))?;
-            let _ = ack_rx.await;
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "task log writer stopped")
+                })?;
+            ack_rx.await.map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "task log flush receipt dropped")
+            })??;
         }
         Ok(())
     }
 
     pub async fn sync_meta(&self) -> io::Result<()> {
+        let _sync = self.meta_sync_lock.lock().await;
         let snapshots = {
             let ledger = self.ledger.lock().unwrap();
             let mut list = Vec::new();
@@ -658,7 +744,7 @@ impl TaskLogStore {
                 if let Some(entry) = ledger.tasks.get(task_id) {
                     let snap = if let Some(ref s) = entry.snapshot {
                         let mut s = s.clone();
-                        s.output_bytes = entry.total_log_bytes;
+                        s.output_bytes = entry.total_stream_bytes;
                         s.log_availability = entry.log_availability.clone();
                         s
                     } else {
@@ -698,18 +784,29 @@ impl TaskLogStore {
 
         if let StoreBackend::Persistent { ref writer_tx, .. } = self.backend {
             let (ack_tx, ack_rx) = oneshot::channel();
-            writer_tx
-                .send(WriterMsg::SyncMeta { content, ack: ack_tx })
+            if writer_tx
+                .send(WriterMsg::SyncMeta {
+                    content,
+                    ack: ack_tx,
+                })
                 .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "task log writer stopped")
-                })?;
-            return ack_rx.await.unwrap_or_else(|_| {
+                .is_err()
+            {
+                self.metadata_error.store(true, Ordering::Release);
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "task log writer stopped",
+                ));
+            }
+            let result = ack_rx.await.unwrap_or_else(|_| {
                 Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     "meta writer channel dropped",
                 ))
             });
+            self.metadata_error
+                .store(result.is_err(), Ordering::Release);
+            return result;
         }
         Ok(())
     }
@@ -739,6 +836,9 @@ impl TaskLogStore {
         let mut ledger = self.ledger.lock().unwrap();
         if let Some(task) = ledger.tasks.get_mut(task_id) {
             task.delivered = true;
+            if let Some(snapshot) = &mut task.snapshot {
+                snapshot.needs_model_delivery = false;
+            }
         }
     }
 
@@ -994,9 +1094,7 @@ impl TaskLogStore {
                 if utf8_err.error_len().is_none() && !reached_file_end {
                     let valid_str = std::str::from_utf8(&raw_buf[..valid_up_to]).unwrap();
                     (valid_str.to_string(), offset + valid_up_to as u64, None)
-                } else if utf8_err.error_len().is_none()
-                    && reached_file_end
-                    && !task_snap.terminal
+                } else if utf8_err.error_len().is_none() && reached_file_end && !task_snap.terminal
                 {
                     let valid_str = std::str::from_utf8(&raw_buf[..valid_up_to]).unwrap();
                     (valid_str.to_string(), offset + valid_up_to as u64, None)
@@ -1323,7 +1421,9 @@ mod tests {
         store_a.mark_terminal(task_id, TerminationReason::Exited(0));
         store_a.flush().await.unwrap();
 
-        let page1 = store_a.read_log_page(task_id, 0, MAX_LOG_PAGE_BYTES).unwrap();
+        let page1 = store_a
+            .read_log_page(task_id, 0, MAX_LOG_PAGE_BYTES)
+            .unwrap();
         assert!(page1.next_offset <= MAX_LOG_PAGE_BYTES as u64);
         assert!(!page1.eof);
         assert_eq!(page1.offset, 0);
@@ -1340,7 +1440,10 @@ mod tests {
         assert_eq!(combined, large_text);
 
         let cross_read = store_b.read_log_page(task_id, 0, 1024);
-        assert!(cross_read.is_err(), "session_b must not read session_a's task");
+        assert!(
+            cross_read.is_err(),
+            "session_b must not read session_a's task"
+        );
     }
 
     #[tokio::test]
@@ -1479,8 +1582,7 @@ mod tests {
     async fn read_log_page_requested_len_one_makes_forward_progress_on_multibyte() {
         let dir = tempfile::tempdir().unwrap();
         let session_path = dir.path().join("progress.jsonl");
-        let store =
-            TaskLogStore::new_persistent(&session_path, TaskLogConfig::default()).unwrap();
+        let store = TaskLogStore::new_persistent(&session_path, TaskLogConfig::default()).unwrap();
 
         let task_id = "task-progress";
         store.register_task(task_id, None);
@@ -1503,8 +1605,7 @@ mod tests {
     async fn writer_disk_error_sets_incomplete_and_stops_subsequent_writes() {
         let dir = tempfile::tempdir().unwrap();
         let session_path = dir.path().join("disk_err.jsonl");
-        let store =
-            TaskLogStore::new_persistent(&session_path, TaskLogConfig::default()).unwrap();
+        let store = TaskLogStore::new_persistent(&session_path, TaskLogConfig::default()).unwrap();
 
         let task_id = "task-disk-err";
         store.register_task(task_id, None);

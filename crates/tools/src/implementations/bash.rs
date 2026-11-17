@@ -13,14 +13,16 @@ use tokio::task::JoinHandle;
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::process_group::{
-    reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid,
-    wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
+    reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid, wait_leader_unreaped,
+    ChildOwnershipGuard, LeaderExit,
 };
 use crate::shell_state::{private_state_file, ShellState};
 use crate::tasks::{
     TaskRegistry, TerminationReason, DEFAULT_PIPE_DRAIN, SIGTERM_GRACE, STOP_POST_KILL_DRAIN,
 };
 use crate::tool::{Tool, ToolContext, ToolOutputDelta, ToolRunResult};
+
+pub const DEFAULT_BACKGROUND_MAX_RUNTIME: Duration = Duration::from_secs(36_000);
 
 const OUTPUT_BUDGET: usize = 32 * 1024;
 const STREAM_FLUSH: usize = 512;
@@ -40,7 +42,7 @@ pub struct BashArgs {
     #[schemars(
         with = "crate::schema::IntegerSchema",
         default = "schema_default_timeout_ms",
-        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 min) for foreground commands; background tasks have no total timeout unless provided."
+        description = "Optional timeout in milliseconds (max 300000). Default: 120000 (2 min) for foreground commands; background tasks default to a 10 hour total runtime limit."
     )]
     pub timeout: Option<u64>,
     #[schemars(
@@ -63,6 +65,7 @@ pub struct BashTool {
     pub state: Arc<Mutex<ShellState>>,
     pub tasks: Arc<TaskRegistry>,
     pub pipe_drain_timeout: Duration,
+    pub background_max_runtime: Duration,
 }
 
 impl BashTool {
@@ -76,7 +79,22 @@ impl BashTool {
             state,
             tasks,
             pipe_drain_timeout: DEFAULT_PIPE_DRAIN,
+            background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         }
+    }
+
+    pub fn with_background_max_runtime(mut self, timeout: Duration) -> Self {
+        self.background_max_runtime = timeout;
+        self
+    }
+
+    fn timeout_message(&self, timeout_ms: Option<u64>) -> String {
+        let millis = timeout_ms.unwrap_or_else(|| {
+            self.background_max_runtime
+                .as_millis()
+                .min(u64::MAX as u128) as u64
+        });
+        format!("timeout after {millis}ms")
     }
 
     pub fn with_pipe_drain_timeout(mut self, timeout: Duration) -> Self {
@@ -254,7 +272,10 @@ const MAX_PRE_PROMOTE_LOG_BUF: usize = 4 * 1024 * 1024;
 enum LogSink {
     #[allow(dead_code)]
     None,
-    Buffer(Vec<u8>),
+    Buffer {
+        bytes: Vec<u8>,
+        dropped: u64,
+    },
     Attached(Arc<TaskRegistry>, String),
 }
 
@@ -282,12 +303,12 @@ async fn read_pipe<R: AsyncRead + Unpin>(
                 let mut sink = log_sink.lock().unwrap();
                 match &mut *sink {
                     LogSink::None => {}
-                    LogSink::Buffer(buf) => {
-                        let room = MAX_PRE_PROMOTE_LOG_BUF.saturating_sub(buf.len());
-                        if room > 0 {
-                            let take = room.min(chunk.len());
-                            buf.extend_from_slice(&chunk[..take]);
-                        }
+                    LogSink::Buffer { bytes, dropped } => {
+                        let take = MAX_PRE_PROMOTE_LOG_BUF
+                            .saturating_sub(bytes.len())
+                            .min(chunk.len());
+                        bytes.extend_from_slice(&chunk[..take]);
+                        *dropped += (chunk.len() - take) as u64;
                     }
                     LogSink::Attached(registry, id) => {
                         registry.append_log_chunk(id, chunk);
@@ -411,10 +432,7 @@ async fn drain_pipes_bounded(
 
     let drain_fut = async {
         let (out_res, err_res) = tokio::join!(&mut stdout_handle, &mut stderr_handle);
-        (
-            out_res.ok().map(|c| c.text),
-            err_res.ok().map(|c| c.text),
-        )
+        (out_res.ok().map(|c| c.text), err_res.ok().map(|c| c.text))
     };
 
     match tokio::time::timeout(drain_timeout, drain_fut).await {
@@ -424,6 +442,53 @@ async fn drain_pipes_bounded(
             stderr_handle.abort();
             (true, None, None)
         }
+    }
+}
+
+async fn drain_background_pipes(
+    mut stdout: JoinHandle<Capped>,
+    mut stderr: JoinHandle<Capped>,
+    timeout: Duration,
+    stop: Option<&tokio::sync::Notify>,
+) -> (bool, Option<String>, Option<String>, bool) {
+    let (result, stopped) = {
+        let drain = async {
+            let (out, err) = tokio::join!(&mut stdout, &mut stderr);
+            (out.ok().map(|c| c.text), err.ok().map(|c| c.text))
+        };
+        tokio::select! {
+            biased;
+            result = drain => (Some(result), false),
+            _ = async {
+                match stop {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => (None, true),
+            _ = tokio::time::sleep(timeout) => (None, false),
+        }
+    };
+    match result {
+        Some((out, err)) => (false, out, err, false),
+        None => {
+            stdout.abort();
+            stderr.abort();
+            (true, None, None, stopped)
+        }
+    }
+}
+
+async fn cleanup_with_deadline(
+    guard: &mut ChildOwnershipGuard,
+    deadline: Option<tokio::time::Instant>,
+) -> (crate::process_group::PgidCleanupOutcome, bool) {
+    tokio::select! {
+        biased;
+        outcome = terminate_controlled_pgid(guard, false) => (outcome, false),
+        _ = async {
+            if let Some(at) = deadline { tokio::time::sleep_until(at).await }
+            else { std::future::pending().await }
+        } => (terminate_controlled_pgid(guard, true).await, true),
     }
 }
 
@@ -568,8 +633,7 @@ async fn run_background_waiter(
         }
         WaiterExit::Stopped => {
             let candidate = tasks
-                .record_snapshot(&id)
-                .and_then(|s| s.termination)
+                .stop_reason(&id)
                 .unwrap_or(TerminationReason::UserStopped);
             tasks.transition_to_draining(&id, candidate.clone());
             unsafe {
@@ -591,12 +655,31 @@ async fn run_background_waiter(
     tasks.transition_to_draining(&id, candidate_reason.clone());
 
     // Bounded pipe drain
-    let (output_drain_incomplete, stdout_opt, stderr_opt) =
-        drain_pipes_bounded(stdout_task, stderr_task, drain_cap).await;
+    let (output_drain_incomplete, stdout_opt, stderr_opt, stopped_during_drain) =
+        drain_background_pipes(stdout_task, stderr_task, drain_cap, stop_notify.as_deref()).await;
 
     // Cleanup controlled pgid
-    let cleanup_outcome =
-        terminate_controlled_pgid(&mut guard, grace_already_elapsed).await;
+    let mut reason = if stopped_during_drain {
+        tasks.stop_reason(&id).unwrap_or(candidate_reason.clone())
+    } else {
+        candidate_reason.clone()
+    };
+    let cleanup_outcome = if stopped_during_drain {
+        terminate_controlled_pgid(&mut guard, true).await
+    } else {
+        tokio::select! {
+            biased;
+            outcome = terminate_controlled_pgid(&mut guard, grace_already_elapsed) => outcome,
+            _ = async { if let Some(notify) = &stop_notify { notify.notified().await } else { std::future::pending().await } } => {
+                reason = tasks.stop_reason(&id).unwrap_or(reason);
+                terminate_controlled_pgid(&mut guard, true).await
+            }
+            _ = async { if let Some(at) = deadline_at { tokio::time::sleep_until(at).await } else { std::future::pending().await } } => {
+                reason = TerminationReason::TimedOut;
+                terminate_controlled_pgid(&mut guard, true).await
+            }
+        }
+    };
 
     // Reap leader
     let _ = reap_leader(&mut guard);
@@ -611,12 +694,23 @@ async fn run_background_waiter(
         let _ = pump.await;
     }
 
-    let timed_out_during_drain = output_drain_incomplete
+    // Observe asynchronous writer failures before publishing the completion event.
+    if let Some(store) = tasks.log_store() {
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(1), store.flush()).await,
+            Ok(Ok(()))
+        ) {
+            store.mark_incomplete(&id, "writer_flush_unconfirmed");
+        }
+    }
+
+    let timed_out_during_drain = !stopped_during_drain
+        && output_drain_incomplete
         && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
     let final_candidate = if timed_out_during_drain {
         TerminationReason::TimedOut
     } else {
-        candidate_reason
+        reason
     };
 
     // Single converge/commit terminal point
@@ -643,7 +737,7 @@ impl Tool for BashTool {
     fn description(&self) -> &'static str {
         "Run a bash command and return its output.\n\n\
          Usage notes:\n\
-         - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks have no implicit timeout; explicit positive timeout applies end-to-end.\n\
+         - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks default to a 10 hour total runtime limit; explicit positive timeout applies end-to-end.\n\
          - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
          - Output exceeding 32768 bytes is truncated in the middle.\n\
          - `block_until_ms`: set to 0 to return task id immediately and manage lifetime in the background without '&', or a positive value to wait first then background if still running. Check with get_task_output.\n\
@@ -680,7 +774,10 @@ impl Tool for BashTool {
             let reservation = reservation.unwrap();
             let wrapped = snapshot.wrap_restore_only(&args.command);
             let mut cmd = std::process::Command::new("/bin/sh");
-            cmd.arg("-lc").arg(&wrapped).current_dir(&ctx.cwd).stdin(Stdio::null());
+            cmd.arg("-lc")
+                .arg(&wrapped)
+                .current_dir(&ctx.cwd)
+                .stdin(Stdio::null());
             let (guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
                 Ok(tuple) => tuple,
                 Err(err) => {
@@ -691,7 +788,12 @@ impl Tool for BashTool {
 
             let pgid = guard.pgid();
             let spawned_at = tokio::time::Instant::now();
-            let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
+            let deadline_at = Some(
+                spawned_at
+                    + timeout_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or(self.background_max_runtime),
+            );
             let output = Arc::new(Mutex::new(String::new()));
             let pump_handle = ctx
                 .output_pump_slot
@@ -706,7 +808,10 @@ impl Tool for BashTool {
                 ctx.call_id.clone(),
                 Some(ctx.cwd.to_string_lossy().to_string()),
             );
-            let log_sink = Arc::new(Mutex::new(LogSink::Attached(self.tasks.clone(), id.clone())));
+            let log_sink = Arc::new(Mutex::new(LogSink::Attached(
+                self.tasks.clone(),
+                id.clone(),
+            )));
             let (stdout_task, stderr_task) = take_pipes(
                 rx_stdout,
                 rx_stderr,
@@ -759,7 +864,10 @@ impl Tool for BashTool {
         let wrapped = snapshot.wrap_command(&args.command, &state_path);
 
         let mut cmd = std::process::Command::new("/bin/sh");
-        cmd.arg("-lc").arg(&wrapped).current_dir(&ctx.cwd).stdin(Stdio::null());
+        cmd.arg("-lc")
+            .arg(&wrapped)
+            .current_dir(&ctx.cwd)
+            .stdin(Stdio::null());
         let (mut guard, rx_stdout, rx_stderr) = match spawn_pgid_leader_with_pipes(cmd) {
             Ok(tuple) => tuple,
             Err(err) => {
@@ -779,9 +887,17 @@ impl Tool for BashTool {
             self.registry.register_foreground(call_id.clone(), pgid);
 
         let spawned_at = tokio::time::Instant::now();
-        let deadline_at = timeout_ms.map(|ms| spawned_at + Duration::from_millis(ms));
+        let deadline_at = Some(
+            spawned_at
+                + timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(self.background_max_runtime),
+        );
         let output = Arc::new(Mutex::new(String::new()));
-        let log_sink = Arc::new(Mutex::new(LogSink::Buffer(Vec::new())));
+        let log_sink = Arc::new(Mutex::new(LogSink::Buffer {
+            bytes: Vec::new(),
+            dropped: 0,
+        }));
         let (stdout_task, stderr_task) = take_pipes(
             rx_stdout,
             rx_stderr,
@@ -824,7 +940,7 @@ impl Tool for BashTool {
                                 let explicit_deadline = if has_explicit_timeout {
                                     deadline_at
                                 } else {
-                                    None
+                                    Some(spawned_at + self.background_max_runtime)
                                 };
 
                                 let pump_handle = ctx
@@ -842,13 +958,14 @@ impl Tool for BashTool {
                                 );
                                 {
                                     let mut sink = log_sink.lock().unwrap();
-                                    if let LogSink::Buffer(buf) = std::mem::replace(
+                                    if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
                                         &mut *sink,
                                         LogSink::Attached(self.tasks.clone(), id.clone()),
                                     ) {
-                                        if !buf.is_empty() {
-                                            self.tasks.append_log_chunk(&id, &buf);
+                                        if !bytes.is_empty() {
+                                            self.tasks.append_log_chunk(&id, &bytes);
                                         }
+                                        if dropped > 0 { self.tasks.mark_log_truncated(&id, dropped); }
                                     }
                                 }
                                 let existing = output.lock().expect("task output").clone();
@@ -910,26 +1027,32 @@ impl Tool for BashTool {
                     let (drain_incomplete, stdout_opt, stderr_opt) =
                         drain_pipes_bounded(stdout_task, stderr_task, drain_timeout).await;
 
-                    let _cleanup =
-                        terminate_controlled_pgid(&mut guard, false).await;
+                    let (cleanup, cleanup_timed_out) =
+                        cleanup_with_deadline(&mut guard, deadline_at).await;
                     let _ = reap_leader(&mut guard);
 
-                    let combined = match (stdout_opt, stderr_opt) {
+                    let mut combined = match (stdout_opt, stderr_opt) {
                         (Some(out), Some(err)) => combined_output(&out, &err),
                         _ => output.lock().expect("task output").clone(),
                     };
+                    if drain_incomplete {
+                        combined.push_str("\noutput_drain_incomplete: output may be missing");
+                    }
+                    if cleanup.cleanup_unconfirmed {
+                        combined.push_str(
+                            "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
+                        );
+                    }
 
-                    let timed_out_during_drain = drain_incomplete
-                        && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
+                    let timed_out_during_drain = cleanup_timed_out
+                        || drain_incomplete
+                            && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
 
                     if timed_out_during_drain {
                         drop(state_file);
                         return ToolRunResult::new(
                             false,
-                            prompt_text_from_combined(
-                                combined,
-                                format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
-                            ),
+                            prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
                             summary,
                         );
                     }
@@ -939,7 +1062,7 @@ impl Tool for BashTool {
                             apply_state_dump(&self.state, &state_path);
                             drop(state_file);
                             return foreground_result(
-                                true,
+                                !cleanup.cleanup_unconfirmed,
                                 prompt_text_from_combined(combined, "exit: 0"),
                                 summary,
                                 &args.command,
@@ -993,8 +1116,7 @@ impl Tool for BashTool {
                     let (_drain_incomplete, stdout_opt, stderr_opt) =
                         drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
 
-                    let _cleanup =
-                        terminate_controlled_pgid(&mut guard, true).await;
+                    let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                     let _ = reap_leader(&mut guard);
 
                     drop(state_file);
@@ -1006,10 +1128,7 @@ impl Tool for BashTool {
 
                     return ToolRunResult::new(
                         false,
-                        prompt_text_from_combined(
-                            combined,
-                            format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
-                        ),
+                        prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
                         summary,
                     );
                 }
@@ -1031,8 +1150,7 @@ impl Tool for BashTool {
                     let (_drain_incomplete, stdout_opt, stderr_opt) =
                         drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
 
-                    let _cleanup =
-                        terminate_controlled_pgid(&mut guard, true).await;
+                    let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                     let _ = reap_leader(&mut guard);
 
                     drop(state_file);
@@ -1066,12 +1184,15 @@ impl Tool for BashTool {
                     );
                     {
                         let mut sink = log_sink.lock().unwrap();
-                        if let LogSink::Buffer(buf) = std::mem::replace(
+                        if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
                             &mut *sink,
                             LogSink::Attached(self.tasks.clone(), id.clone()),
                         ) {
-                            if !buf.is_empty() {
-                                self.tasks.append_log_chunk(&id, &buf);
+                            if !bytes.is_empty() {
+                                self.tasks.append_log_chunk(&id, &bytes);
+                            }
+                            if dropped > 0 {
+                                self.tasks.mark_log_truncated(&id, dropped);
                             }
                         }
                     }
@@ -1129,7 +1250,7 @@ impl Tool for BashTool {
                                     let explicit_deadline = if has_explicit_timeout {
                                         deadline_at
                                     } else {
-                                        None
+                                        Some(spawned_at + self.background_max_runtime)
                                     };
 
                                     let pump_handle = ctx
@@ -1147,13 +1268,14 @@ impl Tool for BashTool {
                                     );
                                     {
                                         let mut sink = log_sink.lock().unwrap();
-                                        if let LogSink::Buffer(buf) = std::mem::replace(
+                                        if let LogSink::Buffer { bytes, dropped } = std::mem::replace(
                                             &mut *sink,
                                             LogSink::Attached(self.tasks.clone(), id.clone()),
                                         ) {
-                                            if !buf.is_empty() {
-                                                self.tasks.append_log_chunk(&id, &buf);
+                                            if !bytes.is_empty() {
+                                                self.tasks.append_log_chunk(&id, &bytes);
                                             }
+                                            if dropped > 0 { self.tasks.mark_log_truncated(&id, dropped); }
                                         }
                                     }
                                     let existing = output.lock().expect("task output").clone();
@@ -1219,26 +1341,32 @@ impl Tool for BashTool {
                 let (drain_incomplete, stdout_opt, stderr_opt) =
                     drain_pipes_bounded(stdout_task, stderr_task, drain_timeout).await;
 
-                let _cleanup =
-                    terminate_controlled_pgid(&mut guard, false).await;
+                let (cleanup, cleanup_timed_out) =
+                    cleanup_with_deadline(&mut guard, deadline_at).await;
                 let _ = reap_leader(&mut guard);
 
-                let combined = match (stdout_opt, stderr_opt) {
+                let mut combined = match (stdout_opt, stderr_opt) {
                     (Some(out), Some(err)) => combined_output(&out, &err),
                     _ => output.lock().expect("task output").clone(),
                 };
+                if drain_incomplete {
+                    combined.push_str("\noutput_drain_incomplete: output may be missing");
+                }
+                if cleanup.cleanup_unconfirmed {
+                    combined.push_str(
+                        "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
+                    );
+                }
 
-                let timed_out_during_drain = drain_incomplete
-                    && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
+                let timed_out_during_drain = cleanup_timed_out
+                    || drain_incomplete
+                        && deadline_at.is_some_and(|at| at <= tokio::time::Instant::now());
 
                 if timed_out_during_drain {
                     drop(state_file);
                     return ToolRunResult::new(
                         false,
-                        prompt_text_from_combined(
-                            combined,
-                            format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
-                        ),
+                        prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
                         summary,
                     );
                 }
@@ -1248,7 +1376,7 @@ impl Tool for BashTool {
                         apply_state_dump(&self.state, &state_path);
                         drop(state_file);
                         foreground_result(
-                            true,
+                            !cleanup.cleanup_unconfirmed,
                             prompt_text_from_combined(combined, "exit: 0"),
                             summary,
                             &args.command,
@@ -1301,8 +1429,7 @@ impl Tool for BashTool {
                 let (_drain_incomplete, stdout_opt, stderr_opt) =
                     drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
 
-                let _cleanup =
-                    terminate_controlled_pgid(&mut guard, true).await;
+                let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                 let _ = reap_leader(&mut guard);
 
                 drop(state_file);
@@ -1314,10 +1441,7 @@ impl Tool for BashTool {
 
                 ToolRunResult::new(
                     false,
-                    prompt_text_from_combined(
-                        combined,
-                        format!("timeout after {}ms", timeout_ms.unwrap_or(0)),
-                    ),
+                    prompt_text_from_combined(combined, self.timeout_message(timeout_ms)),
                     summary,
                 )
             }
@@ -1338,8 +1462,7 @@ impl Tool for BashTool {
                 let (_drain_incomplete, stdout_opt, stderr_opt) =
                     drain_pipes_bounded(stdout_task, stderr_task, STOP_POST_KILL_DRAIN).await;
 
-                let _cleanup =
-                    terminate_controlled_pgid(&mut guard, true).await;
+                let _cleanup = terminate_controlled_pgid(&mut guard, true).await;
                 let _ = reap_leader(&mut guard);
 
                 drop(state_file);
