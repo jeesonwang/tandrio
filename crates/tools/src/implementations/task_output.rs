@@ -38,14 +38,10 @@ pub struct TaskOutputArgs {
     )]
     pub timeout: Option<u64>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional byte offset to start reading full logs for a single task."
-    )]
+    #[schemars(description = "Optional byte offset to start reading full logs for a single task.")]
     pub offset: Option<u64>,
     #[serde(default)]
-    #[schemars(
-        description = "Optional maximum bytes to read for a single task (up to 65536)."
-    )]
+    #[schemars(description = "Optional maximum bytes to read for a single task (up to 65536).")]
     pub length: Option<usize>,
 }
 
@@ -213,8 +209,10 @@ impl Tool for TaskOutputTool {
                 Ok(page) => {
                     let snap = self.tasks.record_snapshot(id);
                     let termination_reason = snap.as_ref().and_then(|s| s.termination.clone());
-                    let cleanup_unconfirmed =
-                        snap.as_ref().map(|s| s.cleanup_unconfirmed).unwrap_or(false);
+                    let cleanup_unconfirmed = snap
+                        .as_ref()
+                        .map(|s| s.cleanup_unconfirmed)
+                        .unwrap_or(false);
 
                     #[derive(Debug, serde::Serialize)]
                     struct PaginatedResponse {
@@ -251,7 +249,10 @@ impl Tool for TaskOutputTool {
                     let result = ToolRunResult::new(
                         true,
                         prompt_text,
-                        format!("get_task_output {id} (offset {offset}..{})", page.next_offset),
+                        format!(
+                            "get_task_output {id} (offset {offset}..{})",
+                            page.next_offset
+                        ),
                     );
                     with_task_display(
                         result,
@@ -329,10 +330,21 @@ impl Tool for TaskOutputTool {
         let mode = if waits { "wait_all" } else { "poll" };
         let mut sections = Vec::new();
         let mut tasks = Vec::with_capacity(results.len());
+        // Keep every task's identity and terminal status within the model's
+        // result budget rather than letting one noisy task hide its peers.
+        let output_budget = (MAX_DISPLAY_BYTES / total.max(1)).saturating_sub(512);
         for (id, snap) in &results {
             match snap {
                 Some(snap) => {
-                    sections.push(format!("=== {id} ===\n{}", snapshot_text(&self.tasks, id, snap)));
+                    let mut bounded = snap.clone();
+                    bounded.output = crate::implementations::bash::truncate_head_tail(
+                        &snap.output,
+                        output_budget.saturating_sub(64),
+                    );
+                    sections.push(format!(
+                        "=== {id} ===\n{}",
+                        snapshot_text(&self.tasks, id, &bounded)
+                    ));
                     tasks.push(task_item(id, Some(snap), String::new()));
                 }
                 None => {

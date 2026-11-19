@@ -7,7 +7,8 @@ use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
     ChangesLedger, CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot,
-    SessionEvent, SessionHandle, TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    SessionEvent, SessionEventSender, SessionHandle, TurnCtx, INTERJECTION_NOTE,
+    SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
 use chat::ChatStateHandle;
@@ -309,6 +310,29 @@ fn open_changes_blocking(resume: bool, cwd: &Path, session_path: &Path) -> Arc<C
     )
 }
 
+fn open_task_log_store(
+    chat: &ChatStateHandle,
+    log_config: tools::TaskLogConfig,
+    event_tx: &SessionEventSender,
+) -> Arc<tools::TaskLogStore> {
+    match chat.persistent_path() {
+        Some(session_path) => {
+            match tools::TaskLogStore::new_persistent(&session_path, log_config.clone()) {
+                Ok(store) => Arc::new(store),
+                Err(err) => {
+                    let _ = event_tx.send(SessionEvent::Notice {
+                        text: format!(
+                            "background task storage unavailable, falling back to in-memory: {err}"
+                        ),
+                    });
+                    Arc::new(tools::TaskLogStore::in_memory(log_config))
+                }
+            }
+        }
+        None => Arc::new(tools::TaskLogStore::in_memory(log_config)),
+    }
+}
+
 fn finish_session(
     cwd: PathBuf,
     built: BuiltTools,
@@ -363,11 +387,7 @@ fn finish_session(
         session_limit_bytes: wiring.session_log_limit_bytes.unwrap_or(tools::DEFAULT_SESSION_LIMIT_BYTES),
         writer_queue_capacity: tools::DEFAULT_WRITER_QUEUE_CAPACITY,
     };
-    let session_path = chat.path();
-    let store = match tools::TaskLogStore::new_persistent(&session_path, log_config.clone()) {
-        Ok(s) => Arc::new(s),
-        Err(_) => Arc::new(tools::TaskLogStore::in_memory(log_config)),
-    };
+    let store = open_task_log_store(&chat, log_config, &event_tx);
     built.bridge.tasks.set_log_store(store);
     built.bridge.bind_owner_session_id(executor_session_id.clone());
 
@@ -499,11 +519,7 @@ pub(crate) fn finish_child_session(
     let live_route = Arc::new(Mutex::new(config.route.clone()));
     let executor_session_id = session_stem(&chat.path());
     let log_config = tools::TaskLogConfig::default();
-    let session_path = chat.path();
-    let store = match tools::TaskLogStore::new_persistent(&session_path, log_config.clone()) {
-        Ok(s) => Arc::new(s),
-        Err(_) => Arc::new(tools::TaskLogStore::in_memory(log_config)),
-    };
+    let store = open_task_log_store(&chat, log_config, &event_tx);
     bridge.tasks.set_log_store(store);
     bridge.bind_owner_session_id(executor_session_id.clone());
 

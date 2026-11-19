@@ -8746,3 +8746,17 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
     assert!(killed.lock().unwrap().contains(&"task-ctrl-b-1".to_string()));
 }
 
+
+#[tokio::test]
+async fn opening_tasks_surfaces_actor_failure_instead_of_empty_list() {
+    let mut rt = test_runtime();
+    let mut view = RecordingView::new();
+    let (tx, rx) = mpsc::unbounded_channel();
+    drop(rx);
+    let (_events, events_rx) = session_event_channel();
+    rt.handle = SessionHandle::from_parts(tx, events_rx, "closed".into(), PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/closed.jsonl"), Arc::new(AtomicPermission::deny_by_default()));
+    rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
+    assert!(view.tasks_overlays.lock().unwrap().is_empty());
+    assert!(view.systems.lock().unwrap().iter().any(|text| text.contains("failed to list background tasks")));
+}

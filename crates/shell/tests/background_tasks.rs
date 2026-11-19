@@ -1742,3 +1742,140 @@ async fn reopening_session_restores_tasks_and_log_pages() {
     let saved = tools::TaskLogStore::recover_persisted_tasks(&path).unwrap();
     assert!(saved.iter().any(|entry| entry.id == id));
 }
+
+#[tokio::test]
+async fn reopening_session_delivers_previously_pending_completion_on_next_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let path = cwd.join("pending-session.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+    chat.push_item(ConversationItem::indexed_user("start", 1)).await.unwrap();
+    chat.push_item(ConversationItem::Assistant(protocol::AssistantItem {
+        content: String::new(), created_at: None,
+        tool_calls: vec![tool_call("bash-call", "bash", "{\"command\":\"job\",\"block_until_ms\":0}")],
+    })).await.unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let first = AgentHost::new_session_with_handles(cwd.clone(), AgentDefinition::builtin(), sampler, chat,
+        Arc::new(AtomicPermission::allow_all()), test_wiring().with_background_task_auto_wake(false));
+    let registry = first.tasks().unwrap();
+    let reservation = registry.reserve_capacity().unwrap();
+    let id = registry.register_reserved_full(reservation, "job".into(), 1, Arc::new(Mutex::new(String::new())), None, Some("bash-call".into()), None);
+    registry.commit_terminal(&id, TerminationReason::Exited(0), false, false, None);
+    first.shutdown().await.unwrap();
+
+    let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
+    let (sampler, _) = scripted_handle(vec![completed_text("answer")]);
+    let second = AgentHost::new_session_with_handles(cwd, AgentDefinition::builtin(), sampler, chat,
+        Arc::new(AtomicPermission::allow_all()), test_wiring().with_background_task_auto_wake(false));
+    let records = second.list_tasks().await.unwrap();
+    assert!(records.iter().find(|entry| entry.id == id).unwrap().needs_model_delivery);
+    assert_eq!(second.tasks_coordinator().lock().unwrap().pending_count(), 1);
+    prompt_and_wait(&second, "next", "continue").await;
+    let items = second.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(notice) if notice.entries.iter().any(|entry| entry.task_id == id))));
+    second.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn notice_retry_after_meta_failure_does_not_consume_new_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retry.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into()).await.unwrap();
+    let registry = TaskRegistry::new();
+    let mut coordinator = SessionTaskCoordinator::new();
+    let a = registry.insert_test_task("a", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
+    let a_snap = registry.commit_terminal(&a, TerminationReason::Exited(0), false, false, None).unwrap();
+    coordinator.on_task_completed(tools::TaskCompleteEvent { id: a.clone(), snapshot: a_snap });
+    let (draft, ids) = coordinator.reserve_next_batch(16, 16384).unwrap();
+    let meta = chat::usage::meta_path_for(&path);
+    if meta.exists() { std::fs::remove_file(&meta).unwrap(); }
+    std::fs::create_dir(&meta).unwrap();
+    assert!(chat.append_background_task_notice(draft.clone()).await.is_err());
+    coordinator.rollback_reservation(&ids, &draft.delivery_id);
+    std::fs::remove_dir(&meta).unwrap();
+    let b = registry.insert_test_task("b", Arc::new(Mutex::new(String::new())), TaskStatus::Running);
+    let b_snap = registry.commit_terminal(&b, TerminationReason::Exited(0), false, false, None).unwrap();
+    coordinator.on_task_completed(tools::TaskCompleteEvent { id: b.clone(), snapshot: b_snap });
+    let (retry, retried_ids) = coordinator.reserve_next_batch(16, 16384).unwrap();
+    assert_eq!(retried_ids, vec![a]);
+    let receipt = chat.append_background_task_notice(retry.clone()).await.unwrap();
+    coordinator.commit_batch_delivered(&retried_ids, &retry.delivery_id, receipt.notice_seq, None, &registry);
+    assert_eq!(coordinator.pending_count(), 1);
+    let (new_draft, new_ids) = coordinator.reserve_next_batch(16, 16384).unwrap();
+    assert_eq!(new_ids, vec![b.clone()]);
+    assert_ne!(new_draft.delivery_id, retry.delivery_id);
+    chat.append_background_task_notice(new_draft).await.unwrap();
+    let items = chat.items().await.unwrap();
+    assert!(items.iter().any(|item| matches!(item, ConversationItem::BackgroundTaskNotice(n) if n.entries.iter().any(|e| e.task_id == b))));
+}
+
+#[tokio::test]
+async fn corrupt_task_meta_emits_notice_and_falls_back_to_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+
+    // 1. File-backed session with corrupt tasks.meta.json emits a visible Notice and stays operational.
+    let session_path = cwd.join("corrupt.jsonl");
+    let sidecar_dir = tools::task_dir_for(&session_path);
+    std::fs::create_dir_all(&sidecar_dir).unwrap();
+    std::fs::write(tools::tasks_meta_path_for(&session_path), b"{corrupt json").unwrap();
+
+    let chat = ChatStateHandle::spawn(session_path, "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let handle = AgentHost::new_session_with_handles(
+        cwd.clone(),
+        AgentDefinition::builtin(),
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+    let mut rx = handle.subscribe().unwrap();
+    let mut saw_storage_notice = false;
+    while let Ok(Some(ev)) = timeout(Duration::from_millis(100), rx.recv()).await {
+        if let SessionEvent::Notice { text } = ev {
+            if text.contains("background task storage unavailable") {
+                saw_storage_notice = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_storage_notice,
+        "corrupt tasks.meta.json must emit visible fallback Notice"
+    );
+    assert!(handle.list_tasks().await.unwrap().is_empty());
+    handle.shutdown().await.unwrap();
+
+    // 2. Non-persistent injected-writer sessions never touch disk sidecars or emit fallback notices.
+    let mem_path = cwd.join("in-memory.jsonl");
+    let mem_sidecar = tools::task_dir_for(&mem_path);
+    std::fs::create_dir_all(&mem_sidecar).unwrap();
+    std::fs::write(tools::tasks_meta_path_for(&mem_path), b"{corrupt json").unwrap();
+
+    let mem_chat = ChatStateHandle::spawn_with_writer(mem_path, tokio::io::sink(), "sys".into())
+        .await
+        .unwrap();
+    let (sampler, _) = scripted_handle(vec![]);
+    let mem_handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition::builtin(),
+        sampler,
+        mem_chat,
+        Arc::new(AtomicPermission::allow_all()),
+        test_wiring(),
+    );
+    let mut mem_rx = mem_handle.subscribe().unwrap();
+    assert!(mem_handle.list_tasks().await.unwrap().is_empty());
+    mem_handle.shutdown().await.unwrap();
+    while let Ok(ev) = mem_rx.try_recv() {
+        if let SessionEvent::Notice { text } = ev {
+            assert!(
+                !text.contains("background task storage unavailable"),
+                "in-memory session must not emit storage fallback notice: {text}"
+            );
+        }
+    }
+}

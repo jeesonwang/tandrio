@@ -13,8 +13,8 @@ use tokio::task::JoinHandle;
 use crate::bridge::BashRegistry;
 use crate::presentation::{clamp_display_text, ExecuteDisplay, ToolDisplayData, MAX_DISPLAY_BYTES};
 use crate::process_group::{
-    reap_leader, spawn_pgid_leader_with_pipes, terminate_controlled_pgid, wait_leader_unreaped,
-    ChildOwnershipGuard, LeaderExit,
+    pgid_has_live_members, poll_leader_unreaped, reap_leader, spawn_pgid_leader_with_pipes,
+    terminate_controlled_pgid, wait_leader_unreaped, ChildOwnershipGuard, LeaderExit,
 };
 use crate::shell_state::{private_state_file, ShellState};
 use crate::tasks::{
@@ -478,17 +478,47 @@ async fn drain_background_pipes(
     }
 }
 
+async fn drain_foreground_pipes(
+    mut stdout: JoinHandle<Capped>,
+    mut stderr: JoinHandle<Capped>,
+    timeout: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (bool, Option<String>, Option<String>, bool) {
+    let (result, cancelled) = {
+        let drain = async {
+            let (out, err) = tokio::join!(&mut stdout, &mut stderr);
+            (out.ok().map(|c| c.text), err.ok().map(|c| c.text))
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => (None, true),
+            result = drain => (Some(result), false),
+            _ = tokio::time::sleep(timeout) => (None, false),
+        }
+    };
+    match result {
+        Some((out, err)) => (false, out, err, false),
+        None => {
+            stdout.abort();
+            stderr.abort();
+            (true, None, None, cancelled)
+        }
+    }
+}
+
 async fn cleanup_with_deadline(
     guard: &mut ChildOwnershipGuard,
     deadline: Option<tokio::time::Instant>,
-) -> (crate::process_group::PgidCleanupOutcome, bool) {
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (crate::process_group::PgidCleanupOutcome, bool, bool) {
     tokio::select! {
         biased;
-        outcome = terminate_controlled_pgid(guard, false) => (outcome, false),
+        _ = cancel.cancelled() => (terminate_controlled_pgid(guard, true).await, false, true),
+        outcome = terminate_controlled_pgid(guard, false) => (outcome, false, false),
         _ = async {
             if let Some(at) = deadline { tokio::time::sleep_until(at).await }
             else { std::future::pending().await }
-        } => (terminate_controlled_pgid(guard, true).await, true),
+        } => (terminate_controlled_pgid(guard, true).await, true, false),
     }
 }
 
@@ -569,7 +599,7 @@ async fn run_background_waiter(
         Stopped,
     }
 
-    let exit = tokio::select! {
+    let mut exit = tokio::select! {
         biased;
         _ = async {
             if let Some(ref notify) = stop_notify {
@@ -587,6 +617,23 @@ async fn run_background_waiter(
         } => WaiterExit::TimedOut,
         res = wait_leader_unreaped(&mut guard, None) => WaiterExit::Leader(res),
     };
+
+    // A stop or deadline can arrive after the leader has already exited but
+    // before this waiter was scheduled. Preserve its natural result when no
+    // output or controlled descendants remain to be interrupted.
+    if matches!(exit, WaiterExit::Stopped | WaiterExit::TimedOut) {
+        if let Some(natural @ (LeaderExit::Exited(_) | LeaderExit::Signaled(_))) =
+            poll_leader_unreaped(&mut guard)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if stdout_task.is_finished()
+                && stderr_task.is_finished()
+                && matches!(pgid_has_live_members(pgid, guard.leader_pid()), Ok(false))
+            {
+                exit = WaiterExit::Leader(natural);
+            }
+        }
+    }
 
     let (candidate_reason, grace_already_elapsed, drain_cap) = match exit {
         WaiterExit::Leader(LeaderExit::Exited(c)) => {
@@ -1024,11 +1071,24 @@ impl Tool for BashTool {
                         .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
                         .unwrap_or(drain_cap);
                     let drain_timeout = drain_cap.min(remaining);
-                    let (drain_incomplete, stdout_opt, stderr_opt) =
-                        drain_pipes_bounded(stdout_task, stderr_task, drain_timeout).await;
+                    let (drain_incomplete, stdout_opt, stderr_opt, drain_cancelled) =
+                        drain_foreground_pipes(
+                            stdout_task,
+                            stderr_task,
+                            drain_timeout,
+                            &ctx.cancel,
+                        )
+                        .await;
 
-                    let (cleanup, cleanup_timed_out) =
-                        cleanup_with_deadline(&mut guard, deadline_at).await;
+                    let (cleanup, cleanup_timed_out, cleanup_cancelled) = if drain_cancelled {
+                        (
+                            terminate_controlled_pgid(&mut guard, true).await,
+                            false,
+                            true,
+                        )
+                    } else {
+                        cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
+                    };
                     let _ = reap_leader(&mut guard);
 
                     let mut combined = match (stdout_opt, stderr_opt) {
@@ -1041,6 +1101,15 @@ impl Tool for BashTool {
                     if cleanup.cleanup_unconfirmed {
                         combined.push_str(
                             "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
+                        );
+                    }
+
+                    if cleanup_cancelled {
+                        drop(state_file);
+                        return ToolRunResult::from_outcome(
+                            protocol::InvocationOutcome::Cancelled,
+                            prompt_text_from_combined(combined, "cancelled"),
+                            summary,
                         );
                     }
 
@@ -1160,8 +1229,8 @@ impl Tool for BashTool {
                         _ => output.lock().expect("task output").clone(),
                     };
 
-                    return ToolRunResult::new(
-                        false,
+                    return ToolRunResult::from_outcome(
+                        protocol::InvocationOutcome::Cancelled,
                         prompt_text_from_combined(combined, "cancelled"),
                         summary,
                     );
@@ -1338,11 +1407,19 @@ impl Tool for BashTool {
                     .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
                     .unwrap_or(drain_cap);
                 let drain_timeout = drain_cap.min(remaining);
-                let (drain_incomplete, stdout_opt, stderr_opt) =
-                    drain_pipes_bounded(stdout_task, stderr_task, drain_timeout).await;
+                let (drain_incomplete, stdout_opt, stderr_opt, drain_cancelled) =
+                    drain_foreground_pipes(stdout_task, stderr_task, drain_timeout, &ctx.cancel)
+                        .await;
 
-                let (cleanup, cleanup_timed_out) =
-                    cleanup_with_deadline(&mut guard, deadline_at).await;
+                let (cleanup, cleanup_timed_out, cleanup_cancelled) = if drain_cancelled {
+                    (
+                        terminate_controlled_pgid(&mut guard, true).await,
+                        false,
+                        true,
+                    )
+                } else {
+                    cleanup_with_deadline(&mut guard, deadline_at, &ctx.cancel).await
+                };
                 let _ = reap_leader(&mut guard);
 
                 let mut combined = match (stdout_opt, stderr_opt) {
@@ -1355,6 +1432,15 @@ impl Tool for BashTool {
                 if cleanup.cleanup_unconfirmed {
                     combined.push_str(
                         "\ncleanup_unconfirmed: descendant cleanup could not be confirmed",
+                    );
+                }
+
+                if cleanup_cancelled {
+                    drop(state_file);
+                    return ToolRunResult::from_outcome(
+                        protocol::InvocationOutcome::Cancelled,
+                        prompt_text_from_combined(combined, "cancelled"),
+                        summary,
                     );
                 }
 
@@ -1472,8 +1558,8 @@ impl Tool for BashTool {
                     _ => output.lock().expect("task output").clone(),
                 };
 
-                ToolRunResult::new(
-                    false,
+                ToolRunResult::from_outcome(
+                    protocol::InvocationOutcome::Cancelled,
                     prompt_text_from_combined(combined, "cancelled"),
                     summary,
                 )

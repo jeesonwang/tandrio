@@ -79,6 +79,7 @@ struct ExecutedCall {
     ok: bool,
     outcome: InvocationOutcome,
     content: String,
+    content_truncated: bool,
     summary: String,
     preview: String,
     preview_truncated: bool,
@@ -98,6 +99,7 @@ impl ExecutedCall {
             outcome,
             summary: content.clone(),
             content,
+            content_truncated: false,
             preview,
             preview_truncated,
             display: None,
@@ -151,6 +153,7 @@ impl ExecutedCall {
             ok: result.ok,
             outcome: result.outcome,
             content,
+            content_truncated: name != "todo_write" && result.prompt_text.len() > MAX_DISPLAY_BYTES,
             summary: result.summary,
             preview,
             preview_truncated,
@@ -1571,6 +1574,11 @@ fn terminal_task_ids_from_slot(slot: &Slot) -> Vec<String> {
         if let Some(executed) = slot.outcome.as_ref() {
             if executed.ok {
                 if let Some(tools::ToolDisplayData::Task(display)) = &executed.display {
+                    if executed.content_truncated && display.tasks.len() > 1 {
+                        // No proof that every displayed task survived the model
+                        // text truncation; leave all of them pending.
+                        return terminal_ids;
+                    }
                     for item in &display.tasks {
                         if !matches!(
                             item.status,

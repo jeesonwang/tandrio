@@ -479,25 +479,20 @@ impl SessionHandle {
                     .send(SessionCommand::ConfirmShutdownWithReport { respond_to: tx })
                     .is_err()
                 {
-                    let default_report = tools::ShutdownCleanupReport::default();
+                    let error = "session actor closed before cleanup could be confirmed".to_string();
                     let _ = self
                         .shutdown_gate
                         .result
-                        .send(Some(Ok(default_report.clone())));
+                        .send(Some(Err(error.clone())));
                     self.shutdown_gate
                         .phase
                         .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
-                    return Ok(default_report);
+                    return Err(error);
                 }
                 let result_tx = self.shutdown_gate.result.clone();
                 let phase = Arc::clone(&self.shutdown_gate.phase);
-                let timeout = self.cleanup_timeout;
                 tokio::spawn(async move {
-                    let result = match tokio::time::timeout(timeout, rx).await {
-                        Ok(Ok(result)) => result,
-                        Ok(Err(_)) => Ok(tools::ShutdownCleanupReport::default()),
-                        Err(_) => Err(format!("session actor timed out waiting for shutdown_with_report receipt after {timeout:?}")),
-                    };
+                    let result = rx.await.unwrap_or_else(|_| Err("session actor closed before cleanup could be confirmed".into()));
                     let _ = result_tx.send(Some(result));
                     phase.store(SHUTDOWN_STOPPED, Ordering::SeqCst);
                 });

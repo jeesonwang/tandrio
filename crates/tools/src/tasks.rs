@@ -451,12 +451,19 @@ impl TaskRegistry {
     }
 
     pub fn with_log_store(self, store: Arc<TaskLogStore>) -> Self {
-        self.inner.lock().expect("task registry").log_store = Some(store);
+        self.set_log_store(store);
         self
     }
 
     pub fn set_log_store(&self, store: Arc<TaskLogStore>) {
-        self.inner.lock().expect("task registry").log_store = Some(store);
+        let recovered_pending = store
+            .record_snapshots()
+            .iter()
+            .filter(|s| s.needs_model_delivery && s.origin_branch_active)
+            .count();
+        let mut inner = self.inner.lock().expect("task registry");
+        inner.undelivered_count += recovered_pending;
+        inner.log_store = Some(store);
     }
 
     pub fn log_store(&self) -> Option<Arc<TaskLogStore>> {
@@ -799,13 +806,17 @@ impl TaskRegistry {
 
     pub fn mark_delivered(&self, id: &str) {
         let mut inner = self.inner.lock().expect("task registry");
+        let mut decremented = false;
         if let Some(task) = inner.tasks.get(id) {
             if task.needs_model_delivery.swap(false, Ordering::AcqRel) {
                 inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+                decremented = true;
             }
         }
         if let Some(store) = inner.log_store.clone() {
-            store.mark_delivered(id);
+            if store.mark_delivered(id) && !decremented {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+            }
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     let _ = store.sync_meta().await;
@@ -957,6 +968,9 @@ impl TaskRegistry {
         if let Some(task) = inner.tasks.get(id) {
             task.origin_branch_active.store(active, Ordering::Release);
         }
+        if let Some(store) = &inner.log_store {
+            store.set_origin_branch_active(id, active);
+        }
     }
 
     pub fn record_snapshot(&self, id: &str) -> Option<TaskRecordSnapshot> {
@@ -1014,7 +1028,14 @@ impl TaskRegistry {
                 inner.undelivered_count += 1;
             }
         } else {
-            inner.undelivered_count += 1;
+            if inner.log_store.as_ref().map_or(true, |s| {
+                s.record_snapshot(id).is_none() || s.set_delivery_pending(id, true)
+            }) {
+                inner.undelivered_count += 1;
+            }
+        }
+        if let Some(store) = &inner.log_store {
+            store.set_delivery_pending(id, true);
         }
     }
 
@@ -1025,7 +1046,14 @@ impl TaskRegistry {
                 inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
             }
         } else {
-            inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+            if inner.log_store.as_ref().map_or(true, |s| {
+                s.record_snapshot(id).is_none() || s.set_delivery_pending(id, false)
+            }) {
+                inner.undelivered_count = inner.undelivered_count.saturating_sub(1);
+            }
+        }
+        if let Some(store) = &inner.log_store {
+            store.set_delivery_pending(id, false);
         }
     }
 

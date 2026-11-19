@@ -47,3 +47,56 @@ async fn unresponsive_actor_receipts_time_out() {
     assert!(first.unwrap_err().contains("timed out"));
     assert!(second.unwrap_err().contains("timed out"));
 }
+
+#[tokio::test]
+async fn shutdown_rejects_dropped_actor_and_recovers_late_receipt() {
+    let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+    drop(commands);
+    let (_events, events_rx) = session_event_channel();
+    let closed = SessionHandle::from_parts(
+        tx,
+        events_rx,
+        "closed".into(),
+        PathBuf::from("/"),
+        PathBuf::from("/tmp/closed"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    assert!(closed
+        .shutdown_with_report()
+        .await
+        .unwrap_err()
+        .contains("closed"));
+
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+    let (_events, events_rx) = session_event_channel();
+    let handle = SessionHandle::from_parts(
+        tx,
+        events_rx,
+        "late".into(),
+        PathBuf::from("/"),
+        PathBuf::from("/tmp/late"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    )
+    .with_receipt_timeout(Duration::from_millis(30));
+    let actor = tokio::spawn(async move {
+        let shell::SessionCommand::ConfirmShutdownWithReport { respond_to } =
+            commands.recv().await.unwrap()
+        else {
+            panic!("unexpected command");
+        };
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        respond_to
+            .send(Ok(tools::ShutdownCleanupReport::default()))
+            .unwrap();
+    });
+    assert!(handle
+        .shutdown_with_report()
+        .await
+        .unwrap_err()
+        .contains("timed out"));
+    actor.await.unwrap();
+    assert_eq!(
+        handle.shutdown_with_report().await.unwrap(),
+        tools::ShutdownCleanupReport::default()
+    );
+}

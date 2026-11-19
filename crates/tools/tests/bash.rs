@@ -2185,3 +2185,67 @@ async fn background_completion_reports_writer_failure() {
     );
     store.quiesce_for_delete().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn stop_after_unobserved_natural_exit_preserves_exit_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fg_tool();
+    let result = tool
+        .run(
+            &ctx(dir.path()),
+            BashArgs {
+                command: "exit 0".into(),
+                timeout: Some(2000),
+                description: None,
+                block_until_ms: Some(0),
+            },
+        )
+        .await;
+    let id = task_id(&result.prompt_text);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        tool.tasks.kill(&id).await,
+        tools::KillOutcome::AlreadyExited
+    );
+    assert_eq!(
+        tool.tasks.record_snapshot(&id).unwrap().termination,
+        Some(tools::TerminationReason::Exited(0))
+    );
+}
+
+#[tokio::test]
+async fn cancelling_foreground_during_pipe_drain_returns_cancelled_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = fg_tool();
+    let token = CancellationToken::new();
+    let context = ToolContext::new(dir.path().to_path_buf(), token.clone());
+    let cancel = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        token.cancel();
+    });
+    let start = Instant::now();
+    let result = tool
+        .run(
+            &context,
+            BashArgs {
+                command: "python3 -c 'import os,time; os.setsid(); time.sleep(3)' & sleep .1"
+                    .into(),
+                timeout: Some(5000),
+                description: None,
+                block_until_ms: None,
+            },
+        )
+        .await;
+    cancel.await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "elapsed {:?}",
+        start.elapsed()
+    );
+    assert!(
+        !result.ok && result.prompt_text.contains("cancelled"),
+        "{}",
+        result.prompt_text
+    );
+    assert_eq!(result.outcome, protocol::InvocationOutcome::Cancelled);
+}

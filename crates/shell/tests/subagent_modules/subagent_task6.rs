@@ -778,7 +778,11 @@ async fn subagent_resume_loads_records() {
         }
         other => panic!("unbound list returned {other:?}"),
     }
-    bind_handle.shutdown().await.expect("closed bind session");
+    let shutdown_error = bind_handle.shutdown().await.unwrap_err();
+    assert!(
+        shutdown_error.contains("cleanup could be confirmed"),
+        "{shutdown_error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

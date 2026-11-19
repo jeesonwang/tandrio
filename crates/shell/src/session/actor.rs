@@ -1347,6 +1347,8 @@ impl SessionActor {
     }
 
     async fn complete_running_turn(&mut self) -> bool {
+        // Started events queued by this turn must retain its prompt anchor.
+        self.drain_task_events();
         let Some(mut run) = self.running.take() else {
             return false;
         };
@@ -3436,6 +3438,18 @@ impl SessionActor {
     }
 
     pub(crate) async fn run(mut self) {
+        let snapshots = self.turn_ctx.bridge.tasks.log_store()
+            .map(|store| store.recovered_snapshots()).unwrap_or_default();
+        if !snapshots.is_empty() {
+            match self.turn_ctx.chat.rewind_history().await {
+                Ok(items) => self.coordinator.lock().unwrap().restore_from_history(
+                    &snapshots, &items, &self.turn_ctx.bridge.tasks,
+                ),
+                Err(error) => { let _ = self.turn_ctx.events.send(SessionEvent::Error {
+                    message: format!("failed to restore background task history: {error}"),
+                }); }
+            }
+        }
         // Resume restores the ledger from sidecar; header/status only paint after Usage.
         self.turn_ctx.emit_usage().await;
         let mut windows = self.turn_ctx.sampler.model_windows();

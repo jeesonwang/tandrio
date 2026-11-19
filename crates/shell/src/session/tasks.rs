@@ -10,6 +10,10 @@ pub const DEFAULT_MAX_NOTICE_BYTES: usize = 16 * 1024;
 pub enum DeliveryProofKind {
     NoticeSeq(u64),
     ToolResultCallId(String),
+    /// Settled before restart without an inline proof in live history
+    /// (e.g. `InterruptedOnRestart` or already absorbed into a compaction
+    /// summary); must not be re-queued on rewind.
+    RestoredSettled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +62,159 @@ impl SessionTaskCoordinator {
             task_order: Vec::new(),
             last_committed_prompt_index: None,
             auto_wake_suppressed: false,
+        }
+    }
+
+    /// Restore task ownership and delivery proofs from durable records and
+    /// conversation history without initiating a synthetic wake on startup.
+    pub fn restore_from_history(
+        &mut self,
+        snapshots: &[tools::TaskRecordSnapshot],
+        items: &[protocol::ConversationItem],
+        registry: &TaskRegistry,
+    ) {
+        let mut prompt_index = None;
+        let mut call_turns = HashMap::new();
+        let mut synthetic_calls = HashMap::new();
+        let mut calls = HashMap::new();
+        let mut proofs: HashMap<String, DeliveryProof> = HashMap::new();
+        let mut synthetic_wake = false;
+        for item in items {
+            match item {
+                protocol::ConversationItem::User(user) if user.prompt_index.is_some() => {
+                    prompt_index = user.prompt_index;
+                    synthetic_wake = false;
+                }
+                protocol::ConversationItem::Assistant(assistant) => {
+                    for call in &assistant.tool_calls {
+                        call_turns.insert(call.id.clone(), prompt_index);
+                        synthetic_calls.insert(call.id.clone(), synthetic_wake);
+                        calls.insert(call.id.clone(), call.clone());
+                    }
+                }
+                protocol::ConversationItem::BackendToolCall(call) => {
+                    call_turns.insert(call.id.clone(), prompt_index);
+                    synthetic_calls.insert(call.id.clone(), synthetic_wake);
+                }
+                protocol::ConversationItem::BackgroundTaskNotice(notice) => {
+                    synthetic_wake = true;
+                    for entry in &notice.entries {
+                        proofs.insert(
+                            entry.task_id.clone(),
+                            DeliveryProof {
+                                prompt_index,
+                                kind: DeliveryProofKind::NoticeSeq(notice.notice_seq),
+                            },
+                        );
+                    }
+                }
+                protocol::ConversationItem::ToolResult(result) if result.ok != Some(false) => {
+                    let Some(call) = calls.get(&result.tool_call_id) else {
+                        continue;
+                    };
+                    if call.name != "get_task_output" && call.name != "kill_task" {
+                        continue;
+                    }
+                    let Some(display) = result.display.as_ref().and_then(|d| {
+                        serde_json::from_value::<tools::ToolDisplayData>(d.clone()).ok()
+                    }) else {
+                        continue;
+                    };
+                    let tools::ToolDisplayData::Task(display) = display else {
+                        continue;
+                    };
+                    for task in &display.tasks {
+                        if matches!(
+                            task.status,
+                            tools::ToolDisplayStatus::Running | tools::ToolDisplayStatus::NotFound
+                        ) {
+                            continue;
+                        }
+                        if display.tasks.len() > 1
+                            && (result.content.len() > tools::MAX_DISPLAY_BYTES
+                                || !result.content.contains(&format!("=== {} ===", task.id)))
+                        {
+                            continue;
+                        }
+                        proofs.insert(
+                            task.id.clone(),
+                            DeliveryProof {
+                                prompt_index,
+                                kind: DeliveryProofKind::ToolResultCallId(
+                                    result.tool_call_id.clone(),
+                                ),
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.last_committed_prompt_index = prompt_index;
+        for snap in snapshots {
+            if self.tasks.contains_key(&snap.id) {
+                continue;
+            }
+            let proof = proofs.remove(&snap.id);
+            let origin_active = snap.origin_branch_active
+                && snap
+                    .tool_call_id
+                    .as_ref()
+                    .map_or(true, |id| call_turns.contains_key(id));
+            if !origin_active && snap.origin_branch_active {
+                registry.set_origin_branch_active(&snap.id, false);
+                if snap.needs_model_delivery {
+                    registry.release_undelivered_slot(&snap.id);
+                }
+            }
+            let delivery = if !origin_active {
+                DeliveryState::DiscardedBranch
+            } else if let Some(proof) = proof {
+                if snap.needs_model_delivery {
+                    registry.mark_delivered(&snap.id);
+                }
+                DeliveryState::Delivered { proof }
+            } else if snap.needs_model_delivery {
+                DeliveryState::Pending
+            } else {
+                DeliveryState::Delivered {
+                    proof: DeliveryProof {
+                        prompt_index: None,
+                        kind: DeliveryProofKind::RestoredSettled,
+                    },
+                }
+            };
+            let started_turn_prompt_index = snap
+                .tool_call_id
+                .as_ref()
+                .and_then(|id| call_turns.get(id).copied().flatten());
+            let started_in_synthetic_wake = snap
+                .tool_call_id
+                .as_ref()
+                .and_then(|id| synthetic_calls.get(id).copied())
+                .unwrap_or(false);
+            self.task_order.push(snap.id.clone());
+            self.tasks.insert(
+                snap.id.clone(),
+                SessionTaskRecord {
+                    task_id: snap.id.clone(),
+                    origin_bash_call_id: snap.tool_call_id.clone(),
+                    started_turn_prompt_index,
+                    started_in_synthetic_wake,
+                    origin_branch_active: origin_active,
+                    completion: (snap.phase == tools::TaskPhase::Terminal).then(|| {
+                        TaskCompleteEvent {
+                            id: snap.id.clone(),
+                            snapshot: snap.clone(),
+                        }
+                    }),
+                    delivery,
+                    failed_delivery_id: None,
+                },
+            );
+        }
+        if !snapshots.is_empty() {
+            self.auto_wake_suppressed = true;
         }
     }
 
@@ -183,12 +340,15 @@ impl SessionTaskCoordinator {
         let total_pending = pending_ids.len();
         let mut included_ids = Vec::new();
         let mut entries = Vec::new();
-        let mut reusable_delivery_id = None;
+        // A retry must contain only members of the original failed batch: the
+        // chat actor may already have committed that delivery ID before its
+        // metadata write failed, and will then return the original receipt.
+        let reusable_delivery_id = self.tasks.get(&pending_ids[0])?.failed_delivery_id.clone();
 
         for id in pending_ids {
             let record = self.tasks.get(&id).unwrap();
-            if reusable_delivery_id.is_none() && record.failed_delivery_id.is_some() {
-                reusable_delivery_id = record.failed_delivery_id.clone();
+            if record.failed_delivery_id != reusable_delivery_id {
+                break;
             }
             let mut entry = completion_to_notice_entry(&id, record.completion.as_ref().unwrap());
 
@@ -433,6 +593,7 @@ impl SessionTaskCoordinator {
                             DeliveryProofKind::ToolResultCallId(ref id) => {
                                 surviving_tool_call_ids.contains(id)
                             }
+                            DeliveryProofKind::RestoredSettled => true,
                         };
                         if !proof_survived {
                             record.delivery = DeliveryState::Pending;
@@ -543,6 +704,87 @@ mod tests {
             needs_model_delivery: false,
             origin_branch_active: true,
         }
+    }
+
+    #[test]
+    fn retry_delivery_id_never_includes_newly_completed_task() {
+        let mut c = SessionTaskCoordinator::new();
+        c.on_task_completed(TaskCompleteEvent {
+            id: "a".into(),
+            snapshot: dummy_snapshot("a", TerminationReason::Exited(0)),
+        });
+        let (first, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        c.rollback_reservation(&ids, &first.delivery_id);
+        c.on_task_completed(TaskCompleteEvent {
+            id: "b".into(),
+            snapshot: dummy_snapshot("b", TerminationReason::Exited(0)),
+        });
+        let (retry, ids) = c.reserve_next_batch(16, 16384).unwrap();
+        assert_eq!(retry.delivery_id, first.delivery_id);
+        assert_eq!(ids, vec!["a"]);
+        assert_eq!(retry.remaining_pending, 1);
+    }
+
+    #[test]
+    fn restored_pending_and_notice_proof_survive_rewind() {
+        let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(
+            tools::TaskLogConfig::default(),
+        ));
+        let mut pending = dummy_snapshot("pending", TerminationReason::Exited(0));
+        pending.needs_model_delivery = true;
+        pending.tool_call_id = Some("bash-pending".into());
+        let mut delivered = dummy_snapshot("delivered", TerminationReason::Exited(0));
+        delivered.tool_call_id = Some("bash-delivered".into());
+        store.register_task("pending", Some(pending.clone()));
+        store.register_task("delivered", Some(delivered.clone()));
+        let registry = TaskRegistry::new().with_log_store(store);
+        let assistant = protocol::ConversationItem::Assistant(protocol::AssistantItem {
+            content: String::new(),
+            created_at: None,
+            tool_calls: vec![
+                protocol::ToolCall {
+                    id: "bash-pending".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+                protocol::ToolCall {
+                    id: "bash-delivered".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        });
+        let notice =
+            protocol::ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+                notice_seq: 42,
+                delivery_id: "delivery".into(),
+                entries: vec![completion_to_notice_entry(
+                    "delivered",
+                    &TaskCompleteEvent {
+                        id: "delivered".into(),
+                        snapshot: delivered.clone(),
+                    },
+                )],
+                remaining_pending: 0,
+                summary: "done".into(),
+            });
+        let before = vec![
+            protocol::ConversationItem::indexed_user("first", 1),
+            assistant,
+        ];
+        let mut history = before.clone();
+        history.push(protocol::ConversationItem::indexed_user("second", 2));
+        history.push(notice);
+        let mut c = SessionTaskCoordinator::new();
+        c.restore_from_history(&[pending, delivered], &history, &registry);
+        assert_eq!(c.pending_count(), 1);
+        assert!(!c.has_pending_for_wake());
+        c.on_rewind_committed(2, &before, &registry);
+        assert_eq!(c.pending_count(), 2);
+        assert_eq!(
+            c.get_task("delivered").unwrap().started_turn_prompt_index,
+            Some(1)
+        );
     }
 
     #[test]
@@ -823,6 +1065,111 @@ mod tests {
         coordinator.set_auto_wake_suppressed(false);
         assert!(!coordinator.auto_wake_suppressed());
         assert!(coordinator.has_pending_for_wake());
+    }
+
+    #[test]
+    fn interrupted_on_restart_and_compacted_restored_tasks_do_not_requeue_on_rewind() {
+        let store = std::sync::Arc::new(tools::TaskLogStore::in_memory(
+            tools::TaskLogConfig::default(),
+        ));
+        let mut interrupted = dummy_snapshot("interrupted", TerminationReason::InterruptedOnRestart);
+        interrupted.tool_call_id = Some("bash-interrupted".into());
+        let mut compacted = dummy_snapshot("compacted", TerminationReason::Exited(0));
+        compacted.tool_call_id = Some("bash-compacted".into());
+        let mut noticed = dummy_snapshot("noticed", TerminationReason::Exited(0));
+        noticed.tool_call_id = Some("bash-noticed".into());
+
+        store.register_task("interrupted", Some(interrupted.clone()));
+        store.register_task("compacted", Some(compacted.clone()));
+        store.register_task("noticed", Some(noticed.clone()));
+        let registry = TaskRegistry::new().with_log_store(store);
+
+        let assistant = protocol::ConversationItem::Assistant(protocol::AssistantItem {
+            content: String::new(),
+            created_at: None,
+            tool_calls: vec![
+                protocol::ToolCall {
+                    id: "bash-interrupted".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+                protocol::ToolCall {
+                    id: "bash-compacted".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+                protocol::ToolCall {
+                    id: "bash-noticed".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        });
+        let notice =
+            protocol::ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+                notice_seq: 77,
+                delivery_id: "delivery-77".into(),
+                entries: vec![completion_to_notice_entry(
+                    "noticed",
+                    &TaskCompleteEvent {
+                        id: "noticed".into(),
+                        snapshot: noticed.clone(),
+                    },
+                )],
+                remaining_pending: 0,
+                summary: "done".into(),
+            });
+        let before_turn_2 = vec![
+            protocol::ConversationItem::indexed_user("first", 1),
+            assistant,
+        ];
+        let mut history = before_turn_2.clone();
+        history.push(protocol::ConversationItem::indexed_user("second", 2));
+        history.push(notice);
+
+        let mut c = SessionTaskCoordinator::new();
+        c.restore_from_history(&[interrupted, compacted, noticed], &history, &registry);
+        assert_eq!(c.pending_count(), 0);
+        assert_eq!(registry.undelivered_count(), 0);
+
+        c.on_rewind_committed(2, &before_turn_2, &registry);
+        assert_eq!(
+            c.get_task("interrupted").unwrap().delivery,
+            DeliveryState::Delivered {
+                proof: DeliveryProof {
+                    prompt_index: None,
+                    kind: DeliveryProofKind::RestoredSettled,
+                },
+            }
+        );
+        assert_eq!(
+            c.get_task("compacted").unwrap().delivery,
+            DeliveryState::Delivered {
+                proof: DeliveryProof {
+                    prompt_index: None,
+                    kind: DeliveryProofKind::RestoredSettled,
+                },
+            }
+        );
+        assert_eq!(c.get_task("noticed").unwrap().delivery, DeliveryState::Pending);
+        assert_eq!(c.pending_count(), 1);
+        assert_eq!(registry.undelivered_count(), 1);
+
+        c.on_rewind_committed(1, &[], &registry);
+        assert_eq!(
+            c.get_task("interrupted").unwrap().delivery,
+            DeliveryState::DiscardedBranch
+        );
+        assert_eq!(
+            c.get_task("compacted").unwrap().delivery,
+            DeliveryState::DiscardedBranch
+        );
+        assert_eq!(
+            c.get_task("noticed").unwrap().delivery,
+            DeliveryState::DiscardedBranch
+        );
+        assert_eq!(c.pending_count(), 0);
+        assert_eq!(registry.undelivered_count(), 0);
     }
 }
 

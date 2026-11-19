@@ -6,9 +6,7 @@ use ratatui::widgets::Widget;
 use ratatui::Frame;
 use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot, TerminationReason};
 
-use super::{
-    overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx,
-};
+use super::{overlay_blocks_modified_char, paint_modal_header, paint_modal_leaf, OverlayCtx};
 use crate::tui::modal_window::{
     render_modal_window, ModalListRowStyle, ModalSizing, ModalWindowConfig, ModalWindowState,
 };
@@ -30,6 +28,8 @@ pub struct TasksState {
     pub selected: usize,
     pub list_scroll: std::cell::Cell<usize>,
     pub mode: TasksViewMode,
+    page_history: Vec<u64>,
+    log_wrap_width: std::cell::Cell<usize>,
 }
 
 impl TasksState {
@@ -40,6 +40,8 @@ impl TasksState {
             selected: 0,
             list_scroll: std::cell::Cell::new(0),
             mode: TasksViewMode::List,
+            page_history: Vec::new(),
+            log_wrap_width: std::cell::Cell::new(0),
         }
     }
 
@@ -74,6 +76,19 @@ impl TasksState {
         } = &mut self.mode
         {
             if page.task_id == *task_id {
+                if let Some(old) = current_page.as_ref() {
+                    if page.offset > old.offset {
+                        self.page_history.push(old.offset);
+                    } else if page.offset < old.offset {
+                        while self
+                            .page_history
+                            .last()
+                            .is_some_and(|offset| *offset >= page.offset)
+                        {
+                            self.page_history.pop();
+                        }
+                    }
+                }
                 *current_page = Some(page);
                 *scroll = 0;
             }
@@ -124,6 +139,8 @@ pub(crate) fn handle_key(
                     scroll,
                     key,
                     ctx,
+                    &state.page_history,
+                    state.log_wrap_width.get(),
                 )
             }
         }
@@ -170,15 +187,13 @@ fn handle_list_key(
         KeyCode::Enter => {
             if let Some(task) = state.selected_task() {
                 let task_id = task.id.clone();
+                state.page_history.clear();
                 state.mode = TasksViewMode::LogPage {
                     task_id: task_id.clone(),
                     page: None,
                     scroll: 0,
                 };
-                Some(InputEvent::TasksSelectPage {
-                    task_id,
-                    offset: 0,
-                })
+                Some(InputEvent::TasksSelectPage { task_id, offset: 0 })
             } else {
                 None
             }
@@ -211,10 +226,22 @@ fn handle_log_page_key(
     scroll: &mut usize,
     key: KeyEvent,
     ctx: OverlayCtx<'_>,
+    page_history: &[u64],
+    wrap_width: usize,
 ) -> Option<InputEvent> {
     let max_scroll = page
         .as_ref()
-        .map(|p| p.content.lines().count())
+        .map(|p| {
+            crate::tui::wrap::wrap_display(
+                &p.content,
+                if wrap_width == 0 {
+                    ctx.width.max(1) as usize
+                } else {
+                    wrap_width
+                },
+            )
+            .len()
+        })
         .unwrap_or(0)
         .saturating_sub(1);
     match key.code {
@@ -258,9 +285,7 @@ fn handle_log_page_key(
         KeyCode::Char('p' | 'P') | KeyCode::Left => {
             if let Some(p) = page.as_ref() {
                 if p.offset > 0 {
-                    let prev_offset = p
-                        .offset
-                        .saturating_sub(tools::MAX_LOG_PAGE_BYTES as u64);
+                    let prev_offset = page_history.last().copied().unwrap_or(0);
                     return Some(InputEvent::TasksSelectPage {
                         task_id: p.task_id.clone(),
                         offset: prev_offset,
@@ -388,8 +413,7 @@ pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state
                 shortcuts: &["↑/↓ nav", "Enter log", "x stop", "Esc close"],
                 sizing,
             };
-            let Some(content_area) =
-                render_modal_window(frame.buffer_mut(), area, chrome, &config)
+            let Some(content_area) = render_modal_window(frame.buffer_mut(), area, chrome, &config)
             else {
                 return;
             };
@@ -422,11 +446,13 @@ pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state
                 shortcuts,
                 sizing,
             };
-            let Some(content_area) =
-                render_modal_window(frame.buffer_mut(), area, chrome, &config)
+            let Some(content_area) = render_modal_window(frame.buffer_mut(), area, chrome, &config)
             else {
                 return;
             };
+            state
+                .log_wrap_width
+                .set(content_area.content.width as usize);
             render_log_page_view(
                 frame.buffer_mut(),
                 content_area.content,
@@ -606,8 +632,11 @@ fn render_log_page_view(
             Style::default().fg(ratatui::style::Color::Rgb(128, 128, 128)),
         )));
     } else {
-        for l in page.content.lines().skip(scroll) {
-            lines.push(Line::from(l.to_string()));
+        for row in crate::tui::wrap::wrap_display(&page.content, width)
+            .into_iter()
+            .skip(scroll)
+        {
+            lines.push(Line::from(row));
         }
     }
 
@@ -619,5 +648,99 @@ fn render_log_page_view(
             height: 1,
         };
         line.render(row_area, buf);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    use crossterm::event::{KeyEvent, KeyModifiers};
+
+    fn page(offset: u64, next_offset: u64, text: &str) -> TaskLogPage {
+        TaskLogPage {
+            task_id: "t".into(),
+            offset,
+            next_offset,
+            total_log_bytes: 200_000,
+            total_stream_bytes: 200_000,
+            content: text.into(),
+            eof: false,
+            completed: true,
+            log_availability: LogAvailability::Available,
+            integrity_note: None,
+        }
+    }
+    fn context() -> OverlayCtx<'static> {
+        OverlayCtx {
+            width: 20,
+            height: 10,
+            page_step: 5,
+            queued: &[],
+            cwd: std::path::Path::new("/"),
+        }
+    }
+    #[test]
+    fn previous_page_uses_actual_utf8_boundaries() {
+        let mut state = TasksState::new(vec![]);
+        state.mode = TasksViewMode::LogPage {
+            task_id: "t".into(),
+            page: None,
+            scroll: 0,
+        };
+        state.receive_log_page(page(0, 65535, "中"));
+        state.receive_log_page(page(65535, 131070, "中"));
+        state.receive_log_page(page(131070, 150000, "中"));
+        let result = handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            context(),
+        );
+        assert_eq!(
+            result,
+            Some(InputEvent::TasksSelectPage {
+                task_id: "t".into(),
+                offset: 65535
+            })
+        );
+        state.receive_log_page(page(65535, 131070, "中"));
+        let result = handle_key(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            context(),
+        );
+        assert_eq!(
+            result,
+            Some(InputEvent::TasksSelectPage {
+                task_id: "t".into(),
+                offset: 0
+            })
+        );
+    }
+    #[test]
+    fn long_log_lines_wrap_and_scroll_to_tail() {
+        let mut state = TasksState::new(vec![]);
+        state.mode = TasksViewMode::LogPage {
+            task_id: "t".into(),
+            page: None,
+            scroll: 0,
+        };
+        state.log_wrap_width.set(20);
+        state.receive_log_page(page(0, 60, &format!("{}TAILMARK", "a".repeat(60))));
+        for _ in 0..3 {
+            handle_key(
+                &mut state,
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                context(),
+            );
+        }
+        let TasksViewMode::LogPage { page, scroll, .. } = &state.mode else {
+            panic!("log view");
+        };
+        assert_eq!(*scroll, 3);
+        let area = Rect::new(0, 0, 20, 8);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        render_log_page_view(&mut buf, area, "t", page.as_ref(), *scroll);
+        let rendered: String = buf.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(rendered.contains("TAILMARK"), "{rendered}");
     }
 }

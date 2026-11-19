@@ -1263,7 +1263,10 @@ pub(crate) fn open_mcps_overlay(
 }
 
 pub(crate) async fn open_tasks_overlay(handle: &SessionHandle, view: &mut dyn SessionView) {
-    let tasks = handle.list_tasks().await.unwrap_or_default();
+    let tasks = match handle.list_tasks().await {
+        Ok(tasks) => tasks,
+        Err(err) => { view.system(&format!("failed to list background tasks: {err}"), SystemKind::Error); return; }
+    };
     if view.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
         tasks: tasks.clone(),
     })) == OverlayAck::Unhosted

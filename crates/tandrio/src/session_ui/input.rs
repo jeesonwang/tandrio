@@ -362,8 +362,10 @@ impl SessionRuntime {
                 None
             }
             InputEvent::OpenTasks => {
-                let tasks = self.handle.list_tasks().await.unwrap_or_default();
-                let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks }));
+                match self.handle.list_tasks().await {
+                    Ok(tasks) => { let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks })); }
+                    Err(err) => view.system(&format!("failed to list background tasks: {err}"), SystemKind::Error),
+                }
                 None
             }
             InputEvent::TasksSelectPage { task_id, offset } => {
