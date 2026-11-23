@@ -70,7 +70,7 @@ impl<Message, Close> IncomingHandlers<Message, Close> {
 pub(super) async fn incoming_protocol_actor<Counterpart: Role>(
     counterpart: Counterpart,
     connection: &ConnectionTo<Counterpart>,
-    transport_rx: impl futures::Stream<Item = TransportFrame>,
+    transport_rx: impl futures::Stream<Item = Result<TransportFrame, crate::Error>>,
     dynamic_handler_rx: mpsc::UnboundedReceiver<DynamicHandlerMessage<Counterpart>>,
     pending_replies: PendingReplies,
     handlers: IncomingHandlers<
@@ -148,7 +148,7 @@ pub(super) async fn incoming_protocol_actor<Counterpart: Role>(
             }
 
             IncomingProtocolMsg::Transport(frame) => {
-                let (entries, batch_completion) = frame_entries(frame);
+                let (entries, batch_completion) = frame_entries(frame?);
                 for (message, destination) in entries {
                     match message {
                         Ok(RawJsonRpcMessage::Request(request)) => {
@@ -380,7 +380,7 @@ async fn handle_dynamic_handler_message<Counterpart: Role>(
 
 #[derive(Debug)]
 enum IncomingProtocolMsg<Counterpart: Role> {
-    Transport(TransportFrame),
+    Transport(Result<TransportFrame, crate::Error>),
     TransportClosed,
     DynamicHandler(DynamicHandlerMessage<Counterpart>),
 }

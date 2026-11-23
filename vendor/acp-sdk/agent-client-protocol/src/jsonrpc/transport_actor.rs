@@ -4,7 +4,7 @@ use std::pin::pin;
 use crate::RawJsonRpcResponse as Response;
 use crate::jsonrpc::{RawJsonRpcMessage, TransportBatch, TransportBatchEntry, TransportFrame};
 use futures::StreamExt as _;
-use futures::channel::mpsc;
+
 use serde::Deserialize as _;
 
 enum ParsedIncomingLine {
@@ -110,16 +110,79 @@ impl TransportFrame {
 ///
 /// This is the transport layer - it has no knowledge of protocol semantics (IDs, correlation, etc.).
 async fn transport_outgoing_frames_actor(
-    transport_rx: impl futures::Stream<Item = TransportFrame>,
+    transport_rx: impl futures::Stream<Item = impl Into<super::routed::RoutedFrame>>,
     outgoing_lines: impl futures::Sink<String, Error = std::io::Error>,
     hook: Option<crate::budget::SharedBudgetHook>,
 ) -> Result<(), crate::Error> {
+    use super::routed::{FrameReceipt, ResponseOwner, RoutedFrame};
     use futures::SinkExt;
     let mut transport_rx = pin!(transport_rx);
+    // Keep the physically pending frame outside the sink's lifetime. Dropping
+    // this future retires the sink's bytes before the frame's budget hold.
+    let mut active_owned: Option<RoutedFrame>;
     let mut outgoing_lines = pin!(outgoing_lines);
 
     while let Some(frame) = transport_rx.next().await {
-        let account = flush_account(&frame);
+        let routed = frame.into();
+        if matches!(
+            routed.receipt,
+            FrameReceipt::Notification(_) | FrameReceipt::Responses(_)
+        ) {
+            active_owned = Some(routed);
+            let owning = active_owned.as_ref().expect("owned physical frame");
+            if hook.as_ref().is_some_and(|hook| match &owning.receipt {
+                FrameReceipt::Notification(owner) => !owner.belongs_to(hook),
+                FrameReceipt::Responses(owner) => !owner.belongs_to(hook),
+                _ => false,
+            }) {
+                return Err(crate::util::internal_error("physical frame owner mismatch"));
+            }
+            outgoing_lines
+                .send(owning.frame.to_json()?)
+                .await
+                .map_err(crate::Error::into_internal_error)?;
+            let RoutedFrame { frame, receipt } = active_owned.take().expect("flushed frame");
+            drop(frame);
+            match receipt {
+                FrameReceipt::Notification(owner) => owner.written(),
+                FrameReceipt::Responses(owner) => owner.written()?,
+                _ => unreachable!("only owned frames enter this branch"),
+            }
+            continue;
+        }
+        let RoutedFrame { frame, receipt } = routed;
+        let sdk_response = matches!(receipt, FrameReceipt::SdkResponse);
+        let mut account = flush_account(&frame);
+        if hook.as_ref().is_some_and(|h| h.exact_notifications()) {
+            account.notifications = 0;
+        }
+        let raw_owner = if !sdk_response
+            && !account.responses.is_empty()
+            && let Some(hook) = hook.as_ref()
+        {
+            let mut keys = std::mem::take(&mut account.responses);
+            if let Some(tokens) = hook.claim_raw_responses(&mut keys) {
+                Some(ResponseOwner::from_claim(hook.clone(), tokens))
+            } else {
+                account.responses = keys;
+                None
+            }
+        } else {
+            None
+        };
+        let flushed = |owner: Option<ResponseOwner>| -> Result<(), crate::Error> {
+            if let Some(owner) = owner {
+                owner.written()?;
+            }
+            if let Some(hook) = hook.as_ref() {
+                if sdk_response {
+                    hook.flushed_sdk_response(&account);
+                } else {
+                    hook.flushed(&account);
+                }
+            }
+            Ok(())
+        };
         let json_rpc_message = match frame {
             TransportFrame::Single(message) => message,
             TransportFrame::Malformed { raw, .. } => {
@@ -129,9 +192,7 @@ async fn transport_outgoing_frames_actor(
                     .send(raw)
                     .await
                     .map_err(crate::Error::into_internal_error)?;
-                if let Some(hook) = hook.as_ref() {
-                    hook.flushed(&account);
-                }
+                flushed(raw_owner)?;
                 continue;
             }
             TransportFrame::Batch(batch) => {
@@ -142,9 +203,7 @@ async fn transport_outgoing_frames_actor(
                     .send(line)
                     .await
                     .map_err(crate::Error::into_internal_error)?;
-                if let Some(hook) = hook.as_ref() {
-                    hook.flushed(&account);
-                }
+                flushed(raw_owner)?;
                 continue;
             }
         };
@@ -155,14 +214,17 @@ async fn transport_outgoing_frames_actor(
                     .send(line)
                     .await
                     .map_err(crate::Error::into_internal_error)?;
-                if let Some(hook) = hook.as_ref() {
-                    hook.flushed(&account);
-                }
+                flushed(raw_owner)?;
             }
 
             Err(serialization_error) => {
+                drop(raw_owner);
                 if let Some(hook) = hook.as_ref() {
-                    hook.discarded(&account);
+                    if sdk_response {
+                        hook.discarded_sdk_response(&account);
+                    } else {
+                        hook.discarded(&account);
+                    }
                 }
                 match json_rpc_message {
                     RawJsonRpcMessage::Request(_) | RawJsonRpcMessage::Notification(_) => {
@@ -187,10 +249,7 @@ async fn transport_outgoing_frames_actor(
                         .unwrap();
                         let admitted = if let Some(hook) = hook.as_ref() {
                             let key = crate::budget::response_admit_key(&id);
-                            match hook.admit(
-                                crate::budget::AdmitKind::Response(key.clone()),
-                                error_line.len().max(1),
-                            ) {
+                            match hook.admit_sdk_response(key.clone(), error_line.len().max(1)) {
                                 Ok(token) => Some((token, key)),
                                 Err(error) => {
                                     tracing::error!(?error, "fallback error exceeded the budget");
@@ -208,7 +267,7 @@ async fn transport_outgoing_frames_actor(
                                 if let (Some(hook), Some((_, key))) = (hook.as_ref(), admitted) {
                                     let mut fallback = crate::budget::FlushAccount::default();
                                     fallback.responses.push(key);
-                                    hook.flushed(&fallback);
+                                    hook.flushed_sdk_response(&fallback);
                                 }
                             }
                             Err(error) => {
@@ -283,7 +342,9 @@ impl<W: futures::AsyncWrite> futures::Sink<String> for LineWriter<W> {
             }
             this.written += count;
         }
-        this.bytes.clear();
+        // No later write reuses this buffer. Release it before the outgoing
+        // actor returns the frame's physical accounting hold.
+        this.bytes = Vec::new();
         this.written = 0;
         this.writer.as_mut().poll_flush(cx)
     }
@@ -350,7 +411,7 @@ fn malformed_line_value(raw: String) -> Result<String, crate::Error> {
 }
 
 pub(super) async fn transport_outgoing_lines_actor(
-    transport_rx: impl futures::Stream<Item = TransportFrame>,
+    transport_rx: impl futures::Stream<Item = impl Into<super::routed::RoutedFrame>>,
     outgoing_lines: impl futures::Sink<String, Error = std::io::Error>,
     hook: Option<crate::budget::SharedBudgetHook>,
 ) -> Result<(), crate::Error> {
@@ -381,9 +442,10 @@ pub(super) async fn transport_outgoing_lines_actor(
 /// This is the transport layer - it has no knowledge of protocol semantics.
 pub(super) async fn transport_incoming_lines_actor(
     incoming_lines: impl futures::Stream<Item = std::io::Result<String>>,
-    transport_tx: mpsc::UnboundedSender<TransportFrame>,
+    transport_tx: impl Into<super::routed::Sender>,
     hook: Option<crate::budget::SharedBudgetHook>,
 ) -> Result<(), crate::Error> {
+    let transport_tx = transport_tx.into();
     let mut incoming_lines = pin!(incoming_lines);
     while let Some(line_result) = incoming_lines.next().await {
         let line = line_result.map_err(crate::Error::into_internal_error)?;

@@ -158,6 +158,9 @@ pub mod schema;
 pub mod util;
 
 pub use capabilities::*;
+pub use crate::jsonrpc::accounted_notification_bytes;
+#[doc(hidden)]
+pub use crate::jsonrpc::routed::{AdmittedResponseFrame, RoutedChannel};
 
 pub use budget::{
     AdmitKind, BudgetHook, FlushAccount, SharedBudgetHook, TransportBudgetHook, TransportTermination, response_admit_key,
@@ -174,6 +177,8 @@ pub use jsonrpc::{
     is_incoming_transport_closed,
     run::{ChainRun, NullRun, RunWithConnectionTo},
 };
+#[cfg(feature = "test-task-drop")]
+pub use jsonrpc::{TaskDropControl, TaskDropOutcome};
 pub use jsonrpc::{RequestCancellation, RequestCancellationHandle, ResponseBatchId, is_cancel_request_notification};
 #[cfg(feature = "unstable_protocol_v2")]
 pub use jsonrpc::{V2Builder, V2ConnectionContext, V2ConnectionTo};

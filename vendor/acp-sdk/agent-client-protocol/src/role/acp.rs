@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "unstable_protocol_v2"))]
+use crate::Channel;
 use std::{fmt::Debug, future::Future, hash::Hash};
 
 #[cfg(feature = "unstable_protocol_v2")]
@@ -25,12 +27,11 @@ use crate::schema::v1::{NewSessionRequest, NewSessionResponse};
 #[cfg(feature = "unstable_protocol_v2")]
 use crate::schema::{ProtocolVersion, v2};
 use crate::util::MatchDispatchFrom;
+use crate::{ConnectTo, ConnectionTo, Dispatch, HandleDispatchFrom, Handled, Role, RoleId};
 #[cfg(feature = "unstable_protocol_v2")]
 use crate::{
-    Channel, RawJsonRpcError, RawJsonRpcMessage, RawJsonRpcParams,
-    RawJsonRpcResponse as RpcResponse,
+    RawJsonRpcError, RawJsonRpcMessage, RawJsonRpcParams, RawJsonRpcResponse as RpcResponse,
 };
-use crate::{ConnectTo, ConnectionTo, Dispatch, HandleDispatchFrom, Handled, Role, RoleId};
 
 #[cfg(feature = "unstable_protocol_v2")]
 #[derive(serde::Deserialize)]
@@ -889,7 +890,7 @@ fn invalid_initialize_params(error: impl ToString) -> crate::Error {
 
 #[cfg(feature = "unstable_protocol_v2")]
 fn send_initialize_error(
-    tx: &futures::channel::mpsc::UnboundedSender<TransportFrame>,
+    tx: &crate::jsonrpc::routed::Sender,
     frame: &TransportFrame,
     error: crate::Error,
 ) -> Result<(), crate::Error> {
@@ -991,8 +992,8 @@ async fn reject_initialize(
 
 #[cfg(feature = "unstable_protocol_v2")]
 struct RunningProtocolPeer {
-    rx: futures::channel::mpsc::UnboundedReceiver<TransportFrame>,
-    tx: futures::channel::mpsc::UnboundedSender<TransportFrame>,
+    rx: crate::jsonrpc::routed::Receiver,
+    tx: crate::jsonrpc::routed::Sender,
     driver: ProtocolPeerDriver,
 }
 
@@ -1029,7 +1030,7 @@ impl ProtocolPeerDriver {
 #[cfg(feature = "unstable_protocol_v2")]
 impl RunningProtocolPeer {
     fn new<R: Role>(component: impl ConnectTo<R>) -> Self {
-        let (Channel { rx, tx }, future) = component.into_channel_and_future();
+        let (crate::RoutedChannel { rx, tx }, future) = component.into_routed_channel_and_future();
         let driver = match future {
             None => ProtocolPeerDriver::Passive,
             Some(future) => ProtocolPeerDriver::Active(future),
@@ -1040,17 +1041,17 @@ impl RunningProtocolPeer {
     async fn next_frame(self) -> Result<Option<(TransportFrame, Self)>, crate::Error> {
         let Self { mut rx, tx, driver } = self;
         let ProtocolPeerDriver::Active(mut future) = driver else {
-            return Ok(rx
-                .next()
-                .await
-                .map(|frame| (frame, Self { rx, tx, driver })));
+            let Some(frame) = rx.next().await else {
+                return Ok(None);
+            };
+            return Ok(Some((frame.into_unowned()?, Self { rx, tx, driver })));
         };
 
         // Poll the owned driver first: a ready error must not be hidden by
         // an equally ready frame or clean channel EOF.
         match future::select(&mut future, Box::pin(rx.next())).await {
             future::Either::Right((Some(frame), _)) => Ok(Some((
-                frame,
+                frame.into_unowned()?,
                 Self {
                     rx,
                     tx,
@@ -1072,7 +1073,7 @@ impl RunningProtocolPeer {
                     return Ok(None);
                 };
                 Ok(Some((
-                    frame,
+                    frame.into_unowned()?,
                     Self {
                         rx,
                         tx,
@@ -1162,14 +1163,14 @@ async fn pipe_protocol_peers_until_done(
         }
     };
     let left_to_right = Box::pin(
-        Channel {
+        crate::RoutedChannel {
             rx: left.rx,
             tx: right.tx,
         }
         .copy_with_driver_until(left_driver, stop(stop_left_rx)),
     );
     let right_to_left = Box::pin(
-        Channel {
+        crate::RoutedChannel {
             rx: right.rx,
             tx: left.tx,
         }
@@ -1844,8 +1845,8 @@ mod lifetime_tests {
         let (done_tx, done_rx) = futures::channel::oneshot::channel();
         let (finish_tx, finish_rx) = futures::channel::oneshot::channel();
         let peer = RunningProtocolPeer {
-            rx,
-            tx,
+            rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+            tx: tx.into(),
             driver: ProtocolPeerDriver::Active(ConnectionDriver::with_finish(
                 async move {
                     done_rx.await.unwrap();
@@ -1889,8 +1890,8 @@ mod lifetime_tests {
             std::task::Poll::Ready(Ok(()))
         }));
         let peer = RunningProtocolPeer {
-            rx,
-            tx,
+            rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+            tx: tx.into(),
             driver: ProtocolPeerDriver::Active(driver),
         };
 
@@ -1909,8 +1910,8 @@ mod lifetime_tests {
         remote.tx.unbounded_send(frame()).unwrap();
         let error = crate::Error::internal_error().data("owned initialization failed");
         let peer = RunningProtocolPeer {
-            rx,
-            tx,
+            rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+            tx: tx.into(),
             driver: ProtocolPeerDriver::Active(ConnectionDriver::new(future::ready(Err(
                 error.clone()
             )))),
@@ -2100,8 +2101,8 @@ mod lifetime_tests {
         let (Channel { rx, tx }, mut local) = Channel::duplex();
         tx.unbounded_send(initialize).unwrap();
         let foreground = RunningProtocolPeer {
-            rx,
-            tx,
+            rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+            tx: tx.into(),
             driver: ProtocolPeerDriver::Active(ConnectionDriver::new(async move {
                 assert!(local.rx.next().await.is_some(), "initialize response");
                 for index in 0..3 {
@@ -2165,8 +2166,8 @@ mod lifetime_tests {
         local.tx.unbounded_send(frame()).unwrap();
         drop(local);
         let foreground = RunningProtocolPeer {
-            rx,
-            tx,
+            rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+            tx: tx.into(),
             driver: ProtocolPeerDriver::Active(ConnectionDriver::new(future::ready(Ok(())))),
         };
         let mut bridge = Box::pin(pipe_protocol_peers_until_done(foreground, physical));
@@ -2202,15 +2203,15 @@ mod lifetime_tests {
             let (Channel { rx, tx }, foreground_remote) = Channel::duplex();
             foreground_remote.tx.unbounded_send(frame()).unwrap();
             let foreground = RunningProtocolPeer {
-                rx,
-                tx,
+                rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+                tx: tx.into(),
                 driver: ProtocolPeerDriver::Active(ConnectionDriver::new(future::ready(Ok(())))),
             };
             let (Channel { rx, tx }, mut opposed_remote) = Channel::duplex();
             let (work_tx, work_rx) = futures::channel::oneshot::channel::<()>();
             let opposed = RunningProtocolPeer {
-                rx,
-                tx,
+                rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+                tx: tx.into(),
                 driver: ProtocolPeerDriver::Active(ConnectionDriver::new(async move {
                     work_rx.await.map_err(crate::util::internal_error)?;
                     Ok(())
@@ -2237,15 +2238,15 @@ mod lifetime_tests {
     async fn foreground_completion_does_not_hide_opposed_ready_driver_error() {
         let (Channel { rx, tx }, _foreground_remote) = Channel::duplex();
         let foreground = RunningProtocolPeer {
-            rx,
-            tx,
+            rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+            tx: tx.into(),
             driver: ProtocolPeerDriver::Active(ConnectionDriver::new(future::ready(Ok(())))),
         };
         let (Channel { rx, tx }, _opposed_remote) = Channel::duplex();
         let error = crate::Error::internal_error().data("opposed driver failed");
         let opposed = RunningProtocolPeer {
-            rx,
-            tx,
+            rx: crate::jsonrpc::routed::Receiver::Raw(rx),
+            tx: tx.into(),
             driver: ProtocolPeerDriver::Active(ConnectionDriver::new(future::ready(Err(
                 error.clone()
             )))),

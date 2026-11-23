@@ -381,6 +381,15 @@ pub trait ConnectTo<R: Role>: Send + 'static {
         let future = ConnectionDriver::new(self.connect_to(channel_b));
         (channel_a, Some(future))
     }
+    /// Preserve sender metadata on built-in protocol routes.
+    #[doc(hidden)]
+    fn into_routed_channel_and_future(self) -> (crate::RoutedChannel, Option<ConnectionDriver>)
+    where
+        Self: Sized,
+    {
+        let (channel, driver) = self.into_channel_and_future();
+        (channel.into(), driver)
+    }
 }
 
 /// Type-erased connect trait for object-safe dynamic dispatch.
@@ -397,6 +406,7 @@ trait ErasedConnectTo<R: Role>: Send {
     ) -> BoxFuture<'static, Result<()>>;
 
     fn into_channel_and_future_erased(self: Box<Self>) -> (Channel, Option<ConnectionDriver>);
+    fn routed_erased(self: Box<Self>) -> (crate::RoutedChannel, Option<ConnectionDriver>);
 }
 
 /// Blanket implementation: any `ConnectTo<R>` can be type-erased.
@@ -419,6 +429,9 @@ impl<C: ConnectTo<R>, R: Role> ErasedConnectTo<R> for C {
         })
     }
 
+    fn routed_erased(self: Box<Self>) -> (crate::RoutedChannel, Option<ConnectionDriver>) {
+        (*self).into_routed_channel_and_future()
+    }
     fn into_channel_and_future_erased(self: Box<Self>) -> (Channel, Option<ConnectionDriver>) {
         (*self).into_channel_and_future()
     }
@@ -475,6 +488,9 @@ impl<R: Role> ConnectTo<R> for DynConnectTo<R> {
 
     fn into_channel_and_future(self) -> (Channel, Option<ConnectionDriver>) {
         self.inner.into_channel_and_future_erased()
+    }
+    fn into_routed_channel_and_future(self) -> (crate::RoutedChannel, Option<ConnectionDriver>) {
+        self.inner.routed_erased()
     }
 }
 

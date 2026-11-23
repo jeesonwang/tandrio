@@ -34,8 +34,11 @@ mod outgoing_actor;
 mod prepared_request_tests;
 mod protocol_compat;
 mod raw_error;
+pub(crate) mod routed;
 pub(crate) mod run;
 mod task_actor;
+#[cfg(feature = "test-task-drop")]
+pub use task_actor::{TaskDropControl, TaskDropOutcome};
 mod transport_actor;
 
 use crate::jsonrpc::close::{ChainedClose, CloseCallback};
@@ -1940,7 +1943,7 @@ impl<
         // Normalize the transport without losing ownership or finish metadata.
         let transport_component = crate::DynConnectTo::new(transport);
         let (transport_channel, mut transport_future) =
-            transport_component.into_channel_and_future();
+            transport_component.into_routed_channel_and_future();
         let owned_transport = transport_future.is_some();
         let transport_finish = transport_future
             .as_mut()
@@ -1984,7 +1987,7 @@ impl<
         };
 
         // Destructure the channel endpoints
-        let Channel {
+        let routed::RoutedChannel {
             rx: mut transport_incoming_rx,
             tx: transport_outgoing_tx,
         } = transport_channel;
@@ -2004,7 +2007,9 @@ impl<
                     transport_incoming_rx.close();
                     completed = true;
                 }
-                transport_incoming_rx.poll_next_unpin(cx)
+                transport_incoming_rx
+                    .poll_next_unpin(cx)
+                    .map(|item| item.map(routed::RoutedFrame::into_unowned))
             }
         });
 
@@ -2047,7 +2052,9 @@ impl<
                             // Keep the raw producer boundary alive while the
                             // physical driver drains. Discard without application
                             // delivery, rather than fail a late read-side send.
-                            while transport_incoming.next().await.is_some() {}
+                            while let Some(frame) = transport_incoming.next().await {
+                                frame?;
+                            }
                             Ok(())
                         }
                     };
@@ -2233,6 +2240,15 @@ where
     Close: HandleConnectionClose<R::Counterpart> + 'static,
     Context: ConnectionContext,
 {
+    fn into_routed_channel_and_future(
+        self,
+    ) -> (crate::RoutedChannel, Option<crate::ConnectionDriver>) {
+        let (exposed, inner) = crate::RoutedChannel::duplex();
+        (
+            exposed,
+            Some(crate::ConnectionDriver::new(self.connect_to(inner))),
+        )
+    }
     async fn connect_to(self, client: impl ConnectTo<R>) -> Result<(), crate::Error> {
         Builder::connect_to(self, client).await
     }
@@ -3308,6 +3324,7 @@ enum OutgoingMessage {
         /// depending on the peer
         untyped: UntypedMessage,
         budget: Option<u64>,
+        owner: Option<routed::NotificationOwner>,
     },
 
     /// Send a response to a message from the server
@@ -3410,6 +3427,33 @@ fn json_byte_len(value: &impl serde::Serialize) -> usize {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len())
         .unwrap_or(0)
+}
+
+/// Bytes needed for a typed notification envelope and its physical receipt owner.
+pub fn accounted_notification_bytes(method: &str, params: &serde_json::Value) -> usize {
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        method: &'a str,
+        params: &'a serde_json::Value,
+    }
+
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = Count(std::mem::size_of::<routed::NotificationOwner>());
+    if serde_json::to_writer(&mut count, &Envelope { method, params }).is_err() {
+        return usize::MAX;
+    }
+    count.0
 }
 
 /// Bytes reserved for an automatic JSON-RPC error, including `error.data`.
@@ -3645,6 +3689,19 @@ impl<Counterpart: Role> V2ConnectionTo<Counterpart> {
         Counterpart: HasPeer<Counterpart>,
     {
         self.inner.send_notification(notification)
+    }
+
+    /// Send a notification with an application-owned, non-wire admission context.
+    pub fn send_notification_with_context<N: JsonRpcNotification>(
+        &self,
+        notification: N,
+        context: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<(), crate::Error>
+    where
+        Counterpart: HasPeer<Counterpart>,
+    {
+        self.inner
+            .send_notification_with_context(notification, context)
     }
 
     /// Send an outgoing notification to a specific peer.
@@ -4198,6 +4255,20 @@ impl<Counterpart: Role> ConnectionTo<Counterpart> {
         Task::new(location, task).spawn(&self.task_tx)
     }
 
+    /// Submit one task with a test-only SDK-owner drop control.
+    #[cfg(feature = "test-task-drop")]
+    #[doc(hidden)]
+    #[track_caller]
+    pub fn spawn_with_test_drop(
+        &self,
+        task: impl IntoFuture<Output = Result<(), crate::Error>, IntoFuture: Send + 'static>,
+        control: TaskDropControl,
+    ) -> Result<(), crate::Error> {
+        Task::new(std::panic::Location::caller(), task)
+            .with_test_drop(control)
+            .spawn(&self.task_tx)
+    }
+
     /// Spawn a JSON-RPC connection in the background and return a raw
     /// [`ConnectionTo`] for it.
     ///
@@ -4721,6 +4792,22 @@ impl<Counterpart: Role> ConnectionTo<Counterpart> {
         self.send_notification_to(self.counterpart.clone(), notification)
     }
 
+    /// Send a notification with an application-owned, non-wire admission context.
+    pub fn send_notification_with_context<N: JsonRpcNotification>(
+        &self,
+        notification: N,
+        context: &(dyn std::any::Any + Send + Sync),
+    ) -> Result<(), crate::Error>
+    where
+        Counterpart: HasPeer<Counterpart>,
+    {
+        self.send_notification_to_with_context(
+            self.counterpart.clone(),
+            notification,
+            Some(context),
+        )
+    }
+
     /// Send an outgoing notification to a specific peer (no reply expected).
     ///
     /// The message will be transformed according to the [`HasPeer`](crate::role::HasPeer)
@@ -4729,6 +4816,18 @@ impl<Counterpart: Role> ConnectionTo<Counterpart> {
         &self,
         peer: Peer,
         notification: N,
+    ) -> Result<(), crate::Error>
+    where
+        Counterpart: HasPeer<Peer>,
+    {
+        self.send_notification_to_with_context(peer, notification, None)
+    }
+
+    fn send_notification_to_with_context<Peer: Role, N: JsonRpcNotification>(
+        &self,
+        peer: Peer,
+        notification: N,
+        context: Option<&(dyn std::any::Any + Send + Sync)>,
     ) -> Result<(), crate::Error>
     where
         Counterpart: HasPeer<Peer>,
@@ -4747,12 +4846,14 @@ impl<Counterpart: Role> ConnectionTo<Counterpart> {
             transformed_method = %transformed.method,
             "send_notification_to transformed"
         );
-        send_raw_message(
+        outgoing_actor::send_raw_message_with_context(
             &self.message_tx,
             OutgoingMessage::Notification {
                 untyped: transformed,
+                owner: None,
                 budget: None,
             },
+            context,
         )
     }
 
@@ -6419,6 +6520,7 @@ impl RequestCancellationHandle {
             &self.message_tx,
             OutgoingMessage::Notification {
                 untyped,
+                owner: None,
                 budget: None,
             },
         )
@@ -7227,13 +7329,17 @@ where
     }
 
     fn into_channel_transport(self) -> (Channel, crate::ConnectionDriver) {
+        let (caller, inner) = Channel::duplex();
+        (caller, self.lines_driver(inner.into()))
+    }
+
+    fn lines_driver(self, inner: crate::RoutedChannel) -> crate::ConnectionDriver {
         let Self {
             outgoing,
             incoming,
             budget_hook,
         } = self;
-        let (channel_for_caller, channel_for_lines) = Channel::duplex();
-        let Channel { mut rx, tx } = channel_for_lines;
+        let routed::RoutedChannel { mut rx, tx } = inner;
         let (finish_tx, finish_rx) = oneshot::channel();
         let finish_tx = Arc::new(std::sync::Mutex::new(Some(finish_tx)));
         let finish = async move {
@@ -7317,7 +7423,7 @@ where
             },
         );
 
-        (channel_for_caller, server_future)
+        server_future
     }
 }
 
@@ -7327,7 +7433,8 @@ where
     IncomingStream: futures::Stream<Item = std::io::Result<String>> + Send + 'static,
 {
     async fn connect_to(self, client: impl ConnectTo<R::Counterpart>) -> Result<(), crate::Error> {
-        let (channel, mut serve_self) = self.into_channel_transport();
+        let (channel, inner) = crate::RoutedChannel::duplex();
+        let mut serve_self = self.lines_driver(inner);
         let mut finish = serve_self
             .take_finish()
             .expect("built-in Lines transport supports explicit finishing");
@@ -7347,6 +7454,12 @@ where
     fn into_channel_and_future(self) -> (Channel, Option<crate::ConnectionDriver>) {
         let (channel, driver) = self.into_channel_transport();
         (channel, Some(driver))
+    }
+    fn into_routed_channel_and_future(
+        self,
+    ) -> (crate::RoutedChannel, Option<crate::ConnectionDriver>) {
+        let (caller, inner) = crate::RoutedChannel::duplex();
+        (caller, Some(self.lines_driver(inner)))
     }
 }
 
@@ -7472,6 +7585,11 @@ where
     fn into_channel_and_future(self) -> (Channel, Option<crate::ConnectionDriver>) {
         ConnectTo::<R>::into_channel_and_future(self.into_lines())
     }
+    fn into_routed_channel_and_future(
+        self,
+    ) -> (crate::RoutedChannel, Option<crate::ConnectionDriver>) {
+        ConnectTo::<R>::into_routed_channel_and_future(self.into_lines())
+    }
 }
 
 /// A channel endpoint representing one side of a bidirectional JSON-RPC transport.
@@ -7521,74 +7639,12 @@ impl Channel {
     /// # Errors
     ///
     /// Returns an error if the receiving endpoint closes before the input.
+    #[cfg(test)]
     pub(crate) async fn copy(mut self) -> Result<(), crate::Error> {
         while let Some(frame) = self.rx.next().await {
             self.tx
                 .unbounded_send(frame)
                 .map_err(crate::util::internal_error)?;
-        }
-        Ok(())
-    }
-
-    /// Copy output concurrently with its owning driver, then drain accepted frames.
-    /// Passive endpoints instead retain the channel's independent half-close lifetime.
-    pub(crate) async fn copy_with_driver(
-        self,
-        driver: Option<crate::ConnectionDriver>,
-    ) -> Result<(), crate::Error> {
-        self.copy_with_driver_until(driver, future::pending()).await
-    }
-
-    /// After the destination's owned foreground finishes, keep driving source
-    /// errors and sink work, but never deliver queued or new input to it.
-    pub(crate) async fn copy_with_driver_until(
-        mut self,
-        mut driver: Option<crate::ConnectionDriver>,
-        stop_delivery: impl Future<Output = ()>,
-    ) -> Result<(), crate::Error> {
-        let mut stop_delivery = pin!(stop_delivery);
-        let mut delivering = true;
-        let mut done = false;
-        loop {
-            let event = future::poll_fn(|cx| {
-                if delivering && stop_delivery.as_mut().poll(cx).is_ready() {
-                    delivering = false;
-                }
-                // Driver errors remain authoritative even when stop or EOF is ready.
-                if !done
-                    && let Some(driver) = driver.as_mut()
-                    && let std::task::Poll::Ready(result) = std::pin::Pin::new(driver).poll(cx)
-                {
-                    return std::task::Poll::Ready(Either::Left(result));
-                }
-                if !delivering && driver.is_none() {
-                    return std::task::Poll::Ready(Either::Right(None));
-                }
-                self.rx.poll_next_unpin(cx).map(Either::Right)
-            })
-            .await;
-            let frame = match event {
-                Either::Left(result) => {
-                    result?;
-                    done = true;
-                    self.rx.close();
-                    continue;
-                }
-                Either::Right(frame) => frame,
-            };
-            let Some(frame) = frame else {
-                break;
-            };
-            if delivering {
-                self.tx
-                    .unbounded_send(frame)
-                    .map_err(crate::util::internal_error)?;
-            }
-        }
-        // Propagate this half-close before waiting for a still-running driver.
-        drop(self);
-        if !done && let Some(driver) = driver {
-            driver.await?;
         }
         Ok(())
     }
@@ -7643,35 +7699,10 @@ impl Channel {
 
 impl<R: Role> ConnectTo<R> for Channel {
     async fn connect_to(self, client: impl ConnectTo<R::Counterpart>) -> Result<(), crate::Error> {
-        let (client_channel, client_future) = client.into_channel_and_future();
-
-        let passive = client_future.is_none();
-        let outgoing = Box::pin(
-            Channel {
-                rx: client_channel.rx,
-                tx: self.tx,
-            }
-            .copy_with_driver(client_future),
-        );
-        let incoming = Box::pin(
-            Channel {
-                rx: self.rx,
-                tx: client_channel.tx,
-            }
-            .copy(),
-        );
-        if passive {
-            futures::try_join!(outgoing, incoming)?;
-            return Ok(());
-        }
-
-        match future::select(outgoing, incoming).await {
-            Either::Left((result, _)) => result,
-            Either::Right((result, outgoing)) => {
-                result?;
-                outgoing.await
-            }
-        }
+        let (peer, driver) = client.into_channel_and_future();
+        crate::RoutedChannel::from(self)
+            .connect_endpoint(peer.into(), driver)
+            .await
     }
 
     fn into_channel_and_future(self) -> (Channel, Option<crate::ConnectionDriver>) {

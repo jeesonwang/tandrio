@@ -16,6 +16,31 @@ pub type TaskTx = mpsc::UnboundedSender<Task>;
 #[must_use]
 pub(crate) struct Task {
     future: BoxFuture<'static, Result<(), crate::Error>>,
+    #[cfg(feature = "test-task-drop")]
+    test_drop: Option<TaskDropControl>,
+}
+
+/// Fault injection only: a unique control is attached to exactly one submitted task.
+#[cfg(feature = "test-task-drop")]
+pub struct TaskDropControl {
+    /// Signals that the task actor has picked up the submitted task.
+    pub picked_up: oneshot::Sender<()>,
+    /// An explicit signal requests destruction of the SDK-owned task future.
+    pub drop_request: oneshot::Receiver<()>,
+    /// Attempts to report the task's drop, completion, or closed control channel.
+    pub outcome: oneshot::Sender<TaskDropOutcome>,
+}
+
+/// Outcome of the test-only task drop control.
+#[cfg(feature = "test-task-drop")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskDropOutcome {
+    /// The SDK-owned task future was dropped after an explicit request.
+    Dropped,
+    /// The task completed before a drop request was selected.
+    Completed,
+    /// The request channel closed; the actor continues polling the task.
+    ControlClosed,
 }
 
 impl Task {
@@ -40,7 +65,38 @@ impl Task {
                     }
                 },
             )
-            .boxed()
+            .boxed(),
+            #[cfg(feature = "test-task-drop")]
+            test_drop: None,
+        }
+    }
+
+    #[cfg(feature = "test-task-drop")]
+    pub fn with_test_drop(mut self, control: TaskDropControl) -> Self {
+        self.test_drop = Some(control);
+        self
+    }
+
+    #[cfg(feature = "test-task-drop")]
+    async fn run(self) -> Result<(), crate::Error> {
+        let Some(control) = self.test_drop else { return self.future.await; };
+        let TaskDropControl { picked_up, drop_request, outcome } = control;
+        let _ = picked_up.send(());
+        match future::select(self.future, drop_request).await {
+            Either::Left((result, _)) => {
+                let _ = outcome.send(TaskDropOutcome::Completed);
+                result
+            }
+            Either::Right((Ok(()), task)) => {
+                // Drop the SDK-owned mapped box, not merely an inner prompt future.
+                drop(task);
+                let _ = outcome.send(TaskDropOutcome::Dropped);
+                Ok(())
+            }
+            Either::Right((Err(_), task)) => {
+                let _ = outcome.send(TaskDropOutcome::ControlClosed);
+                task.await
+            }
         }
     }
 
@@ -67,7 +123,11 @@ pub(super) async fn task_actor<R: Role>(
     let running = process_stream_concurrently(
         task_rx,
         async |task: Task| {
-            if let Err(error) = task.future.await
+            #[cfg(feature = "test-task-drop")]
+            let result = task.run().await;
+            #[cfg(not(feature = "test-task-drop"))]
+            let result = task.future.await;
+            if let Err(error) = result
                 && let Some(tx) = first_error
                     .lock()
                     .expect("task error mutex poisoned")

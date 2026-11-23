@@ -42,18 +42,37 @@ impl OutgoingMessageTx {
 
 pub(crate) fn send_raw_message(
     tx: &OutgoingMessageTx,
-    mut message: OutgoingMessage,
+    message: OutgoingMessage,
 ) -> Result<(), crate::Error> {
-    let token = match tx.hook.as_ref() {
-        Some(hook) => match budget_admission(&message) {
-            Some((kind, bytes)) => {
-                let token = hook.admit(kind, bytes)?;
-                message.set_budget_token(token);
-                Some(token)
-            }
-            None => None,
-        },
-        None => None,
+    send_raw_message_with_context(tx, message, None)
+}
+
+pub(super) fn send_raw_message_with_context(
+    tx: &OutgoingMessageTx,
+    mut message: OutgoingMessage,
+    context: Option<&(dyn std::any::Any + Send + Sync)>,
+) -> Result<(), crate::Error> {
+    let token = if let Some(hook) = tx.hook.as_ref() {
+        if let OutgoingMessage::Notification { untyped, owner, .. } = &mut message
+            && hook.exact_notifications()
+        {
+            let bytes = super::accounted_notification_bytes(&untyped.method, &untyped.params);
+            let token = hook.admit_notification(bytes, context)?;
+            *owner = Some(super::routed::NotificationOwner::new(hook.clone(), token));
+            None // The owner handles rollback, including on enqueue failure.
+        } else if let Some((kind, bytes)) = budget_admission(&message) {
+            let token = match kind {
+                AdmitKind::Notification => hook.admit_notification(bytes, context)?,
+                AdmitKind::Response(key) => hook.admit_sdk_response(key, bytes)?,
+                kind => hook.admit(kind, bytes)?,
+            };
+            message.set_budget_token(token);
+            Some(token)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let method = message.budget_method();
     tracing::debug!(?method, bytes = message.budget_bytes(), "send_raw_message");
@@ -89,11 +108,12 @@ pub(crate) fn rollback_token(hook: Option<&SharedBudgetHook>, token: Option<u64>
 pub(super) async fn outgoing_protocol_actor(
     mut outgoing_rx: mpsc::UnboundedReceiver<OutgoingMessage>,
     pending_replies: PendingReplies,
-    transport_tx: mpsc::UnboundedSender<TransportFrame>,
+    transport_tx: impl Into<super::routed::Sender>,
     protocol_compat: ProtocolCompat,
     foreground_done: super::SharedCompletionSignal,
     hook: Option<SharedBudgetHook>,
 ) -> Result<(), crate::Error> {
+    let transport_tx = transport_tx.into();
     let mut drain_waiters = Vec::new();
 
     while let Some(message) = outgoing_rx.next().await {
@@ -112,7 +132,7 @@ pub(super) async fn outgoing_protocol_actor(
             OutgoingMessage::BatchDispatchComplete { completion } => {
                 if let Some(frame) = completion.complete() {
                     transport_tx
-                        .unbounded_send(frame)
+                        .unbounded_send(super::routed::RoutedFrame::sdk_response(frame))
                         .map_err(crate::Error::into_internal_error)?;
                 }
                 continue;
@@ -120,7 +140,7 @@ pub(super) async fn outgoing_protocol_actor(
             OutgoingMessage::BatchHandlerAttemptComplete { destination } => {
                 if let Some(frame) = destination.finish_handler_attempt() {
                     transport_tx
-                        .unbounded_send(frame)
+                        .unbounded_send(super::routed::RoutedFrame::sdk_response(frame))
                         .map_err(crate::Error::into_internal_error)?;
                 }
                 continue;
@@ -146,7 +166,7 @@ pub(super) async fn outgoing_protocol_actor(
                 let fallback = RawJsonRpcMessage::response(id, fallback);
                 if let Some(frame) = destination.abandon(fallback) {
                     transport_tx
-                        .unbounded_send(frame)
+                        .unbounded_send(super::routed::RoutedFrame::sdk_response(frame))
                         .map_err(crate::Error::into_internal_error)?;
                 }
                 continue;
@@ -235,7 +255,11 @@ pub(super) async fn outgoing_protocol_actor(
                 }
                 continue;
             }
-            OutgoingMessage::Notification { untyped, budget: _ } => {
+            OutgoingMessage::Notification {
+                untyped,
+                budget: _,
+                owner,
+            } => {
                 let messages = match protocol_compat.outgoing_notification(untyped) {
                     Ok(messages) => messages,
                     Err(error) => {
@@ -248,28 +272,30 @@ pub(super) async fn outgoing_protocol_actor(
                     }
                 };
 
-                let mut forwarded = false;
-                for untyped in messages {
-                    let message = match untyped.into_raw_jsonrpc_message(None) {
-                        Ok(message) => message,
-                        Err(error) => {
-                            tracing::warn!(
-                                ?error,
-                                "Dropping outgoing notification after serialization failed"
-                            );
-                            continue;
-                        }
-                    };
-                    if let Err(error) = transport_tx.unbounded_send(TransportFrame::Single(message)) {
-                        if !forwarded {
-                            rollback_token(hook.as_ref(), budget_token);
-                        }
-                        return Err(crate::Error::into_internal_error(error));
-                    }
-                    forwarded = true;
-                }
-                if !forwarded {
+                let [untyped] = <[_; 1]>::try_from(messages).map_err(|_| {
                     rollback_token(hook.as_ref(), budget_token);
+                    crate::util::internal_error("notification requires one physical frame")
+                })?;
+                let message = match untyped.into_raw_jsonrpc_message(None) {
+                    Ok(message) => message,
+                    Err(_) => {
+                        rollback_token(hook.as_ref(), budget_token);
+                        continue;
+                    }
+                };
+                let owned = owner.is_some();
+                let frame = super::routed::RoutedFrame {
+                    frame: TransportFrame::Single(message),
+                    receipt: owner.map_or(
+                        super::routed::FrameReceipt::Unowned,
+                        super::routed::FrameReceipt::Notification,
+                    ),
+                };
+                if let Err(error) = transport_tx.unbounded_send(frame) {
+                    if !owned {
+                        rollback_token(hook.as_ref(), budget_token);
+                    }
+                    return Err(error);
                 }
                 continue;
             }
@@ -305,7 +331,7 @@ pub(super) async fn outgoing_protocol_actor(
 
         if let Some(frame) = destination.complete(json_rpc_message) {
             transport_tx
-                .unbounded_send(frame)
+                .unbounded_send(super::routed::RoutedFrame::sdk_response(frame))
                 .map_err(crate::Error::into_internal_error)?;
         }
     }
