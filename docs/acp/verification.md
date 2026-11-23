@@ -103,3 +103,10 @@ PASS。5 + 2 + 6 + 3 = 16 passed。日志 `/private/tmp/task27-matrix-green.log`
 ```
 
 17 passed，0 failed。这不等于 workspace 通过。
+
+
+## 2026-11-06 Task 9A：只追加离线阶段
+
+上文是保留的 Task 27/28 历史记录，其 FAIL、重跑结果和命令不改写为当前最终结果。本次 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p test_acp_interop.py -v` 的离线范围、RED/GREEN 与源码 hash 见 [Task 9A](../../evidence/acp-acceptance-20261105/task-9A/index.md)。它不绑定 socket、不运行真实 Agent/SDK/provider/IDE/Docker，也不运行 workspace 或 strict Clippy 最终门。
+
+MAIN 仍是动态状态依据；`verified_revision=UNSET`，24 组仍 **OPEN / NOT_RUN**。用户终端最终脚本须在冻结源码、准确工具链和对应 binary 上重新固定并独立审核。先前 SDK/HTTPS 脚本及 pins 仍 **STALE / ON HOLD**，本次没有刷新或推荐它们。

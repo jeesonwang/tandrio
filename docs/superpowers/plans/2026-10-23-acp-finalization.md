@@ -110,3 +110,11 @@
 - [ ] 共享terminal-only及非共享namespace的helper真实临时部署/收发/断线/清理，记录客户端版本与实际caps。用户已指定使用本机Docker Linux容器替代144外部主机；Agent不得靠本机同名路径证明容器权限，service/helper在容器内真实执行。
 - [ ] 更新全部24组逐条方法/字段/caps/运行时/测试/interop矩阵，补齐Task1-8引入或遗留缺口；重复原全workspace质量门。
 - [ ] 最后独立整分支审核，修复确认问题后精确重验；全部完成才更新原计划完成状态，保留工作树，不推送/合并。
+
+## 2026-10-26 用户确认的批次与最终提交规则
+
+- 沿用当前acp-agent工作树；原spec、plan、24组全文/范围不变。阶段聚焦结果不能填最终PASS。
+- 修复阶段只运行对应真实RED/GREEN和明确受影响的必要回归；接口稳定后合并相关targets为一次默认并发批次。同源码/命令/工具链/能力环境的已绿结果不无故重跑；新修改、失败或明确覆盖缺口才重验，并写原因。无需每次“单项→12项→全target→再12项”重复。
+- 全部实现、测试驱动、联调驱动和静态文档输入稳定并完成必要审核后冻结一个最终verified_revision。最终质量门、各类真实联调及24组证据必须全部对应该提交与准确binary/source归档hash；不拿旧阶段SHA代替。收证和生成汇总不改变验收对象。若发现需改代码/测试驱动，则新提交重新冻结，旧结果降为阶段证据，最终门在新提交完成。
+- 最终合并批次覆盖实际CLI/helper/service/reference构建、workspace/all-targets/no-fail-fast、fmt/严格clippy、Python驱动、60方法执行、各协议stdio/官方SDK、真实IDE/provider/共享terminal-only/Docker helper及24组全部合同。每项保命令/退出码/环境/版本/能力/准确提交、原日志和未验证项；未跑/失败/缺证据不得PASS。
+- Linux全部本机Docker：固定quality镜像、只读已提交源码归档、独立cargo/target卷；当前runner需--quality-image。不得转SSH源码上传。

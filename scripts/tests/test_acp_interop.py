@@ -1,13 +1,16 @@
 """Independent child-process wire tests; these do not prove ACP agent interop."""
 
 import asyncio
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from acp_interop import ProcessClient, ScenarioReport, WireError, run_scenario
+from acp_interop import ProcessClient, ScenarioReport, WireError, _full, run_scenario
 
 # Deliberately independent wire peer: it knows no agent event encoder.
 PEER = r"""
@@ -177,6 +180,96 @@ class DriverTests(unittest.IsolatedAsyncioTestCase):
                 buffer_source="unsaved",
                 fs_reads=1,
             ).to_json()
+
+
+class FullScenarioTests(unittest.IsolatedAsyncioTestCase):
+    """Run the real report/cleanup path without sockets or an agent process."""
+
+    async def run_full(self, protocol, observations):
+        chat = SimpleNamespace(
+            port=1,
+            chat=2,
+            saw_unsaved=protocol == 1,
+            saw_disk=protocol == 2,
+            close=lambda: None,
+        )
+
+        async def turn(
+            binary, workspace, state_dir, requested, session, fixture, counts, resume
+        ):
+            counts["fs_reads"] = 1 if requested == 1 else 0
+            return {
+                "observed": observations[int(resume)],
+                "session": "offline-session",
+                "requests": 3 if resume else 4,
+                "notes": 1,
+                "exit": 0,
+                "stderr": "acp_shutdown live_owned_resources=0 stdio_unconfirmed=-,-,-",
+                "reexecuted": False,
+                "rpc_error": None,
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.json"
+            with patch("acp_interop.LocalChat", return_value=chat), patch(
+                "acp_interop._agent_turn", side_effect=turn
+            ):
+                report = await _full(Path(__file__).resolve(), protocol, output)
+            stored = json.loads(output.read_text())
+        self.assertEqual(stored["status"], report.status)
+        self.assertEqual(stored["request_count"], 7)
+        self.assertEqual(stored["unconfirmed_cleanup"], 0)
+        return report
+
+    async def test_matching_versions_can_pass_in_both_processes(self):
+        for protocol in (1, 2):
+            with self.subTest(protocol=protocol):
+                report = await self.run_full(protocol, (protocol, protocol))
+                self.assertEqual(report.status, "agent_pass")
+
+    async def test_wrong_version_in_either_process_cannot_pass(self):
+        for protocol, observations in (
+            (1, (1, 2)),
+            (2, (2, 1)),
+            (1, (2, 1)),
+            (2, (1, 2)),
+        ):
+            with self.subTest(protocol=protocol, observations=observations):
+                report = await self.run_full(protocol, observations)
+                self.assertEqual(report.status, "agent_fail")
+
+    async def test_invalid_version_in_either_process_cannot_pass(self):
+        for protocol in (1, 2):
+            for invalid in (None, 3, "1", True, float(protocol)):
+                for observations in ((invalid, protocol), (protocol, invalid)):
+                    with self.subTest(protocol=protocol, observations=observations):
+                        report = await self.run_full(protocol, observations)
+                        self.assertEqual(report.status, "agent_fail")
+
+    async def test_fixture_construction_failure_removes_task_owned_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            output = parent / "report.json"
+            original_mkdtemp = tempfile.mkdtemp
+            owned = []
+
+            def create_owned(*args, **kwargs):
+                root = Path(original_mkdtemp(*args, dir=parent, **kwargs))
+                owned.append(root)
+                return str(root)
+
+            def fail_fixture():
+                self.assertTrue((owned[0] / "workspace" / "note.txt").is_file())
+                raise OSError("offline fixture construction failure")
+
+            with patch("tempfile.mkdtemp", side_effect=create_owned), patch(
+                "acp_interop.LocalChat", side_effect=fail_fixture
+            ):
+                with self.assertRaises(OSError):
+                    await _full(Path(__file__).resolve(), 1, output)
+            self.assertEqual(len(owned), 1)
+            self.assertFalse(owned[0].exists())
+            self.assertFalse(output.exists())
 
 
 class ShutdownReportTests(unittest.TestCase):

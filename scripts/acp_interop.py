@@ -778,24 +778,26 @@ async def _full(binary, protocol, output):
     if not binary.is_file():
         raise ValueError("binary must be an existing file")
     root = Path(tempfile.mkdtemp(prefix="acp-interop-"))
-    workspace = root / "workspace"
-    state_dir = root / "state"
-    workspace.mkdir()
-    state_dir.mkdir()
-    (workspace / "note.txt").write_text(_DISK + "\n", encoding="utf-8")
-    chat = LocalChat()
-    config_dir = state_dir / ".nanobuild"
-    config_dir.mkdir()
-    (config_dir / "config.toml").write_text(_config(chat.port), encoding="utf-8")
-    observed = protocol
-    requests = 0
-    notes = 0
-    exits = []
-    reexecuted = False
-    rpc_error = None
-    shutdowns = []
-    counts = {"fs_reads": 0}
+    chat = None
     try:
+        workspace = root / "workspace"
+        state_dir = root / "state"
+        workspace.mkdir()
+        state_dir.mkdir()
+        (workspace / "note.txt").write_text(_DISK + "\n", encoding="utf-8")
+        chat = LocalChat()
+        config_dir = state_dir / ".nanobuild"
+        config_dir.mkdir()
+        (config_dir / "config.toml").write_text(_config(chat.port), encoding="utf-8")
+        observed = protocol
+        version_ok = False
+        requests = 0
+        notes = 0
+        exits = []
+        reexecuted = False
+        rpc_error = None
+        shutdowns = []
+        counts = {"fs_reads": 0}
         try:
             first = await _agent_turn(
                 binary, workspace, state_dir, protocol, None, chat, counts, False
@@ -817,7 +819,15 @@ async def _full(binary, protocol, output):
             parsed = _shutdown_counts(failed.stderr)
             shutdowns.append(parsed)
         else:
-            observed = first["observed"] if first["observed"] in (1, 2) else protocol
+            observed = (
+                first["observed"]
+                if type(first["observed"]) is int and first["observed"] in (1, 2)
+                else protocol
+            )
+            version_ok = all(
+                type(turn["observed"]) is int and turn["observed"] == protocol
+                for turn in (first, second)
+            )
             requests = first["requests"] + second["requests"]
             notes = first["notes"] + second["notes"]
             exits = [first["exit"], second["exit"]]
@@ -826,10 +836,13 @@ async def _full(binary, protocol, output):
             for item in (first["stderr"], second["stderr"]):
                 shutdowns.append(_shutdown_counts(item))
     finally:
-        chat.close()
-        import shutil
+        try:
+            if chat is not None:
+                chat.close()
+        finally:
+            import shutil
 
-        shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(root, ignore_errors=True)
     if chat.saw_unsaved and not chat.saw_disk:
         source = "unsaved"
     elif chat.saw_disk and not chat.saw_unsaved:
@@ -847,7 +860,6 @@ async def _full(binary, protocol, output):
         for item in shutdowns:
             if item is not None:
                 cleanup = max(cleanup, item[1], item[0])
-    version_ok = observed == protocol
     exits_ok = exits == [0, 0]
     if protocol == 1:
         buffer_ok = unsaved and source == "unsaved"

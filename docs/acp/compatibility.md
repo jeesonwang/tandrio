@@ -61,6 +61,12 @@ v2 稳定 19 种：`user_message_chunk`、`user_message`、`agent_message_chunk`
 
 v2 不使用 v1 的 `fs/*` 与 `terminal/*`。对真实 `nanobuild --acp` 的检查里，v2 读文件走本机磁盘，`fs/read_text_file` 次数为 0。这不是未保存编辑器缓冲区的证明。mock、SDK 参考客户端和 IDE 的分别记录见 [interop.md](interop.md)。
 
+## 本地投影日志兼容性
+
+新版可读取原有 schema 1 的 `.projection` 日志。在 macOS 上，首次持久化可压缩的 ACP v2 终端快照时，日志会随该条记录原子升级到 schema 2。两个版本的 ACP 客户端回放时都使用还原后的终端数据。其他平台使用同一解码格式，新增记录以普通格式写入。
+
+仅支持 schema 1 的旧版会拒绝读取已升级的日志。需要用旧版读取历史时，请使用升级前保存的会话目录备份。
+
 ## 默认预算
 
 `ServerLimits::default()`：
