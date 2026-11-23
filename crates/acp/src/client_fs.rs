@@ -134,20 +134,37 @@ impl ClientAdmissionIdentity {
     }
 }
 
+// Synchronous checks only produce these plain errors. Construct the public
+// BackendError at the existing backend boundary, without another allocation.
+#[derive(Debug)]
+enum ClientFileError {
+    Denied(&'static str),
+    Io(&'static str),
+}
+
+impl From<ClientFileError> for BackendError {
+    fn from(error: ClientFileError) -> Self {
+        match error {
+            ClientFileError::Denied(message) => Self::denied(message),
+            ClientFileError::Io(message) => Self::io(message),
+        }
+    }
+}
+
 #[cfg(unix)]
-fn local_file_identity(path: &Path) -> BackendResult<Option<(u64, u64)>> {
+fn local_file_identity(path: &Path) -> Result<Option<(u64, u64)>, ClientFileError> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(path) {
         Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(BackendError::denied(
+        Err(_) => Err(ClientFileError::Denied(
             "client file identity could not be verified",
         )),
     }
 }
 
 #[cfg(not(unix))]
-fn local_file_identity(_path: &Path) -> BackendResult<Option<(u64, u64)>> {
+fn local_file_identity(_path: &Path) -> Result<Option<(u64, u64)>, ClientFileError> {
     Ok(None)
 }
 
@@ -328,16 +345,16 @@ impl ClientFileBackend {
             .ok_or_else(|| BackendError::denied("client session id is not bound"))
     }
 
-    fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
+    fn ensure_identity(&self, path: &PathIdentity) -> Result<(), ClientFileError> {
         if path.authority != self.authority() || path.namespace != self.workspace.namespace() {
-            return Err(BackendError::denied(
+            return Err(ClientFileError::Denied(
                 "path identity is not from this backend",
             ));
         }
         Ok(())
     }
 
-    fn authorize(&self, path: &Path) -> BackendResult<()> {
+    fn authorize(&self, path: &Path) -> Result<(), ClientFileError> {
         let allowed = if self.remote() {
             let path = protocol::workspace::normalize_lexically(path);
             self.workspace
@@ -350,7 +367,7 @@ impl ClientFileBackend {
         if allowed {
             Ok(())
         } else {
-            Err(BackendError::denied("path is outside workspace roots"))
+            Err(ClientFileError::Denied("path is outside workspace roots"))
         }
     }
 
@@ -470,7 +487,7 @@ impl FileBackend for ClientFileBackend {
             }
         };
         match result {
-            Ok(value) => snapshot_from_read(&value),
+            Ok(value) => snapshot_from_read(&value).map_err(Into::into),
             Err(error) if error.code == ProtocolError::RESOURCE_NOT_FOUND => {
                 Ok(TextSnapshot::Missing)
             }
@@ -1179,9 +1196,11 @@ fn bound_session(id: &str) -> Option<String> {
     }
 }
 
-fn snapshot_from_read(value: &Value) -> BackendResult<TextSnapshot> {
+fn snapshot_from_read(value: &Value) -> Result<TextSnapshot, ClientFileError> {
     let Some(text) = value.get("content").and_then(Value::as_str) else {
-        return Err(BackendError::io("client read response is missing content"));
+        return Err(ClientFileError::Io(
+            "client read response is missing content",
+        ));
     };
     Ok(TextSnapshot::Present {
         text: text.to_string(),
@@ -1250,4 +1269,20 @@ fn revision_token(bytes: &[u8]) -> String {
 fn next_write_id() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     format!("client-write-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod read_response_tests {
+    use super::*;
+
+    #[test]
+    fn missing_content_is_plain_io_not_an_absent_file() {
+        let error: BackendError = snapshot_from_read(&serde_json::json!({}))
+            .unwrap_err()
+            .into();
+        assert_eq!(
+            error,
+            BackendError::io("client read response is missing content")
+        );
+    }
 }

@@ -34,6 +34,41 @@ impl Gate {
     }
 }
 
+async fn serve_writer<R, W>(
+    gateway: Gateway,
+    read: R,
+    write: W,
+    first: Option<Arc<super::write_gate::FinalGate>>,
+    second: Option<Arc<super::write_gate::FinalGate>>,
+) where
+    R: futures::io::AsyncRead + Unpin + Send + 'static,
+    W: futures::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match (first, second) {
+        (Some(first), Some(second)) => {
+            let inner = super::write_gate::ResponseWriter {
+                writer: write,
+                gate: first,
+            };
+            let outer = super::write_gate::ResponseWriter {
+                writer: inner,
+                gate: second,
+            };
+            let _ = gateway.serve_streams(read, outer).await;
+        }
+        (Some(gate), None) | (None, Some(gate)) => {
+            let write = super::write_gate::ResponseWriter {
+                writer: write,
+                gate,
+            };
+            let _ = gateway.serve_streams(read, write).await;
+        }
+        (None, None) => {
+            let _ = gateway.serve_streams(read, write).await;
+        }
+    }
+}
+
 pub struct AcpTestRig {
     peer: Peer,
     gateway: Gateway,
@@ -41,6 +76,9 @@ pub struct AcpTestRig {
     version: ProtocolFlavor,
     cwd: PathBuf,
     capabilities: Value,
+    startup_history_root: Option<PathBuf>,
+    writer_idle_bytes: usize,
+    physical_observer: Option<super::physical_observer::Observer>,
     _agent: tokio::task::JoinHandle<()>,
     _home: tempfile::TempDir,
 }
@@ -59,7 +97,32 @@ impl AcpTestRig {
             ShellSessionFactory::new(storage)
                 .with_sampler_factory(|| scripted_handle(Vec::new()).0),
         );
-        Self::start_with_factory(version, limits, factory, home).await
+        let history_root = home.path().join(".nanobuild/sessions");
+        let mut rig = Self::start_with_factory(version, limits, factory, home).await;
+        rig.startup_history_root = Some(history_root);
+        rig
+    }
+
+    pub async fn start_with_routes(
+        version: ProtocolFlavor,
+        route: shell::RouteSnapshot,
+        extra_routes: Vec<shell::RouteSnapshot>,
+    ) -> Self {
+        let home = tempfile::tempdir().expect("temp home");
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let history_root = home.path().join(".nanobuild/sessions");
+        let factory = Arc::new(
+            ShellSessionFactory::new(storage)
+                .with_route(route)
+                .with_extra_routes(extra_routes)
+                .with_sampler_factory(|| scripted_handle(Vec::new()).0),
+        );
+        let mut rig =
+            Self::start_with_factory(version, ServerLimits::default(), factory, home).await;
+        rig.startup_history_root = Some(history_root);
+        rig
     }
 
     pub async fn start_with_factory(
@@ -101,6 +164,49 @@ impl AcpTestRig {
         first: Option<Arc<super::write_gate::FinalGate>>,
         second: Option<Arc<super::write_gate::FinalGate>>,
     ) -> Self {
+        Self::start_with_observation(
+            version,
+            limits,
+            factory,
+            home,
+            namespace,
+            (first, second),
+            false,
+        )
+        .await
+    }
+
+    pub async fn start_with_observed_namespace(
+        version: ProtocolFlavor,
+        limits: ServerLimits,
+        factory: Arc<dyn SessionFactory>,
+        home: tempfile::TempDir,
+        namespace: &str,
+    ) -> Self {
+        Self::start_with_observation(
+            version,
+            limits,
+            factory,
+            home,
+            namespace,
+            (None, None),
+            true,
+        )
+        .await
+    }
+
+    async fn start_with_observation(
+        version: ProtocolFlavor,
+        limits: ServerLimits,
+        factory: Arc<dyn SessionFactory>,
+        home: tempfile::TempDir,
+        namespace: &str,
+        gates: (
+            Option<Arc<super::write_gate::FinalGate>>,
+            Option<Arc<super::write_gate::FinalGate>>,
+        ),
+        observe: bool,
+    ) -> Self {
         let cwd = home.path().join("workspace");
         std::fs::create_dir_all(&cwd).expect("workspace");
         let storage = SessionStorageLayout {
@@ -118,7 +224,13 @@ impl AcpTestRig {
                 shutdown: CancellationToken::new(),
             },
         );
+        let writer_idle_bytes = gateway.content_bytes();
         let control = gateway.control();
+        let physical_observer = observe.then(|| {
+            super::physical_observer::Observer::new(gateway.connection_id(), version.version())
+        });
+        let task_observer = physical_observer.clone();
+        let (first, second) = gates;
         let (client, agent) = tokio::io::duplex(256 * 1024);
         let (client_read, client_write) = tokio::io::split(client);
         let (agent_read, agent_write) = tokio::io::split(agent);
@@ -128,28 +240,10 @@ impl AcpTestRig {
             let read = agent_read.compat();
             let write = agent_write.compat_write();
             let _ = ready_tx.send(());
-            match (first, second) {
-                (Some(first), Some(second)) => {
-                    let inner = super::write_gate::ResponseWriter {
-                        writer: write,
-                        gate: first,
-                    };
-                    let outer = super::write_gate::ResponseWriter {
-                        writer: inner,
-                        gate: second,
-                    };
-                    let _ = gateway_task.serve_streams(read, outer).await;
-                }
-                (Some(gate), None) | (None, Some(gate)) => {
-                    let write = super::write_gate::ResponseWriter {
-                        writer: write,
-                        gate,
-                    };
-                    let _ = gateway_task.serve_streams(read, write).await;
-                }
-                (None, None) => {
-                    let _ = gateway_task.serve_streams(read, write).await;
-                }
+            if let Some(observer) = task_observer {
+                serve_writer(gateway_task, read, observer.writer(write), first, second).await;
+            } else {
+                serve_writer(gateway_task, read, write, first, second).await;
             }
         });
         ready_rx.await.expect("gateway task did not start");
@@ -160,6 +254,9 @@ impl AcpTestRig {
             version,
             cwd,
             capabilities: json!({}),
+            startup_history_root: None,
+            writer_idle_bytes,
+            physical_observer,
             _agent: agent_task,
             _home: home,
         }
@@ -204,6 +301,24 @@ impl AcpTestRig {
         self.gateway.content_bytes()
     }
 
+    /// Measured before the driver can admit any frames or session content.
+    pub fn writer_idle_bytes(&self) -> usize {
+        self.writer_idle_bytes
+    }
+
+    pub fn agent_finished(&self) -> bool {
+        self._agent.is_finished()
+    }
+
+    /// Consumes a completed JoinHandle exactly once; never format its payload.
+    /// The task discards serve_streams result, so normal join is not serve success.
+    pub async fn agent_join_status(&mut self, budget: Duration) -> Option<bool> {
+        match tokio::time::timeout(budget, &mut self._agent).await {
+            Ok(result) => Some(result.is_ok()),
+            Err(_) => None,
+        }
+    }
+
     pub async fn join_agent(&mut self) {
         tokio::time::timeout(Duration::from_secs(5), &mut self._agent)
             .await
@@ -222,6 +337,10 @@ impl AcpTestRig {
     #[allow(dead_code)]
     pub async fn begin_call(&mut self, method: &str, params: Value) -> String {
         self.peer.begin_call(method, params).await
+    }
+
+    pub async fn try_wait_id(&mut self, id: &str, budget: Duration) -> Option<Value> {
+        self.peer.try_wait_id(id, budget).await
     }
 
     pub async fn begin_call_id(&mut self, id: &str, method: &str, params: Value) {
@@ -244,6 +363,42 @@ impl AcpTestRig {
         self.gateway.clone()
     }
 
+    pub fn protocol_flavor(&self) -> ProtocolFlavor {
+        self.version
+    }
+
+    pub fn physical_observer(&self) -> Option<super::physical_observer::Observer> {
+        self.physical_observer.clone()
+    }
+
+    pub fn sole_sent_frame(&self) -> Option<&[u8]> {
+        self.peer.sole_sent_frame()
+    }
+
+    pub fn sent_frame_count(&self) -> usize {
+        self.peer.sent_frame_count()
+    }
+
+    pub fn capture_sent_frames(&mut self) {
+        self.peer.capture_sent_frames();
+    }
+
+    pub fn captured_sent_frames(&self) -> Option<Vec<Value>> {
+        self.peer.captured_sent_frames()
+    }
+
+    pub fn observed_clean_eof(&self) -> bool {
+        self.peer.observed_clean_eof()
+    }
+
+    pub fn observed_complete_frames(&self) -> bool {
+        self.peer.observed_complete_frames()
+    }
+
+    pub fn startup_history_root(&self) -> Option<&std::path::Path> {
+        self.startup_history_root.as_deref()
+    }
+
     pub fn outbox_queued_bytes(&self) -> usize {
         self.gateway.outbox().queued_bytes()
     }
@@ -254,6 +409,10 @@ impl AcpTestRig {
 
     pub async fn send_value(&mut self, value: Value) {
         self.peer.send_value(value).await;
+    }
+
+    pub async fn try_close_client(&mut self) -> std::io::Result<()> {
+        self.peer.try_shutdown().await
     }
 
     pub async fn close_client(&mut self) {

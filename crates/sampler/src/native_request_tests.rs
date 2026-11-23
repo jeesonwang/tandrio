@@ -24,6 +24,9 @@ async fn mailbox_barrier(tx: &mpsc::UnboundedSender<SamplerCommand>) {
     tx.send(SamplerCommand::UpdateEndpoint {
         update,
         scope: None,
+        endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(
+            &configuration(),
+        )))),
         ack,
     })
     .unwrap_or_else(|_| panic!("actor open"));
@@ -352,5 +355,97 @@ fn native_request_image_preparation_shares_unchanged_and_rejects_copy_before_io(
         drop(pressure);
         drop(request);
         assert_eq!(budget.snapshot().bytes, 0);
+    }
+}
+
+#[test]
+fn native_request_encoded_value_keeps_copy_guards_until_both_are_dropped() {
+    for (backend, text_path) in [
+        (ApiBackend::ChatCompletions, "/messages/0/content"),
+        (ApiBackend::Responses, "/input/0/content/0/text"),
+        (ApiBackend::Messages, "/messages/0/content/0/text"),
+    ] {
+        let budget = ContentBudget::new(64, 16 * 1024);
+        let request = RequestBuilder::adopt(
+            ConversationRequest::new(
+                ProviderScope::new(backend, "test", "ordinary-model"),
+                vec![ConversationItem::user("ordinary sampler text")],
+                vec![],
+            ),
+            Some(&budget),
+        )
+        .unwrap()
+        .freeze();
+        let original_text = match &request.items[0] {
+            ConversationItem::User(user) => user.content.as_ptr(),
+            _ => unreachable!(),
+        };
+        let original = budget.snapshot();
+        let (body, charges) =
+            encode_body(backend, &request, 32, false, Some(budget.clone())).unwrap();
+        assert!(!charges.is_empty());
+        assert!(charges.iter().all(|charge| charge.belongs_to(&budget)));
+        assert!(budget.snapshot().bytes > original.bytes);
+        let encoded_text = body.pointer(text_path).unwrap().as_str().unwrap();
+        assert_eq!(encoded_text, "ordinary sampler text");
+        assert_ne!(encoded_text.as_ptr(), original_text);
+
+        drop(request);
+        let encoded_only = budget.snapshot();
+        assert!(encoded_only.bytes >= "ordinary sampler text".len());
+        assert!(encoded_only.items > 0);
+        assert_eq!(body.pointer(text_path).unwrap(), "ordinary sampler text");
+        // The production caller receives two owners and must keep them paired.
+        // Drop actual data before its independently returned reservations.
+        drop(body);
+        assert_eq!(budget.snapshot(), encoded_only);
+        drop(charges);
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+}
+
+#[test]
+fn native_request_encoding_budget_rejection_preserves_request_and_allows_retry() {
+    for backend in [
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+        ApiBackend::Messages,
+    ] {
+        let budget = ContentBudget::new(64, 16 * 1024);
+        let request = RequestBuilder::adopt(
+            ConversationRequest::new(
+                ProviderScope::new(backend, "test", "ordinary-model"),
+                vec![ConversationItem::user("ordinary retry text")],
+                vec![],
+            ),
+            Some(&budget),
+        )
+        .unwrap()
+        .freeze();
+        let original = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, original.max_bytes - original.bytes)
+            .unwrap();
+        let full = budget.snapshot();
+        assert!(matches!(
+            encode_body(backend, &request, 32, false, Some(budget.clone())),
+            Err(SamplingError::BudgetExceeded { .. })
+        ));
+        assert_eq!(budget.snapshot(), full);
+        assert!(matches!(&request.items[0], ConversationItem::User(user)
+            if user.content == "ordinary retry text"));
+
+        drop(pressure);
+        assert_eq!(budget.snapshot(), original);
+        let (body, charges) =
+            encode_body(backend, &request, 32, false, Some(budget.clone())).unwrap();
+        assert!(!charges.is_empty());
+        drop(body);
+        drop(charges);
+        assert_eq!(budget.snapshot(), original);
+        drop(request);
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
     }
 }

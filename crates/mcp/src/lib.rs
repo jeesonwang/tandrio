@@ -96,38 +96,56 @@ fn fixture_bin(env_key: &str, name: &str) -> PathBuf {
 }
 
 fn find_fixture_bin(name: &str) -> Option<PathBuf> {
-    let exe = bin_name(name);
-    let mut candidates = Vec::new();
-    if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
-        push_profile_bins(&mut candidates, Path::new(&dir), &exe);
-    }
+    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
     let workspace_target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    push_profile_bins(&mut candidates, &workspace_target, &exe);
-    candidates.into_iter().find(|path| path.is_file())
+    find_fixture_bin_in(
+        name,
+        target.as_deref(),
+        &workspace_target,
+        !cfg!(debug_assertions),
+    )
+}
+
+fn find_fixture_bin_in(
+    name: &str,
+    target: Option<&Path>,
+    workspace_target: &Path,
+    release: bool,
+) -> Option<PathBuf> {
+    // Only the selected build profile is refreshed by auto-build.
+    let path = target
+        .unwrap_or(workspace_target)
+        .join(if release { "release" } else { "debug" })
+        .join(bin_name(name));
+    path.is_file().then_some(path)
 }
 
 fn ensure_fixture_bins() {
     static BUILD: Once = Once::new();
-    BUILD.call_once(|| {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        let mut cmd = std::process::Command::new(cargo);
-        cmd.arg("build")
-            .arg("--manifest-path")
-            .arg(&manifest)
-            .arg("--bins")
-            .arg("--features")
-            .arg("fixture-server")
-            .arg("--offline");
-        if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
-            cmd.env("CARGO_TARGET_DIR", dir);
-        }
-        match cmd.status() {
-            Ok(status) if status.success() => {}
-            Ok(status) => panic!("failed to auto-build MCP fixtures: {status}"),
-            Err(err) => panic!("failed to spawn cargo to build MCP fixtures: {err}"),
-        }
-    });
+    BUILD.call_once(|| build_fixture_bins(!cfg!(debug_assertions)));
+}
+
+fn build_fixture_bins(release: bool) {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let mut cmd = std::process::Command::new(cargo);
+    cmd.arg("build")
+        .args(["--profile", if release { "release" } else { "dev" }])
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--bins")
+        .arg("--features")
+        .arg("fixture-server")
+        .arg("--offline")
+        .arg("--locked");
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        cmd.env("CARGO_TARGET_DIR", dir);
+    }
+    match cmd.status() {
+        Ok(status) if status.success() => {}
+        Ok(status) => panic!("failed to auto-build MCP fixtures: {status}"),
+        Err(err) => panic!("failed to spawn cargo to build MCP fixtures: {err}"),
+    }
 }
 
 fn bin_name(name: &str) -> String {
@@ -138,14 +156,289 @@ fn bin_name(name: &str) -> String {
     }
 }
 
-fn push_profile_bins(candidates: &mut Vec<PathBuf>, target: &Path, exe: &str) {
-    let debug = target.join("debug").join(exe);
-    let release = target.join("release").join(exe);
-    if cfg!(debug_assertions) {
-        candidates.push(debug);
-        candidates.push(release);
-    } else {
-        candidates.push(release);
-        candidates.push(debug);
+#[cfg(test)]
+mod fixture_path_tests {
+    use super::*;
+
+    fn fixture_file(root: &Path, profile: &str, name: &str) -> PathBuf {
+        let path = root.join(profile).join(bin_name(name));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "harmless fixture identity marker").unwrap();
+        path
+    }
+
+    #[test]
+    fn explicit_target_does_not_fall_back_to_workspace_binary() {
+        for (release, profile) in [(false, "debug"), (true, "release")] {
+            let target = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let fallback = fixture_file(workspace.path(), profile, "mcp_fixture_server");
+            assert_eq!(
+                find_fixture_bin_in(
+                    "mcp_fixture_server",
+                    Some(target.path()),
+                    workspace.path(),
+                    release
+                ),
+                None
+            );
+            assert_eq!(
+                find_fixture_bin_in("mcp_fixture_server", None, workspace.path(), release),
+                Some(fallback)
+            );
+            let current = fixture_file(target.path(), profile, "mcp_fixture_server");
+            assert_eq!(
+                find_fixture_bin_in(
+                    "mcp_fixture_server",
+                    Some(target.path()),
+                    workspace.path(),
+                    release
+                ),
+                Some(current)
+            );
+        }
+    }
+
+    #[test]
+    fn stale_release_fixture_is_never_selected_by_debug_auto_build() {
+        let target = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        fixture_file(target.path(), "release", "mcp_fixture_server");
+        assert_eq!(
+            find_fixture_bin_in(
+                "mcp_fixture_server",
+                Some(target.path()),
+                workspace.path(),
+                false
+            ),
+            None,
+            "auto-build refreshes debug, so an old release file cannot be selected"
+        );
+        let current = fixture_file(target.path(), "debug", "mcp_fixture_server");
+        assert_eq!(
+            find_fixture_bin_in(
+                "mcp_fixture_server",
+                Some(target.path()),
+                workspace.path(),
+                false
+            ),
+            Some(current)
+        );
+    }
+
+    #[test]
+    fn auto_build_check_isolates_inherited_overrides() {
+        let overrides = tempfile::tempdir().unwrap();
+        let server = fixture_file(overrides.path(), "release", "server");
+        let fault = fixture_file(overrides.path(), "release", "fault");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fixture_path_tests::fixture_auto_build_uses_current_target",
+                "--nocapture",
+            ])
+            .env("MCP_FIXTURE_SERVER", server)
+            .env("MCP_FIXTURE_FAULT", fault)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn valid_fixture_overrides_skip_auto_build() {
+        const CHILD: &str = "MCP_VALID_OVERRIDE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                fixture_server_bin(),
+                PathBuf::from(std::env::var_os("MCP_FIXTURE_SERVER").unwrap())
+            );
+            assert_eq!(
+                fixture_fault_bin(),
+                PathBuf::from(std::env::var_os("MCP_FIXTURE_FAULT").unwrap())
+            );
+            return;
+        }
+        let overrides = tempfile::tempdir().unwrap();
+        let server = fixture_file(overrides.path(), "release", "server");
+        let fault = fixture_file(overrides.path(), "release", "fault");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fixture_path_tests::valid_fixture_overrides_skip_auto_build",
+            ])
+            .env(CHILD, "1")
+            .env("MCP_FIXTURE_SERVER", server)
+            .env("MCP_FIXTURE_FAULT", fault)
+            .env("CARGO", overrides.path().join("nonexistent-cargo"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[test]
+    fn fixture_auto_build_uses_current_target() {
+        const CHILD: &str = "MCP_CURRENT_BUILD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fixture_path_tests::fixture_auto_build_uses_current_target",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("MCP_FIXTURE_SERVER")
+                .env_remove("MCP_FIXTURE_FAULT")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        for (name, path) in [
+            ("mcp_fixture_server", fixture_server_bin()),
+            ("mcp_fixture_fault", fixture_fault_bin()),
+        ] {
+            assert_eq!(
+                path.canonicalize().expect("built fixture"),
+                target
+                    .join(if cfg!(debug_assertions) {
+                        "debug"
+                    } else {
+                        "release"
+                    })
+                    .join(bin_name(name))
+                    .canonicalize()
+                    .expect("current target fixture"),
+                "fixture must come from the current target"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_auto_build_refreshes_the_selected_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "MCP_RELEASE_BUILD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            build_fixture_bins(true);
+            let target = PathBuf::from(std::env::var_os("CARGO_TARGET_DIR").unwrap());
+            let path =
+                find_fixture_bin_in("mcp_fixture_server", Some(&target), &target, true).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                "current-release-build"
+            );
+            assert_eq!(
+                std::fs::read_to_string(target.join("debug").join(bin_name("mcp_fixture_server")))
+                    .unwrap(),
+                "harmless fixture identity marker"
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fixture_file(temp.path(), "debug", "mcp_fixture_server");
+        fixture_file(temp.path(), "release", "mcp_fixture_server");
+        let cargo = temp.path().join("cargo-profile-probe");
+        std::fs::write(
+            &cargo,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --profile ]; then shift; profile="$1"; fi
+    shift
+done
+if [ "$profile" = dev ]; then profile=debug; fi
+printf '%s' 'current-release-build' > "$CARGO_TARGET_DIR/$profile/mcp_fixture_server"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fixture_path_tests::release_auto_build_refreshes_the_selected_profile",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("CARGO", cargo)
+            .env("CARGO_TARGET_DIR", temp.path())
+            .env_remove("MCP_FIXTURE_SERVER")
+            .env_remove("MCP_FIXTURE_FAULT")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_auto_build_requires_offline_locked_cargo() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "MCP_BUILD_ARGS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            ensure_fixture_bins();
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let cargo = temp.path().join("cargo-probe");
+        let args = temp.path().join("args");
+        std::fs::write(
+            &cargo,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "$MCP_BUILD_ARGS_CAPTURE"
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fixture_path_tests::fixture_auto_build_requires_offline_locked_cargo",
+            ])
+            .env(CHILD, "1")
+            .env("CARGO", cargo)
+            .env("MCP_BUILD_ARGS_CAPTURE", &args)
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success(),
+            "probe Cargo deliberately rejects the build"
+        );
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(args.lines().collect::<Vec<_>>().windows(2).any(|pair| pair
+            == [
+                "--profile",
+                if cfg!(debug_assertions) {
+                    "dev"
+                } else {
+                    "release"
+                }
+            ]));
+        assert!(args.lines().any(|arg| arg == "--offline"));
+        assert!(
+            args.lines().any(|arg| arg == "--locked"),
+            "fixture build must not update the lockfile"
+        );
     }
 }

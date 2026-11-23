@@ -868,7 +868,6 @@ fn terminal_login_reconnect_from(
             serde_json::json!({"cwd":state,"mcpServers":[]}),
         ));
     }
-    drop(call);
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "ACP process did not close cleanly");
@@ -1031,7 +1030,6 @@ fn terminal_login_live_connection(version: u8, check_sibling: bool) {
         serde_json::json!({}),
     );
     let after_logout = call(6, "session/list", serde_json::json!({}));
-    drop(call);
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());

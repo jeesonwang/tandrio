@@ -29,7 +29,7 @@ use crate::session::rewind_state::RewindAdmission;
 use crate::session::{
     AdmissionMirror, FollowUpRoute, NoticeAnnounceHold, NoticeBoard, NoticePublishHold,
     ParentInputWatch, RewindState, SessionCommand, SessionEvent, SessionEventReceiver,
-    SessionHandle, SessionSendError, SessionStopHook, TurnOutcome, WeakSessionEventSender,
+    SessionHandle, SessionStopHook, TurnOutcome, WeakSessionEventSender,
 };
 use crate::HostError;
 
@@ -1306,6 +1306,37 @@ impl SubagentManager {
             return Err(transcript_unavailable());
         };
         read_transcript_file(self.shared.store.directory(), Path::new(&path))
+    }
+
+    fn read_association_transcript(
+        &self,
+        a: &tools::SubagentAssociation,
+        budget: &Arc<protocol::ContentBudget>,
+        selected_id: Option<&str>,
+    ) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> {
+        let path = a.history_path.as_ref().ok_or(SubagentError::NotFound)?;
+        let checked = checked_transcript_path(self.shared.store.directory(), path)?;
+        if selected_id.is_some() {
+            let directory =
+                child_history_dir(&a.parent_history_path).map_err(SubagentError::Persistence)?;
+            if checked.parent() != Some(directory.as_path()) {
+                return Err(SubagentError::NotFound);
+            }
+        }
+        let (records, _holds) =
+            read_fork_records(&a.parent_history_path, &Some(budget.clone()), selected_id)
+                .map_err(SubagentError::Persistence)?;
+        let record = records.get(&a.agent_id).ok_or(SubagentError::NotFound)?;
+        if checked_child_path(&a.parent_history_path, record).map_err(SubagentError::Persistence)?
+            != checked
+        {
+            return Err(SubagentError::NotFound);
+        }
+        let (bytes, guard) =
+            chat::SessionTransactions::read_owned_file_reserved(&checked, Some(budget))
+                .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+        let items = read_transcript(std::io::BufReader::new(std::io::Cursor::new(bytes)))?;
+        Ok((items, guard.ok_or_else(transcript_unavailable)?))
     }
 
     pub fn lookup(&self, id: &str) -> Result<SubagentSnapshot, SubagentError> {
@@ -2785,7 +2816,7 @@ impl SubagentControl for SubagentManager {
                 return Err(SubagentError::Runtime("cyclic child history".into()));
             }
             let (mut records, holds) =
-                read_fork_records(&parent, &budget).map_err(SubagentError::Runtime)?;
+                read_fork_records(&parent, &budget, None).map_err(SubagentError::Runtime)?;
             reservations.extend(holds);
             let state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             if &parent == root {
@@ -2871,21 +2902,15 @@ impl SubagentControl for SubagentManager {
         a: &tools::SubagentAssociation,
         budget: &Arc<protocol::ContentBudget>,
     ) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> {
-        let path = a.history_path.as_ref().ok_or(SubagentError::NotFound)?;
-        let checked = checked_transcript_path(self.shared.store.directory(), path)?;
-        let (records, _holds) = read_fork_records(&a.parent_history_path, &Some(budget.clone()))
-            .map_err(SubagentError::Persistence)?;
-        let record = records.get(&a.agent_id).ok_or(SubagentError::NotFound)?;
-        if checked_child_path(&a.parent_history_path, record).map_err(SubagentError::Persistence)?
-            != checked
-        {
-            return Err(SubagentError::NotFound);
-        }
-        let (bytes, guard) =
-            chat::SessionTransactions::read_owned_file_reserved(&checked, Some(budget))
-                .map_err(|e| SubagentError::Persistence(e.to_string()))?;
-        let items = read_transcript(std::io::BufReader::new(std::io::Cursor::new(bytes)))?;
-        Ok((items, guard.ok_or_else(transcript_unavailable)?))
+        self.read_association_transcript(a, budget, None)
+    }
+
+    fn replay_association_transcript(
+        &self,
+        a: &tools::SubagentAssociation,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> {
+        self.read_association_transcript(a, budget, Some(&a.agent_id))
     }
 
     async fn freeze_for_fork(
@@ -2950,7 +2975,7 @@ impl SubagentControl for SubagentManager {
             )
         };
         let (mut records, metadata_holds) =
-            read_fork_records(&self.shared.parent.parent_path, &budget)
+            read_fork_records(&self.shared.parent.parent_path, &budget, None)
                 .map_err(SubagentError::Runtime)?;
         records.extend(memory);
         let mut tree = protocol::ForkTree::default();
@@ -5667,23 +5692,31 @@ async fn mirror_child_display(
         agent_id: agent_id.into(),
         event: Box::new(event.clone()),
     };
-    let sent = match (workspace, outer_charge) {
-        (Some(workspace), Some(guard)) => shared.parent.events.send_prepaid_with_presentation(
-            outer,
-            workspace,
-            guard,
-            presentation,
-            None,
-        ),
-        _ => shared.parent.events.send(outer),
-    };
-    match sent {
-        Ok(()) => {}
-        Err(SessionSendError::Budget(_)) => {
-            fail_child_content_budget(shared, agent_id);
-            return true;
+    {
+        let mut failure = None;
+        let sent = match (workspace, outer_charge) {
+            (Some(workspace), Some(guard)) => shared.parent.events.send_prepaid_with_presentation(
+                outer,
+                workspace,
+                guard,
+                presentation,
+                None,
+                &mut failure,
+            ),
+            _ => shared
+                .parent
+                .events
+                .send(outer)
+                .map_err(|error| error.store(&mut failure)),
+        };
+        match sent {
+            Ok(()) => {}
+            Err(error) if error.is_budget() => {
+                fail_child_content_budget(shared, agent_id);
+                return true;
+            }
+            Err(_) => return false,
         }
-        Err(_) => return false,
     }
     let Some(receipt) = receipt else { return true };
     let status = tokio::select! {biased;_ = shared.lifetime.cancelled()=>return false,result=receipt=>result.unwrap_or(crate::SubagentWriteStatus::Unconfirmed)};
@@ -6723,19 +6756,21 @@ fn emit_subagent_terminal(
             (SessionEvent::SubagentStatusChanged { patch }, guard)
         })
     };
+    let mut failure = None;
     let result = match prepared {
-        Ok((event, guard)) => {
-            shared
-                .parent
-                .events
-                .send_prepaid(event, workspace.clone(), guard, source.cloned())
-        }
+        Ok((event, guard)) => shared.parent.events.send_prepaid(
+            event,
+            workspace.clone(),
+            guard,
+            source.cloned(),
+            &mut failure,
+        ),
         Err(_) => {
             fail_child_content_budget(shared, agent_id);
             return;
         }
     };
-    if matches!(result, Err(SessionSendError::Budget(_))) {
+    if matches!(result, Err(error) if error.is_budget()) {
         fail_child_content_budget(shared, agent_id);
     }
 }
@@ -7247,6 +7282,7 @@ fn child_history_dir(path: &Path) -> Result<PathBuf, String> {
 fn read_fork_records(
     path: &Path,
     budget: &Option<Arc<protocol::ContentBudget>>,
+    selected_id: Option<&str>,
 ) -> Result<
     (
         BTreeMap<String, SubagentRecord>,
@@ -7283,6 +7319,11 @@ fn read_fork_records(
         else {
             continue;
         };
+        // Discovery validates every sidecar. Replay rechecks only the selected
+        // record, matching the actual directory entry on case-insensitive volumes.
+        if selected_id.is_some_and(|selected| selected != id) {
+            continue;
+        }
         let (bytes, guard) =
             chat::SessionTransactions::read_owned_file_reserved(&entry.path(), budget.as_ref())
                 .map_err(|e| e.to_string())?;
@@ -7336,7 +7377,7 @@ pub(crate) fn freeze_disk_tree(
     Box<dyn std::future::Future<Output = Result<protocol::ForkTree, String>> + Send + '_>,
 > {
     Box::pin(async move {
-        let (records, metadata_holds) = read_fork_records(path, &budget)?;
+        let (records, metadata_holds) = read_fork_records(path, &budget, None)?;
         let mut tree = protocol::ForkTree::default();
         tree.holds.push(Box::new(metadata_holds));
         for (id, record) in records {

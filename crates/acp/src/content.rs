@@ -99,13 +99,61 @@ impl ContentNormalizer {
             })
             .collect::<Result<_, _>>()
             .map_err(|_| invalid("invalid content"))?;
-        let mut staged_images = self.image_store.clone().map(StagedImages::new);
+        // Reject content that no current encoder can handle before an earlier
+        // image is persisted. Image cleanup can itself fail, so known-invalid
+        // input should not create an avoidable cleanup obligation.
+        reject_unsupported_content(&raw, route, &cancel)?;
+        reject_excess_images(&raw, route, self.limits.max_images, &cancel)?;
+        let mut staged_images = self
+            .image_store
+            .clone()
+            .map(|store| StagedImages::new(store).with_cleanup_budget(Arc::clone(&self.budget)));
+        let prepared = self
+            .prepare_staged(raw, route, store, &cancel, &mut staged_images)
+            .await;
+        let (prepared, text, images) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(staged) = staged_images {
+                    staged.reclaim().map_err(ProtocolError::internal)?;
+                }
+                return Err(error);
+            }
+        };
+        let prepared = prepared.with_images(staged_images);
+        if let Err(error) = check_cancel(&cancel) {
+            prepared
+                .reclaim()
+                .map_err(|_| ProtocolError::internal("prompt artifact cleanup unconfirmed"))?;
+            return Err(error);
+        }
+        let meta = ClientMessageMeta {
+            message_id: self.message_id.clone(),
+            content_ref: prepared.content_ref().clone(),
+            history_epoch: 0,
+        };
+        Ok(PreparedPrompt {
+            text,
+            images,
+            client_submission: ClientSubmission::new(prepared, meta)
+                .with_content_reservation(guard),
+        })
+    }
+
+    async fn prepare_staged(
+        &self,
+        raw: Vec<Value>,
+        route: &InputCapabilities,
+        store: &ClientContentStore,
+        cancel: &CancellationToken,
+        staged_images: &mut Option<StagedImages>,
+    ) -> AcpResult<(chat::PreparedContent, String, Vec<ImageSpan>)> {
         let mut text = String::new();
         let mut images = Vec::new();
         let mut metadata = 0usize;
         let mut attachment_bytes = 0usize;
         for block in &raw {
-            check_cancel(&cancel)?;
+            check_cancel(cancel)?;
             // Fields other than payload text/data are descriptions, annotations and meta.
             let mut count = Counter(0);
             if let Some(object) = block.as_object() {
@@ -143,8 +191,8 @@ impl ContentNormalizer {
                         &mut text,
                         &mut images,
                         &mut attachment_bytes,
-                        &mut staged_images,
-                        &cancel,
+                        staged_images,
+                        cancel,
                     )
                     .await?;
                 }
@@ -172,8 +220,8 @@ impl ContentNormalizer {
                             &mut text,
                             &mut images,
                             &mut attachment_bytes,
-                            &mut staged_images,
-                            &cancel,
+                            staged_images,
+                            cancel,
                         )
                         .await?;
                     } else {
@@ -196,7 +244,7 @@ impl ContentNormalizer {
         if text.trim().is_empty() && images.is_empty() {
             return Err(invalid("prompt text is empty"));
         }
-        check_cancel(&cancel)?;
+        check_cancel(cancel)?;
         let staged = store
             .stage(raw)
             .await
@@ -204,23 +252,8 @@ impl ContentNormalizer {
         let prepared = store
             .publish_ready(staged)
             .await
-            .map_err(|_| ProtocolError::internal("client content could not be published"))?
-            .with_images(staged_images);
-        if let Err(error) = check_cancel(&cancel) {
-            let _ = prepared.reclaim();
-            return Err(error);
-        }
-        let meta = ClientMessageMeta {
-            message_id: self.message_id.clone(),
-            content_ref: prepared.content_ref().clone(),
-            history_epoch: 0,
-        };
-        Ok(PreparedPrompt {
-            text,
-            images,
-            client_submission: ClientSubmission::new(prepared, meta)
-                .with_content_reservation(guard),
-        })
+            .map_err(|_| ProtocolError::internal("client content could not be published"))?;
+        Ok((prepared, text, images))
     }
     fn reserve(&self, bytes: usize) -> AcpResult<ContentReservation> {
         self.budget
@@ -322,6 +355,83 @@ impl ContentNormalizer {
         });
         Ok(())
     }
+}
+
+fn reject_excess_images(
+    blocks: &[Value],
+    route: &InputCapabilities,
+    max_images: usize,
+    cancel: &CancellationToken,
+) -> AcpResult<()> {
+    let mut images = 0usize;
+    for block in blocks {
+        check_cancel(cancel)?;
+        let image = match block.get("type").and_then(Value::as_str) {
+            Some("image") if route.images => Some((block.get("mimeType"), block.get("data"))),
+            Some("resource") if route.embedded_images => block
+                .get("resource")
+                .filter(|resource| {
+                    resource.get("uri").and_then(Value::as_str).is_some()
+                        && resource.get("text").is_none()
+                })
+                .map(|resource| (resource.get("mimeType"), resource.get("blob"))),
+            _ => None,
+        };
+        if let Some((Some(Value::String(mime)), Some(Value::String(_)))) = image {
+            if matches!(
+                mime.as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) {
+                images = images.saturating_add(1);
+                if images > max_images {
+                    return Err(invalid("too many images"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_unsupported_content(
+    blocks: &[Value],
+    route: &InputCapabilities,
+    cancel: &CancellationToken,
+) -> AcpResult<()> {
+    for block in blocks {
+        check_cancel(cancel)?;
+        match block.get("type").and_then(Value::as_str) {
+            Some("audio") => {
+                return Err(invalid(
+                    "audio is not supported by the selected API encoder",
+                ));
+            }
+            Some("resource") => {
+                let Some(resource) = block.get("resource") else {
+                    continue;
+                };
+                // The normal validation pass reports malformed resources in
+                // their existing order; this pass only rejects known types.
+                if resource.get("uri").and_then(Value::as_str).is_none() {
+                    continue;
+                }
+                if resource.get("text").is_some() {
+                    if !route.embedded_text {
+                        return Err(invalid("embedded text is not supported by this model"));
+                    }
+                } else if resource.get("blob").and_then(Value::as_str).is_some() {
+                    if let Some(mime) = resource.get("mimeType").and_then(Value::as_str) {
+                        if !route.embedded_images || !mime.starts_with("image/") {
+                            return Err(invalid(
+                                "embedded binary content is not supported by this model",
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 fn invalid(message: impl Into<String>) -> ProtocolError {
     ProtocolError::invalid_params(message)

@@ -1,368 +1,90 @@
-//! Private real duplex/SDK fixtures. No manual Observed/PASS or synthetic replies.
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use acp::{ProtocolFlavor, ServerLimits, SessionStorageLayout, ShellSessionFactory};
-use protocol::{ConversationItem, ConversationResponse, StopReason};
-use sampler::{EndpointUpdate, SamplingEvent, ScriptedProbe, ScriptedResponse};
+//! Evidence-only cancellation scenarios and negative controls.
+use acp::ProtocolFlavor;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
 
-use crate::common::runtime::AcpTestRig;
-use crate::method_executor::{await_response_written, Direction, RpcId, RpcLedger};
+use crate::method_executor::{Observed, PromptRig, PromptSuccessSnapshot, RpcId};
 
-const WAIT: Duration = Duration::from_secs(10);
+mod shared;
+pub(super) use shared::{
+    after_commit, before_insert, busy_v2_fork_and_prompt, overlapping_prompt, rejected_prompt,
+    successful_v1_prompt,
+};
+use shared::{
+    close_success, done, entered, finish_success, gated, prompt, success_script,
+    successful_v1_scene, RestoreBusyForkFile, Scene,
+};
 
-struct Scene {
-    rig: AcpTestRig,
-    flavor: ProtocolFlavor,
-    probes: Arc<Mutex<Vec<ScriptedProbe>>>,
-    ledger: RpcLedger,
-    received: usize,
-    sequence: usize,
-    sent: Vec<Value>,
-    written: Vec<Value>,
-}
-
-impl Scene {
-    async fn start(flavor: ProtocolFlavor, script: Vec<ScriptedResponse>) -> Self {
-        let home = tempfile::tempdir().unwrap();
-        let pending = Arc::new(Mutex::new(Some(script)));
-        let probes = Arc::new(Mutex::new(Vec::new()));
-        let observed = probes.clone();
-        let factory = ShellSessionFactory::new(SessionStorageLayout {
-            root: home.path().into(),
-        })
-        .with_route(route())
-        .with_sampler_factory(move || {
-            let (sampler, probe) = sampler::scripted_handle(
-                pending.lock().unwrap().take().expect("one actual session"),
-            );
-            observed.lock().unwrap().push(probe);
-            sampler
-        });
-        let rig = AcpTestRig::start_with_factory(
-            flavor,
-            ServerLimits::default(),
-            Arc::new(factory),
-            home,
+/// Unknown-session cancellation must neither target the active owner nor add a
+/// response to this notification. The following real reply is the input barrier;
+/// the complete ledger is checked again after EOF, not after a quiet timeout.
+pub(super) async fn unknown_session_cancel(flavor: ProtocolFlavor) {
+    let (blocked, started, release) = gated();
+    let mut scene = Scene::start(flavor, vec![blocked, done("NEXT_REAL_REPLY")]).await;
+    let session = scene.open().await;
+    let missing = "task7-absent-session";
+    assert!(scene.rig.gateway().lifecycle().session(missing).is_none());
+    let id = RpcId::String("task7-running-turn".into());
+    let start = scene.rig.trace().frames.len();
+    scene
+        .begin(
+            &id,
+            "session/prompt",
+            prompt(&session, "UNKNOWN_CANCEL_INPUT"),
         )
         .await;
-        let mut scene = Self {
-            rig,
-            flavor,
-            probes,
-            ledger: RpcLedger::default(),
-            received: 0,
-            sequence: 0,
-            sent: Vec::new(),
-            written: Vec::new(),
-        };
-        let params = match flavor {
-            ProtocolFlavor::V1 => {
-                json!({"protocolVersion":1,"clientInfo":{"name":"prompt-cancel-evidence","version":"1"},"clientCapabilities":{}})
-            }
-            ProtocolFlavor::V2 => {
-                json!({"protocolVersion":2,"info":{"name":"prompt-cancel-evidence","version":"1"},"capabilities":{}})
-            }
-        };
-        let initialized = scene.call("initialize", params).await;
-        assert_eq!(initialized["result"]["protocolVersion"], flavor.version());
-        scene
-    }
-    fn ingest(&mut self) {
-        let trace = self.rig.trace();
-        for frame in &trace.frames[self.received..] {
-            self.ledger.observe(Direction::AgentToClient, frame.clone());
-        }
-        self.received = trace.frames.len();
-    }
-    async fn send(&mut self, frame: Value) {
-        self.rig.send_value(frame.clone()).await;
-        self.ledger.observe(Direction::ClientToAgent, frame.clone());
-        self.sent.push(frame);
-    }
-    async fn begin(&mut self, id: &RpcId, method: &str, params: Value) {
-        self.send(json!({"jsonrpc":"2.0","id":id.value(),"method":method,"params":params}))
-            .await;
-    }
-    async fn notify(&mut self, method: &str, params: Value) {
-        self.send(json!({"jsonrpc":"2.0","method":method,"params":params}))
-            .await;
-    }
-    async fn response(&mut self, id: &RpcId) -> Value {
-        let result = tokio::time::timeout(WAIT, async {
-            loop {
-                if let Some(response) = frames(&self.rig.trace().frames).into_iter().find(|frame| {
-                    frame.get("id") == Some(&id.value())
-                        && (frame.get("result").is_some() || frame.get("error").is_some())
-                }) {
-                    break response.clone();
-                }
-                self.rig.collect().await;
-                self.ingest();
-                assert!(!self.rig.trace().closed, "EOF waiting for typed {id:?}");
-            }
-        })
-        .await;
-        assert!(
-            result.is_ok(),
-            "typed response timeout id={id:?} trace={}",
-            json!(self.rig.trace().frames)
-        );
-        let response = result.unwrap();
-        self.ingest();
-        await_response_written(&self.rig.gateway(), id)
-            .await
-            .unwrap_or_else(|error| {
-                panic!("actual SDK Written id={id:?} response={response} error={error:?}")
-            });
-        let typed: agent_client_protocol_schema::v1::RequestId =
-            serde_json::from_value(id.value()).unwrap();
-        let key = agent_client_protocol::response_admit_key(&typed);
-        let control = self.rig.gateway().control();
-        let ticket = control
-            .admitted_response(&key)
-            .expect("same real typed ticket");
-        let flush = control.ticket_flush(ticket).expect("same physical flush");
-        self.written
-            .push(json!({"id":id.value(),"sdkKey":key,"ticket":ticket.id,"flush":flush}));
-        response
-    }
-    async fn call(&mut self, method: &str, params: Value) -> Value {
-        self.sequence += 1;
-        let id = RpcId::String(format!("prompt-cancel-{}", self.sequence));
-        self.begin(&id, method, params).await;
-        self.response(&id).await
-    }
-    async fn input_barrier(&mut self) {
-        // This locked SDK awaits dispatch_dispatch before reading the next frame
-        // (incoming_actor.rs). A real following reply therefore confirms that
-        // the preceding notification handler returned, not batch method order.
-        let reply = self.call("session/list", json!({})).await;
-        assert!(reply["result"]["sessions"].is_array(), "{reply}");
-    }
-    async fn open(&mut self) -> String {
-        let reply = self
-            .call("session/new", json!({"cwd":self.rig.cwd(),"mcpServers":[]}))
-            .await;
-        reply["result"]["sessionId"]
-            .as_str()
-            .expect("actual session")
-            .into()
-    }
-    fn probe(&self) -> ScriptedProbe {
-        let probes = self.probes.lock().unwrap();
-        assert_eq!(probes.len(), 1);
-        probes[0].clone()
-    }
-    fn path(&self, session: &str) -> PathBuf {
-        self.rig
-            .gateway()
-            .lifecycle()
-            .session(session)
-            .unwrap()
-            .handle()
-            .session_path()
-    }
-    async fn users(&self, session: &str, text: &str) -> usize {
-        let cell = self.rig.gateway().lifecycle().session(session).unwrap();
-        cell.handle()
-            .items()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|row| matches!(row, ConversationItem::User(user) if user.content == text))
-            .count()
-    }
-    async fn user_message_id(&self, session: &str, text: &str) -> String {
-        let cell = self.rig.gateway().lifecycle().session(session).unwrap();
-        let history = cell.handle().items().await.unwrap();
-        let user = history
-            .iter()
-            .find_map(|row| match row {
-                ConversationItem::User(user) if user.content == text => Some(user),
-                _ => None,
-            })
-            .expect("actual inserted user");
-        user.client_message
-            .as_ref()
-            .expect("durable client identity")
-            .message_id
-            .clone()
-    }
-    async fn idle(&mut self, session: &str, start: usize, reason: &str) -> Value {
-        let found = tokio::time::timeout(WAIT, async {
-            loop {
-                if let Some(frame) =
-                    frames(&self.rig.trace().frames[start..])
-                        .into_iter()
-                        .find(|frame| {
-                            frame["method"] == "session/update"
-                                && frame["params"]["sessionId"] == session
-                                && frame["params"]["update"]["sessionUpdate"] == "state_update"
-                                && frame["params"]["update"]["state"] == "idle"
-                        })
-                {
-                    break frame.clone();
-                }
-                self.rig.collect().await;
-                self.ingest();
-                assert!(!self.rig.trace().closed, "EOF before idle");
-            }
-        })
-        .await
-        .expect("actual idle notification");
-        assert_eq!(found["params"]["update"]["stopReason"], reason, "{found}");
-        // The complete specific idle frame was read from the actual client
-        // stream. notification_ticket() is only the global latest ticket; it
-        // cannot attribute a flush to this frame. Exact idle flush remains OPEN.
-        found
-    }
-    async fn owners_idle(&self, session: &str) {
-        let probe = self.probe();
-        tokio::time::timeout(WAIT, probe.wait_until_idle())
-            .await
-            .expect("actual sampler owner retired");
-        tokio::time::timeout(WAIT, async {
-            loop {
-                let gateway = self.rig.gateway();
-                let cell = gateway.lifecycle().session(session).unwrap();
-                // pending_prompt_leases is derived from running_turn, not an independent join.
-                if cell.handle().running_turn().is_none() && gateway.pending_prompt_leases() == 0 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("foreground owner retired after observed terminal frame");
-        assert_eq!(self.rig.gateway().pending_reverse_requests(), 0);
-    }
-    async fn successful_followup(&mut self, session: &str) {
-        let start = self.rig.trace().frames.len();
-        let result = self
-            .call("session/prompt", prompt(session, "NEXT_REAL_TURN"))
-            .await;
-        assert!(result.get("error").is_none(), "{result}");
-        if self.flavor == ProtocolFlavor::V1 {
-            assert_eq!(result["result"]["stopReason"], "end_turn");
-        } else {
-            assert!(result["result"]["messageId"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty()));
-            self.idle(session, start, "end_turn").await;
-        }
-        self.owners_idle(session).await;
-        assert_eq!(self.users(session, "NEXT_REAL_TURN").await, 1);
-    }
-    async fn finish(mut self, session: &str, persisted: &[(&str, usize)]) {
-        let path = self.path(session);
-        let closed = self
-            .call("session/close", json!({"sessionId":session}))
-            .await;
-        assert!(closed.get("result").is_some(), "{closed}");
-        assert_eq!(self.rig.session_count(), 0);
-        let jsonl = std::fs::read_to_string(path).unwrap();
-        let rows = jsonl
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        for (body, count) in persisted {
-            assert_eq!(
-                rows.iter()
-                    .filter(|row| row["type"] == "user" && row["content"] == *body)
-                    .count(),
-                *count,
-                "actual closed JSONL user body={body}"
-            );
-        }
-        self.rig.close_client().await;
-        tokio::time::timeout(WAIT, async {
-            while !self.rig.trace().closed {
-                self.rig.collect().await;
-                self.ingest();
-            }
-        })
-        .await
-        .expect("actual peer EOF");
-        self.ingest();
-        let control = self.rig.gateway().control();
-        let termination = tokio::time::timeout(WAIT, control.wait_termination())
-            .await
-            .expect("actual SDK termination");
+    entered(&started).await;
+    let receipt = if flavor == ProtocolFlavor::V2 {
+        let receipt = scene.response(&id).await;
         assert_eq!(
-            termination,
-            agent_client_protocol::TransportTermination::Closed
+            receipt["result"]["messageId"],
+            scene
+                .user_message_id(&session, "UNKNOWN_CANCEL_INPUT")
+                .await
         );
-        self.ledger.validate().unwrap();
-        println!(
-            "UNREGISTERED_PROMPT_CANCEL_EVIDENCE={}",
-            json!({
-                "version":self.flavor.version(),"connection":format!("{:?}",self.rig.gateway().connection_id()),
-                "clientToAgent":self.sent,"agentToClient":self.rig.trace().frames,"responseWritten":self.written,
-                "closedJsonlUsers":persisted,"samplerSubmits":self.probe().submits.load(Ordering::SeqCst),
-                "pendingPromptLeases":self.rig.gateway().pending_prompt_leases(),
-                "pendingReverseRequests":self.rig.gateway().pending_reverse_requests(),
-                "matrixComplete":false
-            })
+        Some(receipt)
+    } else {
+        None
+    };
+    scene
+        .notify("session/cancel", json!({"sessionId":missing}))
+        .await;
+    scene.input_barrier().await;
+    assert!(scene.rig.gateway().lifecycle().session(missing).is_none());
+    assert_eq!(scene.rig.session_count(), 1);
+    assert!(scene
+        .rig
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .unwrap()
+        .handle()
+        .running_turn()
+        .is_some());
+    assert_eq!(scene.rig.sampler_counts().active_requests, 1);
+    assert_eq!(scene.rig.sampler_counts().submits, 1);
+    assert_eq!(scene.users(&session, "UNKNOWN_CANCEL_INPUT").await, 1);
+    release.notify_one();
+    if flavor == ProtocolFlavor::V1 {
+        assert_eq!(
+            scene.response(&id).await["result"]["stopReason"],
+            "end_turn"
         );
+    } else {
+        scene.idle(&session, start, "end_turn").await;
+        assert_eq!(scene.response(&id).await, receipt.unwrap());
     }
+    scene.owners_idle(&session).await;
+    scene.successful_followup(&session).await;
+    assert_eq!(scene.rig.sampler_counts().submits, 2);
+    scene
+        .finish(
+            &session,
+            &[("UNKNOWN_CANCEL_INPUT", 1), ("NEXT_REAL_TURN", 1)],
+        )
+        .await;
 }
 
-fn frames(input: &[Value]) -> Vec<&Value> {
-    let mut result = Vec::new();
-    for frame in input {
-        if let Some(batch) = frame.as_array() {
-            result.extend(frames(batch));
-        } else {
-            result.push(frame);
-        }
-    }
-    result
-}
-fn prompt(session: &str, body: &str) -> Value {
-    json!({"sessionId":session,"prompt":[{"type":"text","text":body}]})
-}
-fn done(text: &str) -> ScriptedResponse {
-    ScriptedResponse::Events(completed(text))
-}
-fn completed(text: &str) -> Vec<SamplingEvent> {
-    let mut response = ConversationResponse::assistant(text, vec![]);
-    response.stop_reason = Some(StopReason::Stop);
-    vec![
-        SamplingEvent::TextDelta {
-            request_id: String::new(),
-            text: text.into(),
-        },
-        SamplingEvent::Completed {
-            request_id: String::new(),
-            response,
-        },
-    ]
-}
-fn gated() -> (ScriptedResponse, Arc<Notify>, Arc<Notify>) {
-    let started = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    (
-        ScriptedResponse::Gated {
-            started: started.clone(),
-            release: release.clone(),
-            events: completed("GATED_REAL_REPLY"),
-        },
-        started,
-        release,
-    )
-}
-async fn entered(started: &Notify) {
-    tokio::time::timeout(WAIT, started.notified())
-        .await
-        .expect("actual scripted sampler accepted turn");
-}
-
-pub async fn accepted_turn_cancel(flavor: ProtocolFlavor) {
+pub(super) async fn accepted_turn_cancel(flavor: ProtocolFlavor) {
     let (blocked, started, release) = gated();
     let mut scene = Scene::start(flavor, vec![blocked, done("NEXT_REAL_REPLY")]).await;
     let session = scene.open().await;
@@ -389,7 +111,7 @@ pub async fn accepted_turn_cancel(flavor: ProtocolFlavor) {
         .handle()
         .running_turn()
         .is_some());
-    assert_eq!(scene.probe().active_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(scene.rig.sampler_counts().active_requests, 1);
     assert_eq!(scene.users(&session, "ACCEPTED_CANCEL_INPUT").await, 1);
     let receipt = if flavor == ProtocolFlavor::V2 {
         let receipt = scene.response(&id).await;
@@ -434,7 +156,7 @@ pub async fn accepted_turn_cancel(flavor: ProtocolFlavor) {
     assert_eq!(scene.rig.cancel_count(), cancels + 1);
     assert_eq!(scene.rig.gateway().pending_prompt_leases(), 0);
     scene.successful_followup(&session).await;
-    assert_eq!(scene.probe().submits.load(Ordering::SeqCst), 2);
+    assert_eq!(scene.rig.sampler_counts().submits, 2);
     scene
         .finish(
             &session,
@@ -443,92 +165,7 @@ pub async fn accepted_turn_cancel(flavor: ProtocolFlavor) {
         .await;
 }
 
-pub async fn before_insert() {
-    let mut scene = Scene::start(ProtocolFlavor::V2, vec![done("NEXT_REAL_REPLY")]).await;
-    let session = scene.open().await;
-    let id = RpcId::Number(i64::MIN);
-    // Existing SDK batch cancellation seam; no claim of arbitrary batch method order.
-    scene.send(json!([
-        {"jsonrpc":"2.0","id":id.value(),"method":"session/prompt","params":prompt(&session,"MUST_NOT_BE_INSERTED")},
-        {"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":id.value()}}
-    ])).await;
-    let rejected = scene.response(&id).await;
-    assert_eq!(rejected["error"]["code"], -32800, "{rejected}");
-    assert_eq!(scene.users(&session, "MUST_NOT_BE_INSERTED").await, 0);
-    assert_eq!(scene.probe().submits.load(Ordering::SeqCst), 0);
-    scene.owners_idle(&session).await;
-    scene.successful_followup(&session).await;
-    scene
-        .finish(
-            &session,
-            &[("MUST_NOT_BE_INSERTED", 0), ("NEXT_REAL_TURN", 1)],
-        )
-        .await;
-}
-
-struct ReleasePrefix(chat::client_insert_fault::PrefixPause);
-impl Drop for ReleasePrefix {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
-pub async fn after_commit() {
-    let (blocked, started, release) = gated();
-    let mut scene = Scene::start(ProtocolFlavor::V2, vec![blocked, done("NEXT_REAL_REPLY")]).await;
-    let session = scene.open().await;
-    let pause = ReleasePrefix(chat::client_insert_fault::arm_prefix_pause(
-        &scene.path(&session),
-    ));
-    let id = RpcId::Number(i64::MAX);
-    let start = scene.rig.trace().frames.len();
-    scene
-        .begin(
-            &id,
-            "session/prompt",
-            prompt(&session, "COMMITTED_RPC_CANCEL"),
-        )
-        .await;
-    tokio::time::timeout(WAIT, pause.0.wait_entered())
-        .await
-        .expect("real persisted prefix before response");
-    scene
-        .notify("$/cancel_request", json!({"requestId":id.value()}))
-        .await;
-    scene.input_barrier().await;
-    pause.0.release();
-    let receipt = scene.response(&id).await;
-    assert!(
-        receipt["result"]["messageId"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty()),
-        "{receipt}"
-    );
-    entered(&started).await;
-    assert_eq!(scene.probe().active_requests.load(Ordering::SeqCst), 1);
-    assert_eq!(scene.users(&session, "COMMITTED_RPC_CANCEL").await, 1);
-    assert_eq!(
-        receipt["result"]["messageId"],
-        scene
-            .user_message_id(&session, "COMMITTED_RPC_CANCEL")
-            .await
-    );
-    scene
-        .notify("session/cancel", json!({"sessionId":session}))
-        .await;
-    scene.idle(&session, start, "cancelled").await;
-    scene.owners_idle(&session).await;
-    release.notify_one();
-    scene.successful_followup(&session).await;
-    scene
-        .finish(
-            &session,
-            &[("COMMITTED_RPC_CANCEL", 1), ("NEXT_REAL_TURN", 1)],
-        )
-        .await;
-}
-
-pub async fn v1_rpc_cancel() {
+pub(super) async fn v1_rpc_cancel() {
     let (blocked, started, release) = gated();
     let mut scene = Scene::start(ProtocolFlavor::V1, vec![blocked, done("NEXT_REAL_REPLY")]).await;
     let session = scene.open().await;
@@ -569,30 +206,515 @@ pub async fn v1_rpc_cancel() {
         .await;
 }
 
-fn route() -> shell::RouteSnapshot {
-    shell::RouteSnapshot {
-        route_name: "local".into(),
-        model_id: "prompt-cancel-fixture".into(),
-        endpoint: EndpointUpdate {
-            base_url: "http://127.0.0.1:9/v1".into(),
-            api_key: None,
-            api_backend: protocol::ApiBackend::ChatCompletions,
-            auth_scheme: protocol::AuthScheme::None,
-            headers: vec![],
-            query_params: vec![],
-            model: "prompt-cancel-fixture".into(),
-            context_window: 32_000,
-            max_completion_tokens: 4_000,
-            context_window_overridden: true,
-            max_completion_tokens_overridden: true,
-            model_discovery: false,
-            models_url: None,
-            models_inherit_request_config: false,
-            include_stream_options: false,
-            accepts_images: false,
-        },
-        reasoning: false,
-        startup_thinking: None,
-        thinking_map: Default::default(),
+// Method resolution checks the externally callable API, not source spelling.
+// A public inherent probe() wins over this harmless fallback and exposes its
+// actual return type. Once that escape hatch is removed only this marker exists.
+pub(super) async fn probe_is_private() {
+    struct PrivateProbe;
+    trait NoPublicProbe {
+        fn probe(&self) -> PrivateProbe {
+            PrivateProbe
+        }
     }
+    impl NoPublicProbe for PromptRig {}
+    let mut scene = Scene::start(ProtocolFlavor::V1, vec![]).await;
+    let session = scene.open().await;
+    let returned = scene.rig.probe();
+    assert_eq!(
+        std::any::type_name_of_val(&returned),
+        std::any::type_name::<PrivateProbe>(),
+        "PromptRig must not expose the mutable sampler probe"
+    );
+    scene.finish(&session, &[]).await;
+}
+
+pub(super) async fn successful_v1_identity_controls() {
+    let (mut scene, mut case) = successful_v1_scene(success_script()).await;
+    close_success(&mut scene, &mut case).await;
+    for id in [RpcId::String("701".into()), case.followup.clone()] {
+        let mut wrong = case.clone();
+        wrong.id = id;
+        assert!(
+            Observed::prompt_success_written(&scene.rig, &scene.ledger, wrong)
+                .await
+                .is_err()
+        );
+    }
+    let mut wrong = case.clone();
+    wrong.session = "success-absent-session".into();
+    assert!(
+        Observed::prompt_success_written(&scene.rig, &scene.ledger, wrong)
+            .await
+            .is_err()
+    );
+    let mut wrong = case.clone();
+    wrong.method.version = 2;
+    assert!(matches!(
+        Observed::prompt_success_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongProtocolFlavor)
+    ));
+    let (mut other_scene, mut other_case) = successful_v1_scene(success_script()).await;
+    close_success(&mut other_scene, &mut other_case).await;
+    let mut wrong = case.clone();
+    wrong.before = other_case.before;
+    assert!(matches!(
+        Observed::prompt_success_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongConnection)
+    ));
+    finish_success(other_scene, &other_case.session).await;
+    Observed::prompt_success_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn successful_v1_missing_history_control(kind: &str) {
+    let (mut scene, mut case) = successful_v1_scene(success_script()).await;
+    let path = scene.path(&case.session);
+    close_success(&mut scene, &mut case).await;
+    let original = std::fs::read(&path).unwrap();
+    let stripped = std::str::from_utf8(&original)
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            row["type"] != kind
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, stripped).unwrap();
+    let rejected = Observed::prompt_success_written(&scene.rig, &scene.ledger, case.clone()).await;
+    std::fs::write(&path, original).unwrap();
+    assert!(matches!(rejected,
+        Err(crate::method_executor::EvidenceError::WrongEffect { effect, .. })
+            if effect == "PromptSucceeded"
+    ));
+    Observed::prompt_success_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn successful_v1_sampler_snapshot_control() {
+    let (mut scene, mut case) = successful_v1_scene(success_script()).await;
+    close_success(&mut scene, &mut case).await;
+    assert!(PromptSuccessSnapshot::sampler_effect_matches(
+        &case.before,
+        &case.after,
+        &case.followup_after
+    ));
+    assert!(
+        !PromptSuccessSnapshot::sampler_effect_matches(
+            &case.before,
+            &case.before,
+            &case.followup_after
+        ),
+        "a genuine no-submit snapshot cannot prove the completed sampler effect"
+    );
+    Observed::prompt_success_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn successful_v1_unfinished_owner_control() {
+    let (blocked, started, release) = gated();
+    let mut script = success_script();
+    script.push(blocked);
+    let (mut scene, case) = successful_v1_scene(script).await;
+    let pending = RpcId::String("success-unfinished-owner".into());
+    scene
+        .begin(
+            &pending,
+            "session/prompt",
+            prompt(&case.session, "OWNER_CONTROL_INPUT"),
+        )
+        .await;
+    entered(&started).await;
+    assert_eq!(scene.rig.sampler_counts().active_requests, 1);
+    let rejected = Observed::prompt_success_written(&scene.rig, &scene.ledger, case.clone()).await;
+    release.notify_one();
+    assert_eq!(
+        scene.response(&pending).await["result"]["stopReason"],
+        "end_turn"
+    );
+    scene.owners_idle(&case.session).await;
+    assert!(matches!(
+        rejected,
+        Err(crate::method_executor::EvidenceError::UnsettledBoundary)
+    ));
+    scene
+        .finish(&case.session, &[("OWNER_CONTROL_INPUT", 1)])
+        .await;
+}
+
+pub(super) async fn successful_v2_prompt_identity_controls() {
+    let (scene, case) = shared::busy_v2_fork_scene().await;
+    for id in [
+        RpcId::String("1701".into()),
+        case.id.clone(),
+        case.followup.clone(),
+    ] {
+        let mut wrong = case.clone();
+        wrong.admission = id;
+        assert!(
+            Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, wrong)
+                .await
+                .is_err()
+        );
+    }
+    let mut wrong = case.clone();
+    wrong.session = "prompt-absent-session".into();
+    assert!(
+        Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, wrong)
+            .await
+            .is_err()
+    );
+    let mut wrong = case.clone();
+    wrong.method.version = 1;
+    assert!(matches!(
+        Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongProtocolFlavor)
+    ));
+    let (other, other_case) = shared::busy_v2_fork_scene().await;
+    let mut wrong = case.clone();
+    wrong.before = other_case.before.clone();
+    assert!(matches!(
+        Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongConnection)
+    ));
+    finish_success(other, &other_case.session).await;
+    Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn successful_v2_prompt_written_attribution_controls() {
+    let (scene, pending, controls) = shared::begin_busy_v2_fork_with_controls(true).await;
+    let (unobserved, other_written) = controls.expect("real pre-fork observations");
+    let (mut scene, mut case) = shared::complete_busy_v2_fork(scene, pending).await;
+    shared::retire_busy_v2_fork(&mut scene, &mut case).await;
+    for before in [unobserved, other_written] {
+        let mut wrong = case.clone();
+        wrong.before = before;
+        assert!(matches!(
+            Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, wrong).await,
+            Err(crate::method_executor::EvidenceError::WrittenNotConfirmed)
+        ));
+    }
+    Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn successful_v2_prompt_live_assistant_boundary_control() {
+    let (scene, pending) = shared::begin_busy_v2_fork().await;
+    assert!(pending.before.ready(true) && pending.after.ready(true));
+    // The sampler gate is still held and both immutable snapshots were taken
+    // by this actual rig. Call the live guard itself, before the fork validator.
+    assert!(
+        !crate::method_executor::busy_v2_prompt_live_assistant_matches(
+            &scene.rig,
+            &pending.before,
+            &pending.after,
+        )
+    );
+    let (mut scene, mut case) = shared::complete_busy_v2_fork(scene, pending).await;
+    shared::retire_busy_v2_fork(&mut scene, &mut case).await;
+    // The very same guard now sees the real completed same-session windows.
+    assert!(
+        crate::method_executor::busy_v2_prompt_live_assistant_matches(
+            &scene.rig,
+            &case.after,
+            &case.completed,
+        )
+    );
+    assert!(
+        crate::method_executor::busy_v2_prompt_live_assistant_matches(
+            &scene.rig,
+            &case.completed,
+            &case.next,
+        )
+    );
+    // These are synthetic sensitivity controls: copy the real trace and remove
+    // only its unique matching assistant frame; the rig/ledger stay unchanged.
+    assert_eq!(
+        crate::method_executor::busy_v2_prompt_live_assistant_removed_frame_control(
+            &scene.rig,
+            &case.after,
+            &case.completed,
+        ),
+        Some(true),
+        "synthetic removal of the unique first-turn assistant frame must be rejected"
+    );
+    assert_eq!(
+        crate::method_executor::busy_v2_prompt_live_assistant_removed_frame_control(
+            &scene.rig,
+            &case.completed,
+            &case.next,
+        ),
+        Some(true),
+        "synthetic removal of the unique follow-up assistant frame must be rejected"
+    );
+    Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn successful_v2_prompt_unfinished_owner_control() {
+    let (scene, case) = shared::busy_v2_fork_scene().await;
+    let mut wrong = case.clone();
+    // This is the real sampler-gated owner before completion, not a fabricated
+    // state or a claim that the already admitted response was not Written.
+    wrong.completed = case.after.clone();
+    assert!(matches!(
+        Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongEffect { effect, .. })
+            if effect == "BusyForkRejected"
+    ));
+    Observed::busy_v2_prompt_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn busy_v2_fork_identity_controls() {
+    let (scene, case) = shared::busy_v2_fork_scene().await;
+    for id in [
+        RpcId::String("1702".into()),
+        case.admission.clone(),
+        case.followup.clone(),
+    ] {
+        let mut wrong = case.clone();
+        wrong.id = id;
+        assert!(
+            Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong)
+                .await
+                .is_err()
+        );
+    }
+    let mut wrong = case.clone();
+    wrong.admission = RpcId::String("1701".into());
+    assert!(
+        Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong)
+            .await
+            .is_err()
+    );
+    let mut wrong = case.clone();
+    wrong.session = "busy-fork-absent-session".into();
+    assert!(
+        Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong)
+            .await
+            .is_err()
+    );
+    let mut wrong = case.clone();
+    wrong.method.version = 1;
+    assert!(matches!(
+        Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongProtocolFlavor)
+    ));
+    let (other, other_case) = shared::busy_v2_fork_scene().await;
+    let mut wrong = case.clone();
+    wrong.before = other_case.before;
+    assert!(matches!(
+        Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongConnection)
+    ));
+    finish_success(other, &other_case.session).await;
+    Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn busy_v2_fork_completed_owner_control() {
+    let (scene, case) = shared::busy_v2_fork_scene().await;
+    let mut wrong = case.clone();
+    wrong.after = case.completed.clone();
+    assert!(
+        matches!(Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongEffect { effect, .. }) if effect == "BusyForkOwner"),
+        "genuine completed owner must reach the busy preservation guard"
+    );
+    Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn busy_v2_fork_changed_sidecar_control() {
+    let (scene, pending) = shared::begin_busy_v2_fork().await;
+    let mut file =
+        RestoreBusyForkFile::capture(scene.path(&pending.session).with_extension("config.json"));
+    let changed = b"{\"mode\":\"Default\",\"compact_threshold\":7}\n";
+    assert!(file.original.as_deref() != Some(changed.as_slice()));
+    std::fs::write(&file.path, changed).unwrap();
+    let changed_after =
+        shared::busy_snapshot(&scene, &pending.session, Some(&pending.id), true).await;
+    file.restore()
+        .expect("restore actual sidecar bytes or absence");
+    let (mut scene, mut case) = shared::complete_busy_v2_fork(scene, pending).await;
+    shared::retire_busy_v2_fork(&mut scene, &mut case).await;
+    let mut wrong = case.clone();
+    wrong.after = changed_after;
+    assert!(
+        matches!(Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongEffect { effect, .. }) if effect == "BusyForkConfig")
+    );
+    Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn busy_v2_fork_missing_durable_user_control() {
+    let (scene, pending) = shared::begin_busy_v2_fork().await;
+    let mut file = RestoreBusyForkFile::capture(scene.path(&pending.session));
+    let original = file.original.as_ref().expect("actual durable history");
+    let stripped = std::str::from_utf8(original)
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            row["type"] != "user"
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(stripped.as_bytes() != original);
+    std::fs::write(&file.path, stripped).unwrap();
+    let changed_after =
+        shared::busy_snapshot(&scene, &pending.session, Some(&pending.id), true).await;
+    file.restore()
+        .expect("restore actual JSONL before releasing sampler gate");
+    let (mut scene, mut case) = shared::complete_busy_v2_fork(scene, pending).await;
+    shared::retire_busy_v2_fork(&mut scene, &mut case).await;
+    let mut wrong = case.clone();
+    wrong.after = changed_after;
+    assert!(
+        matches!(Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongEffect { effect, .. }) if effect == "BusyForkHistory")
+    );
+    Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn busy_v2_fork_written_attribution_controls() {
+    let (scene, pending) = shared::begin_busy_v2_fork().await;
+    // Real state with an omitted observation, then the real admission's Written;
+    // neither is invented or a claim that the fork response was not flushed.
+    let unobserved = shared::busy_snapshot(&scene, &pending.session, None, true).await;
+    let wrong_response =
+        shared::busy_snapshot(&scene, &pending.session, Some(&pending.admission), true).await;
+    let (mut scene, mut case) = shared::complete_busy_v2_fork(scene, pending).await;
+    shared::retire_busy_v2_fork(&mut scene, &mut case).await;
+    for after in [unobserved, wrong_response] {
+        let mut wrong = case.clone();
+        wrong.after = after;
+        assert!(matches!(
+            Observed::busy_fork_written(&scene.rig, &scene.ledger, wrong).await,
+            Err(crate::method_executor::EvidenceError::WrittenNotConfirmed)
+        ));
+    }
+    Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn busy_v2_fork_live_private_recorder_control() {
+    let (scene, pending) = shared::begin_busy_v2_fork().await;
+    let (mut scene, mut case) = shared::complete_busy_v2_fork(scene, pending).await;
+    // Actual closed connection/session, but the whole private recorder is still
+    // alive. Its retained RequestPayload owners have not been manually cleared.
+    assert!(
+        matches!(Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone()).await,
+        Err(crate::method_executor::EvidenceError::WrongEffect { effect, .. }) if effect == "BusyForkObserver")
+    );
+    shared::retire_busy_v2_fork(&mut scene, &mut case).await;
+    Observed::busy_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .unwrap();
+    finish_success(scene, &case.session).await;
+}
+
+pub(super) async fn busy_v1_fork_real_dimension() {
+    let (scene, case) = shared::busy_v1_fork_scene().await;
+    let observed = Observed::busy_v1_fork_written(&scene.rig, &scene.ledger, case.clone())
+        .await
+        .expect("real v1 busy fork registers");
+    let manifest: Value =
+        serde_json::from_str(include_str!("../fixtures/method_manifest.json")).unwrap();
+    let mut coverage = crate::method_executor::ExecutionCoverage::from_manifest(&manifest);
+    coverage.register(case.method.clone());
+    coverage.record(observed).unwrap();
+    use crate::method_executor::{Dimension, MethodKey};
+    let v2 = MethodKey::new(2, "agent", "session/fork", "request");
+    coverage.register(v2.clone());
+    for dimension in [
+        Dimension::Success,
+        Dimension::InvalidParams,
+        Dimension::UnknownResource,
+        Dimension::IllegalState,
+        Dimension::Cancel,
+        Dimension::Capability,
+        Dimension::Security,
+        Dimension::ZeroResponse,
+    ] {
+        assert_eq!(
+            coverage.has_dimension(&case.method, dimension),
+            dimension == Dimension::IllegalState
+        );
+        assert!(!coverage.has_dimension(&v2, dimension));
+    }
+    for id in [
+        RpcId::String("1702".into()),
+        case.admission.clone(),
+        case.followup.clone(),
+    ] {
+        let mut wrong = case.clone();
+        wrong.id = id;
+        assert!(
+            Observed::busy_v1_fork_written(&scene.rig, &scene.ledger, wrong)
+                .await
+                .is_err()
+        );
+    }
+    let mut wrong = case.clone();
+    wrong.method.version = 2;
+    assert!(matches!(
+        Observed::busy_v1_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongProtocolFlavor)
+    ));
+    assert!(matches!(
+        Observed::busy_v1_completed_owner_control(&scene.rig, &scene.ledger, case.clone()).await,
+        Err(crate::method_executor::EvidenceError::WrongEffect { effect, .. }) if effect == "BusyForkOwner"
+    ));
+    let mut wrong = case.clone();
+    wrong.before = case.completed.clone();
+    assert!(matches!(
+        Observed::busy_v1_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::LiveSequenceNotProven)
+    ));
+    let (other, other_case) = shared::busy_v1_fork_scene().await;
+    let mut wrong = case.clone();
+    wrong.before = other_case.before.clone();
+    assert!(matches!(
+        Observed::busy_v1_fork_written(&scene.rig, &scene.ledger, wrong).await,
+        Err(crate::method_executor::EvidenceError::WrongConnection)
+    ));
+    finish_success(other, &other_case.session).await;
+    let (v2, v2_case) = shared::busy_v2_fork_scene().await;
+    assert!(matches!(
+        Observed::busy_v1_fork_written(&v2.rig, &v2.ledger, v2_case.clone()).await,
+        Err(crate::method_executor::EvidenceError::WrongProtocolFlavor)
+    ));
+    finish_success(v2, &v2_case.session).await;
+    finish_success(scene, &case.session).await;
 }

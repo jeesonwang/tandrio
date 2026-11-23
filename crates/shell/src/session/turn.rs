@@ -1150,7 +1150,8 @@ pub(crate) async fn process_conversation_turn(
                     }
                 };
             let event = SessionEvent::OutputBarrier { receipt };
-            match ctx.events.prepare_event(event) {
+            let mut failure = None;
+            match ctx.events.prepare_event(event, &mut failure) {
                 Ok(prepared) => Some((prepared, received)),
                 Err(_) => {
                     fail_content_budget(&ctx, &cancel);
@@ -1171,7 +1172,11 @@ pub(crate) async fn process_conversation_turn(
         match batch {
             ToolBatch::Continue => {
                 if let Some((prepared, received)) = output_barrier {
-                    if prepared.send().is_err() {
+                    let send_failed = {
+                        let mut failure = None;
+                        prepared.send(&mut failure).is_err()
+                    };
+                    if send_failed {
                         return TurnOutcome::Error {
                             message: "output delivery was not confirmed".into(),
                         };
@@ -1453,14 +1458,17 @@ fn deliver_session(
     event: SessionEvent,
     reservations: Vec<protocol::ContentReservation>,
 ) -> Option<SampleOut> {
+    let mut failure = None;
     let sent = if reservations.is_empty() {
-        events.send(event)
+        events
+            .send(event)
+            .map_err(|error| error.store(&mut failure))
     } else {
-        events.send_with_reservations(event, reservations)
+        events.send_with_reservations(event, reservations, &mut failure)
     };
     match sent {
         Ok(()) => None,
-        Err(super::events::SessionSendError::Budget(_)) => {
+        Err(error) if error.is_budget() => {
             events.note_budget_failure();
             sampler.cancel(request_id);
             cancel.cancel();
@@ -1468,11 +1476,9 @@ fn deliver_session(
                 message: "content budget exceeded".into(),
             }))
         }
-        Err(super::events::SessionSendError::Closed(_)) => {
-            Some(SampleOut::Outcome(TurnOutcome::Error {
-                message: "session event channel closed".into(),
-            }))
-        }
+        Err(_) => Some(SampleOut::Outcome(TurnOutcome::Error {
+            message: "session event channel closed".into(),
+        })),
     }
 }
 

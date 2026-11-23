@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use protocol::{ApiBackend, ConversationItem, ConversationRequest};
 
 // Token estimates intentionally stay lightweight and provider-independent. Keep
@@ -36,9 +38,7 @@ pub fn estimate_request_token_budget(request: &ConversationRequest) -> RequestTo
     for tool in &request.tools {
         estimate.add_text(&tool.name);
         estimate.add_text(&tool.description);
-        if let Ok(parameters) = serde_json::to_string(&tool.parameters) {
-            estimate.add_text(&parameters);
-        }
+        estimate.add_json(&tool.parameters);
     }
     estimate.finish()
 }
@@ -109,7 +109,50 @@ struct TokenEstimateBuilder {
 
 const IMAGE_ESTIMATE_CHARS: usize = 24_000;
 
+// This sink is only used with serde_json, whose complete output is valid UTF-8.
+// A non-ASCII scalar starts at a non-continuation byte, even when a write ends
+// in the middle of that scalar. Individual write buffers need not be valid UTF-8.
+#[derive(Default)]
+struct JsonTokenCounter {
+    bytes: usize,
+    ascii_chars: u64,
+    non_ascii_chars: u64,
+}
+
+impl Write for JsonTokenCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        for &byte in buf {
+            if byte.is_ascii() {
+                self.ascii_chars = self.ascii_chars.saturating_add(1);
+            } else if byte & 0xc0 != 0x80 {
+                self.non_ascii_chars = self.non_ascii_chars.saturating_add(1);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl TokenEstimateBuilder {
+    fn add_json<T: serde::Serialize + ?Sized>(&mut self, value: &T) {
+        let mut count = JsonTokenCounter::default();
+        if serde_json::to_writer(&mut count, value).is_ok() {
+            self.add_json_count(count);
+        }
+    }
+
+    fn add_json_count(&mut self, count: JsonTokenCounter) {
+        self.bytes = self.bytes.saturating_add(count.bytes);
+        self.conservative_tokens = self
+            .conservative_tokens
+            .saturating_add(count.ascii_chars.saturating_add(3).saturating_div(4))
+            .saturating_add(count.non_ascii_chars.saturating_mul(2));
+    }
+
     fn add_item(&mut self, item: &ConversationItem) {
         match item {
             ConversationItem::System(item) => self.add_text(&item.content),
@@ -194,6 +237,157 @@ mod tests {
             vec![ConversationItem::user(content)],
             vec![],
         )
+    }
+
+    #[test]
+    fn json_count_matches_independent_string_estimates() {
+        let schemas = [
+            serde_json::json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+            serde_json::json!({"描述": "中文😀é"}),
+            serde_json::json!({"escaped": "quote: \" slash: \\ newline:\n tab:\t control:\u{0001}"}),
+            serde_json::json!(null),
+        ];
+        for schema in schemas {
+            let mut expected = TokenEstimateBuilder::default();
+            expected.add_text(&serde_json::to_string(&schema).unwrap());
+            let mut actual = TokenEstimateBuilder::default();
+            actual.add_json(&schema);
+            assert_eq!(actual.bytes, expected.bytes, "{schema:?}");
+            assert_eq!(
+                actual.conservative_tokens, expected.conservative_tokens,
+                "{schema:?}"
+            );
+            assert_eq!(actual.finish(), expected.finish(), "{schema:?}");
+        }
+    }
+
+    #[test]
+    fn each_tool_schema_rounds_ascii_independently() {
+        let mut request = request(String::new());
+        request.tools = vec![
+            protocol::ToolSpec {
+                name: String::new(),
+                description: String::new(),
+                parameters: serde_json::json!(0),
+            },
+            protocol::ToolSpec {
+                name: String::new(),
+                description: String::new(),
+                parameters: serde_json::json!(0),
+            },
+        ];
+        // Each "0" rounds to one token, whereas their combined bytes round to one.
+        let mut reference = TokenEstimateBuilder::default();
+        for tool in &request.tools {
+            reference.add_text(&tool.name);
+            reference.add_text(&tool.description);
+            reference.add_text(&serde_json::to_string(&tool.parameters).unwrap());
+        }
+        let actual = estimate_request_token_budget(&request);
+        assert_eq!(actual, reference.finish());
+        assert_eq!(actual.conservative_input_tokens(), 2);
+        assert_eq!(actual.input_tokens(), 1);
+    }
+
+    #[test]
+    fn json_counter_accepts_every_byte_chunk_boundary() {
+        let schema = serde_json::json!({"中文😀": "é\n\"\\a"});
+        let serialized = serde_json::to_string(&schema).unwrap();
+        let mut reference = TokenEstimateBuilder::default();
+        reference.add_text(&serialized);
+        let expected = reference.finish();
+        for chunk_size in 1..=serialized.len() {
+            let mut counter = JsonTokenCounter::default();
+            for chunk in serialized.as_bytes().chunks(chunk_size) {
+                counter.write_all(chunk).unwrap();
+            }
+            let mut actual = TokenEstimateBuilder::default();
+            actual.add_json_count(counter);
+            assert_eq!(actual.finish(), expected, "chunk size {chunk_size}");
+        }
+        // Also exercise every possible two-part split, including inside UTF-8 scalars.
+        for split in 0..=serialized.len() {
+            let mut counter = JsonTokenCounter::default();
+            counter.write_all(&serialized.as_bytes()[..split]).unwrap();
+            counter.write_all(&serialized.as_bytes()[split..]).unwrap();
+            assert_eq!(counter.bytes, serialized.len());
+            assert_eq!(
+                counter.ascii_chars,
+                serialized.chars().filter(char::is_ascii).count() as u64
+            );
+            assert_eq!(
+                counter.non_ascii_chars,
+                serialized.chars().filter(|c| !c.is_ascii()).count() as u64
+            );
+        }
+    }
+
+    #[test]
+    fn failed_json_serialization_does_not_change_estimate() {
+        struct FailsAfterPrefix;
+        impl serde::Serialize for FailsAfterPrefix {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: serde::Serializer,
+            {
+                use serde::ser::SerializeSeq;
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element("中")?;
+                Err(serde::ser::Error::custom("synthetic failure"))
+            }
+        }
+        let mut estimate = TokenEstimateBuilder::default();
+        estimate.add_text("existing😀");
+        let before = (estimate.bytes, estimate.conservative_tokens);
+        let mut partial = JsonTokenCounter::default();
+        assert!(serde_json::to_writer(&mut partial, &FailsAfterPrefix).is_err());
+        assert!(partial.bytes > 0);
+        estimate.add_json(&FailsAfterPrefix);
+        assert_eq!((estimate.bytes, estimate.conservative_tokens), before);
+    }
+
+    #[test]
+    fn json_counts_and_builder_saturate_like_text_estimates() {
+        let mut counter = JsonTokenCounter {
+            bytes: usize::MAX - 1,
+            ascii_chars: u64::MAX - 1,
+            non_ascii_chars: u64::MAX - 1,
+        };
+        counter.write_all("aa中中".as_bytes()).unwrap();
+        assert_eq!(counter.bytes, usize::MAX);
+        assert_eq!(counter.ascii_chars, u64::MAX);
+        assert_eq!(counter.non_ascii_chars, u64::MAX);
+        let mut ascii_overflow = TokenEstimateBuilder::default();
+        ascii_overflow.add_json_count(JsonTokenCounter {
+            bytes: 0,
+            ascii_chars: u64::MAX,
+            non_ascii_chars: 0,
+        });
+        assert_eq!(ascii_overflow.conservative_tokens, u64::MAX / 4);
+        let mut scalar_overflow = TokenEstimateBuilder::default();
+        scalar_overflow.add_json_count(JsonTokenCounter {
+            bytes: 0,
+            ascii_chars: 0,
+            non_ascii_chars: u64::MAX,
+        });
+        assert_eq!(scalar_overflow.conservative_tokens, u64::MAX);
+
+        let mut expected = TokenEstimateBuilder {
+            bytes: usize::MAX - 1,
+            conservative_tokens: u64::MAX - 1,
+        };
+        let mut actual = TokenEstimateBuilder {
+            bytes: usize::MAX - 1,
+            conservative_tokens: u64::MAX - 1,
+        };
+        let schema = serde_json::json!("中a");
+        expected.add_text(&serde_json::to_string(&schema).unwrap());
+        actual.add_json(&schema);
+        assert_eq!(actual.bytes, usize::MAX);
+        assert_eq!(actual.conservative_tokens, u64::MAX);
+        let result = actual.finish();
+        assert_eq!(result.input_tokens(), (usize::MAX / 4) as u64);
+        assert_eq!(result, expected.finish());
     }
 
     #[test]

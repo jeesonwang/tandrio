@@ -189,6 +189,19 @@ pub enum EventDeliveryPolicy {
 }
 
 impl EventDeliveryPolicy {
+    fn same_policy(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Native, Self::Native) => true,
+            (Self::Reliable(a), Self::Reliable(b)) => Arc::ptr_eq(a, b),
+            (Self::ReliablePrepared(a, x), Self::ReliablePrepared(b, y)) => {
+                Arc::ptr_eq(a, b) && Arc::ptr_eq(x, y)
+            }
+            (Self::ReliableCompletion(a, x), Self::ReliableCompletion(b, y)) => {
+                Arc::ptr_eq(a, b) && Arc::ptr_eq(x, y)
+            }
+            _ => false,
+        }
+    }
     pub fn budget(&self) -> Option<&EventBudget> {
         match self {
             Self::Native => None,
@@ -215,6 +228,34 @@ pub enum StopCause {
 pub enum SessionSendError {
     Closed(SessionEvent),
     Budget(SessionEvent),
+}
+
+/// Synchronous helpers return only the classification. The caller's empty
+/// error slot receives the original event, without allocating or copying it.
+/// Keep that slot alive for as long as the former owned error, and take it when
+/// returning to the public API or retrying. No shared state or callback is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionSendFailure {
+    Closed,
+    Budget,
+}
+
+impl SessionSendFailure {
+    pub(crate) fn is_budget(self) -> bool {
+        matches!(self, Self::Budget)
+    }
+}
+
+impl SessionSendError {
+    pub(crate) fn store(self, slot: &mut Option<Self>) -> SessionSendFailure {
+        assert!(slot.is_none(), "send error slot must be empty");
+        let failure = match &self {
+            Self::Closed(_) => SessionSendFailure::Closed,
+            Self::Budget(_) => SessionSendFailure::Budget,
+        };
+        *slot = Some(self);
+        failure
+    }
 }
 
 struct OutputBudgetCheck<'a> {
@@ -519,8 +560,34 @@ struct Inflight {
     source: Option<Arc<PresentationSource>>,
     reservations: Vec<ContentReservation>,
     processing: Option<super::processing::ProcessingClaim>,
-    outbox_items: usize,
+    // Every reliable event owns exactly one outbox item. Reuse that former
+    // constant field for the count of preceding ordinary Native packets.
+    preceding_native: usize,
     outbox_bytes: usize,
+    uses_local_outbox: bool,
+}
+
+#[derive(Default)]
+struct InflightQueue {
+    entries: VecDeque<Inflight>,
+    trailing_native: usize,
+}
+impl InflightQueue {
+    fn take_plain(&mut self) -> Option<Inflight> {
+        if let Some(front) = self.entries.front_mut() {
+            if front.preceding_native > 0 {
+                front.preceding_native -= 1;
+                return None;
+            }
+            self.entries.pop_front()
+        } else {
+            self.trailing_native = self
+                .trailing_native
+                .checked_sub(1)
+                .expect("ordinary native delivery metadata");
+            None
+        }
+    }
 }
 
 /// Future queue snapshots own ordinary outbox and content reservations. This
@@ -533,6 +600,43 @@ struct QueueOutbox {
     shared: std::sync::Weak<DeliveryShared>,
     items: usize,
     bytes: usize,
+}
+
+/// Outbox slots held before a route switch. Processing and source claims are
+/// still obtained from the actual event when it is prepared.
+pub(crate) struct RouteOutboxReservation {
+    policy: EventDeliveryPolicy,
+    outbox: Option<QueueOutbox>,
+}
+
+pub(crate) struct PreparedRouteRefresh {
+    window: PreparedSessionEvent,
+    usage: PreparedSessionEvent,
+    policy: EventDeliveryPolicy,
+}
+
+impl PreparedRouteRefresh {
+    /// The receiver closes under this same lock. Publish both ordinary queue
+    /// nodes without letting another producer send between them.
+    pub(crate) fn publish(mut self) -> Result<(), ()> {
+        let shared = self.window.sender.shared.clone();
+        let closed = shared
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *closed || self.window.sender.tx.is_closed() {
+            return Err(());
+        }
+        let policy = shared
+            .policy
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !policy.same_policy(&self.policy) {
+            return Err(());
+        }
+        self.window.enqueue_route_notification()?;
+        self.usage.enqueue_route_notification()
+    }
 }
 impl Drop for QueueOutbox {
     fn drop(&mut self) {
@@ -569,8 +673,32 @@ pub(crate) struct PreparedSessionEvent {
     sender: SessionEventSender,
     event: Option<SessionEvent>,
     inflight: Option<Inflight>,
+    usage_origin: Option<RouteUsageOrigin>,
 }
+
 impl PreparedSessionEvent {
+    /// The caller holds the delivery lock and validated the route policy.
+    fn enqueue_route_notification(&mut self) -> Result<(), ()> {
+        let event = self.event.take().expect("prepared route notification");
+        let inflight = self.inflight.take();
+        debug_assert!(self.usage_origin.is_some());
+        debug_assert!(inflight
+            .as_ref()
+            .and_then(|lease| lease.processing.as_ref())
+            .is_none_or(|claim| claim.completion.is_none() && claim.presentation.is_none()));
+        match self
+            .sender
+            .tx
+            .send(QueuedEvent::new(event, self.usage_origin, inflight))
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.inflight = error.0.into_parts().2.flatten();
+                Err(())
+            }
+        }
+    }
+
     pub(crate) fn can_bind_start(&self, prompt_id: &str, generation: u64) -> bool {
         let Some(inflight) = self.inflight.as_ref() else {
             return true;
@@ -696,10 +824,16 @@ impl PreparedSessionEvent {
             _ => unreachable!("configuration notification"),
         }
     }
-    pub(crate) fn send(mut self) -> Result<(), SessionSendError> {
+    pub(crate) fn send(
+        mut self,
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<(), SessionSendFailure> {
         let event = self.event.take().expect("prepared event");
         if self.inflight.is_none() {
-            return self.sender.send(event);
+            return self
+                .sender
+                .send_with_usage_origin(event, self.usage_origin)
+                .map_err(|error| error.store(failure));
         }
         let closed = self
             .sender
@@ -708,9 +842,38 @@ impl PreparedSessionEvent {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if *closed {
-            return Err(SessionSendError::Closed(event));
+            return Err(SessionSendError::Closed(event).store(failure));
         }
-        match self.sender.tx.send(event) {
+        if self.usage_origin.is_some() {
+            let inflight = self.inflight.take().expect("prepared source");
+            debug_assert!(inflight
+                .processing
+                .as_ref()
+                .is_none_or(|claim| claim.completion.is_none()));
+            let presentation = inflight
+                .processing
+                .as_ref()
+                .and_then(|claim| claim.presentation.clone());
+            match self
+                .sender
+                .tx
+                .send(QueuedEvent::new(event, self.usage_origin, Some(inflight)))
+            {
+                Ok(()) => {
+                    drop(closed);
+                    if let Some(presentation) = presentation {
+                        presentation.commit();
+                    }
+                    return Ok(());
+                }
+                Err(error) => {
+                    let (event, _, inline) = error.0.into_parts();
+                    self.inflight = inline.flatten();
+                    return Err(SessionSendError::Closed(event).store(failure));
+                }
+            }
+        }
+        match self.sender.tx.send(QueuedEvent::new(event, None, None)) {
             Ok(()) => {
                 let mut inflight = self.inflight.take().expect("prepared source");
                 let presentation = inflight
@@ -725,29 +888,43 @@ impl PreparedSessionEvent {
                     lease.committed = true;
                     if let Some(entry) = lease.entry.as_mut() {
                         entry.start_source = None;
+                        if inflight.uses_local_outbox {
+                            let mut outbox = entry
+                                .local_outbox
+                                .take()
+                                .expect("reserved local completion");
+                            // Inflight now owns the exact queue charge. The
+                            // reservation returns any unused bytes on Drop.
+                            outbox.items = 0;
+                            outbox.bytes -= inflight.outbox_bytes;
+                        }
                     }
                 }
-                self.sender
+                let mut queue = self
+                    .sender
                     .shared
                     .inflight
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(inflight);
+                    .unwrap_or_else(|e| e.into_inner());
+                inflight.preceding_native = std::mem::take(&mut queue.trailing_native);
+                queue.entries.push_back(inflight);
+                drop(queue);
                 drop(closed);
                 if let Some(presentation) = presentation {
                     presentation.commit();
                 }
                 Ok(())
             }
-            Err(error) => Err(SessionSendError::Closed(error.0)),
+            Err(error) => Err(SessionSendError::Closed(error.0.into_parts().0).store(failure)),
         }
     }
 }
 impl Drop for PreparedSessionEvent {
     fn drop(&mut self) {
         if let Some(inflight) = self.inflight.take() {
-            self.sender
-                .release_outbox(inflight.outbox_items, inflight.outbox_bytes);
+            if !inflight.uses_local_outbox {
+                self.sender.release_outbox(1, inflight.outbox_bytes);
+            }
             // Claim Drop takes only retained metadata, never DeliveryShared.closed.
             drop(inflight);
         }
@@ -768,6 +945,7 @@ struct CompletionEntry {
     start_source: Option<Arc<PresentationSource>>,
     workspace: Arc<protocol::ContentWorkspace>,
     presentation: Option<Arc<super::EventPresentation>>,
+    local_outbox: Option<QueueOutbox>,
     _metadata: ContentReservation,
     next: Option<Box<CompletionEntry>>,
 }
@@ -834,18 +1012,111 @@ struct DeliveryShared {
     receiver_dropped: AtomicBool,
     closed: Mutex<bool>,
     policy: Mutex<EventDeliveryPolicy>,
-    inflight: Mutex<VecDeque<Inflight>>,
+    inflight: Mutex<InflightQueue>,
     outbox: Mutex<Outbox>,
     stop_cause: Mutex<Option<StopCause>>,
     identity: Mutex<EventIdentity>,
     budget_failed: AtomicBool,
 }
 
+/// Origin metadata for one route refresh event, carried with the event itself.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteUsageOrigin {
+    Window,
+    Usage { context_window: u64 },
+}
+
+// Inline storage retains the existing queue-node size and avoids a heap
+// allocation for every ordinary event.
+#[allow(clippy::large_enum_variant)]
+enum QueuedEvent {
+    Plain(SessionEvent),
+    RouteWindow {
+        context_window: u64,
+        max_completion_tokens: u32,
+        inflight: Option<Inflight>,
+    },
+    RouteUsage {
+        used_tokens: u64,
+        context_window: u64,
+        inflight: Option<Inflight>,
+    },
+}
+impl QueuedEvent {
+    fn new(
+        event: SessionEvent,
+        origin: Option<RouteUsageOrigin>,
+        inflight: Option<Inflight>,
+    ) -> Self {
+        match (event, origin) {
+            (
+                SessionEvent::ModelWindows {
+                    context_window,
+                    max_completion_tokens,
+                },
+                Some(RouteUsageOrigin::Window),
+            ) => Self::RouteWindow {
+                context_window,
+                max_completion_tokens,
+                inflight,
+            },
+            (
+                SessionEvent::Usage { used_tokens },
+                Some(RouteUsageOrigin::Usage { context_window }),
+            ) => Self::RouteUsage {
+                used_tokens,
+                context_window,
+                inflight,
+            },
+            (event, None) => {
+                assert!(inflight.is_none());
+                Self::Plain(event)
+            }
+            _ => unreachable!("route usage origin must match its event"),
+        }
+    }
+    // None means an ordinary event whose lease remains in the existing FIFO;
+    // Some(None) means a Native route event with no lease.
+    fn into_parts(
+        self,
+    ) -> (
+        SessionEvent,
+        Option<RouteUsageOrigin>,
+        Option<Option<Inflight>>,
+    ) {
+        match self {
+            Self::Plain(event) => (event, None, None),
+            Self::RouteWindow {
+                context_window,
+                max_completion_tokens,
+                inflight,
+            } => (
+                SessionEvent::ModelWindows {
+                    context_window,
+                    max_completion_tokens,
+                },
+                Some(RouteUsageOrigin::Window),
+                Some(inflight),
+            ),
+            Self::RouteUsage {
+                used_tokens,
+                context_window,
+                inflight,
+            } => (
+                SessionEvent::Usage { used_tokens },
+                Some(RouteUsageOrigin::Usage { context_window }),
+                Some(inflight),
+            ),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionEventSender {
     source: Option<Arc<PresentationSource>>,
     invalid_scope: bool,
-    tx: mpsc::UnboundedSender<SessionEvent>,
+    tx: mpsc::UnboundedSender<QueuedEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     max_pending_tool_output_cost: usize,
     shared: Arc<DeliveryShared>,
@@ -854,7 +1125,7 @@ pub struct SessionEventSender {
 /// Observers can publish while the actor is alive without keeping its stream open.
 #[derive(Clone)]
 pub(crate) struct WeakSessionEventSender {
-    tx: mpsc::WeakUnboundedSender<SessionEvent>,
+    tx: mpsc::WeakUnboundedSender<QueuedEvent>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     max_pending_tool_output_cost: usize,
     shared: Arc<DeliveryShared>,
@@ -935,7 +1206,8 @@ type PendingContent = (
 pub struct SessionEventReceiver {
     last_write_token: Option<EventWriteToken>,
     last_source: Option<Arc<PresentationSource>>,
-    rx: mpsc::UnboundedReceiver<SessionEvent>,
+    rx: mpsc::UnboundedReceiver<QueuedEvent>,
+    last_usage_origin: Option<RouteUsageOrigin>,
     pending_tool_output_cost: Arc<AtomicUsize>,
     shared: Arc<DeliveryShared>,
     discard_unforwarded_child_terminals: bool,
@@ -959,7 +1231,7 @@ fn session_event_channel_with_limit(
         receiver_dropped: AtomicBool::new(false),
         closed: Mutex::new(false),
         policy: Mutex::new(EventDeliveryPolicy::Native),
-        inflight: Mutex::new(VecDeque::new()),
+        inflight: Mutex::new(InflightQueue::default()),
         outbox: Mutex::new(Outbox { items: 0, bytes: 0 }),
         stop_cause: Mutex::new(None),
         identity: Mutex::new(EventIdentity::new(String::new(), String::new())),
@@ -977,6 +1249,7 @@ fn session_event_channel_with_limit(
         SessionEventReceiver {
             last_write_token: None,
             last_source: None,
+            last_usage_origin: None,
             rx,
             pending_tool_output_cost,
             shared,
@@ -987,6 +1260,68 @@ fn session_event_channel_with_limit(
 }
 
 impl SessionEventSender {
+    pub(crate) fn send_local_turn_ended(
+        &self,
+        prompt_id: &str,
+        text_written: bool,
+        cancelled: bool,
+    ) -> Result<(), ()> {
+        let outcome = if cancelled {
+            TurnOutcome::Cancelled
+        } else if text_written {
+            TurnOutcome::Empty
+        } else {
+            TurnOutcome::Error {
+                message: super::processing::COMPLETION_RESOURCE_ERROR.to_owned(),
+            }
+        };
+        let result = self.send_turn_ended(prompt_id, &outcome);
+        if result.is_err() {
+            self.abandon_unsent_local_completion(prompt_id);
+        }
+        result
+    }
+
+    /// Retire only the active, unpublished terminal reservation. An accepted
+    /// start or text frame remains owned by its own inflight token.
+    fn abandon_unsent_local_completion(&self, prompt_id: &str) {
+        let _closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.shared.generation.load(Ordering::SeqCst);
+        if self.invalid_scope
+            || self.source.as_ref().is_some_and(|source| {
+                source.generation != generation
+                    || source.source.owner.turn_id.as_deref() != Some(prompt_id)
+            })
+        {
+            return;
+        }
+        let identity = self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if identity.active_turn() != prompt_id {
+            return;
+        }
+        let mut entries = self
+            .shared
+            .completions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cursor = entries.as_deref();
+        while let Some(entry) = cursor {
+            if entry.prompt_id == prompt_id
+                && entry.generation == Some(generation)
+                && entry.local_outbox.is_some()
+            {
+                let id = entry.id;
+                remove_completion(&mut entries, id);
+                break;
+            }
+            cursor = entry.next.as_deref();
+        }
+    }
+
     /// Internal replies keep the full business outcome. ACP's event stream
     /// needs only its existing bounded parent notice, plus the terminal class.
     pub(crate) fn send_turn_ended(&self, prompt_id: &str, outcome: &TurnOutcome) -> Result<(), ()> {
@@ -1089,6 +1424,21 @@ impl SessionEventSender {
     }
 
     pub(crate) fn prepare_completion(&self, prompt_id: &str) -> Result<PreparedCompletion, ()> {
+        self.prepare_completion_entry(prompt_id, false)
+    }
+
+    pub(crate) fn prepare_local_completion(
+        &self,
+        prompt_id: &str,
+    ) -> Result<PreparedCompletion, ()> {
+        self.prepare_completion_entry(prompt_id, true)
+    }
+
+    fn prepare_completion_entry(
+        &self,
+        prompt_id: &str,
+        local: bool,
+    ) -> Result<PreparedCompletion, ()> {
         let policy = self
             .shared
             .policy
@@ -1102,7 +1452,7 @@ impl SessionEventSender {
                 return Ok(PreparedCompletion {
                     shared: Arc::downgrade(&self.shared),
                     id: None,
-                })
+                });
             }
         };
         let (source, start_source) = {
@@ -1168,6 +1518,24 @@ impl SessionEventSender {
             }
             cursor = entry.next.as_deref();
         }
+        let local_outbox = if local {
+            // An accepted local turn can finish with Empty or this bounded
+            // error. Keep its terminal slot even if unrelated events fill the
+            // queue while command execution or the output reader is paused.
+            let bytes = std::mem::size_of::<SessionEvent>()
+                .saturating_add(prompt_id.len())
+                .saturating_add(super::processing::COMPLETION_RESOURCE_ERROR.len());
+            if !self.acquire_outbox(true, 1, bytes) {
+                return Err(());
+            }
+            Some(QueueOutbox {
+                shared: Arc::downgrade(&self.shared),
+                items: 1,
+                bytes,
+            })
+        } else {
+            None
+        };
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         *entries = Some(Box::new(CompletionEntry {
@@ -1179,6 +1547,7 @@ impl SessionEventSender {
             start_source: Some(start_source),
             workspace,
             presentation,
+            local_outbox,
             _metadata: metadata,
             next: entries.take(),
         }));
@@ -1286,6 +1655,19 @@ impl SessionEventSender {
         {
             identity.set_turn("");
         }
+    }
+
+    #[cfg(feature = "test-local-accepted")]
+    pub(crate) fn local_accepted_identity(&self) -> (String, u64) {
+        let identity = self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (
+            identity.active_turn().to_owned(),
+            self.shared.generation.load(Ordering::SeqCst),
+        )
     }
 
     pub fn set_turn_generation(&self, turn: &str, generation: u64) -> bool {
@@ -1577,7 +1959,8 @@ impl SessionEventSender {
         &self,
         items: &mut [protocol::ConversationItem],
     ) -> Result<Option<protocol::ContentReservation>, String> {
-        if !self.is_reliable() {
+        let policy = self.delivery_policy();
+        if matches!(policy, EventDeliveryPolicy::Native) {
             return Ok(None);
         }
         let count = items
@@ -1614,7 +1997,7 @@ impl SessionEventSender {
                 .saturating_mul(20)
                 .saturating_add(4 * std::mem::size_of::<protocol::NativeAssistantDisplay>()),
         );
-        let hold = self
+        let hold = policy
             .budget()
             .map(|budget| {
                 budget
@@ -1691,43 +2074,275 @@ impl SessionEventSender {
 
     #[allow(clippy::result_large_err)]
     pub fn send(&self, event: SessionEvent) -> Result<(), SessionSendError> {
-        if self.is_reliable() {
-            return self.send_reliable(event, Vec::new());
+        self.send_with_usage_origin(event, None)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn send_with_usage_origin(
+        &self,
+        event: SessionEvent,
+        usage_origin: Option<RouteUsageOrigin>,
+    ) -> Result<(), SessionSendError> {
+        let policy = self.delivery_policy();
+        self.send_with_policy(event, usage_origin, &policy)
+    }
+
+    fn delivery_policy(&self) -> EventDeliveryPolicy {
+        self.shared
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn send_with_policy(
+        &self,
+        event: SessionEvent,
+        usage_origin: Option<RouteUsageOrigin>,
+        policy: &EventDeliveryPolicy,
+    ) -> Result<(), SessionSendError> {
+        if !matches!(policy, EventDeliveryPolicy::Native) {
+            let mut failure = None;
+            return self
+                .prepare_reliable_with_output_check(
+                    event,
+                    Vec::new(),
+                    None,
+                    None,
+                    (false, Some(policy)),
+                    (None, &mut failure),
+                )
+                .and_then(|mut prepared| {
+                    prepared.usage_origin = usage_origin;
+                    prepared.send(&mut failure)
+                })
+                .map_err(|_| failure.expect("failed event"));
         }
+        self.send_native_with_usage_origin(event, usage_origin)
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the original event on failure.
+    fn send_native_with_usage_origin(
+        &self,
+        event: SessionEvent,
+        usage_origin: Option<RouteUsageOrigin>,
+    ) -> Result<(), SessionSendError> {
         let cost = tool_output_cost(&event);
         if cost > 0 && !self.reserve_tool_output(cost) {
             return Ok(());
         }
-        match self.tx.send(event) {
-            Ok(()) => Ok(()),
+        let closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            if cost > 0 {
+                self.pending_tool_output_cost
+                    .fetch_sub(cost, Ordering::AcqRel);
+            }
+            return Err(SessionSendError::Closed(event));
+        }
+        let mut queue = self
+            .shared
+            .inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next_native = if usage_origin.is_none() {
+            match queue.trailing_native.checked_add(1) {
+                Some(next) => Some(next),
+                None => {
+                    if cost > 0 {
+                        self.pending_tool_output_cost
+                            .fetch_sub(cost, Ordering::AcqRel);
+                    }
+                    return Err(SessionSendError::Budget(event));
+                }
+            }
+        } else {
+            None
+        };
+        match self.tx.send(QueuedEvent::new(event, usage_origin, None)) {
+            Ok(()) => {
+                if let Some(next) = next_native {
+                    queue.trailing_native = next;
+                }
+                Ok(())
+            }
             Err(error) => {
                 if cost > 0 {
                     self.pending_tool_output_cost
                         .fetch_sub(cost, Ordering::AcqRel);
                 }
-                Err(SessionSendError::Closed(error.0))
+                Err(SessionSendError::Closed(error.0.into_parts().0))
             }
         }
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the original event on failure.
+    pub(crate) fn send_route_window(&self, event: SessionEvent) -> Result<(), SessionSendError> {
+        self.send_with_usage_origin(event, Some(RouteUsageOrigin::Window))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::result_large_err)] // Preserve the original event on failure.
+    pub(crate) fn send_route_usage(
+        &self,
+        event: SessionEvent,
+        context_window: u64,
+    ) -> Result<(), SessionSendError> {
+        self.send_with_usage_origin(event, Some(RouteUsageOrigin::Usage { context_window }))
+    }
+
+    pub(crate) fn reserve_route_outbox(&self) -> Result<Option<RouteOutboxReservation>, ()> {
+        let closed = self.shared.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return Err(());
+        }
+        let policy = self
+            .shared
+            .policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let outbox = if matches!(policy, EventDeliveryPolicy::Native) {
+            None
+        } else {
+            if !self.acquire_outbox(true, 2, 0) {
+                return Err(());
+            }
+            Some(QueueOutbox {
+                shared: Arc::downgrade(&self.shared),
+                items: 2,
+                bytes: 0,
+            })
+        };
+        Ok(Some(RouteOutboxReservation { policy, outbox }))
+    }
+
+    pub(crate) fn prepare_route_refresh(
+        &self,
+        context_window: u64,
+        max_completion_tokens: u32,
+        used_tokens: u64,
+        mut reservation: RouteOutboxReservation,
+    ) -> Result<PreparedRouteRefresh, ()> {
+        let mut prepare = |event, origin| {
+            let mut prepared = if let Some(outbox) = &mut reservation.outbox {
+                let mut failure = None;
+                let prepared = self
+                    .prepare_reliable_with_output_check(
+                        event,
+                        Vec::new(),
+                        None,
+                        None,
+                        (true, Some(&reservation.policy)),
+                        (None, &mut failure),
+                    )
+                    .map_err(|_| ())?;
+                outbox.items -= 1;
+                prepared
+            } else {
+                PreparedSessionEvent {
+                    sender: self.clone(),
+                    event: Some(event),
+                    inflight: None,
+                    usage_origin: None,
+                }
+            };
+            prepared.usage_origin = Some(origin);
+            Ok::<_, ()>(prepared)
+        };
+        let window = prepare(
+            SessionEvent::ModelWindows {
+                context_window,
+                max_completion_tokens,
+            },
+            RouteUsageOrigin::Window,
+        )?;
+        let usage = prepare(
+            SessionEvent::Usage { used_tokens },
+            RouteUsageOrigin::Usage { context_window },
+        )?;
+        let closed = self
+            .shared
+            .closed
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *closed || !self.delivery_policy().same_policy(&reservation.policy) {
+            return Err(());
+        }
+        Ok(PreparedRouteRefresh {
+            window,
+            usage,
+            policy: reservation.policy,
+        })
+    }
+
+    #[allow(clippy::result_large_err)] // Preserve the original event on failure.
+    pub(crate) fn send_route_reserved(
+        &self,
+        event: SessionEvent,
+        origin: Option<RouteUsageOrigin>,
+        reservation: &mut Option<RouteOutboxReservation>,
+    ) -> Result<(), SessionSendError> {
+        let policy = self.delivery_policy();
+        if reservation
+            .as_ref()
+            .is_some_and(|held| !held.policy.same_policy(&policy))
+        {
+            // The original reservation belongs to a different delivery policy.
+            // Release its unused slots before attempting the current policy.
+            drop(reservation.take());
+            return self.send_with_policy(event, origin, &policy);
+        }
+        let Some(reservation) = reservation.as_mut() else {
+            return self.send_with_policy(event, origin, &policy);
+        };
+        // Route window and usage are zero-byte control events; no unrelated
+        // sender can take the two already-owned item slots.
+        let Some(outbox) = reservation.outbox.as_mut() else {
+            return self.send_native_with_usage_origin(event, origin);
+        };
+        if outbox.items == 0 || event_payload_bytes(&event) != 0 {
+            return Err(SessionSendError::Budget(event));
+        }
+        let mut failure = None;
+        let mut prepared = self
+            .prepare_reliable_with_output_check(
+                event,
+                Vec::new(),
+                None,
+                None,
+                (true, Some(&reservation.policy)),
+                (None, &mut failure),
+            )
+            .map_err(|_| failure.take().expect("failed event"))?;
+        outbox.items -= 1;
+        prepared.usage_origin = origin;
+        prepared
+            .send(&mut failure)
+            .map_err(|_| failure.expect("failed event"))
     }
 
     pub(crate) fn send_with_reservations(
         &self,
         event: SessionEvent,
         reservations: Vec<ContentReservation>,
-    ) -> Result<(), SessionSendError> {
-        if self.is_reliable() {
-            return self.send_reliable(event, reservations);
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<(), SessionSendFailure> {
+        let policy = self.delivery_policy();
+        if !matches!(policy, EventDeliveryPolicy::Native) {
+            return self
+                .prepare_reliable_with_output_check(
+                    event,
+                    reservations,
+                    None,
+                    None,
+                    (false, Some(&policy)),
+                    (None, failure),
+                )?
+                .send(failure);
         }
-        self.send(event)
-    }
-
-    fn send_reliable(
-        &self,
-        event: SessionEvent,
-        carried: Vec<ContentReservation>,
-    ) -> Result<(), SessionSendError> {
-        self.prepare_reliable(event, carried, None, None, false)?
-            .send()
+        self.send_native_with_usage_origin(event, None)
+            .map_err(|error| error.store(failure))
     }
 
     pub(crate) fn send_reliable_output(
@@ -1735,23 +2350,26 @@ impl SessionEventSender {
         event: SessionEvent,
         pinned: Option<&ContentReservation>,
     ) -> (Result<(), SessionSendError>, bool) {
-        let Some(pinned) = pinned.filter(|_| self.is_reliable()) else {
-            return (self.send(event), false);
+        let policy = self.delivery_policy();
+        let Some(pinned) = pinned.filter(|_| !matches!(policy, EventDeliveryPolicy::Native)) else {
+            return (self.send_with_policy(event, None, &policy), false);
         };
         let mut check = OutputBudgetCheck {
             pinned,
             cannot_fit: false,
         };
+        let mut failure = None;
         let result = self
             .prepare_reliable_with_output_check(
                 event,
                 Vec::new(),
                 None,
                 None,
-                false,
-                Some(&mut check),
+                (false, Some(&policy)),
+                (Some(&mut check), &mut failure),
             )
-            .and_then(PreparedSessionEvent::send);
+            .and_then(|prepared| prepared.send(&mut failure))
+            .map_err(|_| failure.expect("failed event"));
         (result, check.cannot_fit)
     }
 
@@ -1763,16 +2381,17 @@ impl SessionEventSender {
         prompt_id: &str,
         generation: u64,
         event: SessionEvent,
-    ) -> Result<PreparedSessionEvent, SessionSendError> {
-        if !self.is_reliable() {
-            return self.prepare_event(event);
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<PreparedSessionEvent, SessionSendFailure> {
+        let policy = self.delivery_policy();
+        if matches!(policy, EventDeliveryPolicy::Native) {
+            return Ok(PreparedSessionEvent {
+                sender: self.clone(),
+                event: Some(event),
+                inflight: None,
+                usage_origin: None,
+            });
         }
-        let policy = self
-            .shared
-            .policy
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let mut source = self
             .shared
             .identity
@@ -1782,7 +2401,7 @@ impl SessionEventSender {
         // Bound decimal epoch serialization for child fanout even when the
         // eventual commit crosses a digit boundary or advances more than once.
         source.history_epoch = u64::MAX;
-        let hold = match policy {
+        let hold = match &policy {
             EventDeliveryPolicy::ReliablePrepared(budget, _)
             | EventDeliveryPolicy::ReliableCompletion(budget, _) => {
                 let bytes = PresentationSource::bytes(&source).saturating_add(
@@ -1790,7 +2409,7 @@ impl SessionEventSender {
                 );
                 match budget.try_reserve(0, bytes) {
                     Ok(hold) => Some(hold),
-                    Err(_) => return Err(SessionSendError::Budget(event)),
+                    Err(_) => return Err(SessionSendError::Budget(event).store(failure)),
                 }
             }
             _ => None,
@@ -1802,7 +2421,14 @@ impl SessionEventSender {
             _hold: hold,
         }));
         provisional.invalid_scope = false;
-        provisional.prepare_event(event)
+        provisional.prepare_reliable_with_output_check(
+            event,
+            Vec::new(),
+            None,
+            None,
+            (false, Some(&policy)),
+            (None, failure),
+        )
     }
 
     /// Reserve a notification before the operation's durable commit. Its Drop
@@ -1810,14 +2436,24 @@ impl SessionEventSender {
     pub(crate) fn prepare_event(
         &self,
         event: SessionEvent,
-    ) -> Result<PreparedSessionEvent, SessionSendError> {
-        if self.is_reliable() {
-            self.prepare_reliable(event, Vec::new(), None, None, false)
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<PreparedSessionEvent, SessionSendFailure> {
+        let policy = self.delivery_policy();
+        if !matches!(policy, EventDeliveryPolicy::Native) {
+            self.prepare_reliable_with_output_check(
+                event,
+                Vec::new(),
+                None,
+                None,
+                (false, Some(&policy)),
+                (None, failure),
+            )
         } else {
             Ok(PreparedSessionEvent {
                 sender: self.clone(),
                 event: Some(event),
                 inflight: None,
+                usage_origin: None,
             })
         }
     }
@@ -1826,11 +2462,25 @@ impl SessionEventSender {
         &self,
         event: SessionEvent,
         source: Option<ContentReservation>,
-    ) -> Result<PreparedSessionEvent, SessionSendError> {
-        if self.is_reliable() {
-            self.prepare_reliable(event, source.into_iter().collect(), None, None, false)
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<PreparedSessionEvent, SessionSendFailure> {
+        let policy = self.delivery_policy();
+        if !matches!(policy, EventDeliveryPolicy::Native) {
+            self.prepare_reliable_with_output_check(
+                event,
+                source.into_iter().collect(),
+                None,
+                None,
+                (false, Some(&policy)),
+                (None, failure),
+            )
         } else {
-            self.prepare_event(event)
+            Ok(PreparedSessionEvent {
+                sender: self.clone(),
+                event: Some(event),
+                inflight: None,
+                usage_origin: None,
+            })
         }
     }
 
@@ -1841,14 +2491,19 @@ impl SessionEventSender {
         inherited_workspace: Option<Arc<protocol::ContentWorkspace>>,
         inherited_presentation: Option<Arc<super::EventPresentation>>,
         prepaid_outbox: bool,
-    ) -> Result<PreparedSessionEvent, SessionSendError> {
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<PreparedSessionEvent, SessionSendFailure> {
+        let policy = self.delivery_policy();
+        if matches!(policy, EventDeliveryPolicy::Native) {
+            return Err(SessionSendError::Budget(event).store(failure));
+        }
         self.prepare_reliable_with_output_check(
             event,
             carried,
             inherited_workspace,
             inherited_presentation,
-            prepaid_outbox,
-            None,
+            (prepaid_outbox, Some(&policy)),
+            (None, failure),
         )
     }
 
@@ -1858,19 +2513,23 @@ impl SessionEventSender {
         carried: Vec<ContentReservation>,
         inherited_workspace: Option<Arc<protocol::ContentWorkspace>>,
         inherited_presentation: Option<Arc<super::EventPresentation>>,
-        prepaid_outbox: bool,
-        mut output_check: Option<&mut OutputBudgetCheck<'_>>,
-    ) -> Result<PreparedSessionEvent, SessionSendError> {
+        (prepaid_outbox, policy_override): (bool, Option<&EventDeliveryPolicy>),
+        (mut output_check, failure): (
+            Option<&mut OutputBudgetCheck<'_>>,
+            &mut Option<SessionSendError>,
+        ),
+    ) -> Result<PreparedSessionEvent, SessionSendFailure> {
         // The provider can borrow manager state or read one bounded metadata
         // file. It runs before every delivery/retained/completion lock.
-        let policy = self
-            .shared
-            .policy
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let policy = policy_override.cloned().unwrap_or_else(|| {
+            self.shared
+                .policy
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        });
         if self.invalid_scope {
-            return Err(SessionSendError::Budget(event));
+            return Err(SessionSendError::Budget(event).store(failure));
         }
         let mut captured_source = self.source.clone();
         if let SessionEvent::TurnEnded { prompt_id, .. }
@@ -1968,7 +2627,7 @@ impl SessionEventSender {
                     captured_source =
                         match EventSourceAccess(Arc::downgrade(&self.shared)).snapshot(budget) {
                             Ok(source) => Some(source),
-                            Err(()) => return Err(SessionSendError::Budget(event)),
+                            Err(()) => return Err(SessionSendError::Budget(event).store(failure)),
                         };
                 }
                 EventDeliveryPolicy::Reliable(_) => {
@@ -1994,13 +2653,13 @@ impl SessionEventSender {
         {
             if !source.belongs_to(budget) {
                 if source._hold.is_some() {
-                    return Err(SessionSendError::Budget(event));
+                    return Err(SessionSendError::Budget(event).store(failure));
                 }
                 let bytes = PresentationSource::bytes(&source.source).saturating_add(
                     std::mem::size_of::<PresentationSource>() + 2 * std::mem::size_of::<usize>(),
                 );
                 let Ok(hold) = budget.try_reserve(0, bytes) else {
-                    return Err(SessionSendError::Budget(event));
+                    return Err(SessionSendError::Budget(event).store(failure));
                 };
                 captured_source = Some(Arc::new(PresentationSource {
                     source: source.source.clone(),
@@ -2019,11 +2678,11 @@ impl SessionEventSender {
             if let EventDeliveryPolicy::ReliableCompletion(_, admission) = &policy {
                 if crate::subagents::manager::mirrored_child_event(&event) {
                     let Some(snapshot) = &captured_source else {
-                        return Err(SessionSendError::Budget(event));
+                        return Err(SessionSendError::Budget(event).store(failure));
                     };
                     prepared_child = match admission.prepare(&event, snapshot) {
                         Ok(claim) => claim,
-                        Err(()) => return Err(SessionSendError::Budget(event)),
+                        Err(()) => return Err(SessionSendError::Budget(event).store(failure)),
                     };
                 }
             }
@@ -2037,7 +2696,7 @@ impl SessionEventSender {
                 admission.prepare_presentation(&event)
             }) {
                 Ok(presentation) => presentation,
-                Err(()) => return Err(SessionSendError::Budget(event)),
+                Err(()) => return Err(SessionSendError::Budget(event).store(failure)),
             }
         } else {
             None
@@ -2049,14 +2708,14 @@ impl SessionEventSender {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if *closed {
-            return Err(SessionSendError::Closed(event));
+            return Err(SessionSendError::Closed(event).store(failure));
         }
         if inherited_workspace.as_ref().is_some_and(|workspace| {
-            self.budget()
-                .as_ref()
+            policy
+                .budget()
                 .is_none_or(|budget| !workspace.belongs_to(budget))
         }) {
-            return Err(SessionSendError::Budget(event));
+            return Err(SessionSendError::Budget(event).store(failure));
         }
         let control = event_is_control(&event);
         let source = captured_source;
@@ -2103,12 +2762,12 @@ impl SessionEventSender {
         if completion.is_none()
             && matches!(&event, SessionEvent::TurnEnded { .. })
             && matches!(
-                &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()),
+                &policy,
                 EventDeliveryPolicy::ReliablePrepared(_, _)
                     | EventDeliveryPolicy::ReliableCompletion(_, _)
             )
         {
-            return Err(SessionSendError::Budget(event));
+            return Err(SessionSendError::Budget(event).store(failure));
         }
         if let Some(lease) = &completion {
             let entry = lease.entry.as_ref().expect("completion owner");
@@ -2116,8 +2775,7 @@ impl SessionEventSender {
             if entry.presentation.is_some() {
                 presentation = entry.presentation.clone();
             }
-            let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner());
-            let terminal_bytes = |event: &SessionEvent| match &*policy {
+            let terminal_bytes = |event: &SessionEvent| match &policy {
                 EventDeliveryPolicy::ReliablePrepared(_, admission) => {
                     Ok(admission.terminal_bytes(event))
                 }
@@ -2154,17 +2812,14 @@ impl SessionEventSender {
                     } => {
                         *message = super::processing::COMPLETION_RESOURCE_ERROR.to_owned();
                     }
-                    _ => return Err(SessionSendError::Budget(event)),
+                    _ => return Err(SessionSendError::Budget(event).store(failure)),
                 }
                 if ensure_terminal(&event).is_err() {
-                    return Err(SessionSendError::Budget(event));
+                    return Err(SessionSendError::Budget(event).store(failure));
                 }
             }
         }
-        let bytes = if matches!(
-            *self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()),
-            EventDeliveryPolicy::Reliable(_)
-        ) {
+        let bytes = if matches!(policy, EventDeliveryPolicy::Reliable(_)) {
             legacy_event_payload_bytes(&event)
         } else {
             event_payload_bytes(&event)
@@ -2180,14 +2835,14 @@ impl SessionEventSender {
                 .take(1, bytes)
             {
                 Ok(guard) => vec![guard],
-                Err(_) => return Err(SessionSendError::Budget(event)),
+                Err(_) => return Err(SessionSendError::Budget(event).store(failure)),
             }
         } else if control && bytes == 0 {
             Vec::new()
-        } else if let Some(budget) = self.budget().as_ref() {
+        } else if let Some(budget) = policy.budget() {
             match budget.try_reserve(1, bytes) {
                 Ok(reservation) => vec![reservation],
-                Err(_) => return Err(SessionSendError::Budget(event)),
+                Err(_) => return Err(SessionSendError::Budget(event).store(failure)),
             }
         } else {
             Vec::new()
@@ -2227,45 +2882,52 @@ impl SessionEventSender {
         ) {
             None
         } else {
-            let policy = self.shared.policy.lock().unwrap_or_else(|e| e.into_inner());
-            match &*policy {
+            match &policy {
                 EventDeliveryPolicy::ReliablePrepared(budget, admission) => {
                     match admission.prepare_source(&event, presentation, source.as_deref()) {
                         Ok(claim) => claim,
-                        Err(failure) => {
+                        Err(admission_failure) => {
                             if let Some(check) = output_check.as_mut() {
                                 // Earlier claims can change the estimate even
                                 // when their predicted growth is zero. Wait
                                 // for all of them before classifying this
                                 // observer's own unavoidable reservation.
-                                check.cannot_fit = failure.pending_growth == 0
-                                    && failure.pending_claims == 0
-                                    && check.pinned.belongs_to(budget)
-                                    && check
-                                        .pinned
-                                        .bytes()
-                                        .saturating_add(failure.error.requested_bytes)
-                                        > failure.error.max_bytes;
+                                check.cannot_fit =
+                                    admission_failure.pending_growth == 0
+                                        && admission_failure.pending_claims == 0
+                                        && check.pinned.belongs_to(budget)
+                                        && check.pinned.bytes().saturating_add(
+                                            admission_failure.error.requested_bytes,
+                                        ) > admission_failure.error.max_bytes;
                             }
-                            return Err(SessionSendError::Budget(event));
+                            return Err(SessionSendError::Budget(event).store(failure));
                         }
                     }
                 }
                 _ => None,
             }
         };
-        if !prepaid_outbox && !self.acquire_outbox(control, 1, bytes) {
-            return Err(SessionSendError::Budget(event));
+        let uses_local_outbox = processing
+            .as_ref()
+            .and_then(|claim| claim.completion.as_ref())
+            .and_then(|lease| lease.entry.as_ref())
+            .and_then(|entry| entry.local_outbox.as_ref())
+            .is_some_and(|outbox| bytes <= outbox.bytes);
+        debug_assert!(!uses_local_outbox || control && !prepaid_outbox);
+        if !prepaid_outbox && !uses_local_outbox && !self.acquire_outbox(control, 1, bytes) {
+            return Err(SessionSendError::Budget(event).store(failure));
         }
         Ok(PreparedSessionEvent {
             sender: self.clone(),
             event: Some(event),
+            usage_origin: None,
             inflight: Some(Inflight {
                 source,
                 reservations,
                 processing,
-                outbox_items: 1,
+                preceding_native: 0,
                 outbox_bytes: bytes,
+                uses_local_outbox,
             }),
         })
     }
@@ -2292,11 +2954,14 @@ impl SessionEventSender {
         if *self.shared.closed.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err(());
         }
-        let Some(budget) = self.queue_budget() else {
-            return Ok(None);
+        let policy = self.delivery_policy();
+        let budget = match &policy {
+            EventDeliveryPolicy::ReliablePrepared(budget, _)
+            | EventDeliveryPolicy::ReliableCompletion(budget, _) => budget.clone(),
+            _ => return Ok(None),
         };
         let bytes = event_payload_bytes(sample);
-        let processing = match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
+        let processing = match &policy {
             EventDeliveryPolicy::ReliablePrepared(_, admission) => {
                 admission.queue_allocation_bytes(sample)
             }
@@ -2321,7 +2986,8 @@ impl SessionEventSender {
         );
         drop(identity);
         let workspace = match current {
-            Some(current) => current.workspace.clone(),
+            Some(current) if current.workspace.belongs_to(&budget) => current.workspace.clone(),
+            Some(_) => return Err(()),
             None => protocol::ContentWorkspace::reserve(&budget, 0).map_err(|_| ())?,
         };
         let extra = workspace
@@ -2355,19 +3021,20 @@ impl SessionEventSender {
         event: SessionEvent,
         source: ContentReservation,
         funding: &mut QueueFunding,
-    ) -> Result<(), SessionSendError> {
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<(), SessionSendFailure> {
         let bytes = event_payload_bytes(&event);
         if funding.outbox.items == 0 || funding.outbox.bytes < bytes {
-            return Err(SessionSendError::Budget(event));
+            return Err(SessionSendError::Budget(event).store(failure));
         }
         // The prepared event owns this slot after success; rollback leaves the
         // actor's future obligation intact when preparation fails.
         let prepared = protocol::with_content_workspace_sync(Some(&funding.workspace), || {
-            self.prepare_reliable(event, vec![source], None, None, true)
+            self.prepare_reliable(event, vec![source], None, None, true, failure)
         })?;
         funding.outbox.items -= 1;
         funding.outbox.bytes -= bytes;
-        prepared.send()
+        prepared.send(failure)
     }
 
     pub(crate) fn budget(&self) -> Option<EventBudget> {
@@ -2585,8 +3252,16 @@ impl WeakSessionEventSender {
         workspace: Arc<protocol::ContentWorkspace>,
         source: ContentReservation,
         source_snapshot: Option<Arc<PresentationSource>>,
-    ) -> Result<(), SessionSendError> {
-        self.send_prepaid_with_presentation(event, workspace, source, None, source_snapshot)
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<(), SessionSendFailure> {
+        self.send_prepaid_with_presentation(
+            event,
+            workspace,
+            source,
+            None,
+            source_snapshot,
+            failure,
+        )
     }
     pub(crate) fn send_prepaid_with_presentation(
         &self,
@@ -2595,9 +3270,10 @@ impl WeakSessionEventSender {
         source: ContentReservation,
         presentation: Option<Arc<super::EventPresentation>>,
         source_snapshot: Option<Arc<PresentationSource>>,
-    ) -> Result<(), SessionSendError> {
+        failure: &mut Option<SessionSendError>,
+    ) -> Result<(), SessionSendFailure> {
         let Some(tx) = self.tx.upgrade() else {
-            return Err(SessionSendError::Closed(event));
+            return Err(SessionSendError::Closed(event).store(failure));
         };
         let sender = SessionEventSender {
             source: source_snapshot,
@@ -2608,8 +3284,15 @@ impl WeakSessionEventSender {
             shared: self.shared.clone(),
         };
         sender
-            .prepare_reliable(event, vec![source], Some(workspace), presentation, false)?
-            .send()
+            .prepare_reliable(
+                event,
+                vec![source],
+                Some(workspace),
+                presentation,
+                false,
+                failure,
+            )?
+            .send(failure)
     }
 
     pub(crate) fn pending_content_bytes(&self) -> usize {
@@ -2617,6 +3300,7 @@ impl WeakSessionEventSender {
             .inflight
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .entries
             .iter()
             .flat_map(|entry| entry.reservations.iter())
             .map(ContentReservation::bytes)
@@ -2641,6 +3325,7 @@ impl WeakSessionEventSender {
         let Some(tx) = self.tx.upgrade() else {
             return Err(ReservedSendError::Closed);
         };
+        let mut failure = None;
         SessionEventSender {
             source: None,
             invalid_scope: false,
@@ -2649,11 +3334,11 @@ impl WeakSessionEventSender {
             max_pending_tool_output_cost: self.max_pending_tool_output_cost,
             shared: Arc::clone(&self.shared),
         }
-        .prepare_event_reserved(event, source)
-        .and_then(PreparedSessionEvent::send)
+        .prepare_event_reserved(event, source, &mut failure)
+        .and_then(|prepared| prepared.send(&mut failure))
         .map_err(|error| match error {
-            SessionSendError::Closed(_) => ReservedSendError::Closed,
-            SessionSendError::Budget(_) => ReservedSendError::Budget,
+            SessionSendFailure::Closed => ReservedSendError::Closed,
+            SessionSendFailure::Budget => ReservedSendError::Budget,
         })
     }
 
@@ -2697,15 +3382,22 @@ impl SessionEventReceiver {
         self.last_source.clone()
     }
 
+    #[doc(hidden)]
+    pub fn last_usage_origin(&self) -> Option<RouteUsageOrigin> {
+        self.last_usage_origin
+    }
+
     pub async fn recv(&mut self) -> Option<SessionEvent> {
-        let event = self.rx.recv().await?;
-        self.detach_content(&event);
+        let (event, usage_origin, inline) = self.rx.recv().await?.into_parts();
+        self.last_usage_origin = usage_origin;
+        self.detach_content(&event, inline);
         Some(event)
     }
 
     pub fn try_recv(&mut self) -> Result<SessionEvent, mpsc::error::TryRecvError> {
-        let event = self.rx.try_recv()?;
-        self.detach_content(&event);
+        let (event, usage_origin, inline) = self.rx.try_recv()?.into_parts();
+        self.last_usage_origin = usage_origin;
+        self.detach_content(&event, inline);
         Ok(event)
     }
 
@@ -2797,20 +3489,21 @@ impl SessionEventReceiver {
         }
     }
 
-    fn detach_content(&mut self, event: &SessionEvent) {
+    fn detach_content(&mut self, event: &SessionEvent, inline: Option<Option<Inflight>>) {
         let _delivery = self
             .shared
             .closed
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.release_tool_output(event);
-        let Some(inflight) = self
-            .shared
-            .inflight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop_front()
-        else {
+        let inflight = inline.unwrap_or_else(|| {
+            self.shared
+                .inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take_plain()
+        });
+        let Some(inflight) = inflight else {
+            self.release_tool_output(event);
             // This dequeue has no delivery lease. Earlier pending writes still
             // own their own tokens/source; do not attach either to this event.
             self.last_write_token = None;
@@ -2825,7 +3518,7 @@ impl SessionEventReceiver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.last_source = inflight.source.clone();
-        outbox.items = outbox.items.saturating_sub(inflight.outbox_items);
+        outbox.items = outbox.items.saturating_sub(1);
         outbox.bytes = outbox.bytes.saturating_sub(inflight.outbox_bytes);
         self.pending_content.push_back((
             token,
@@ -2864,28 +3557,31 @@ impl Drop for SessionEventReceiver {
             .unwrap_or_else(|error| error.into_inner());
         *closed = true;
         self.rx.close();
-        while let Ok(event) = self.rx.try_recv() {
+        while let Ok(queued) = self.rx.try_recv() {
+            let (event, _, inline) = queued.into_parts();
             if self.discard_unforwarded_child_terminals {
                 discard_unforwarded_terminal(&event);
             }
-            if !matches!(
-                *self
-                    .shared
-                    .policy
+            let lease = inline.unwrap_or_else(|| {
+                self.shared
+                    .inflight
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-                EventDeliveryPolicy::Reliable(_)
-                    | EventDeliveryPolicy::ReliablePrepared(_, _)
-                    | EventDeliveryPolicy::ReliableCompletion(_, _)
-            ) {
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take_plain()
+            });
+            if lease.is_none() {
                 self.release_tool_output(&event);
             }
+            drop(lease);
         }
-        self.shared
+        let mut inflight = self
+            .shared
             .inflight
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+            .unwrap_or_else(|error| error.into_inner());
+        inflight.entries.clear();
+        inflight.trailing_native = 0;
+        drop(inflight);
         let mut outbox = self
             .shared
             .outbox
@@ -2893,6 +3589,7 @@ impl Drop for SessionEventReceiver {
             .unwrap_or_else(|error| error.into_inner());
         outbox.items = 0;
         outbox.bytes = 0;
+        drop(outbox);
         self.pending_content.clear();
         self.last_source = None;
         self.shared
@@ -3426,6 +4123,1089 @@ pub enum SubscribeError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn route_refresh_pair_admits_exact_values_and_preserves_individual_tokens() {
+        use super::*;
+
+        let budget = ContentBudget::new(100, 32768);
+        let reject_exact_usage = Arc::new(AtomicBool::new(true));
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), {
+            let reject_exact_usage = reject_exact_usage.clone();
+            move |event, _| super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: if matches!(event, SessionEvent::Usage { used_tokens: 12 })
+                    && reject_exact_usage.load(Ordering::Acquire)
+                {
+                    65536
+                } else {
+                    128
+                },
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let baseline = budget.snapshot();
+        let reservation = sender.reserve_route_outbox().unwrap().unwrap();
+        assert!(sender
+            .prepare_route_refresh(100, 20, 12, reservation)
+            .is_err());
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+        assert_eq!(admission.pending_claims_for_test(), 0);
+        assert_eq!(budget.snapshot(), baseline);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        reject_exact_usage.store(false, Ordering::Release);
+        let reservation = sender.reserve_route_outbox().unwrap().unwrap();
+        let refresh = sender
+            .prepare_route_refresh(100, 20, 12, reservation)
+            .unwrap();
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
+        refresh.publish().unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::ModelWindows {
+                context_window: 100,
+                max_completion_tokens: 20,
+            })
+        ));
+        assert_eq!(receiver.last_usage_origin(), Some(RouteUsageOrigin::Window));
+        let window_token = receiver.last_write_token().expect("route window token");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 12 })
+        ));
+        assert_eq!(
+            receiver.last_usage_origin(),
+            Some(RouteUsageOrigin::Usage {
+                context_window: 100
+            })
+        );
+        let usage_token = receiver.last_write_token().expect("route usage token");
+        assert_ne!(usage_token, window_token);
+        assert!(receiver.processing_workspace(Some(window_token)).is_some());
+        assert!(receiver.processing_workspace(Some(usage_token)).is_some());
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+        receiver.finish_write_token(usage_token);
+        assert!(receiver.processing_workspace(Some(window_token)).is_some());
+        receiver.finish_write_token(window_token);
+        assert_eq!(admission.pending_claims_for_test(), 0);
+        assert_eq!(budget.snapshot(), baseline);
+    }
+
+    #[test]
+    fn route_refresh_pair_rolls_back_after_policy_switch_or_receiver_close() {
+        use super::*;
+
+        for close in [false, true] {
+            let budget = ContentBudget::new(100, 32768);
+            let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+                super::super::EventProcessingEstimate {
+                    workspace_items: 0,
+                    workspace_bytes: 128,
+                    retained_growth: 0,
+                }
+            })
+            .unwrap();
+            let (sender, receiver) = session_event_channel();
+            let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+                budget.clone(),
+                admission.clone(),
+            ));
+            let baseline = budget.snapshot();
+            let reservation = sender.reserve_route_outbox().unwrap().unwrap();
+            let refresh = sender
+                .prepare_route_refresh(100, 20, 12, reservation)
+                .unwrap();
+            let receiver = if close {
+                drop(receiver);
+                None
+            } else {
+                sender.clone().with_policy(EventDeliveryPolicy::Native);
+                Some(receiver)
+            };
+            assert!(refresh.publish().is_err());
+            assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+            assert_eq!(admission.pending_claims_for_test(), 0);
+            assert_eq!(budget.snapshot(), baseline);
+            if let Some(mut receiver) = receiver {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn local_completion_receiver_drop_retires_indexed_and_prepared_slots() {
+        use super::*;
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let budget = ContentBudget::new(32, 4 * 1024 * 1024);
+            let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+                super::super::EventProcessingEstimate {
+                    workspace_items: 0,
+                    workspace_bytes: 0,
+                    retained_growth: 0,
+                }
+            })
+            .unwrap();
+            let (sender, receiver) = session_event_channel();
+            let sender =
+                sender.with_policy(EventDeliveryPolicy::ReliablePrepared(budget, admission));
+            let rejected = sender.prepare_local_completion("rejected").unwrap();
+            assert_eq!(sender.shared.outbox.lock().unwrap().items, 1);
+            drop(rejected);
+            assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+            sender.prepare_local_completion("indexed").unwrap().commit();
+            sender
+                .prepare_local_completion("prepared")
+                .unwrap()
+                .commit();
+            assert!(sender.set_turn_generation("prepared", 1));
+            let stale = sender.scoped_turn("prepared", 2);
+            assert!(stale
+                .send_local_turn_ended("prepared", true, false)
+                .is_err());
+            assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
+
+            let mut failure = None;
+            let terminal = sender
+                .prepare_event(
+                    SessionEvent::TurnEnded {
+                        prompt_id: "prepared".into(),
+                        outcome: TurnOutcome::Empty,
+                    },
+                    &mut failure,
+                )
+                .unwrap();
+            assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
+            drop(receiver);
+            assert!(matches!(
+                terminal.send(&mut failure),
+                Err(SessionSendFailure::Closed)
+            ));
+            assert!(sender.shared.completions.lock().unwrap().is_none());
+            let outbox = sender.shared.outbox.lock().unwrap();
+            assert_eq!((outbox.items, outbox.bytes), (0, 0));
+            done.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("local completion receiver drop did not retire reservations");
+    }
+
+    #[test]
+    fn mixed_policy_dequeue_before_delivery_lock_keeps_packet_ownership() {
+        use super::*;
+        let (sender, mut receiver) = session_event_channel();
+        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        let first = receiver.rx.try_recv().unwrap();
+        let reliable = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
+        reliable
+            .send(SessionEvent::Usage { used_tokens: 2 })
+            .unwrap();
+        let (event, _, inline) = first.into_parts();
+        receiver.detach_content(&event, inline);
+        assert!(receiver.last_write_token().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 2 })
+        ));
+        assert!(receiver.last_write_token().is_some());
+        receiver.finish_write();
+
+        reliable
+            .send(SessionEvent::Usage { used_tokens: 3 })
+            .unwrap();
+        let first = receiver.rx.try_recv().unwrap();
+        let native = sender.with_policy(EventDeliveryPolicy::Native);
+        native.send(SessionEvent::Usage { used_tokens: 4 }).unwrap();
+        let (event, _, inline) = first.into_parts();
+        receiver.detach_content(&event, inline);
+        assert!(receiver.last_write_token().is_some());
+        receiver.finish_write();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 4 })
+        ));
+        assert!(receiver.last_write_token().is_none());
+    }
+
+    #[test]
+    fn native_delivery_counter_overflow_does_not_enqueue() {
+        use super::*;
+        let (sender, mut receiver) = session_event_channel();
+        sender.shared.inflight.lock().unwrap().trailing_native = usize::MAX;
+        assert!(matches!(
+            sender.send(SessionEvent::Usage { used_tokens: 1 }),
+            Err(SessionSendError::Budget(_))
+        ));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        sender.shared.inflight.lock().unwrap().trailing_native = 0;
+    }
+
+    #[test]
+    fn ordinary_mixed_policy_keeps_tokens_sources_and_budget_with_packets() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let (sender, mut receiver) = session_event_channel();
+        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        sender.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        let reliable = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+        reliable
+            .send(SessionEvent::TextDelta {
+                text: "hello".into(),
+            })
+            .unwrap();
+        let native = sender.clone().with_policy(EventDeliveryPolicy::Native);
+        native.send(SessionEvent::Usage { used_tokens: 3 }).unwrap();
+        let reliable = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+        reliable
+            .send(SessionEvent::Usage { used_tokens: 4 })
+            .unwrap();
+        let native = sender.clone().with_policy(EventDeliveryPolicy::Native);
+        native.send(SessionEvent::Usage { used_tokens: 5 }).unwrap();
+        for expected in [1, 2] {
+            assert!(
+                matches!(receiver.try_recv(), Ok(SessionEvent::Usage { used_tokens }) if used_tokens == expected)
+            );
+            assert!(receiver.last_write_token().is_none());
+            assert!(receiver.last_source().is_none());
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::TextDelta { .. })
+        ));
+        let first = receiver.last_write_token().expect("first reliable token");
+        assert!(receiver.last_source().is_some());
+        assert!(budget.snapshot().bytes > 0);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 3 })
+        ));
+        assert!(receiver.last_write_token().is_none());
+        assert!(receiver.last_source().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 4 })
+        ));
+        let second = receiver.last_write_token().expect("second reliable token");
+        assert_ne!(first, second);
+        assert!(receiver.last_source().is_some());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 5 })
+        ));
+        assert!(receiver.last_write_token().is_none());
+        receiver.finish_write_token(first);
+        receiver.finish_write_token(second);
+        drop((receiver, sender, reliable, native));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn ordinary_mixed_policy_receiver_drop_releases_reliable_budget() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let (sender, receiver) = session_event_channel();
+        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        let reliable = sender.with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+        reliable
+            .send(SessionEvent::TextDelta {
+                text: "hello".into(),
+            })
+            .unwrap();
+        let native = reliable.clone().with_policy(EventDeliveryPolicy::Native);
+        native.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        assert!(budget.snapshot().bytes > 0);
+        drop(receiver);
+        drop((reliable, native));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn inline_route_events_do_not_shift_ordinary_delivery_leases() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let (sender, mut receiver) = session_event_channel();
+        sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        let reliable = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::Reliable(budget.clone()));
+        let mut held = reliable.reserve_route_outbox().unwrap();
+        reliable
+            .send_route_reserved(
+                SessionEvent::ModelWindows {
+                    context_window: 100,
+                    max_completion_tokens: 10,
+                },
+                Some(RouteUsageOrigin::Window),
+                &mut held,
+            )
+            .unwrap();
+        reliable
+            .send(SessionEvent::TextDelta {
+                text: "held".into(),
+            })
+            .unwrap();
+        let native = reliable.clone().with_policy(EventDeliveryPolicy::Native);
+        native
+            .send_route_window(SessionEvent::ModelWindows {
+                context_window: 200,
+                max_completion_tokens: 10,
+            })
+            .unwrap();
+        native.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 1 })
+        ));
+        assert!(receiver.last_write_token().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::ModelWindows {
+                context_window: 100,
+                ..
+            })
+        ));
+        let route = receiver.last_write_token().expect("reliable route lease");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::TextDelta { .. })
+        ));
+        let ordinary = receiver
+            .last_write_token()
+            .expect("reliable ordinary lease");
+        assert_ne!(route, ordinary);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::ModelWindows {
+                context_window: 200,
+                ..
+            })
+        ));
+        assert!(receiver.last_write_token().is_none());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 2 })
+        ));
+        assert!(receiver.last_write_token().is_none());
+        receiver.finish_write_token(route);
+        receiver.finish_write_token(ordinary);
+        drop((held, receiver, sender, reliable, native));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn route_outbox_policy_change_preserves_packet_ownership() {
+        use super::*;
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
+        let mut held = sender.reserve_route_outbox().unwrap();
+        let native = sender.clone().with_policy(EventDeliveryPolicy::Native);
+        native.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        sender
+            .send_route_reserved(
+                SessionEvent::ModelWindows {
+                    context_window: 100,
+                    max_completion_tokens: 10,
+                },
+                Some(RouteUsageOrigin::Window),
+                &mut held,
+            )
+            .unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 1 })
+        ));
+        assert_eq!(
+            receiver.last_write_token(),
+            None,
+            "native event must not take the route lease"
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::ModelWindows {
+                context_window: 100,
+                ..
+            })
+        ));
+        assert_eq!(
+            receiver.last_write_token(),
+            None,
+            "route event must use the current Native policy"
+        );
+        drop(held);
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+    }
+
+    #[test]
+    fn route_outbox_native_to_reliable_uses_current_policy() {
+        use super::*;
+        let (sender, mut receiver) = session_event_channel();
+        let mut held = sender.reserve_route_outbox().unwrap();
+        assert!(
+            held.is_some(),
+            "native route must retain its delivery policy across changes"
+        );
+        let _reliable = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
+        sender
+            .send_route_reserved(
+                SessionEvent::ModelWindows {
+                    context_window: 100,
+                    max_completion_tokens: 10,
+                },
+                Some(RouteUsageOrigin::Window),
+                &mut held,
+            )
+            .unwrap();
+        sender
+            .send_route_reserved(
+                SessionEvent::Usage { used_tokens: 9 },
+                Some(RouteUsageOrigin::Usage {
+                    context_window: 100,
+                }),
+                &mut held,
+            )
+            .unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::ModelWindows {
+                context_window: 100,
+                ..
+            })
+        ));
+        assert!(receiver.last_write_token().is_some());
+        receiver.finish_write();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 9 })
+        ));
+        assert!(receiver.last_write_token().is_some());
+        receiver.finish_write();
+        drop(held);
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+    }
+
+    #[test]
+    fn native_prepared_event_rechecks_policy_when_published() {
+        use super::*;
+        let (sender, mut receiver) = session_event_channel();
+        let mut failure = None;
+        let native = sender
+            .prepare_event(SessionEvent::Usage { used_tokens: 1 }, &mut failure)
+            .unwrap();
+        let reliable = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
+        native.send(&mut failure).unwrap();
+        let prepared = reliable
+            .prepare_event(SessionEvent::Usage { used_tokens: 2 }, &mut failure)
+            .unwrap();
+        let _native = reliable.with_policy(EventDeliveryPolicy::Native);
+        prepared.send(&mut failure).unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 1 })
+        ));
+        assert!(receiver.last_write_token().is_some());
+        receiver.finish_write();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 2 })
+        ));
+        assert!(receiver.last_write_token().is_some());
+        receiver.finish_write();
+    }
+
+    #[test]
+    fn route_policy_change_to_prepared_admits_actual_processing() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let mut held = sender.reserve_route_outbox().unwrap();
+        let prepared = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::ReliablePrepared(
+                budget.clone(),
+                admission.clone(),
+            ));
+        sender
+            .send_route_reserved(
+                SessionEvent::Usage { used_tokens: 9 },
+                Some(RouteUsageOrigin::Usage {
+                    context_window: 100,
+                }),
+                &mut held,
+            )
+            .unwrap();
+        assert!(held.is_none());
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 9 })
+        ));
+        let token = receiver.last_write_token().expect("prepared route token");
+        assert!(receiver.processing_workspace(Some(token)).is_some());
+        assert!(budget.snapshot().bytes > 0);
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+        receiver.finish_write_token(token);
+        drop((held, receiver, sender, prepared, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn send_keeps_one_policy_when_estimator_changes_shared_policy() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let switch = Arc::new(Mutex::new(None::<SessionEventSender>));
+        let from_estimator = switch.clone();
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), move |_, _| {
+            if let Some(sender) = from_estimator.lock().unwrap().take() {
+                drop(sender.with_policy(EventDeliveryPolicy::Native));
+            }
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        sender.bind_identity(
+            "synthetic-session",
+            "synthetic-executor",
+            std::path::Path::new("/tmp"),
+            0,
+        );
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        *switch.lock().unwrap() = Some(sender.clone());
+        sender
+            .send(SessionEvent::TextDelta {
+                text: "synthetic".into(),
+            })
+            .unwrap();
+        assert!(!sender.is_reliable());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::TextDelta { .. })
+        ));
+        let token = receiver.last_write_token().expect("reliable event token");
+        assert!(receiver.last_source().is_some());
+        assert!(receiver.processing_workspace(Some(token)).is_some());
+        assert!(budget.snapshot().bytes > 0);
+        receiver.finish_write_token(token);
+        drop((receiver, sender, admission, switch));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn route_outbox_reservation_is_atomic_and_drop_returns_slots() {
+        use super::*;
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
+        for _ in 0..(OUTBOX_MAX_ITEMS - 1) {
+            sender.send(SessionEvent::Usage { used_tokens: 1 }).unwrap();
+        }
+        assert!(sender.reserve_route_outbox().is_err());
+        sender.send(SessionEvent::Usage { used_tokens: 2 }).unwrap();
+        assert!(matches!(
+            sender.send(SessionEvent::Usage { used_tokens: 3 }),
+            Err(SessionSendError::Budget(_))
+        ));
+        for _ in 0..2 {
+            receiver.try_recv().unwrap();
+            receiver.finish_write();
+        }
+        let held = sender.reserve_route_outbox().unwrap();
+        assert!(matches!(
+            sender.send(SessionEvent::Usage { used_tokens: 4 }),
+            Err(SessionSendError::Budget(_))
+        ));
+        drop(held);
+        sender.send(SessionEvent::Usage { used_tokens: 5 }).unwrap();
+        sender.send(SessionEvent::Usage { used_tokens: 6 }).unwrap();
+        assert!(matches!(
+            sender.send(SessionEvent::Usage { used_tokens: 7 }),
+            Err(SessionSendError::Budget(_))
+        ));
+    }
+
+    #[test]
+    fn route_outbox_reservation_transfers_slots_to_actual_events() {
+        use super::*;
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(8, 8192)));
+        let mut held = sender.reserve_route_outbox().unwrap();
+        sender
+            .send_route_reserved(
+                SessionEvent::ModelWindows {
+                    context_window: 100,
+                    max_completion_tokens: 10,
+                },
+                Some(RouteUsageOrigin::Window),
+                &mut held,
+            )
+            .unwrap();
+        sender
+            .send_route_reserved(
+                SessionEvent::Usage { used_tokens: 9 },
+                Some(RouteUsageOrigin::Usage {
+                    context_window: 100,
+                }),
+                &mut held,
+            )
+            .unwrap();
+        drop(held);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::ModelWindows {
+                context_window: 100,
+                ..
+            })
+        ));
+        assert_eq!(receiver.last_usage_origin(), Some(RouteUsageOrigin::Window));
+        receiver.finish_write();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionEvent::Usage { used_tokens: 9 })
+        ));
+        assert_eq!(
+            receiver.last_usage_origin(),
+            Some(RouteUsageOrigin::Usage {
+                context_window: 100
+            })
+        );
+        receiver.finish_write();
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+    }
+
+    #[test]
+    fn route_outbox_reservation_returns_slot_on_preparation_failure() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let mut held = sender.reserve_route_outbox().unwrap();
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, state.max_bytes - state.bytes)
+            .unwrap();
+        assert!(matches!(
+            sender.send_route_reserved(
+                SessionEvent::Usage { used_tokens: 9 },
+                Some(RouteUsageOrigin::Usage {
+                    context_window: 100
+                }),
+                &mut held
+            ),
+            Err(SessionSendError::Budget(_))
+        ));
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 2);
+        drop(held);
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+        drop((pressure, receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn route_usage_queue_layout() {
+        assert_eq!(
+            std::mem::size_of::<super::QueuedEvent>(),
+            std::mem::size_of::<super::SessionEvent>()
+        );
+    }
+
+    #[tokio::test]
+    async fn route_usage_origin_stays_with_its_event() {
+        use super::*;
+
+        for reliable in [false, true] {
+            let (sender, mut receiver) = session_event_channel();
+            let sender = if reliable {
+                sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(32, 8192)))
+            } else {
+                sender
+            };
+            sender.send(SessionEvent::Usage { used_tokens: 7 }).unwrap();
+            sender
+                .send_route_window(SessionEvent::ModelWindows {
+                    context_window: 100,
+                    max_completion_tokens: 10,
+                })
+                .unwrap();
+            sender
+                .send_route_usage(SessionEvent::Usage { used_tokens: 9 }, 100)
+                .unwrap();
+            sender
+                .send(SessionEvent::Usage { used_tokens: 11 })
+                .unwrap();
+
+            assert!(matches!(
+                receiver.recv().await,
+                Some(SessionEvent::Usage { used_tokens: 7 })
+            ));
+            assert_eq!(receiver.last_usage_origin(), None);
+            receiver.finish_write();
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(SessionEvent::ModelWindows {
+                    context_window: 100,
+                    ..
+                })
+            ));
+            assert_eq!(receiver.last_usage_origin(), Some(RouteUsageOrigin::Window));
+            receiver.finish_write();
+            assert!(matches!(
+                receiver.recv().await,
+                Some(SessionEvent::Usage { used_tokens: 9 })
+            ));
+            assert_eq!(
+                receiver.last_usage_origin(),
+                Some(RouteUsageOrigin::Usage {
+                    context_window: 100
+                })
+            );
+            receiver.finish_write();
+            assert!(matches!(
+                receiver.try_recv(),
+                Ok(SessionEvent::Usage { used_tokens: 11 })
+            ));
+            assert_eq!(receiver.last_usage_origin(), None);
+            receiver.finish_write();
+            drop(receiver);
+            assert!(matches!(
+                sender.send_route_usage(SessionEvent::Usage { used_tokens: 13 }, 100),
+                Err(SessionSendError::Closed(SessionEvent::Usage {
+                    used_tokens: 13
+                }))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn route_usage_reliable_admission_keeps_marker_and_original_on_rejection() {
+        use super::*;
+
+        let budget = ContentBudget::new(100, 32768);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, state.max_bytes - state.bytes)
+            .unwrap();
+        assert!(matches!(
+            sender.send_route_usage(SessionEvent::Usage { used_tokens: 9 }, 100),
+            Err(SessionSendError::Budget(SessionEvent::Usage {
+                used_tokens: 9
+            }))
+        ));
+        assert!(receiver.try_recv().is_err());
+        drop(pressure);
+
+        sender
+            .send_route_usage(SessionEvent::Usage { used_tokens: 9 }, 100)
+            .unwrap();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(SessionEvent::Usage { used_tokens: 9 })
+        ));
+        assert_eq!(
+            receiver.last_usage_origin(),
+            Some(RouteUsageOrigin::Usage {
+                context_window: 100
+            })
+        );
+        let token = receiver.last_write_token().expect("reliable write token");
+        receiver.finish_write_token(token);
+        drop((receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn output_check_preserves_unfit_classification_and_original_event() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 32768,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let pinned = budget.try_reserve(0, 128).unwrap();
+        let baseline = budget.snapshot();
+        let text = String::from("unfit block");
+        let identity = text.as_ptr();
+        let (result, cannot_fit) = sender.send_reliable_output(
+            SessionEvent::ToolOutputDelta {
+                call_id: "call".into(),
+                name: "bash".into(),
+                text,
+            },
+            Some(&pinned),
+        );
+        assert!(cannot_fit);
+        let SessionSendError::Budget(SessionEvent::ToolOutputDelta { text, .. }) =
+            result.unwrap_err()
+        else {
+            panic!("original budget event");
+        };
+        assert_eq!(text.as_ptr(), identity);
+        assert_eq!(text, "unfit block");
+        assert_eq!(budget.snapshot(), baseline);
+        assert!(receiver.try_recv().is_err());
+        assert!(!sender.budget_failed());
+        drop((pinned, receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn full_budget_error_slot_keeps_terminal_receipt_and_success_leaves_slot_empty() {
+        use super::*;
+        use std::future::Future;
+        use std::task::Poll;
+        let budget = ContentBudget::new(100, 32768);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let hold = budget.try_reserve(0, 128).unwrap();
+        let (written, receipt) = tools::TerminalPresentation::channel(Some(hold));
+        let call_id = String::from("terminal-call");
+        let terminal_id = String::from("terminal-ref");
+        let identity = (call_id.as_ptr(), terminal_id.as_ptr());
+        let event = SessionEvent::ToolTerminalAvailable {
+            call_id,
+            terminal_id,
+            written,
+        };
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, state.max_bytes - state.bytes)
+            .unwrap();
+        let full = budget.snapshot();
+        let mut failure = None;
+        assert!(matches!(
+            sender.prepare_event(event, &mut failure),
+            Err(SessionSendFailure::Budget)
+        ));
+        assert_eq!(budget.snapshot(), full);
+        assert!(
+            !sender.budget_failed(),
+            "classification does not change the stop signal"
+        );
+        assert!(receiver.try_recv().is_err());
+        let (written, call_id, terminal_id) = {
+            let mut settled = std::pin::pin!(receipt.settled());
+            std::future::poll_fn(|cx| {
+                assert!(settled.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let SessionSendError::Budget(event) = failure.take().unwrap() else {
+                panic!("budget event retained");
+            };
+            let SessionEvent::ToolTerminalAvailable {
+                call_id,
+                terminal_id,
+                ..
+            } = &event
+            else {
+                panic!("original terminal event");
+            };
+            assert_eq!((call_id.as_ptr(), terminal_id.as_ptr()), identity);
+            drop(pressure);
+            let prepared = sender.prepare_event(event, &mut failure).unwrap();
+            assert!(failure.is_none());
+            prepared.send(&mut failure).unwrap();
+            assert!(failure.is_none());
+            let SessionEvent::ToolTerminalAvailable {
+                call_id,
+                terminal_id,
+                written,
+            } = receiver.recv().await.unwrap()
+            else {
+                panic!("original terminal event delivered");
+            };
+            assert_eq!((call_id.as_ptr(), terminal_id.as_ptr()), identity);
+            std::future::poll_fn(|cx| {
+                assert!(settled.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            written.confirm(tools::TerminalPresentationStatus::Written);
+            assert_eq!(
+                settled.await,
+                Some(tools::TerminalPresentationStatus::Written)
+            );
+            (written, call_id, terminal_id)
+        };
+        drop((call_id, terminal_id));
+        receiver.finish_write_token(receiver.last_write_token().unwrap());
+        drop((written, receiver, sender, admission));
+        assert_eq!(
+            budget.snapshot().bytes,
+            128,
+            "receipt remains an actual owner"
+        );
+        drop(receipt);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_send_keeps_exact_barrier_and_owner_until_actual_confirmation() {
+        use super::*;
+        let budget = ContentBudget::new(8, 4096);
+        let (receipt, mut waiter) = OutputBarrierReceipt::channel(Some(&budget)).unwrap();
+        let identity = Arc::as_ptr(&receipt.state);
+        let held = budget.snapshot();
+        let (sender, receiver) = session_event_channel();
+        drop(receiver);
+        let SessionSendError::Closed(SessionEvent::OutputBarrier { receipt }) = sender
+            .send(SessionEvent::OutputBarrier { receipt })
+            .unwrap_err()
+        else {
+            panic!("closed barrier returned intact");
+        };
+        assert_eq!(Arc::as_ptr(&receipt.state), identity);
+        assert_eq!(budget.snapshot(), held);
+        assert_eq!(receipt.state.receipts.load(Ordering::Acquire), 1);
+        assert_eq!(
+            waiter.receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        receipt.confirm();
+        drop(receipt);
+        waiter.wait().await.unwrap();
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn prepared_send_failure_returns_exact_event_and_rolls_back_once() {
+        use super::*;
+        let budget = ContentBudget::new(100, 32768);
+        let admission = super::super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 32,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let baseline = budget.snapshot();
+        let text = String::from("prepared rollback");
+        let identity = text.as_ptr();
+        let mut failure = None;
+        let prepared = sender
+            .prepare_event(SessionEvent::TextDelta { text }, &mut failure)
+            .unwrap();
+        assert!(failure.is_none());
+        assert!(budget.snapshot().bytes > baseline.bytes);
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 1);
+        // Exercise the actual tx.send error after preparation, without receiver
+        // Drop clearing all outstanding slots before the prepared owner rolls back.
+        receiver.rx.close();
+        assert_eq!(prepared.send(&mut failure), Err(SessionSendFailure::Closed));
+        let SessionSendError::Closed(SessionEvent::TextDelta { text }) = failure.take().unwrap()
+        else {
+            panic!("closed prepared event returned intact");
+        };
+        assert_eq!(text.as_ptr(), identity);
+        assert_eq!(text, "prepared rollback");
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, 0);
+        assert_eq!(budget.snapshot(), baseline);
+        drop(text);
+        assert_eq!(budget.snapshot(), baseline);
+        assert!(receiver.try_recv().is_err());
+        drop((receiver, sender, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn send_error_layout_metadata() {
+        assert!(std::mem::size_of::<super::SessionSendFailure>() <= std::mem::size_of::<usize>());
+        println!(
+            "task8w_layout event={} error={} failure={}",
+            std::mem::size_of::<super::SessionEvent>(),
+            std::mem::size_of::<super::SessionSendError>(),
+            std::mem::size_of::<super::SessionSendFailure>()
+        );
+    }
+
     #[tokio::test]
     async fn child_receiver_discards_only_unforwarded_terminal_references() {
         use super::*;
@@ -3544,8 +5324,9 @@ mod tests {
             .workspace
             .take(1, event_payload_bytes(&event))
             .unwrap();
+        let mut failure = None;
         sender
-            .send_queue_prepaid(event.clone(), source, current)
+            .send_queue_prepaid(event.clone(), source, current, &mut failure)
             .unwrap();
         assert_eq!(
             sender.shared.outbox.lock().unwrap().items,
@@ -3582,6 +5363,71 @@ mod tests {
         drop((sender, admission));
         assert_eq!(budget.snapshot().bytes, 0);
         assert_eq!(budget.snapshot().items, 0);
+    }
+
+    #[test]
+    fn queue_funding_rejects_workspace_from_another_policy_budget() {
+        use super::*;
+        let first = ContentBudget::new(32, 65536);
+        let second = ContentBudget::new(32, 65536);
+        let first_admission = super::super::EventProcessingAdmission::new(first.clone(), |_, _| {
+            super::super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 64,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let second_admission =
+            super::super::EventProcessingAdmission::new(second.clone(), |_, _| {
+                super::super::EventProcessingEstimate {
+                    workspace_items: 0,
+                    workspace_bytes: 128,
+                    retained_growth: 0,
+                }
+            })
+            .unwrap();
+        let (sender, receiver) = session_event_channel();
+        let sender = sender.with_policy(EventDeliveryPolicy::ReliablePrepared(
+            first.clone(),
+            first_admission.clone(),
+        ));
+        let event = SessionEvent::PromptQueueState {
+            running_prompt_id: Some("synthetic".into()),
+            running_key: None,
+            queued: vec![],
+        };
+        let mut funding = None;
+        sender
+            .prepare_queue_funding(None, &event, 1, 0)
+            .unwrap()
+            .unwrap()
+            .commit(&mut funding);
+        let slots = sender.shared.outbox.lock().unwrap().items;
+        let before_first = first.snapshot();
+        let before_second = second.snapshot();
+        let switched = sender
+            .clone()
+            .with_policy(EventDeliveryPolicy::ReliablePrepared(
+                second.clone(),
+                second_admission.clone(),
+            ));
+        assert!(switched
+            .prepare_queue_funding(funding.as_ref(), &event, 2, 0)
+            .is_err());
+        assert_eq!(sender.shared.outbox.lock().unwrap().items, slots);
+        assert_eq!(first.snapshot(), before_first);
+        assert_eq!(second.snapshot(), before_second);
+        drop((
+            funding,
+            receiver,
+            sender,
+            switched,
+            first_admission,
+            second_admission,
+        ));
+        assert_eq!(first.snapshot().bytes, 0);
+        assert_eq!(second.snapshot().bytes, 0);
     }
 
     #[test]

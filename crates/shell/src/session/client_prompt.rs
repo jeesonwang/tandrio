@@ -46,7 +46,11 @@ impl ClientSubmission {
     }
 
     pub fn reclaim(self) {
-        let _ = self.prepared.reclaim();
+        let _ = self.reject();
+    }
+
+    pub fn reject(self) -> chat::PromptInsertError {
+        self.prepared.reject()
     }
 }
 

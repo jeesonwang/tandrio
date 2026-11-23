@@ -29,7 +29,17 @@ use crate::sdk_transport::WriteTicket;
 use crate::sdk_transport::{GatedWrite, SdkTransportControl};
 use crate::session::{SessionLinks, SessionPermit, TurnSlots};
 use crate::session_lifecycle::SessionLifecycleService;
-use crate::transport::{ClientMethod, ConnectionId, OrderedOutbox, OutboundAction, ResourceOwner};
+use crate::transport::{ClientMethod, ConnectionId, OrderedOutbox, ResourceOwner};
+
+#[cfg(test)]
+type NotificationReservationHook = Box<dyn FnOnce(WriteTicket)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_AFTER_NOTIFICATION_RESERVATION:
+        std::cell::RefCell<Option<NotificationReservationHook>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 pub struct WorkspaceProfile {
     pub namespace: String,
@@ -82,6 +92,8 @@ pub(crate) struct GatewayInner {
     pub storage: SessionStorageLayout,
     pub workspace: WorkspaceProfile,
     pub shutdown: CancellationToken,
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    shutdown_watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shell_helper: Mutex<Option<Arc<dyn crate::client_terminal::TerminalHelper>>>,
     workspace_mcp: Mutex<Option<mcp::McpWorkspaceBinding>>,
     shared_helper_root: Mutex<Option<PathBuf>>,
@@ -149,6 +161,7 @@ impl InteractionAuthority {
 #[derive(Clone)]
 pub struct Gateway {
     pub(crate) inner: Arc<GatewayInner>,
+    output_idle_credit: Arc<Mutex<Option<protocol::ContentReservation>>>,
 }
 
 impl Gateway {
@@ -167,6 +180,11 @@ impl Gateway {
             &options.limits,
         )));
         let content = ContentBudget::new(usize::MAX / 4, options.limits.content_resource_bytes);
+        // Once sources can claim this ledger, its remaining capacity cannot
+        // be relied on to finish writing an already accepted frame.
+        let output_idle_credit = content
+            .try_reserve_shared_bytes(std::mem::size_of::<tokio::time::Sleep>())
+            .ok();
         outbox.control().bind_content_budget(Arc::clone(&content));
         let interactions = Arc::new(InteractionAuthority::new());
         let session_lifecycle = Arc::new(Mutex::new(None));
@@ -219,6 +237,8 @@ impl Gateway {
             storage: options.storage,
             workspace: options.workspace,
             shutdown: options.shutdown.clone(),
+            #[cfg(all(test, feature = "test-local-accepted"))]
+            shutdown_watcher: Mutex::new(None),
             shell_helper: Mutex::new(None),
             workspace_mcp: Mutex::new(None),
             shared_helper_root: Mutex::new(None),
@@ -244,11 +264,17 @@ impl Gateway {
         });
         let watch = Arc::clone(&inner);
         let shutdown = options.shutdown.clone();
-        tokio::spawn(async move {
+        let watcher = tokio::spawn(async move {
             shutdown.cancelled().await;
             watch.mcp_registry.close();
             *watch.phase.lock().expect("phase") = Phase::Closed;
         });
+        #[cfg(all(test, feature = "test-local-accepted"))]
+        {
+            *inner.shutdown_watcher.lock().expect("shutdown watcher") = Some(watcher);
+        }
+        #[cfg(not(all(test, feature = "test-local-accepted")))]
+        drop(watcher);
         let weak = Arc::downgrade(&inner);
         inner.lifecycle.set_recreator(Arc::new(move |origin| {
             let weak = weak.clone();
@@ -280,7 +306,10 @@ impl Gateway {
                 inner.lifecycle.create(start, bindings).await
             })
         }));
-        Self { inner }
+        Self {
+            inner,
+            output_idle_credit: Arc::new(Mutex::new(output_idle_credit)),
+        }
     }
 
     pub fn control(&self) -> SdkTransportControl {
@@ -374,6 +403,15 @@ impl Gateway {
             .store(ready, Ordering::SeqCst);
     }
 
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    pub(crate) fn take_shutdown_watcher_for_test(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.inner
+            .shutdown_watcher
+            .lock()
+            .expect("shutdown watcher")
+            .take()
+    }
+
     pub fn lifecycle(&self) -> SessionLifecycleService {
         self.inner.lifecycle.clone()
     }
@@ -459,6 +497,7 @@ impl Gateway {
             .clone()
     }
 
+    /// Bytes reserved by live owners, including the writer's idle timer.
     pub fn content_bytes(&self) -> usize {
         self.inner.content.snapshot().bytes
     }
@@ -490,11 +529,12 @@ impl Gateway {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let mut outgoing = GatedWrite::new(outgoing, self.inner.control.clone())
+        let outgoing = GatedWrite::new(outgoing, self.inner.control.clone())
             .with_output_idle(self.inner.limits.output_idle);
-        if let Some(progress) = progress {
-            outgoing = outgoing.with_stdio_progress(progress);
-        }
+        let outgoing = match progress {
+            Some(progress) => outgoing.with_stdio_progress(progress),
+            None => outgoing.with_prepaid_output_idle(self.claim_output_idle_credit()?),
+        };
         let streams = ByteStreams::new(
             outgoing,
             LimitedRead::new(
@@ -515,6 +555,25 @@ impl Gateway {
         self.inner.mcp_registry.close();
         self.lifecycle().clear_rewind_choices();
         result
+    }
+
+    fn claim_output_idle_credit(&self) -> AcpResult<Option<protocol::ContentReservation>> {
+        let mut standby = self
+            .output_idle_credit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let timer_bytes = std::mem::size_of::<tokio::time::Sleep>();
+        match standby.take() {
+            // Earlier serving attempts can return the credit on drop.
+            // Claim it before another driver accepts any output.
+            None if self.inner.limits.content_resource_bytes >= timer_bytes => self
+                .inner
+                .content
+                .try_reserve_shared_bytes(timer_bytes)
+                .map(Some)
+                .map_err(|_| ProtocolError::internal("content budget exceeded")),
+            credit => Ok(credit),
+        }
     }
 
     /// The same actual owners remain observable if their serving future drops.
@@ -575,11 +634,30 @@ impl Gateway {
             {
                 return Err(ProtocolError::invalid_request("stdio IO is still active"));
             }
-            let opened = crate::stdio::open(
+            // Stdio funds the timer in its own receipt before opening IO.
+            // Do not make admission pay for both modes of the same writer.
+            let mut generic_credit = self
+                .output_idle_credit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let restore_generic = generic_credit.take().is_some();
+            let opened = match crate::stdio::open(
                 &self.inner.content,
                 self.inner.limits,
                 self.inner.shutdown.clone(),
-            )?;
+            ) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    if restore_generic {
+                        *generic_credit = self
+                            .inner
+                            .content
+                            .try_reserve_shared_bytes(std::mem::size_of::<tokio::time::Sleep>())
+                            .ok();
+                    }
+                    return Err(error);
+                }
+            };
             *previous = Some(opened.2.clone());
             opened
         };
@@ -813,7 +891,13 @@ impl ClientPeer {
         };
         let ticket = self
             .outbox
-            .enqueue(OutboundAction::notification(method, params.clone()))?;
+            .reserve_business_notification(method, params.clone())?;
+        #[cfg(test)]
+        if let Some(barrier) =
+            TEST_AFTER_NOTIFICATION_RESERVATION.with(|slot| slot.borrow_mut().take())
+        {
+            barrier(ticket);
+        }
         if self
             .tx
             .send(PeerCmd::Notify {
@@ -1046,13 +1130,16 @@ impl GatewayInner {
             delivery: EventDeliveryPolicy::ReliablePrepared(Arc::clone(&self.content), {
                 let limit = self.content.snapshot().max_bytes;
                 let cwd_bytes = terminal_cwd.as_os_str().len();
-                shell::EventProcessingAdmission::new_with_presentation(
+                shell::EventProcessingAdmission::new_with_presentation_source(
                     self.content.clone(),
-                    move |event, retained, presentation| {
-                        crate::processing::estimate(
+                    move |event, retained, presentation, source| {
+                        crate::processing::estimate_with_source(
                             event,
                             retained,
-                            presentation,
+                            crate::processing::EstimateDependencies {
+                                presentation,
+                                source,
+                            },
                             flavor,
                             native,
                             cwd_bytes,
@@ -1290,6 +1377,186 @@ mod receipt_tests {
     use std::time::Duration;
     use tokio::io::AsyncWriteExt;
     use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    // Test-only sketch: the permit and actual driver join stay with this root,
+    // not with the disposable completion waiter. This is not a cleanup host.
+    struct TestDriverRoot {
+        driver: Option<tokio::task::JoinHandle<AcpResult<()>>>,
+        _slot: tokio::sync::OwnedSemaphorePermit,
+    }
+
+    impl Drop for TestDriverRoot {
+        fn drop(&mut self) {
+            if let Some(driver) = self.driver.take() {
+                driver.abort();
+                // Drop cannot await a join. Do not treat releasing the test
+                // permit here as evidence that this driver has retired.
+                eprintln!("test driver root dropped before join; retirement unconfirmed");
+            }
+        }
+    }
+
+    fn test_open_driver<F, Fut>(
+        slots: &Arc<tokio::sync::Semaphore>,
+        make_driver: F,
+    ) -> Option<(TestDriverRoot, tokio::sync::oneshot::Receiver<()>)>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = AcpResult<()>> + Send + 'static,
+    {
+        let slot = Arc::clone(slots).try_acquire_owned().ok()?;
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, waiter) = tokio::sync::oneshot::channel::<()>();
+        let future = make_driver();
+        let driver = tokio::spawn(async move {
+            start_rx
+                .await
+                .expect("root registered before starting driver");
+            let result = future.await;
+            let _ = done_tx.send(());
+            result
+        });
+        let root = TestDriverRoot {
+            driver: Some(driver),
+            _slot: slot,
+        };
+        start_tx.send(()).expect("driver start gate");
+        Some((root, waiter))
+    }
+
+    #[tokio::test]
+    async fn root_owned_actual_driver_survives_completion_waiter_drop() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+        let home = tempfile::tempdir().expect("temporary storage");
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let shutdown = CancellationToken::new();
+        let gateway = Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            AcpServerOptions {
+                limits: ServerLimits::default(),
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "root-driver-test".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: shutdown.clone(),
+            },
+        );
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let (client, agent) = tokio::io::duplex(4096);
+        let (agent_read, agent_write) = tokio::io::split(agent);
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let worker_gateway = gateway.clone();
+        let (mut root, mut waiter) = test_open_driver(&slots, move || async move {
+            worker_gateway
+                .serve_streams(agent_read.compat(), agent_write.compat_write())
+                .await
+        })
+        .expect("first slot");
+
+        let exercise = std::panic::AssertUnwindSafe(async {
+            assert!(tokio::time::timeout(Duration::from_millis(25), &mut waiter).await.is_err());
+            drop(waiter);
+            // Rejection happens before invoking the caller's connection setup.
+            let setup_called = Arc::new(AtomicBool::new(false));
+            let setup_probe = Arc::clone(&setup_called);
+            assert!(test_open_driver(&slots, move || {
+                setup_probe.store(true, Ordering::SeqCst);
+                async { Ok(()) }
+            }).is_none());
+            assert!(!setup_called.load(Ordering::SeqCst), "rejected slot invoked setup");
+            let request = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2,\"info\":{\"name\":\"root-driver-test\",\"version\":\"1\"},\"capabilities\":{}}}\n";
+            client_write.write_all(request).await.expect("send initialize");
+            client_write.flush().await.expect("flush initialize");
+            let mut reader = BufReader::new(client_read);
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line))
+                .await.expect("response deadline").expect("read initialize response");
+            let response: serde_json::Value = serde_json::from_str(&line).expect("response JSON");
+            assert!(response.get("id") == Some(&serde_json::json!(1)) && response.get("result").is_some(), "initialize response missing");
+        }).catch_unwind();
+        let observed = tokio::time::timeout(Duration::from_secs(5), exercise).await;
+
+        gateway.inner.transport_stop.cancel();
+        shutdown.cancel();
+        drop(client_write);
+        let driver = root.driver.as_mut().expect("root owns driver");
+        let joined = tokio::time::timeout(Duration::from_secs(3), driver).await;
+        let clean_join = matches!(joined, Ok(Ok(Ok(()))));
+        let cleanup_confirmed = match joined {
+            Ok(Ok(Ok(()))) => {
+                root.driver.take();
+                true
+            }
+            Ok(_) => {
+                // An actual join occurred, but error or panic is not clean retirement.
+                root.driver.take();
+                false
+            }
+            Err(_) => {
+                let mut driver = root.driver.take().expect("driver present");
+                driver.abort();
+                matches!(
+                    tokio::time::timeout(Duration::from_secs(3), &mut driver).await,
+                    Ok(Err(error)) if error.is_cancelled()
+                )
+            }
+        };
+        if !clean_join || !cleanup_confirmed {
+            eprintln!("test driver cleanup: clean_join={clean_join} abort_join_confirmed={cleanup_confirmed}");
+        }
+        if clean_join && matches!(&observed, Ok(Ok(()))) {
+            assert!(
+                Arc::clone(&slots).try_acquire_owned().is_err(),
+                "slot released before root retirement"
+            );
+            drop(root);
+            assert!(
+                Arc::clone(&slots).try_acquire_owned().is_ok(),
+                "retired root must release slot"
+            );
+        } else {
+            // This test-only sketch cannot retain the slot for an abandoned
+            // driver indefinitely. Its release here is not retirement proof.
+            drop(root);
+        }
+        match observed {
+            Ok(Ok(())) => assert!(clean_join, "actual driver did not finish cleanly"),
+            Ok(Err(panic)) => std::panic::resume_unwind(panic),
+            Err(_) => panic!("test exercise exceeded deadline"),
+        }
+    }
+
+    // Type-checked when test targets are compiled; these helpers never poll IO.
+    fn assert_owned_driver_future<F: Future<Output = AcpResult<()>> + Send + 'static>(_: F) {}
+
+    #[allow(dead_code)]
+    fn assert_serve_streams_owned_future<R, W>(gateway: &Gateway, incoming: R, outgoing: W)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let gateway = gateway.clone();
+        assert_owned_driver_future(async move { gateway.serve_streams(incoming, outgoing).await });
+    }
+
+    #[allow(dead_code)]
+    fn assert_stdio_driver_owned_future<R, W>(gateway: &Gateway, incoming: R, outgoing: W)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let gateway = gateway.clone();
+        assert_owned_driver_future(async move {
+            gateway
+                .serve_streams_with_stdio_progress(incoming, outgoing, None)
+                .await
+        });
+    }
 
     struct PendingRead;
     impl AsyncRead for PendingRead {
@@ -1593,6 +1860,90 @@ mod receipt_tests {
         );
         assert_eq!(bytes, b"firstsecond");
         assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepaid_writer_idle_credit_survives_a_full_resource_budget() {
+        use futures::io::AsyncWriteExt;
+        use tokio::io::AsyncReadExt;
+        use tokio_util::compat::TokioAsyncWriteCompatExt;
+
+        let budget = ContentBudget::new(0, 4096);
+        let timer_bytes = std::mem::size_of::<tokio::time::Sleep>();
+        let idle_credit = budget.try_reserve_shared_bytes(timer_bytes).unwrap();
+        let source = protocol::ContentWorkspace::reserve(&budget, 1024).unwrap();
+        let pressure = budget
+            .try_reserve_shared_bytes(4096 - budget.snapshot().bytes)
+            .unwrap();
+        let control = SdkTransportControl::new(1024);
+        control.bind_content_budget(budget.clone());
+        let (mut peer, writer) = tokio::io::duplex(1);
+        let mut writer = GatedWrite::new(writer.compat_write(), control)
+            .with_output_idle(Duration::from_secs(30))
+            .with_prepaid_output_idle(Some(idle_credit));
+        assert_eq!(budget.snapshot().bytes, 4096);
+        let mut write = Box::pin(writer.write_all(b"ab"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        assert_eq!(peer.read_u8().await.unwrap(), b'a');
+        write.await.unwrap();
+        writer.flush().await.unwrap();
+        assert_eq!(budget.snapshot().bytes, 4096);
+
+        let mut write = Box::pin(writer.write_all(b"c"));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(
+            write.await.unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(peer.read_u8().await.unwrap(), b'b');
+        assert_eq!(budget.snapshot().bytes, 4096);
+        drop(writer);
+        assert_eq!(budget.snapshot().bytes, 4096 - timer_bytes);
+        drop(pressure);
+        drop(source);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn writer_claim_requires_fresh_shared_credit_after_a_prior_claim() {
+        let home = tempfile::tempdir().unwrap();
+        let storage = SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let limits = ServerLimits::default();
+        let shutdown = CancellationToken::new();
+        let gateway = Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            AcpServerOptions {
+                limits,
+                storage,
+                workspace: WorkspaceProfile {
+                    namespace: "local".into(),
+                    writable_roots: Vec::new(),
+                },
+                shutdown: shutdown.clone(),
+            },
+        );
+        let timer_bytes = std::mem::size_of::<tokio::time::Sleep>();
+        assert_eq!(gateway.content_bytes(), timer_bytes);
+        let credit = gateway.claim_output_idle_credit().unwrap().unwrap();
+        assert_eq!(gateway.content_bytes(), timer_bytes);
+        drop(credit);
+        let pressure = gateway
+            .inner
+            .content
+            .try_reserve_shared_bytes(limits.content_resource_bytes)
+            .unwrap();
+        assert!(gateway.claim_output_idle_credit().is_err());
+        drop(pressure);
+        let credit = gateway.claim_output_idle_credit().unwrap().unwrap();
+        assert_eq!(gateway.content_bytes(), timer_bytes);
+        drop(credit);
+        assert_eq!(gateway.content_bytes(), 0);
+        shutdown.cancel();
     }
 
     #[tokio::test]

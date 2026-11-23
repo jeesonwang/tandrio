@@ -1,6 +1,7 @@
 //! Real session wiring selects the backend. No manually constructed ClientFileBackend.
 //! Reverse proof is a complete client-received request + identical typed-ID reply
 //! + native tool result + following sampler input + pending reverse lease retirement.
+//!
 //! Reverse request tickets are not public, so no response/notification ticket is
 //! repurposed as proof of a reverse request. Formal matrix registration stays OPEN.
 use std::collections::{BTreeMap, BTreeSet};
@@ -60,6 +61,7 @@ struct Evidence {
     editor: String,
     disk: String,
     changes: Option<(String, String)>,
+    closed_rows: Vec<Value>,
 }
 impl Evidence {
     fn read_result(&self, call: &str, expected: &str, excluded: &str) {
@@ -129,6 +131,23 @@ impl Scene {
         namespace: &str,
         child_script: Option<Vec<ScriptedResponse>>,
     ) -> Self {
+        let scene =
+            Self::start_with_child_observer(read, write, script, namespace, child_script, false)
+                .await;
+        assert!(
+            scene.rig.physical_observer().is_none(),
+            "ordinary fixture must use the original writer"
+        );
+        scene
+    }
+    async fn start_with_child_observer(
+        read: bool,
+        write: bool,
+        script: Vec<ScriptedResponse>,
+        namespace: &str,
+        child_script: Option<Vec<ScriptedResponse>>,
+        observe: bool,
+    ) -> Self {
         let has_child = child_script.is_some();
         let home = tempfile::tempdir().unwrap();
         let script = Arc::new(Mutex::new(Some(script)));
@@ -159,14 +178,26 @@ impl Scene {
                     .0
                 });
         }
-        let rig = AcpTestRig::start_with_namespace(
-            ProtocolFlavor::V1,
-            ServerLimits::default(),
-            Arc::new(factory),
-            home,
-            namespace,
-        )
-        .await;
+        let factory = Arc::new(factory);
+        let rig = if observe {
+            AcpTestRig::start_with_observed_namespace(
+                ProtocolFlavor::V1,
+                ServerLimits::default(),
+                factory,
+                home,
+                namespace,
+            )
+            .await
+        } else {
+            AcpTestRig::start_with_namespace(
+                ProtocolFlavor::V1,
+                ServerLimits::default(),
+                factory,
+                home,
+                namespace,
+            )
+            .await
+        };
         let path = std::fs::canonicalize(rig.cwd()).unwrap().join(FILE);
         std::fs::write(&path, DISK).unwrap();
         let mut scene = Self {
@@ -593,6 +624,7 @@ impl Scene {
             editor: self.editor,
             disk,
             changes,
+            closed_rows: rows,
         }
     }
 }
@@ -668,8 +700,22 @@ fn done() -> ScriptedResponse {
     ])
 }
 
+pub async fn default_scene_uses_original_writer() {
+    let mut scene = Scene::start(false, false, vec![done()]).await;
+    let observing = scene.rig.physical_observer().is_some();
+    let closed = scene
+        .call("session/close", json!({"sessionId":scene.session}))
+        .await;
+    assert!(closed.get("result").is_some());
+    assert_eq!(scene.rig.session_count(), 0);
+    assert!(
+        !observing,
+        "ordinary file fixtures must retain the original writer"
+    );
+}
+
 pub async fn both_capabilities() {
-    let mut scene = Scene::start(
+    let mut scene = Scene::start_with_child_observer(
         true,
         true,
         vec![
@@ -685,6 +731,9 @@ pub async fn both_capabilities() {
             read("editor-read-final"),
             done(),
         ],
+        "native",
+        None,
+        true,
     )
     .await;
     scene.turn("FIRST_EDITOR_TOOL_TURN").await;
@@ -692,6 +741,36 @@ pub async fn both_capabilities() {
     assert_eq!(scene.changes(), Some((EDITOR.into(), EDITED.into())));
     assert_eq!(std::fs::read_to_string(&scene.path).unwrap(), DISK);
     scene.turn("SECOND_EDITOR_TOOL_TURN").await;
+    let observer = scene.rig.physical_observer().expect("test writer observer");
+    let connection = scene.rig.gateway().connection_id();
+    assert!(!scene.fs_reads.is_empty() && !scene.fs_writes.is_empty());
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if scene
+                .fs_reads
+                .iter()
+                .chain(&scene.fs_writes)
+                .all(|request| {
+                    observer.observed(
+                        connection,
+                        1,
+                        request["method"].as_str().unwrap(),
+                        &request["id"],
+                    )
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("same request frames not flushed");
+    let actual = &scene.fs_reads[0];
+    let method = actual["method"].as_str().unwrap();
+    assert!(!observer.observed(acp::ConnectionId::fresh(), 1, method, &actual["id"]));
+    assert!(!observer.observed(connection, 2, method, &actual["id"]));
+    assert!(!observer.observed(connection, 1, method, &json!("synthetic-wrong-id")));
     let evidence = scene
         .finish(
             &[
@@ -1171,4 +1250,122 @@ pub async fn child_editor_session() {
         .call("session/close", json!({"sessionId":scene.session}))
         .await;
     assert!(closed.get("result").is_some(), "{closed}");
+}
+
+/// The same real tool path must be mapped before reverse requests and before commit.
+pub async fn rooted_path_mapping() {
+    let mut scene = Scene::start(
+        true,
+        true,
+        vec![
+            call(
+                "mapped-read",
+                "read_file",
+                json!({"target_file":"nested/../note.txt"}),
+            ),
+            call(
+                "mapped-edit",
+                "search_replace",
+                json!({"file_path":"./note.txt","old_string":EDITOR,"new_string":EDITED}),
+            ),
+            done(),
+        ],
+    )
+    .await;
+    std::fs::create_dir(scene.rig.cwd().join("nested")).unwrap();
+    let expected = scene.path.clone();
+    scene.turn("ROOTED_PATH_MAPPING").await;
+    let evidence = scene
+        .finish(&["mapped-read", "mapped-edit"], &["ROOTED_PATH_MAPPING"])
+        .await;
+    evidence.read_result("mapped-read", EDITOR, DISK);
+    evidence.preview("mapped-edit", EDITOR, EDITED, false);
+    assert!(!evidence.fs_reads.is_empty());
+    assert_eq!(evidence.fs_writes.len(), 1);
+    for request in evidence.fs_reads.iter().chain(evidence.fs_writes.iter()) {
+        assert_eq!(
+            Path::new(request["params"]["path"].as_str().unwrap()),
+            expected
+        );
+    }
+    assert_eq!(evidence.disk, DISK);
+    assert_eq!(evidence.editor, EDITED);
+    assert_eq!(evidence.changes, Some((EDITOR.into(), EDITED.into())));
+}
+
+/// A path outside the configured root must fail before any editor callback or mutation.
+pub async fn outside_root_is_denied(write: bool) {
+    let outside = tempfile::tempdir().unwrap();
+    let path = outside.path().join("outside.txt");
+    const OUTSIDE: &str = "OUTSIDE_AUTHORIZATION_SENTINEL";
+    std::fs::write(&path, OUTSIDE).unwrap();
+    let request = if write {
+        call(
+            "outside-call",
+            "write_file",
+            json!({"path":path,"content":"UNAUTHORIZED_CHANGE"}),
+        )
+    } else {
+        call("outside-call", "read_file", json!({"target_file":path}))
+    };
+    let mut scene = Scene::start(true, true, vec![request, done()]).await;
+    scene.turn("OUTSIDE_ROOT_BOUNDARY").await;
+    let cell = scene
+        .rig
+        .gateway()
+        .lifecycle()
+        .session(&scene.session)
+        .unwrap();
+    let history = cell.handle().items().await.unwrap();
+    let results = history
+        .iter()
+        .filter_map(|row| match row {
+            ConversationItem::ToolResult(result) if result.tool_call_id == "outside-call" => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results.len(), 1);
+    let result = &results[0];
+    assert_eq!(result.ok, Some(false));
+    assert_eq!(result.outcome, Some(InvocationOutcome::Failed));
+    assert!(!result.content.contains(OUTSIDE));
+    assert!(
+        scene
+            .probe()
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| {
+                request.items.iter().any(|row| {
+                    matches!(row, ConversationItem::ToolResult(observed)
+            if observed.tool_call_id == result.tool_call_id && observed.content == result.content)
+                })
+            }),
+        "the following sampler input consumed the denied result"
+    );
+    drop(history);
+    drop(cell);
+    let evidence = scene.finish(&[], &["OUTSIDE_ROOT_BOUNDARY"]).await;
+    assert!(evidence.fs_reads.is_empty() && evidence.fs_writes.is_empty());
+    assert_eq!(
+        evidence.permissions.len(),
+        usize::from(write),
+        "even an explicit write permission allow cannot expand backend workspace roots"
+    );
+    assert_eq!(evidence.disk, DISK);
+    assert_eq!(evidence.editor, EDITOR);
+    assert!(evidence.changes.is_none());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), OUTSIDE);
+    let persisted = evidence
+        .closed_rows
+        .iter()
+        .filter(|row| row["type"] == "tool_result" && row["tool_call_id"] == "outside-call")
+        .collect::<Vec<_>>();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0]["ok"], false);
+    assert_eq!(persisted[0]["outcome"], "failed");
+    assert_eq!(persisted[0]["content"], result.content);
 }

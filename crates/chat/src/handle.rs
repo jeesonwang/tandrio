@@ -16,6 +16,35 @@ use crate::persist;
 use crate::usage::{self, NoticeBook, TokenLedger};
 use crate::{actor, ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
+pub struct RouteUsageAdmission {
+    pub context: crate::HistorySnapshot,
+    pub ledger: TokenLedger,
+    accept: oneshot::Sender<()>,
+    result: oneshot::Receiver<ChatResult<()>>,
+}
+
+impl RouteUsageAdmission {
+    /// Submit the decision synchronously after releasing the snapshot budget
+    /// and checking the caller. The returned receiver only observes the result.
+    pub fn begin_commit(
+        self,
+        still_requested: impl FnOnce() -> bool,
+    ) -> ChatResult<oneshot::Receiver<ChatResult<()>>> {
+        let Self {
+            context,
+            ledger: _,
+            accept,
+            result,
+        } = self;
+        drop(context);
+        if !still_requested() {
+            return Err(ChatError::PreconditionRejected);
+        }
+        accept.send(()).map_err(|_| ChatError::ConcurrentMutation)?;
+        Ok(result)
+    }
+}
+
 pub use crate::commands::ChatRequest;
 
 pub struct ChatRewindGuard {
@@ -294,16 +323,17 @@ impl ChatStateHandle {
                         .build()?;
                     runtime.block_on(async move {
                         let lease = SessionWriteLease::acquire(&path)?;
+                        persist::recover_history_stage(&path)?;
                         crate::session_transactions::check_session_admission(&path)?;
                         let mut file = persist::open_private_create(&path).await?;
                         persist::write_file_header(&mut file, persist::ROUTE_FREE_SCHEMA_VERSION)
                             .await?;
                         let system = ConversationItem::system(initial_system);
-                        persist::write_file_item(&path, &mut file, &system).await?;
+                        persist::write_file_item(&path, &mut file, &system, false).await?;
                         let mut items = vec![system];
                         if let Some(environment) = environment {
                             protocol::apply_environment_context(&mut items, environment.clone());
-                            persist::write_file_item(&path, &mut file, &items[1]).await?;
+                            persist::write_file_item(&path, &mut file, &items[1], false).await?;
                             crate::catalog::backfill_manifest_on_open(
                                 &path,
                                 Some(&environment),
@@ -320,6 +350,7 @@ impl ChatStateHandle {
                             format: persist::PersistenceFormat::from_schema_version(
                                 persist::ROUTE_FREE_SCHEMA_VERSION,
                             ),
+                            prepend_record_separator: false,
                             skipped_raw_lines: Vec::new(),
                         };
                         Self::start(
@@ -376,15 +407,19 @@ impl ChatStateHandle {
                         .build()?;
                     runtime.block_on(async move {
                         let lease = SessionWriteLease::acquire(&path)?;
+                        persist::recover_history_stage(&path)?;
                         crate::session_transactions::check_session_admission(&path)?;
                         crate::rewind::recover_incomplete_rewind(&path).await?;
-                        let transcript = persist::read_jsonl_transcript(&path)?;
+                        #[cfg(unix)]
+                        crate::images::retry_rejected_images(&path)?;
+                        let transcript = persist::read_history_transcript(&path, true)?;
                         let mut items = transcript.items;
                         let version = transcript.version;
                         crate::client_content::verify_and_sweep(
                             &path,
                             &items,
-                            transcript.skipped_terminated_line,
+                            transcript.skipped_terminated_line
+                                || transcript.malformed_tail.is_some(),
                         )?;
                         let system_changed =
                             persist::apply_current_system(&mut items, current_system);
@@ -400,8 +435,30 @@ impl ChatStateHandle {
                         let keep_skipped = transcript.skipped_terminated_line;
                         let rewrite_items = (system_changed || env_changed || repaired > 0)
                             && (!keep_skipped || !transcript.skipped_raw_lines.is_empty());
+                        let source_tail = transcript.malformed_tail;
                         let (file, format) = if rewrite_items {
-                            let rewritten = if keep_skipped {
+                            let rewritten = if let Some(span) = source_tail {
+                                let source =
+                                    persist::open_private_append_with_tail(&path, Some(span))
+                                        .await?;
+                                let (opened, span) =
+                                    persist::write_jsonl_file_atomic_keeping_raw_and_tail_if(
+                                        &path,
+                                        &items,
+                                        &transcript.skipped_raw_lines,
+                                        Some((&source, span)),
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                    .await?;
+                                match opened {
+                                    Some(file) => file,
+                                    None => {
+                                        persist::open_private_append_with_tail(&path, span).await?
+                                    }
+                                }
+                            } else if keep_skipped {
                                 persist::rewrite_jsonl_keeping_raw(
                                     &path,
                                     &items,
@@ -419,7 +476,7 @@ impl ChatStateHandle {
                             )
                         } else {
                             (
-                                persist::open_private_append(&path).await?,
+                                persist::open_private_append_with_tail(&path, source_tail).await?,
                                 persist::PersistenceFormat::from_schema_version(version),
                             )
                         };
@@ -443,6 +500,8 @@ impl ChatStateHandle {
                             path: path.clone(),
                             writer: file,
                             format,
+                            prepend_record_separator: !rewrite_items
+                                && (transcript.separate_next_record || source_tail.is_some()),
                             skipped_raw_lines: transcript.skipped_raw_lines,
                         };
                         Self::start(
@@ -816,6 +875,43 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    /// Obtain an exact usage snapshot before deciding whether to append a
+    /// route. The actor accepts the decision only within the stage's lifetime.
+    pub async fn prepare_route_usage(
+        &self,
+        item: Option<RouteItem>,
+    ) -> ChatResult<RouteUsageAdmission> {
+        let (accept, decision) = oneshot::channel();
+        let (snapshot, values) = oneshot::channel();
+        let (committed, result) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PrepareRouteUsage {
+                item,
+                decision,
+                snapshot,
+                committed,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        let (context, ledger) = values.await.map_err(|_| ChatError::ActorClosed)??;
+        Ok(RouteUsageAdmission {
+            context,
+            ledger,
+            accept,
+            result,
+        })
+    }
+
+    /// Read model context and its usage ledger in the same actor turn.
+    pub async fn model_context_usage_snapshot(
+        &self,
+    ) -> ChatResult<(crate::HistorySnapshot, TokenLedger)> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ModelContextAndUsage { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     /// Prompt indexes excluded from the next model context and from compaction input.
     pub async fn excluded_prompt_indexes(&self) -> ChatResult<std::collections::BTreeSet<u64>> {
         let (reply, rx) = oneshot::channel();
@@ -1162,7 +1258,11 @@ impl ChatStateHandle {
         if let Some(store) = slot.as_ref() {
             return Some(Arc::clone(store));
         }
-        match SessionImageStore::open(path) {
+        #[cfg(unix)]
+        let store = SessionImageStore::open_for_writer(path, self.supervisor.as_ref()?);
+        #[cfg(not(unix))]
+        let store = SessionImageStore::open(path);
+        match store {
             Ok(store) => {
                 let store = Arc::new(store);
                 *slot = Some(Arc::clone(&store));
@@ -1300,6 +1400,82 @@ mod tests {
     use super::ChatStateHandle;
     use crate::persist;
     use crate::usage::{self, SessionMeta, TokenLedger};
+
+    #[tokio::test]
+    async fn route_usage_vote_does_not_wait_for_result_poll() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+                .await
+                .unwrap();
+            let row = protocol::RouteItem {
+                provider: "route-fixture".into(),
+                model: "next-model".into(),
+                thinking: None,
+            };
+            let rejected = chat.prepare_route_usage(Some(row.clone())).await.unwrap();
+            assert!(matches!(
+                rejected.begin_commit(|| false),
+                Err(crate::ChatError::PreconditionRejected)
+            ));
+            assert!(!chat
+                .items()
+                .await
+                .unwrap()
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Route(_))));
+
+            let admitted = chat.prepare_route_usage(Some(row.clone())).await.unwrap();
+            let result = admitted.begin_commit(|| true).expect("vote accepted");
+            // The next mailbox snapshot cannot complete until the route
+            // decision arrives, even while this caller leaves the ack unpolled.
+            let items = chat.items().await.unwrap();
+            assert!(items
+                .iter()
+                .any(|item| matches!(item, ConversationItem::Route(saved) if saved == &row)));
+            result.await.unwrap().unwrap();
+            let history = tokio::fs::read_to_string(&path).await.unwrap();
+            assert!(
+                history.contains("\"model\":\"next-model\""),
+                "route history did not include the approved row"
+            );
+        })
+        .await
+        .expect("route vote fixture deadline");
+    }
+
+    #[tokio::test]
+    async fn context_and_usage_separate_reads_can_observe_different_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = ChatStateHandle::spawn(dir.path().join("chat.jsonl"), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::user("first"))
+            .await
+            .unwrap();
+        chat.record_usage(Some(complete_usage(42))).await.unwrap();
+
+        // An independent writer can run between the old two read commands.
+        let old_context = chat.model_context_items().await.unwrap();
+        chat.push_item(ConversationItem::user("second"))
+            .await
+            .unwrap();
+        chat.record_usage(Some(complete_usage(84))).await.unwrap();
+        let newer_ledger = chat.usage_snapshot().await.unwrap();
+        assert_eq!(newer_ledger.authoritative_total, Some(84));
+        assert_ne!(
+            old_context.len() as u64,
+            newer_ledger.usage_anchor_item_count
+        );
+
+        let (context, ledger) = chat.model_context_usage_snapshot().await.unwrap();
+        assert_eq!(ledger.authoritative_total, Some(84));
+        assert_eq!(context.len() as u64, ledger.usage_anchor_item_count);
+        assert_eq!(context, chat.model_context_items().await.unwrap());
+    }
 
     #[tokio::test]
     async fn discard_unaccepted_prompt_restores_transcript_and_usage() {

@@ -1,6 +1,6 @@
 use acp::{AcpMcpPeer, AcpMcpRegistry, AcpResult, ConnectionId, ResourceOwner};
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use mcp::McpMessageTransport;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -361,9 +361,11 @@ async fn lease_rebind_and_confirmed_cleanup_remove_subscriptions() {
 mod common;
 use common::runtime::AcpTestRig;
 
+type InjectedMcpClient = (Arc<mcp::McpClient>, Arc<dyn McpMessageTransport>);
+
 struct WireFactory {
     shell: acp::ShellSessionFactory,
-    clients: Mutex<Vec<(Arc<mcp::McpClient>, Arc<dyn McpMessageTransport>)>>,
+    clients: Mutex<Vec<InjectedMcpClient>>,
     ordinary: Mutex<Vec<mcp::McpServerConfig>>,
     handles: Mutex<Vec<Arc<shell::SessionHandle>>>,
 }
@@ -491,7 +493,7 @@ async fn wire_open(rig: &mut AcpTestRig) -> String {
     let response = rig.wait_id(&id).await;
     response["result"]["sessionId"]
         .as_str()
-        .unwrap_or_else(|| panic!("{response}"))
+        .expect("wire fixture session open")
         .to_owned()
 }
 async fn wire_request(
@@ -518,6 +520,113 @@ async fn wire_request(
         .unwrap()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_local_mcp_reconnect_reports_sdk_cancellation() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let (mut rig, factory) = timeout(Duration::from_secs(5), wire_rig(acp::ProtocolFlavor::V1))
+        .await
+        .expect("MCP reconnect fixture initialization");
+    let session = timeout(Duration::from_secs(5), wire_open(&mut rig))
+        .await
+        .expect("MCP reconnect fixture open");
+    let gateway = rig.gateway();
+    let handle = factory.handles.lock().unwrap()[0].clone();
+    let observed = timeout(
+        Duration::from_secs(15),
+        std::panic::AssertUnwindSafe(async {
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    answer_wire(&mut rig).await;
+                    if handle.mcp_snapshot().is_some_and(|snapshot| {
+                        snapshot.statuses.get("shared") == Some(&mcp::McpServerStatus::Ready)
+                    }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("MCP reconnect fixture handshake");
+            let first = rig.trace().frames.len();
+            let id = rig.begin_call("session/prompt", json!({
+            "sessionId":session, "prompt":[{"type":"text","text":"/mcps reconnect shared"}],
+        })).await;
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    rig.collect().await;
+                    if rig.trace().frames[first..].iter().any(|frame| {
+                        frame["method"] == "mcp/message"
+                            && frame["params"]["method"] == "initialize"
+                            && frame.get("id").is_some()
+                    }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("MCP reconnect handshake did not start");
+            rig.notify("session/cancel", json!({"sessionId":session}))
+                .await;
+            let response = timeout(Duration::from_secs(3), rig.wait_id(&id))
+                .await
+                .expect("MCP reconnect cancellation response deadline");
+            assert!(
+                response["result"]["stopReason"] == "cancelled",
+                "MCP reconnect cancellation result"
+            );
+            assert!(
+                !rig.trace().frames[first..].iter().any(|frame| {
+                    matches!(
+                        frame["params"]["update"]["sessionUpdate"].as_str(),
+                        Some("agent_message" | "agent_message_chunk")
+                    )
+                }),
+                "cancelled MCP reconnect emitted an assistant message"
+            );
+            let cell = gateway
+                .lifecycle()
+                .session(&session)
+                .expect("MCP reconnect session owner");
+            timeout(Duration::from_secs(3), async {
+                while cell.is_busy() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("MCP reconnect foreground remained held");
+            let error = timeout(Duration::from_secs(3), rig.call("session/prompt", json!({
+            "sessionId":session, "prompt":[{"type":"text","text":"/mcps reconnect absent"}],
+        }))).await.expect("MCP reconnect independent error deadline");
+            assert!(
+                error["error"]["code"] == acp::ProtocolError::INVALID_REQUEST
+                    && error["error"]["message"]
+                        .as_str()
+                        .is_some_and(|message| { message.contains("unknown MCP server 'absent'") }),
+                "MCP reconnect independent error"
+            );
+        })
+        .catch_unwind(),
+    )
+    .await;
+    let close = timeout(Duration::from_secs(3), gateway.lifecycle().close(&session)).await;
+    let client_closed = timeout(Duration::from_secs(3), rig.try_close_client()).await;
+    let driver_closed = rig.agent_join_status(Duration::from_secs(3)).await;
+    match observed {
+        Ok(Ok(())) => {}
+        Ok(Err(panic)) => std::panic::resume_unwind(panic),
+        Err(_) => panic!("MCP reconnect cancellation observation deadline"),
+    }
+    assert!(
+        matches!(close, Ok(Ok(report)) if report.failed.is_empty() && report.unconfirmed.is_empty()),
+        "MCP reconnect lifecycle close"
+    );
+    assert!(
+        matches!(client_closed, Ok(Ok(()))) && driver_closed == Some(true),
+        "MCP reconnect fixture close"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
     for version in [acp::ProtocolFlavor::V1, acp::ProtocolFlavor::V2] {
         let (mut rig, factory) = wire_rig(version).await;
@@ -527,7 +636,7 @@ async fn typed_v1_and_v2_mcp_tunnels_run_tools_resources_updates_and_close() {
         // reconnect the actual actor's extension runtime and inspect its catalog.
         let handle = factory.handles.lock().unwrap()[0].clone();
         let reconnect = handle.submit_mcp_reconnect("shared".into());
-        let reconnect = tokio::spawn(async move { reconnect.completion.await });
+        let reconnect = tokio::spawn(reconnect.completion);
         for _ in 0..30 {
             answer_wire(&mut rig).await;
             if reconnect.is_finished() {

@@ -61,31 +61,32 @@ impl WriterReaper {
         let worker = Arc::clone(&reaper);
         std::thread::Builder::new()
             .name("chat-history-reaper".into())
-            .spawn(move || loop {
-                let job = {
-                    let mut queue = worker
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    loop {
-                        if let Some(index) = queue
-                            .iter()
-                            .position(|job| job.finished.load(std::sync::atomic::Ordering::Acquire))
-                        {
-                            break queue.remove(index).expect("existing writer job");
-                        }
-                        queue = worker
-                            .ready
-                            .wait(queue)
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut queue = worker
+                            .queue
+                            .lock()
                             .unwrap_or_else(|error| error.into_inner());
-                    }
-                };
-                // Join has completed before either the panic payload or lease
-                // can be dropped. A hostile panic payload cannot kill reaping.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    drop(job.join.join())
-                }));
-                drop(job.lease);
+                        loop {
+                            if let Some(index) = queue.iter().position(|job| {
+                                job.finished.load(std::sync::atomic::Ordering::Acquire)
+                            }) {
+                                break queue.remove(index).expect("existing writer job");
+                            }
+                            queue = worker
+                                .ready
+                                .wait(queue)
+                                .unwrap_or_else(|error| error.into_inner());
+                        }
+                    };
+                    // Join has completed before either the panic payload or lease
+                    // can be dropped. A hostile panic payload cannot kill reaping.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(job.join.join())
+                    }));
+                    drop(job.lease);
+                }
             })
             .map_err(|error| ChatError::PersistenceFailed(error.to_string()))?;
         *existing = Some(Arc::clone(&reaper));
@@ -134,6 +135,24 @@ pub(crate) struct WriterSupervisor {
 }
 
 impl WriterSupervisor {
+    #[cfg(unix)]
+    pub(crate) fn image_staging_lease(&self) -> Option<Arc<SessionWriteLease>> {
+        let lease = self.lease.lock().unwrap_or_else(|error| error.into_inner());
+        if self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        lease.clone()
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn image_staging_shares_lease(&self, cloned: &Arc<SessionWriteLease>) -> bool {
+        self.lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|lease| Arc::ptr_eq(lease, cloned))
+    }
+
     pub(crate) fn join_and_release(&self) -> ChatResult<()> {
         self.join_raw()
             .map_err(|message| ChatError::PersistenceFailed(message.into()))
@@ -278,6 +297,7 @@ pub(crate) enum ChatPersistence {
         path: PathBuf,
         writer: persist::PrivateFile,
         format: persist::PersistenceFormat,
+        prepend_record_separator: bool,
         /// Newline-terminated lines `read_jsonl` could not parse. Not items.
         skipped_raw_lines: Vec<Vec<u8>>,
     },
@@ -291,9 +311,23 @@ struct RewindPause {
     history_tmp: PathBuf,
     new_items: HistoryItems,
     new_ledger: TokenLedger,
+    malformed_tail: Option<persist::RawTailSpan>,
 }
 
 impl ChatPersistence {
+    fn verify_first_raw_append(&mut self) -> ChatResult<()> {
+        if let Self::File {
+            path,
+            writer,
+            prepend_record_separator,
+            ..
+        } = self
+        {
+            persist::verify_first_raw_append(path, writer, prepend_record_separator)?;
+        }
+        Ok(())
+    }
+
     async fn flush_sync(&mut self) -> ChatResult<()> {
         match self {
             Self::File { writer, .. } => {
@@ -313,8 +347,17 @@ impl ChatPersistence {
     ) -> ChatResult<()> {
         use tokio::io::AsyncWriteExt;
         let encoded = persist::serialize_jsonl_item_owned(item, workspace)?;
+        self.verify_first_raw_append()?;
         match self {
-            Self::File { path, writer, .. } => {
+            Self::File {
+                path,
+                writer,
+                prepend_record_separator,
+                ..
+            } => {
+                if *prepend_record_separator {
+                    writer.write_all(b"\n").await?;
+                }
                 if persist::fault::take_short_append(path) {
                     writer
                         .write_all(&encoded.line[..encoded.line.len() / 2])
@@ -328,6 +371,8 @@ impl ChatPersistence {
                     crate::lease::WriterPause::HistoryWrite,
                 );
                 writer.flush().await?;
+                *prepend_record_separator = false;
+                writer.mark_raw_tail_sealed();
             }
             Self::Injected(writer) => {
                 writer.write_all(&encoded.line).await?;
@@ -338,12 +383,26 @@ impl ChatPersistence {
     }
 
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
+        self.verify_first_raw_append()?;
+        self.append_after_tail_validation(item).await
+    }
+
+    async fn append_after_tail_validation(&mut self, item: &ConversationItem) -> ChatResult<()> {
         match self {
-            Self::File { path, writer, .. } => {
+            Self::File {
+                path,
+                writer,
+                prepend_record_separator,
+                ..
+            } => {
                 if persist::fault::take_short_append(path) {
-                    return persist::write_file_short_item(writer, item).await;
+                    return persist::write_file_short_item(writer, item, *prepend_record_separator)
+                        .await;
                 }
-                persist::write_file_item(path, writer, item).await
+                persist::write_file_item(path, writer, item, *prepend_record_separator).await?;
+                *prepend_record_separator = false;
+                writer.mark_raw_tail_sealed();
+                Ok(())
             }
             Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
         }
@@ -365,24 +424,28 @@ impl ChatPersistence {
                 path,
                 writer,
                 format,
+                prepend_record_separator,
                 skipped_raw_lines,
             } => {
                 // Compact, rewind, and the first sample commit replace items.
                 // These lines are not items, so keep them instead of guessing
                 // that they belonged to the dropped prefix.
-                let replacement = persist::write_jsonl_file_atomic_keeping_raw_if(
-                    path,
-                    items,
-                    skipped_raw_lines,
-                    precondition,
-                    admit,
-                    commit,
-                )
-                .await
-                .map_err(BatchRewriteError::Uncommitted)?;
+                let (replacement, rewritten_tail) =
+                    persist::write_jsonl_file_atomic_keeping_raw_and_tail_if(
+                        path,
+                        items,
+                        skipped_raw_lines,
+                        writer.raw_tail().map(|span| (&*writer, span)),
+                        precondition,
+                        admit,
+                        commit,
+                    )
+                    .await
+                    .map_err(BatchRewriteError::Uncommitted)?;
                 *format = persist::PersistenceFormat::from_schema_version(
                     persist::jsonl_header_for_items(items),
                 );
+                *prepend_record_separator = false;
                 if let Some(replacement) = replacement {
                     *writer = replacement;
                     crate::lease::pause_if_armed(
@@ -393,16 +456,17 @@ impl ChatPersistence {
                     return Ok(());
                 }
                 if persist::fault::take_fail_reopen_after_rewrite(path) {
-                    return Err(BatchRewriteError::Committed(ChatError::PersistenceFailed(
-                        "injected reopen after rewrite".into(),
-                    )));
+                    return Err(BatchRewriteError::Committed(
+                        ChatError::PersistenceFailed("injected reopen after rewrite".into()),
+                        rewritten_tail,
+                    ));
                 }
-                match persist::open_private_append(path).await {
+                match persist::open_private_append_with_tail(path, rewritten_tail).await {
                     Ok(file) => {
                         *writer = file;
                         Ok(())
                     }
-                    Err(err) => Err(BatchRewriteError::Committed(err)),
+                    Err(err) => Err(BatchRewriteError::Committed(err, rewritten_tail)),
                 }
             }
             Self::Injected(_) => Err(BatchRewriteError::Uncommitted(
@@ -411,7 +475,10 @@ impl ChatPersistence {
         }
     }
 
-    async fn reopen_file_writer(&mut self) -> ChatResult<()> {
+    async fn reopen_file_writer_with_tail(
+        &mut self,
+        tail: Option<persist::RawTailSpan>,
+    ) -> ChatResult<()> {
         match self {
             Self::File { path, writer, .. } => {
                 if persist::fault::take_fail_reopen_after_rewrite(path) {
@@ -419,7 +486,7 @@ impl ChatPersistence {
                         "injected reopen after rewrite".into(),
                     ));
                 }
-                *writer = persist::open_private_append(path).await?;
+                *writer = persist::open_private_append_with_tail(path, tail).await?;
                 Ok(())
             }
             Self::Injected(_) => Err(ChatError::PersistenceFailed(
@@ -432,15 +499,6 @@ impl ChatPersistence {
         match self {
             Self::File { path, .. } => Some(path),
             Self::Injected(_) => None,
-        }
-    }
-
-    fn skipped_raw_lines(&self) -> &[Vec<u8>] {
-        match self {
-            Self::File {
-                skipped_raw_lines, ..
-            } => skipped_raw_lines,
-            Self::Injected(_) => &[],
         }
     }
 }
@@ -521,9 +579,24 @@ pub(crate) async fn run(
                     let lease = _writer_lease.as_ref().ok_or_else(|| {
                         ChatError::PersistenceFailed("delete needs a persistent writer".into())
                     })?;
+                    #[cfg(unix)]
+                    let image_delete = (!deleting)
+                        .then(|| lease.begin_image_delete())
+                        .transpose()?;
                     persistence.flush_sync().await?;
-                    crate::session_transactions::prepare_owned_delete(lease)?;
-                    deleting = true;
+                    let (result, published) =
+                        crate::session_transactions::prepare_owned_delete(lease);
+                    if published {
+                        #[cfg(unix)]
+                        if let Some(image_delete) = image_delete {
+                            image_delete.commit();
+                        }
+                        deleting = true;
+                    } else {
+                        #[cfg(unix)]
+                        drop(image_delete);
+                    }
+                    result?;
                     Ok(crate::DeleteGuard::from_writer(std::sync::Arc::clone(
                         lease,
                     )))
@@ -677,6 +750,7 @@ pub(crate) async fn run(
                         .as_ref()
                         .is_some_and(|pending| !Arc::ptr_eq(pending, &request))
                     || (failed.is_some() && pending_native.is_none())
+                    || (pending_native.is_none() && persistence.verify_first_raw_append().is_err())
                     || items
                         .attach_native_budget(original.budget())
                         .and_then(|()| {
@@ -721,6 +795,17 @@ pub(crate) async fn run(
                     };
                     match result {
                         Ok(receipt) => {
+                            if let ChatPersistence::File {
+                                prepend_record_separator,
+                                writer,
+                                ..
+                            } = &mut persistence
+                            {
+                                // The native append includes its own separator in
+                                // the receipted byte range.
+                                *prepend_record_separator = false;
+                                writer.mark_raw_tail_sealed();
+                            }
                             let (item, history_owner) = original.publish(receipt);
                             if !is_provider_output_item(&item) {
                                 ledger.estimated_since_model =
@@ -808,6 +893,46 @@ pub(crate) async fn run(
                     )
                     .await,
                 );
+            }
+            ChatCommand::PrepareRouteUsage {
+                item,
+                decision,
+                snapshot: values,
+                committed,
+            } => {
+                let result = snapshot(&failed, || ()).and_then(|()| {
+                    let indexes = boundary.applicable_indexes(&items, history_epoch);
+                    rewind_blocked(&rewind_pause)?;
+                    let context = items
+                        .filtered_prepaid(&indexes, items.prepare_readonly_clone()?)?
+                        .into_snapshot()?;
+                    Ok((context, ledger.clone()))
+                });
+                let prepared = result.is_ok();
+                if values.send(result).is_err() || !prepared {
+                    continue;
+                }
+                // Do not let an abandoned/stalled external estimator starve
+                // the history owner. No durable work starts before the decision.
+                if !matches!(
+                    tokio::time::timeout(std::time::Duration::from_secs(2), decision).await,
+                    Ok(Ok(()))
+                ) {
+                    continue;
+                }
+                let result = if let Some(item) = item {
+                    append_route(
+                        &mut persistence,
+                        &mut items,
+                        &mut failed,
+                        &rewind_pause,
+                        item,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                };
+                let _ = committed.send(result);
             }
             ChatCommand::PushBatch {
                 items: batch,
@@ -922,6 +1047,16 @@ pub(crate) async fn run(
                 });
                 let _ = reply.send(result);
             }
+            ChatCommand::ModelContextAndUsage { reply } => {
+                let indexes = boundary.applicable_indexes(&items, history_epoch);
+                let result = snapshot(&failed, || ()).and_then(|()| {
+                    let context = items
+                        .filtered_prepaid(&indexes, items.prepare_readonly_clone()?)?
+                        .into_snapshot()?;
+                    Ok((context, ledger.clone()))
+                });
+                let _ = reply.send(result);
+            }
             ChatCommand::ExcludedPromptIndexes { reply } => {
                 let _ = reply.send(snapshot(&failed, || {
                     boundary.applicable_indexes(&items, history_epoch)
@@ -961,9 +1096,13 @@ pub(crate) async fn run(
                     let _ = reply.send(Err(ChatError::ConcurrentMutation));
                     continue;
                 }
-                let result = delete_session(&mut persistence, &rewind_pause).await;
+                let result =
+                    delete_session(&mut persistence, &rewind_pause, _writer_lease.as_deref()).await;
+                let busy = matches!(result, Err(ChatError::ConcurrentMutation));
                 let _ = reply.send(result);
-                break;
+                if !busy {
+                    break;
+                }
             }
             ChatCommand::ConsumeWaitingQuestions {
                 precondition,
@@ -1353,6 +1492,7 @@ async fn capture_rewind_history(
 async fn delete_session(
     persistence: &mut ChatPersistence,
     rewind_pause: &Option<RewindPause>,
+    _lease: Option<&SessionWriteLease>,
 ) -> ChatResult<()> {
     if rewind_pause.is_some() {
         return Err(ChatError::PersistenceFailed("rewind in progress".into()));
@@ -1362,8 +1502,16 @@ async fn delete_session(
             "cannot delete an injected append-only writer".into(),
         ));
     };
+    #[cfg(unix)]
+    let image_delete = _lease
+        .map(SessionWriteLease::begin_image_delete)
+        .transpose()?;
     persistence.flush_sync().await?;
 
+    #[cfg(unix)]
+    if let Some(image_delete) = image_delete {
+        image_delete.commit();
+    }
     let closed = std::mem::replace(
         persistence,
         ChatPersistence::Injected(Box::new(tokio::io::sink())),
@@ -1384,7 +1532,7 @@ fn rewind_blocked(pause: &Option<RewindPause>) -> ChatResult<()> {
 
 enum BatchRewriteError {
     Uncommitted(ChatError),
-    Committed(ChatError),
+    Committed(ChatError, Option<persist::RawTailSpan>),
 }
 
 async fn recover_committed_rewrite(
@@ -1394,8 +1542,12 @@ async fn recover_committed_rewrite(
 ) -> ChatResult<bool> {
     match rewrite {
         Ok(()) => Ok(true),
-        Err(BatchRewriteError::Committed(err)) => {
-            if persistence.reopen_file_writer().await.is_err() {
+        Err(BatchRewriteError::Committed(err, tail)) => {
+            if persistence
+                .reopen_file_writer_with_tail(tail)
+                .await
+                .is_err()
+            {
                 *failed = Some(err.to_string());
                 *persistence = ChatPersistence::Injected(Box::new(tokio::io::sink()));
             }
@@ -1551,7 +1703,7 @@ async fn append_client_user(
     notices: &NoticeBook,
     meta_dirty: &mut bool,
     mut item: UserItem,
-    prepared: PreparedContent,
+    mut prepared: PreparedContent,
     mut meta: ClientMessageMeta,
 ) -> Result<PromptAccepted, PromptInsertError> {
     if rewind_pause.is_some() {
@@ -1628,7 +1780,15 @@ async fn append_client_user(
             return Err(client_content::reject_uncommitted(prepared));
         }
     }
-    if let Err(error) = persistence.append(stored_prepared.item()).await {
+    if let Err(error) = persistence.verify_first_raw_append() {
+        *failed = Some(error.to_string());
+        return Err(client_content::reject_uncommitted(prepared));
+    }
+    prepared.begin_append();
+    if let Err(error) = persistence
+        .append_after_tail_validation(stored_prepared.item())
+        .await
+    {
         if matches!(error, ChatError::OversizedJsonlItem { .. }) {
             return Err(client_content::reject_uncommitted(prepared));
         }
@@ -2039,8 +2199,22 @@ async fn prepare_rewind(
     crate::lease::pause_if_armed(&path, crate::lease::WriterPause::Rewind).await;
     persistence.flush_sync().await?;
     let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
-    let raw_lines = persistence.skipped_raw_lines().to_vec();
-    persist::write_jsonl_file_keeping_raw(&conversation_tmp, &new_items, &raw_lines).await?;
+    let ChatPersistence::File {
+        writer,
+        skipped_raw_lines,
+        ..
+    } = persistence
+    else {
+        unreachable!("validated file-backed rewind");
+    };
+    writer.verify_raw_tail(&path, writer.raw_tail())?;
+    let rewritten_tail = persist::write_jsonl_file_keeping_raw_with_tail(
+        &conversation_tmp,
+        &new_items,
+        skipped_raw_lines,
+        writer.raw_tail().map(|span| (&*writer, span)),
+    )
+    .await?;
     let meta_tmp = sidecar_suffix(
         &crate::usage::meta_path_for(&path),
         &format!(".rewind-{txn_id}.tmp"),
@@ -2068,6 +2242,7 @@ async fn prepare_rewind(
         history_tmp: history_tmp.clone(),
         new_items,
         new_ledger,
+        malformed_tail: rewritten_tail,
     });
     let _ = items;
     let _ = ledger;
@@ -2117,6 +2292,7 @@ async fn commit_rewind(
         path,
         writer,
         format,
+        prepend_record_separator,
         ..
     } = persistence
     else {
@@ -2126,6 +2302,10 @@ async fn commit_rewind(
         ));
     };
     let session_path = path.clone();
+    if let Err(error) = persist::recover_history_stage(&session_path) {
+        *rewind_pause = Some(pause);
+        return Err(error.into());
+    }
     if let Err(error) = tokio::fs::rename(&pause.conversation_tmp, &session_path).await {
         *rewind_pause = Some(pause);
         return Err(error.into());
@@ -2142,9 +2322,10 @@ async fn commit_rewind(
         return Err(ChatError::PersistenceFailed(error.to_string()));
     }
     persist::tighten_file_mode(&session_path)?;
-    match persist::open_private_append(&session_path).await {
+    match persist::open_private_append_with_tail(&session_path, pause.malformed_tail).await {
         Ok(new_writer) => {
             *writer = new_writer;
+            *prepend_record_separator = false;
             *format = persist::PersistenceFormat::from_schema_version(
                 persist::jsonl_header_for_items(&pause.new_items),
             );
@@ -2214,37 +2395,46 @@ async fn restore_after_rewind_rollback(
         let _ = tokio::fs::remove_file(&pause.meta_tmp).await;
         let _ = tokio::fs::remove_file(&pause.history_tmp).await;
     }
-    let ChatPersistence::File {
-        path,
-        writer,
-        format,
-        ..
-    } = persistence
-    else {
+    let Some(session_path) = persistence.session_path().map(PathBuf::from) else {
         *failed = Some("rewind rollback restore failed".into());
         return Err(ChatError::PersistenceFailed(
             "cannot restore an injected append-only writer".into(),
         ));
     };
-    let session_path = path.clone();
-    let (version, loaded) = match persist::read_jsonl(&session_path) {
+    let transcript = match persist::read_history_transcript(&session_path, true) {
         Ok(loaded) => loaded,
         Err(error) => {
             *failed = Some("rewind rollback restore failed".into());
             return Err(error);
         }
     };
-    let loaded = HistoryItems::adopt(loaded, items.budget())?;
-    match persist::open_private_append(&session_path).await {
-        Ok(new_writer) => {
-            *writer = new_writer;
-            *format = persist::PersistenceFormat::from_schema_version(version);
-        }
+    let loaded = match HistoryItems::adopt(transcript.items, items.budget()) {
+        Ok(loaded) => loaded,
         Err(error) => {
             *failed = Some("rewind rollback restore failed".into());
             return Err(error);
         }
+    };
+    if let Err(error) = persistence
+        .reopen_file_writer_with_tail(transcript.malformed_tail)
+        .await
+    {
+        *failed = Some("rewind rollback restore failed".into());
+        return Err(error);
     }
+    let ChatPersistence::File {
+        format,
+        prepend_record_separator,
+        skipped_raw_lines,
+        ..
+    } = persistence
+    else {
+        unreachable!("the restored writer is file-backed");
+    };
+    *format = persist::PersistenceFormat::from_schema_version(transcript.version);
+    *prepend_record_separator =
+        transcript.separate_next_record || transcript.malformed_tail.is_some();
+    *skipped_raw_lines = transcript.skipped_raw_lines;
     *items = loaded;
     *ledger = ledger_from_disk(&session_path, items);
     if let Ok(Some(meta)) = read_meta(&meta_path_for(&session_path)) {
@@ -2830,6 +3020,55 @@ mod tests {
 
     use crate::handle::ChatStateHandle;
     use crate::ChatError;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_intent_sync_failure_keeps_image_admission_closed_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{}.jsonl", uuid::Uuid::now_v7()));
+        let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let store = chat.image_store().unwrap();
+        let intent = path.with_file_name(format!(
+            "{}.delete-intent",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        crate::persist::fault::fail_parent_sync_for(intent.clone());
+        assert!(
+            matches!(chat.prepare_delete().await, Err(ChatError::Io(ref e)) if e.to_string() == "injected parent directory sync failure")
+        );
+        assert!(crate::session_transactions::session_deletion_pending(&path));
+        let budget = protocol::ContentBudget::new(1, 4096);
+        let mut images = crate::StagedImages::new(store).with_cleanup_budget(budget.clone());
+        let fitted = protocol::FittedImage {
+            bytes: vec![1],
+            mime: "image/png",
+            width: 1,
+            height: 1,
+            decoded_width: 1,
+            decoded_height: 1,
+        };
+        assert!(
+            images.store(&fitted).is_err(),
+            "published delete must exclude new images"
+        );
+        assert_eq!(budget.snapshot().bytes, 0);
+        crate::persist::fault::fail_parent_sync_for(intent);
+        assert!(
+            matches!(chat.prepare_delete().await, Err(ChatError::Io(ref e)) if e.to_string() == "injected parent directory sync failure")
+        );
+        assert!(crate::session_transactions::session_deletion_pending(&path));
+        assert!(
+            images.store(&fitted).is_err(),
+            "retry failure must keep image admission closed"
+        );
+        assert_eq!(budget.snapshot().bytes, 0);
+        let mut guard = chat.prepare_delete().await.unwrap();
+        chat.shutdown_history().await.unwrap();
+        guard.finish().await.unwrap();
+        assert!(!path.exists());
+    }
 
     struct FailAfterNWriter {
         remaining_ok: usize,

@@ -584,11 +584,11 @@ mod tests {
     use super::*;
     use rmcp::{model::JsonRpcMessage, transport::Transport};
     use tokio::io::AsyncWriteExt;
-    fn args(root: &PathBuf) -> WorkspaceServiceArgs {
+    fn args(root: &std::path::Path) -> WorkspaceServiceArgs {
         WorkspaceServiceArgs {
             namespace: "unit".into(),
-            roots: vec![root.clone()],
-            write_roots: vec![root.clone()],
+            roots: vec![root.to_path_buf()],
+            write_roots: vec![root.to_path_buf()],
             max_content_bytes: 1024,
             max_directory_entries: 2,
             output_no_progress_ms: 30000,

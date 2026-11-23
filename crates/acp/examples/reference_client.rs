@@ -3,6 +3,9 @@
 //!
 //! Usage: reference_client --protocol 1 --workspace /isolated/workspace
 //! --state-root /isolated/state-parent --script /isolated/steps.json -- /abs/agent --acp
+//! With --stdio-report /isolated/workspace/report.json (no child command), the
+//! caller owns both processes and supplies stdin/stdout pipes. The report file
+//! never claims an agent exit; the caller must observe that process itself.
 //! Child args may contain the exact placeholder {STATE_DIR}. No shell is involved.
 //! Script: [{"method":"authenticate","params":{"methodId":"configured_credentials"}},
 //! {"method":"session/new","params":{}}]. The auth step maps to auth/login in v2.
@@ -19,7 +22,7 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -120,6 +123,10 @@ struct Step {
     params: Value,
     #[serde(default, rename = "cancelAfterMs")]
     cancel_after_ms: Option<u64>,
+    #[serde(default, rename = "cancelWhenFile")]
+    cancel_when_file: Option<PathBuf>,
+    #[serde(default, rename = "effectFile")]
+    effect_file: Option<PathBuf>,
 }
 fn empty_object() -> Value {
     json!({})
@@ -130,6 +137,16 @@ fn params_for(step: &Step, workspace: &Path, session: &Option<Value>) -> Result<
         .cancel_after_ms
         .is_some_and(|ms| ms == 0 || ms > 5000 || !matches!(step.method, Method::Prompt))
     {
+        return Err(sdk::Error::invalid_params());
+    }
+    if step.cancel_when_file.as_ref().is_some_and(|path| {
+        !matches!(step.method, Method::Prompt)
+            || step.cancel_after_ms.is_some()
+            || !isolated_path(workspace, path)
+            || path.exists()
+    }) || step.effect_file.as_ref().is_some_and(|path| {
+        !matches!(step.method, Method::Close | Method::Resume) || !isolated_path(workspace, path)
+    }) {
         return Err(sdk::Error::invalid_params());
     }
     let mut params = step
@@ -181,12 +198,138 @@ struct Report {
     status: Status,
     completed_steps: usize,
     session_updates: usize,
+    agent_exit_code: Option<i32>,
+    cancelled_terminal_observed: bool,
+    resumed_without_reexecution: bool,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     TypedStepsCompletedNotInterop,
     StdioChildCompleted,
+    StdioChildFailed,
+    StdioExternalCompleted,
+    StdioExternalFailed,
+}
+
+// v2 idle has no turn ID. We require serial prompts, the preceding terminal fully
+// consumed, ordered SDK updates, current running, fixture arrival, cancel enqueue,
+// then target idle. A malicious replay of running+idle cannot be disambiguated.
+#[derive(Default)]
+struct TurnObservation {
+    session: Option<Value>,
+    running: bool,
+    cancel_sent: bool,
+    terminal: Option<bool>,
+    invalid_terminal: bool,
+}
+impl TurnObservation {
+    fn begin(&mut self, session: Value) {
+        *self = Self {
+            session: Some(session),
+            ..Self::default()
+        };
+    }
+    fn observe(&mut self, value: &Value) {
+        if self.session.as_ref() != value.get("sessionId") || self.terminal.is_some() {
+            return;
+        }
+        match value.pointer("/update/state").and_then(Value::as_str) {
+            Some("running") => self.running = true,
+            Some("idle") => {
+                // Ready ends this observation even when the peer reports no reason.
+                // A later idle must never supply a reason for an earlier terminal.
+                let reason = value.pointer("/update/stopReason").and_then(Value::as_str);
+                self.invalid_terminal = !self.running || reason.is_none();
+                self.terminal =
+                    Some(self.running && self.cancel_sent && reason == Some("cancelled"));
+                self.running = false;
+            }
+            _ => (),
+        }
+    }
+    fn mark_cancel(&mut self) -> Result<(), sdk::Error> {
+        if !self.running || self.terminal.is_some() {
+            return Err(sdk::Error::invalid_request());
+        }
+        self.cancel_sent = true;
+        Ok(())
+    }
+}
+
+async fn wait_cancel_barrier(step: &Step) -> Result<(), sdk::Error> {
+    if let Some(path) = &step.cancel_when_file {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::fs::read(path).is_ok_and(|bytes| bytes == b"arrived") {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(sdk::Error::internal_error());
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    if let Some(ms) = step.cancel_after_ms {
+        // Legacy arbitrary-peer scripts only. The driver uses actual arrival.
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        return Ok(());
+    }
+    Err(sdk::Error::invalid_params())
+}
+
+#[derive(Default)]
+struct EffectObservation {
+    baseline: Option<(PathBuf, usize)>,
+    resumed: bool,
+    checked_after_resume: bool,
+}
+impl EffectObservation {
+    fn observe(
+        &mut self,
+        method: Method,
+        path: &Path,
+        permissions: usize,
+    ) -> Result<(), sdk::Error> {
+        // Duplicate append changes bytes; require an actual permission callback.
+        let exact_effect = std::fs::read(path).is_ok_and(|bytes| bytes == b"fixture\n");
+        if !exact_effect || permissions == 0 {
+            return Err(sdk::Error::invalid_request());
+        }
+        if let Some((original, count)) = &self.baseline {
+            if original != path || *count != permissions {
+                return Err(sdk::Error::invalid_request());
+            }
+            if matches!(method, Method::Resume) {
+                self.resumed = true;
+            }
+            if matches!(method, Method::Close) && self.resumed {
+                self.checked_after_resume = true;
+            }
+        } else if matches!(method, Method::Close) {
+            self.baseline = Some((path.to_path_buf(), permissions));
+        } else {
+            return Err(sdk::Error::invalid_request());
+        }
+        Ok(())
+    }
+    fn proven(&self) -> bool {
+        self.resumed && self.checked_after_resume
+    }
+}
+
+fn observed_exit_code(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .or_else(|| status.signal().map(|signal| -signal))
+    }
+    #[cfg(not(unix))]
+    {
+        status.code()
+    }
 }
 
 // Only SDK typed request dispatch is used. These macros do not encode JSON-RPC,
@@ -218,11 +361,14 @@ macro_rules! run_client {
         use sdk::schema::$wire as wire;
         let updates = Arc::new(AtomicUsize::new(0));
         let counted = updates.clone();
-        let idles = Arc::new(AtomicUsize::new(0));
-        let idle_seen = idles.clone();
+        let turn = Arc::new(Mutex::new(TurnObservation::default()));
+        let turn_seen = turn.clone();
+        let permissions = Arc::new(AtomicUsize::new(0));
+        let permissions_seen = permissions.clone();
         let choice = $choice;
         $builder
             .on_receive_request(async move |request: wire::RequestPermissionRequest, responder, _cx| {
+                permissions_seen.fetch_add(1, Ordering::SeqCst);
                 let options = serde_json::to_value(request.options).map_err(|_| sdk::Error::internal_error())?;
                 let outcome = typed(select_permission(choice, &options))?;
                 responder.respond(wire::RequestPermissionResponse::new(outcome))
@@ -232,14 +378,8 @@ macro_rules! run_client {
             }, sdk::on_receive_request!())
             .on_receive_notification(async move |update: wire::$update, _cx| {
                 counted.fetch_add(1, Ordering::Relaxed);
-                if serde_json::to_value(&update).ok().is_some_and(|value| {
-                    value.pointer("/update/state").and_then(Value::as_str) == Some("idle")
-                        && value
-                            .pointer("/update/stopReason")
-                            .is_some_and(|reason| !reason.is_null())
-                }) {
-                    idle_seen.fetch_add(1, Ordering::Relaxed);
-                }
+                let value = serde_json::to_value(&update).map_err(|_| sdk::Error::internal_error())?;
+                turn_seen.lock().unwrap().observe(&value);
                 Ok(())
             }, sdk::on_receive_notification!())
             .connect_with($transport, async move |cx| {
@@ -250,33 +390,63 @@ macro_rules! run_client {
                 let steps = $steps;
                 let workspace = $workspace;
                 let mut completed = 0;
+                let mut cancelled_terminal_observed = false;
+                let mut effects = EffectObservation::default();
                 for step in steps {
                     let params = params_for(&step, &workspace, &session)?;
                     let request_session = params.get("sessionId").cloned();
                     let response = match step.method {
                         Method::New => request!(cx, wire::NewSessionRequest, params),
                         Method::Prompt => {
-                            let before_idle = idles.load(Ordering::Relaxed);
+                            let cancelling = step.cancel_after_ms.is_some() || step.cancel_when_file.is_some();
+                            turn.lock().unwrap().begin(params["sessionId"].clone());
                             let sent = cx.send_request(typed::<wire::PromptRequest>(params.clone())?);
-                            let response = if let Some(ms) = step.cancel_after_ms {
+                            let response = if cancelling {
                                 let cancel = typed::<wire::$cancel>(json!({"sessionId": params["sessionId"]}))?;
                                 let (response, cancelled) = futures::join!(sent.block_task(), async {
-                                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                                    cx.send_notification(cancel)
+                                    wait_cancel_barrier(&step).await?;
+                                    if version == 2 {
+                                        // Notifications and the request continuation share SDK ordering.
+                                        // Wait for target running as well as the fixture arrival barrier.
+                                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                                        while !turn.lock().unwrap().running {
+                                            if turn.lock().unwrap().terminal.is_some() { return Err(sdk::Error::invalid_request()); }
+                                            if tokio::time::Instant::now() >= deadline { return Err(sdk::Error::internal_error()); }
+                                            tokio::time::sleep(Duration::from_millis(2)).await;
+                                        }
+                                        // Keep observation excluded until cancel is enqueued.
+                                        // A failed enqueue fails this operation regardless of state.
+                                        let mut observation = turn.lock().unwrap();
+                                        observation.mark_cancel()?;
+                                        cx.send_notification(cancel)
+                                    } else {
+                                        cx.send_notification(cancel)
+                                    }
                                 });
                                 cancelled?;
                                 response?
                             } else { sent.block_task().await? };
-                            if version == 2 && step.cancel_after_ms.is_none() {
+                            let response = serde_json::to_value(response).map_err(|_| sdk::Error::internal_error())?;
+                            if version == 2 {
                                 let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-                                while idles.load(Ordering::Relaxed) == before_idle {
-                                    if tokio::time::Instant::now() >= deadline {
-                                        return Err(sdk::Error::internal_error());
+                                loop {
+                                    {
+                                        let observation = turn.lock().unwrap();
+                                        if observation.invalid_terminal { return Err(sdk::Error::invalid_request()); }
+                                        if let Some(cancelled) = observation.terminal {
+                                            if cancelling && !cancelled { return Err(sdk::Error::invalid_request()); }
+                                            cancelled_terminal_observed |= cancelling && cancelled;
+                                            break;
+                                        }
                                     }
-                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    if tokio::time::Instant::now() >= deadline { return Err(sdk::Error::internal_error()); }
+                                    tokio::time::sleep(Duration::from_millis(2)).await;
                                 }
+                            } else if cancelling {
+                                if response["stopReason"] != "cancelled" { return Err(sdk::Error::invalid_request()); }
+                                cancelled_terminal_observed = true;
                             }
-                            serde_json::to_value(response).map_err(|_| sdk::Error::internal_error())?
+                            response
                         },
                         Method::Auth => {
                             if version == 1 {
@@ -298,10 +468,15 @@ macro_rules! run_client {
                     if matches!(step.method, Method::New | Method::Resume | Method::Load) {
                         if let Some(id) = response.get("sessionId").cloned().or(request_session) { session = Some(id); }
                     }
+                    if let Some(path) = &step.effect_file {
+                        effects.observe(step.method, path, permissions.load(Ordering::SeqCst))?;
+                    }
                     completed += 1;
                 }
                 Ok(Report { protocol: version, status: Status::TypedStepsCompletedNotInterop,
-                    completed_steps: completed, session_updates: updates.load(Ordering::Relaxed) })
+                    completed_steps: completed, session_updates: updates.load(Ordering::Relaxed),
+                    agent_exit_code: None, cancelled_terminal_observed,
+                    resumed_without_reexecution: effects.proven() })
             }).await
     }};
 }
@@ -315,14 +490,19 @@ struct Options {
     command: Vec<OsString>,
     config: Option<PathBuf>,
     state_dir: Option<PathBuf>,
+    stdio_report: Option<PathBuf>,
 }
 
 fn options() -> Result<Options, ()> {
-    let mut args = std::env::args_os().skip(1);
+    parse_options(std::env::args_os().skip(1))
+}
+
+fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Options, ()> {
+    let mut args = args;
     let (mut protocol, mut workspace, mut state_root, mut script) = (None, None, None, None);
     let mut permission = PermissionChoice::Cancel;
     let mut command = Vec::new();
-    let (mut config, mut state_dir) = (None, None);
+    let (mut config, mut state_dir, mut stdio_report) = (None, None, None);
     while let Some(arg) = args.next() {
         if arg == "--" {
             command.extend(args);
@@ -342,6 +522,7 @@ fn options() -> Result<Options, ()> {
             }
             "--config" => config = Some(PathBuf::from(value)),
             "--state-dir" => state_dir = Some(PathBuf::from(value)),
+            "--stdio-report" => stdio_report = Some(PathBuf::from(value)),
             _ => return Err(()),
         }
     }
@@ -354,14 +535,24 @@ fn options() -> Result<Options, ()> {
         command,
         config,
         state_dir,
+        stdio_report,
     };
     if !protocol_allowed(result.protocol)
-        || result.command.is_empty()
+        || (result.stdio_report.is_none() && result.command.is_empty())
         || !result.workspace.is_absolute()
         || !result.workspace.is_dir()
         || !result.state_root.is_absolute()
         || !result.state_root.is_dir()
-        || !Path::new(&result.command[0]).is_absolute()
+        || result
+            .command
+            .first()
+            .is_some_and(|p| !Path::new(p).is_absolute())
+        || result.stdio_report.as_ref().is_some_and(|p| {
+            !result.command.is_empty()
+                || result.config.is_some()
+                || !isolated_path(&result.workspace, p)
+                || p.exists()
+        })
     {
         return Err(());
     }
@@ -409,29 +600,41 @@ async fn run(options: Options) -> Result<Report, ()> {
         std::fs::create_dir_all(&dest).map_err(|_| ())?;
         std::fs::write(dest.join("config.toml"), bytes).map_err(|_| ())?;
     }
-    let mut command = tokio::process::Command::new(&options.command[0]);
-    for arg in &options.command[1..] {
-        if arg == "{STATE_DIR}" {
-            command.arg(&state_path);
-        } else {
-            command.arg(arg);
+    let external_stdio = options.stdio_report.is_some();
+    let mut child = None;
+    let outgoing: Box<dyn futures::AsyncWrite + Send + Unpin>;
+    let incoming: Box<dyn futures::AsyncRead + Send + Unpin>;
+    if external_stdio {
+        // Same adapter as the SDK's Stdio transport. Do not put blocking stdin
+        // on Tokio's runtime pool, whose shutdown would wait indefinitely.
+        outgoing = Box::new(blocking::Unblock::new(std::io::stdout()));
+        incoming = Box::new(blocking::Unblock::new(std::io::stdin()));
+    } else {
+        let mut command = tokio::process::Command::new(&options.command[0]);
+        for arg in &options.command[1..] {
+            if arg == "{STATE_DIR}" {
+                command.arg(&state_path);
+            } else {
+                command.arg(arg);
+            }
         }
+        command
+            .current_dir(&workspace)
+            .env_clear()
+            .env("HOME", &state_path)
+            .env("TMPDIR", &state_path)
+            .env("XDG_CONFIG_HOME", &state_path)
+            .env("XDG_STATE_HOME", &state_path)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut spawned = command.spawn().map_err(|_| ())?;
+        outgoing = Box::new(spawned.stdin.take().ok_or(())?.compat_write());
+        incoming = Box::new(spawned.stdout.take().ok_or(())?.compat());
+        child = Some(spawned);
     }
-    command
-        .current_dir(&workspace)
-        .env_clear()
-        .env("HOME", &state_path)
-        .env("TMPDIR", &state_path)
-        .env("XDG_CONFIG_HOME", &state_path)
-        .env("XDG_STATE_HOME", &state_path)
-        .env("PATH", "/usr/bin:/bin")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|_| ())?;
-    let outgoing = child.stdin.take().ok_or(())?.compat_write();
-    let incoming = child.stdout.take().ok_or(())?.compat();
     let transport = ByteStreams::new(outgoing, incoming);
     let choice = options.permission;
     let result = tokio::time::timeout(Duration::from_secs(30), async move {
@@ -486,33 +689,85 @@ async fn run(options: Options) -> Result<Report, ()> {
     // Dropping the SDK transport closes the child's stdin. A successful
     // interop report requires the child to observe EOF and exit successfully.
     // A timeout or failed session still kills and reaps the direct child.
-    let clean = if matches!(&result, Ok(Ok(_))) {
-        matches!(tokio::time::timeout(Duration::from_secs(5), child.wait()).await,
-            Ok(Ok(status)) if status.success())
-    } else {
-        false
-    };
-    if !clean {
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
-        return Err(());
+    let mut status = None;
+    if let Some(child) = child.as_mut() {
+        if matches!(&result, Ok(Ok(_))) {
+            if let Ok(Ok(observed)) =
+                tokio::time::timeout(Duration::from_secs(5), child.wait()).await
+            {
+                status = Some(observed);
+            }
+        }
+        if status.is_none() {
+            let _ = child.start_kill();
+            if let Ok(Ok(observed)) =
+                tokio::time::timeout(Duration::from_secs(5), child.wait()).await
+            {
+                status = Some(observed);
+            }
+        }
     }
+    let exit_code = status.as_ref().and_then(observed_exit_code);
     drop(owned_state);
-    match result {
-        Ok(Ok(report)) => Ok(report),
-        _ => Err(()),
+    let mut report = match result {
+        Ok(Ok(report)) => report,
+        _ => Report {
+            protocol: options.protocol,
+            status: Status::StdioChildFailed,
+            completed_steps: 0,
+            session_updates: 0,
+            agent_exit_code: exit_code,
+            cancelled_terminal_observed: false,
+            resumed_without_reexecution: false,
+        },
+    };
+    report.agent_exit_code = exit_code;
+    if external_stdio {
+        report.status = if matches!(report.status, Status::StdioChildCompleted) {
+            Status::StdioExternalCompleted
+        } else {
+            Status::StdioExternalFailed
+        };
+    } else if !status.is_some_and(|status| status.success()) {
+        report.status = Status::StdioChildFailed;
     }
+    Ok(report)
 }
 
 #[tokio::main]
 async fn main() {
+    let mut report_path = None;
     let result = match options() {
-        Ok(options) => run(options).await,
+        Ok(options) => {
+            report_path = options.stdio_report.clone();
+            run(options).await
+        }
         Err(()) => Err(()),
     };
     match result {
         Ok(report) => match serde_json::to_string(&report) {
-            Ok(report) => println!("{report}"),
+            Ok(serialized) => {
+                if let Some(path) = report_path {
+                    use std::io::Write;
+                    let written = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(path)
+                        .and_then(|mut file| writeln!(file, "{serialized}"));
+                    if written.is_err() {
+                        eprintln!("reference_client: report failed");
+                        std::process::exit(1);
+                    }
+                } else {
+                    println!("{serialized}");
+                }
+                if matches!(
+                    report.status,
+                    Status::StdioChildFailed | Status::StdioExternalFailed
+                ) {
+                    std::process::exit(1);
+                }
+            }
             Err(_) => {
                 eprintln!("reference_client: report failed");
                 std::process::exit(1);
@@ -530,6 +785,118 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn external_stdio_rejects_child_commands_and_unsafe_report_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let report = workspace.path().join("report.json");
+        let base = vec![
+            "--protocol".into(),
+            "2".into(),
+            "--workspace".into(),
+            workspace.path().as_os_str().to_owned(),
+            "--state-root".into(),
+            state.path().as_os_str().to_owned(),
+            "--script".into(),
+            workspace.path().join("steps.json").into_os_string(),
+            "--stdio-report".into(),
+            report.clone().into_os_string(),
+        ];
+        let options = parse_options(base.clone().into_iter()).unwrap();
+        assert!(options.command.is_empty());
+        assert_eq!(options.stdio_report.as_ref(), Some(&report));
+        let mut child = base.clone();
+        child.extend([OsString::from("--"), OsString::from("/not-run")]);
+        assert!(parse_options(child.into_iter()).is_err());
+        let mut outside = base.clone();
+        *outside.last_mut().unwrap() = state.path().join("report.json").into_os_string();
+        assert!(parse_options(outside.into_iter()).is_err());
+        let mut config = base.clone();
+        config.extend([OsString::from("--config"), OsString::from("/not-read")]);
+        assert!(parse_options(config.into_iter()).is_err());
+        std::fs::write(&report, "existing").unwrap();
+        assert!(parse_options(base.into_iter()).is_err());
+        assert_eq!(std::fs::read_to_string(report).unwrap(), "existing");
+    }
+
+    #[tokio::test]
+    async fn arrival_barrier_requires_new_exact_fixture_signal() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("arrived");
+        let step: Step = serde_json::from_value(json!({"method":"session/prompt",
+            "params":{"sessionId":"target"},"cancelWhenFile":marker}))
+        .unwrap();
+        assert!(params_for(&step, root.path(), &None).is_ok());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(15), wait_cancel_barrier(&step))
+                .await
+                .is_err()
+        );
+        std::fs::write(&marker, b"arrived").unwrap();
+        assert!(wait_cancel_barrier(&step).await.is_ok());
+        assert!(
+            params_for(&step, root.path(), &None).is_err(),
+            "stale barrier must be rejected before prompt"
+        );
+    }
+
+    #[test]
+    fn resume_requires_real_prior_effect_and_unchanged_permission_and_append() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("effect");
+        let mut effect = EffectObservation::default();
+        assert!(effect.observe(Method::Close, &file, 1).is_err());
+        std::fs::write(&file, b"fixture\n").unwrap();
+        assert!(effect.observe(Method::Close, &file, 0).is_err());
+        effect.observe(Method::Close, &file, 1).unwrap();
+        assert!(!effect.proven());
+        effect.observe(Method::Resume, &file, 1).unwrap();
+        assert!(!effect.proven());
+        assert!(effect.observe(Method::Close, &file, 2).is_err());
+        std::fs::write(&file, b"fixture\nfixture\n").unwrap();
+        assert!(effect.observe(Method::Close, &file, 1).is_err());
+        std::fs::write(&file, b"fixture\n").unwrap();
+        effect.observe(Method::Close, &file, 1).unwrap();
+        assert!(effect.proven());
+    }
+
+    #[test]
+    fn target_terminal_requires_running_and_post_cancel_order() {
+        let mut turn = TurnObservation::default();
+        let idle = |id: &str, reason: &str| json!({"sessionId":id,"update":{"state":"idle","stopReason":reason}});
+        turn.begin(json!("target"));
+        turn.observe(&idle("target", "cancelled"));
+        assert_eq!(turn.terminal, Some(false));
+        assert!(turn.mark_cancel().is_err());
+        turn.begin(json!("target"));
+        turn.observe(&json!({"sessionId":"target","update":{"state":"running"}}));
+        turn.mark_cancel().unwrap();
+        turn.observe(&idle("other", "cancelled"));
+        assert!(turn.terminal.is_none());
+        turn.observe(&idle("target", "cancelled"));
+        assert_eq!(turn.terminal, Some(true));
+        turn.begin(json!("target"));
+        assert!(turn.terminal.is_none());
+        turn.observe(&json!({"sessionId":"target","update":{"state":"running"}}));
+        turn.observe(&idle("target", "cancelled"));
+        assert_eq!(turn.terminal, Some(false));
+        assert!(turn.mark_cancel().is_err());
+        for explicit_null in [false, true] {
+            turn.begin(json!("target"));
+            turn.observe(&json!({"sessionId":"target","update":{"state":"running"}}));
+            turn.mark_cancel().unwrap();
+            let mut ready = json!({"sessionId":"target","update":{"state":"idle"}});
+            if explicit_null {
+                ready["update"]["stopReason"] = Value::Null;
+            }
+            turn.observe(&ready);
+            assert!(!turn.running);
+            assert_eq!(turn.terminal, Some(false));
+            turn.observe(&idle("target", "cancelled"));
+            assert_eq!(turn.terminal, Some(false));
+        }
+    }
+
     #[test]
     fn workspace_boundary_rejects_parent_and_symlink_escape() {
         let root = tempfile::tempdir().unwrap();
@@ -565,7 +932,9 @@ mod tests {
                 &Step {
                     method: Method::New,
                     params,
-                    cancel_after_ms: None
+                    cancel_after_ms: None,
+                    cancel_when_file: None,
+                    effect_file: None
                 },
                 root.path(),
                 &None
@@ -577,6 +946,8 @@ mod tests {
                 method: Method::New,
                 params: json!({}),
                 cancel_after_ms: None,
+                cancel_when_file: None,
+                effect_file: None,
             },
             root.path(),
             &None,
@@ -597,6 +968,9 @@ mod tests {
             status: Status::TypedStepsCompletedNotInterop,
             completed_steps: 1,
             session_updates: 0,
+            agent_exit_code: None,
+            cancelled_terminal_observed: false,
+            resumed_without_reexecution: false,
         };
         let report = serde_json::to_string(&report).unwrap();
         assert!(!report.contains("sessionId"));
@@ -760,9 +1134,238 @@ mod tests {
         .await
         .unwrap();
         assert!(a.is_ok());
-        assert_eq!(c.unwrap().completed_steps, 1);
+        let report = c.unwrap();
+        assert_eq!(report.completed_steps, 1);
+        assert!(report.cancelled_terminal_observed);
         assert_eq!(observed.load(Ordering::Relaxed), 1);
     }
+    #[tokio::test]
+    async fn v1_cancel_rejects_non_cancelled_original_prompt_result() {
+        use sdk::schema::v1 as wire;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().to_path_buf();
+        let steps: Vec<Step> = serde_json::from_value(json!([{
+            "method":"session/prompt", "params":{"sessionId":"fixture-session","prompt":[{"type":"text","text":"fixture"}]},
+            "cancelAfterMs":10
+        }])).expect("client script must support cancellation during pending prompt");
+        let (client_io, agent_io) = tokio::io::duplex(16 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (ar, aw) = tokio::io::split(agent_io);
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let waiting = cancelled.clone();
+        let observed = Arc::new(AtomicUsize::new(0));
+        let counted = observed.clone();
+        let agent = sdk::Agent
+            .builder()
+            .on_receive_request(
+                async |_: wire::InitializeRequest, responder, _cx| {
+                    responder.respond(wire::InitializeResponse::new(
+                        sdk::schema::ProtocolVersion::V1,
+                    ))
+                },
+                sdk::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_: wire::PromptRequest, responder, cx| {
+                    let waiting = waiting.clone();
+                    cx.spawn(async move {
+                        waiting.notified().await;
+                        responder.respond(typed::<wire::PromptResponse>(
+                            json!({"stopReason":"end_turn"}),
+                        )?)
+                    })
+                },
+                sdk::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |_: wire::CancelNotification, _cx| {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    cancelled.notify_one();
+                    Ok(())
+                },
+                sdk::on_receive_notification!(),
+            )
+            .connect_to(ByteStreams::new(aw.compat_write(), ar.compat()));
+        let client = async move {
+            run_client!(
+                Client.builder(),
+                v1,
+                SessionNotification,
+                CancelNotification,
+                wire::LoadSessionRequest,
+                ByteStreams::new(cw.compat_write(), cr.compat()),
+                workspace,
+                steps,
+                PermissionChoice::Cancel,
+                1_u32,
+                wire::InitializeRequest::new(sdk::schema::ProtocolVersion::V1)
+            )
+        };
+        let (a, c) = tokio::time::timeout(Duration::from_secs(2), async {
+            futures::join!(agent, client)
+        })
+        .await
+        .unwrap();
+        assert!(a.is_ok());
+        assert!(
+            c.is_err(),
+            "sending cancel must not prove cancelled terminal"
+        );
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+    }
+
+    async fn v2_cancel_fixture(case: u8) -> bool {
+        use sdk::schema::v2 as wire;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().to_path_buf();
+        let steps: Vec<Step> = serde_json::from_value(json!([{
+            "method":"session/prompt", "params":{"sessionId":"target","prompt":[{"type":"text","text":"fixture"}]},
+            "cancelAfterMs": if case >= 10 { Value::Null } else { json!(10) }
+        }])).unwrap();
+        let (client_io, agent_io) = tokio::io::duplex(16 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (ar, aw) = tokio::io::split(agent_io);
+        let idle = |session: &str, cancelled: bool| {
+            wire::UpdateSessionNotification::new(
+                session.to_string(),
+                wire::SessionUpdate::StateUpdate(wire::StateUpdate::Idle(
+                    wire::IdleStateUpdate::new().stop_reason(if cancelled {
+                        wire::StopReason::Cancelled
+                    } else {
+                        wire::StopReason::EndTurn
+                    }),
+                )),
+            )
+        };
+        let unreported_idle =
+            |explicit_null: bool| -> Result<wire::UpdateSessionNotification, sdk::Error> {
+                let mut value = json!({"sessionId":"target", "update":{"sessionUpdate":"state_update", "state":"idle"}});
+                if explicit_null {
+                    value["update"]["stopReason"] = Value::Null;
+                }
+                // The official schema maps both inputs to None and serializes omission.
+                typed(value)
+            };
+        let agent = sdk::Agent
+            .v2()
+            .on_receive_request(
+                async |_: wire::InitializeRequest, responder, _cx| {
+                    responder.respond(wire::InitializeResponse::new(
+                        sdk::schema::ProtocolVersion::V2,
+                        typed(json!({"name":"test","version":"test"}))?,
+                    ))
+                },
+                sdk::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_: wire::PromptRequest, responder, cx| {
+                    // Stale target idle, or an idle before cancel must not satisfy it.
+                    if case == 0 {
+                        cx.send_notification(idle("target", true))?;
+                    }
+                    cx.send_notification(wire::UpdateSessionNotification::new(
+                        "target",
+                        wire::SessionUpdate::StateUpdate(wire::StateUpdate::Running(
+                            wire::RunningStateUpdate::new(),
+                        )),
+                    ))?;
+                    if case == 4 {
+                        cx.send_notification(idle("target", true))?;
+                    }
+                    if matches!(case, 6 | 7 | 10 | 11) {
+                        cx.send_notification(unreported_idle(case == 7 || case == 11)?)?;
+                    }
+                    responder.respond(wire::PromptResponse::new("user-1"))
+                },
+                sdk::on_receive_request!(),
+            )
+            .on_receive_notification(
+                async move |_: wire::CancelSessionNotification, cx| {
+                    match case {
+                        1 => cx.send_notification(idle("other", true))?,
+                        2 => cx.send_notification(idle("target", false))?,
+                        5..=7 => cx.send_notification(idle("target", true))?,
+                        8 | 9 => {
+                            cx.send_notification(unreported_idle(case == 9)?)?;
+                            cx.send_notification(idle("target", true))?;
+                        }
+                        _ => (),
+                    }
+                    Ok(())
+                },
+                sdk::on_receive_notification!(),
+            )
+            .connect_to(ByteStreams::new(aw.compat_write(), ar.compat()));
+        let client = async move {
+            run_client!(
+                Client.v2(),
+                v2,
+                UpdateSessionNotification,
+                CancelSessionNotification,
+                sdk::schema::v1::LoadSessionRequest,
+                ByteStreams::new(cw.compat_write(), cr.compat()),
+                workspace,
+                steps,
+                PermissionChoice::Cancel,
+                2_u32,
+                wire::InitializeRequest::new(
+                    sdk::schema::ProtocolVersion::V2,
+                    typed(json!({"name":"test","version":"test"}))?
+                )
+            )
+        };
+        let result = tokio::time::timeout(Duration::from_millis(150), async {
+            let (_, result) = futures::join!(agent, client);
+            result.is_ok()
+        })
+        .await;
+        if case >= 6 {
+            result.expect("an observed unreported terminal must reject without timing out")
+        } else {
+            result.unwrap_or(false)
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_cancel_requires_target_post_cancel_terminal() {
+        for case in 0..5 {
+            assert!(
+                !v2_cancel_fixture(case).await,
+                "invalid cancelled terminal case {case}"
+            );
+        }
+        assert!(v2_cancel_fixture(5).await);
+    }
+    #[tokio::test]
+    async fn v2_unreported_idle_before_cancel_cannot_authorize_cancel() {
+        let omitted = v2_cancel_fixture(6).await;
+        let null = v2_cancel_fixture(7).await;
+        assert!(
+            !omitted && !null,
+            "ready idle cannot leave the old running operation cancellable"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_unreported_idle_after_cancel_cannot_accept_later_cancelled_idle() {
+        let omitted = v2_cancel_fixture(8).await;
+        let null = v2_cancel_fixture(9).await;
+        assert!(
+            !omitted && !null,
+            "an unreported terminal cannot be replaced by a later cancelled idle"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_unreported_idle_without_cancel_cannot_complete_prompt() {
+        let omitted = v2_cancel_fixture(10).await;
+        let null = v2_cancel_fixture(11).await;
+        assert!(
+            !omitted && !null,
+            "unreported terminal must also conservatively fail a lifecycle prompt"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn process_eof_is_redacted_failure_and_private_state_is_removed() {
@@ -779,9 +1382,12 @@ mod tests {
             command: vec![OsString::from("/usr/bin/false")],
             config: None,
             state_dir: None,
+            stdio_report: None,
         })
         .await;
-        assert!(result.is_err());
+        let report = result.unwrap();
+        assert!(matches!(report.status, Status::StdioChildFailed));
+        assert_eq!(report.agent_exit_code, Some(1));
         assert_eq!(std::fs::read_dir(state_root.path()).unwrap().count(), 0);
     }
 
@@ -800,6 +1406,7 @@ mod tests {
             command: vec![OsString::from("/not-run")],
             config: None,
             state_dir: None,
+            stdio_report: None,
         })
         .await
         .is_err());
@@ -836,6 +1443,7 @@ printf clean > "$1"
             ],
             config: None,
             state_dir: None,
+            stdio_report: None,
         })
         .await;
         assert!(

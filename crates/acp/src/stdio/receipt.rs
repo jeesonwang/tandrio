@@ -242,6 +242,7 @@ impl Receipt {
                 .io_failed
                 .fetch_or(direction, Ordering::Release);
         }
+        self.state().failed.fetch_and(!direction, Ordering::Release);
         self.state()
             .pending
             .fetch_and(!direction, Ordering::Release);

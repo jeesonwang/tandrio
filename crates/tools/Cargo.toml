@@ -28,4 +28,5 @@ name = "pattern-worker"
 path = "src/bin/pattern_worker.rs"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 image = { workspace = true }

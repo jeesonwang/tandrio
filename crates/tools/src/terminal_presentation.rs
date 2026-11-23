@@ -4,7 +4,7 @@ use std::sync::Arc;
 use protocol::ContentReservation;
 use tokio::sync::watch;
 
-use crate::BackendResult;
+use crate::BackendError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalPresentationStatus {
@@ -82,5 +82,5 @@ impl TerminalPresentationAck {
 
 pub trait TerminalObserver: Send + Sync {
     /// Enqueue a reference and return its independent physical-write receipt.
-    fn created(&self, terminal_id: &str) -> BackendResult<TerminalPresentation>;
+    fn created(&self, terminal_id: &str) -> Result<TerminalPresentation, Box<BackendError>>;
 }

@@ -250,6 +250,16 @@ pub trait SubagentControl: Send + Sync {
         Err(SubagentError::NotFound)
     }
 
+    /// Replay an association after this load has validated the complete tree.
+    /// Implementations must still verify the selected child's current disk ownership.
+    fn replay_association_transcript(
+        &self,
+        association: &SubagentAssociation,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> {
+        self.association_transcript(association, budget)
+    }
+
     async fn freeze_for_fork(
         &self,
         _budget: Option<std::sync::Arc<protocol::ContentBudget>>,

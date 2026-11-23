@@ -29,7 +29,7 @@ pub use config::{
     DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_COMPLETION_TOKENS,
 };
 pub use events::{SamplingError, SamplingEvent};
-pub use handle::{EndpointUpdate, SamplerHandle, TurnSampling};
+pub use handle::{EndpointUpdate, EndpointUpdateFailure, SamplerHandle, TurnSampling};
 pub use models::{discover_standard_models, DiscoveredModel, DiscoveryRequest};
 pub use stream::chat_completions::ChatCompletionsAccumulator;
 pub use stream::messages::MessagesAccumulator;

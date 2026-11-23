@@ -91,6 +91,11 @@ struct CancelEpisode {
     restore: Vec<RestoredQueueItem>,
 }
 
+enum LocalFinish {
+    Pending(CancellationToken),
+    Published,
+}
+
 struct InFlightExtension {
     operation_id: String,
     epoch: u64,
@@ -166,6 +171,15 @@ pub(crate) struct SessionActor {
     holding_release: Option<String>,
     /// Prompt id of a local command that must finish writing before the next sampler starts.
     local_hold: Option<String>,
+    local_finish: Option<LocalFinish>,
+    #[cfg(feature = "test-local-accepted")]
+    local_started_probe: Option<(String, bool)>,
+    #[cfg(feature = "test-local-accepted")]
+    local_finished_probe: Option<(bool, bool)>,
+    #[cfg(feature = "test-local-accepted")]
+    local_actor_exit_probe: Option<oneshot::Sender<()>>,
+    #[cfg(feature = "test-local-accepted")]
+    local_finish_pause: Option<super::commands::LocalFinishPause>,
     /// When the held turn is released, start the queue only if the worker end asked to.
     release_starts_queue: bool,
     /// The explicit SendNow target transfers from the completed transition.
@@ -176,6 +190,7 @@ pub(crate) struct SessionActor {
     waiting_user: bool,
     /// The initial committed window is announced once even when it matches the route.
     windows_announced: bool,
+    route_publication_unconfirmed: bool,
 }
 
 impl SessionActor {
@@ -247,7 +262,17 @@ impl SessionActor {
             released_turns: HashSet::new(),
             waiting_user,
             local_hold: None,
+            local_finish: None,
+            #[cfg(feature = "test-local-accepted")]
+            local_started_probe: None,
+            #[cfg(feature = "test-local-accepted")]
+            local_finished_probe: None,
+            #[cfg(feature = "test-local-accepted")]
+            local_actor_exit_probe: None,
+            #[cfg(feature = "test-local-accepted")]
+            local_finish_pause: None,
             windows_announced: false,
+            route_publication_unconfirmed: false,
         };
         actor.prime_initialize();
         actor
@@ -517,21 +542,26 @@ impl SessionActor {
             rows: previews,
             _funding: preview_hold,
         });
+        let mut failure = None;
         let result = if let Some((source, cache)) = source_cache {
             let cached = event.clone();
             let result = self.turn_ctx.events.send_queue_prepaid(
                 event,
                 source,
                 self.queue_funding.as_mut().expect("paid queue"),
+                &mut failure,
             );
             if result.is_ok() {
                 self.last_queue_state = Some((cached, cache));
             }
             result
         } else {
-            self.turn_ctx.events.send(event)
+            self.turn_ctx
+                .events
+                .send(event)
+                .map_err(|error| error.store(&mut failure))
         };
-        if matches!(result, Err(SessionSendError::Budget(_))) {
+        if matches!(result, Err(error) if error.is_budget()) {
             self.fail_queue_budget();
         }
         if self.running.is_none() && self.queued.is_empty() && self.active_leases.is_empty() {
@@ -640,10 +670,11 @@ impl SessionActor {
         accepted_to: oneshot::Sender<Result<chat::PromptAccepted, chat::PromptInsertError>>,
     ) {
         if self.cancel_episode.is_some() {
-            if let Some(submission) = client_submission {
-                submission.reclaim();
-            }
-            let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            let rejection = client_submission.map_or(
+                chat::PromptInsertError::NotInserted,
+                ClientSubmission::reject,
+            );
+            let _ = accepted_to.send(Err(rejection));
             return;
         }
         let (respond_to, _unused) = oneshot::channel();
@@ -659,12 +690,37 @@ impl SessionActor {
             local_only: true,
             release_to_turn: false,
         };
-        if self.running.is_some() || self.holding_release.is_some() {
+        if self.sampler_gate_closed() {
             self.enqueue_queued(queued);
             return;
         }
         self.local_hold = Some(queued.prompt_id.clone());
         self.insert_client_and_start(queued, false).await;
+    }
+
+    #[cfg(feature = "test-local-accepted")]
+    fn inspect_local_accepted(
+        &mut self,
+        respond_to: oneshot::Sender<super::LocalAcceptedSnapshot>,
+        exit_probe: Option<oneshot::Sender<()>>,
+        finish_pause: Option<super::commands::LocalFinishPause>,
+    ) {
+        if let Some(probe) = exit_probe {
+            self.local_actor_exit_probe = Some(probe);
+        }
+        if let Some(pause) = finish_pause {
+            self.local_finish_pause = Some(pause);
+        }
+        let (active_turn, generation) = self.turn_ctx.events.local_accepted_identity();
+        let _ = respond_to.send(super::LocalAcceptedSnapshot {
+            local_hold: self.local_hold.clone(),
+            active_turn,
+            generation,
+            running: self.running.is_some(),
+            queued: self.queued.len(),
+            prompt_started: self.local_started_probe.clone(),
+            local_finish_sends: self.local_finished_probe,
+        });
     }
 
     fn finish_local(
@@ -673,17 +729,55 @@ impl SessionActor {
         reply: String,
         respond_to: oneshot::Sender<Result<(), String>>,
     ) {
-        if !reply.is_empty() {
-            let _ = self
-                .turn_ctx
+        let Some(LocalFinish::Pending(cancel)) = self
+            .local_finish
+            .as_ref()
+            .filter(|_| self.local_hold.as_deref() == Some(prompt_id.as_str()))
+        else {
+            let _ = respond_to.send(Err("local prompt is no longer active".into()));
+            return;
+        };
+        let cancelled = cancel.is_cancelled();
+        #[cfg(feature = "test-local-accepted")]
+        self.pause_local_finish(&prompt_id, true, false);
+        let text_succeeded = if !cancelled && !reply.is_empty() {
+            self.turn_ctx
                 .events
-                .send(SessionEvent::TextDelta { text: reply });
+                .send(SessionEvent::TextDelta { text: reply })
+                .is_ok()
+        } else {
+            true
+        };
+        #[cfg(feature = "test-local-accepted")]
+        self.pause_local_finish(&prompt_id, false, text_succeeded);
+        let terminal =
+            self.turn_ctx
+                .events
+                .send_local_turn_ended(&prompt_id, text_succeeded, cancelled);
+        self.local_finish = Some(LocalFinish::Published);
+        #[cfg(feature = "test-local-accepted")]
+        {
+            self.local_finished_probe = Some((text_succeeded, terminal.is_ok()));
         }
-        let _ = self
-            .turn_ctx
-            .events
-            .send_turn_ended(&prompt_id, &TurnOutcome::Empty);
-        let _ = respond_to.send(Ok(()));
+        let _ =
+            respond_to.send(terminal.map_err(|()| "local terminal delivery unavailable".into()));
+    }
+
+    #[cfg(feature = "test-local-accepted")]
+    fn pause_local_finish(&mut self, prompt_id: &str, before_text: bool, text_succeeded: bool) {
+        if self.local_finish_pause.as_ref().is_some_and(|pause| {
+            pause.before_text == before_text
+                && (pause.prompt_id.is_empty() || pause.prompt_id == prompt_id)
+        }) {
+            if let Some(pause) = self.local_finish_pause.take() {
+                let _ = pause.reached.send(text_succeeded);
+                let _ = pause
+                    .resume
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recv_timeout(std::time::Duration::from_secs(3));
+            }
+        }
     }
 
     fn release_local(&mut self, prompt_id: String, start_next: bool) {
@@ -691,6 +785,7 @@ impl SessionActor {
             return;
         }
         self.local_hold = None;
+        self.local_finish = None;
         // An ACP prompt that already passed admission is queued with its client
         // submission still attached. Clearing the hold must insert that row.
         // A `{id}-run` model row has no submission and stays queued when start_next is false.
@@ -715,8 +810,8 @@ impl SessionActor {
             respond_to,
         } = request;
         if self.cancel_episode.is_some() {
-            client_submission.reclaim();
-            let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+            let rejection = client_submission.reject();
+            let _ = accepted_to.send(Err(rejection));
             self.capture_submit_during_episode(prompt_id, original_input, image_spans, respond_to);
             return;
         }
@@ -760,8 +855,8 @@ impl SessionActor {
         let input = match loaded {
             Ok(input) => input,
             Err(outcome) => {
-                client_submission.reclaim();
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let rejection = client_submission.reject();
+                let _ = accepted_to.send(Err(rejection));
                 let _ = respond_to.send(outcome);
                 return;
             }
@@ -776,8 +871,8 @@ impl SessionActor {
             match self.prepare_queue_change(Some((&prompt_id, &request, false, false)), false) {
                 Ok(prepared) => prepared,
                 Err(()) => {
-                    client_submission.reclaim();
-                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let rejection = client_submission.reject();
+                    let _ = accepted_to.send(Err(rejection));
                     let _ = respond_to.send(TurnOutcome::Error {
                         message: "content budget exceeded".into(),
                     });
@@ -787,8 +882,8 @@ impl SessionActor {
         let completion = match self.turn_ctx.events.prepare_completion(&prompt_id) {
             Ok(prepared) => prepared,
             Err(()) => {
-                client_submission.reclaim();
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let rejection = client_submission.reject();
+                let _ = accepted_to.send(Err(rejection));
                 let _ = respond_to.send(TurnOutcome::Error {
                     message: "content budget exceeded".into(),
                 });
@@ -798,8 +893,8 @@ impl SessionActor {
         let index = match self.turn_ctx.chat.reserve_prompt_index().await {
             Ok(index) => index,
             Err(_) => {
-                client_submission.reclaim();
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let rejection = client_submission.reject();
+                let _ = accepted_to.send(Err(rejection));
                 let _ = respond_to.send(TurnOutcome::Error {
                     message: "prompt was not inserted".into(),
                 });
@@ -867,22 +962,24 @@ impl SessionActor {
             start_if_idle,
         } = request;
         if self.cancel_episode.is_some() {
-            if let Some(submission) = client_submission {
-                submission.reclaim();
-            }
+            let rejection = client_submission.map_or(
+                chat::PromptInsertError::NotInserted,
+                ClientSubmission::reject,
+            );
             if let Some(accepted_to) = accepted_to {
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = accepted_to.send(Err(rejection));
             }
             self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
             return;
         }
         if let FollowUpRoute::StrictSteer { expected_target } = &route {
             if !self.admit_steer_target(expected_target) {
-                if let Some(submission) = client_submission {
-                    submission.reclaim();
-                }
+                let rejection = client_submission.map_or(
+                    chat::PromptInsertError::NotInserted,
+                    ClientSubmission::reject,
+                );
                 if let Some(accepted_to) = accepted_to {
-                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = accepted_to.send(Err(rejection));
                 }
                 let _ = respond_to.send(TurnOutcome::Error {
                     message: "steer target is not active".into(),
@@ -1064,9 +1161,15 @@ impl SessionActor {
             image_spans,
         } = request
         else {
-            let _ = respond_to.send(TurnOutcome::Error {
-                message: "prompt was not inserted".into(),
-            });
+            let rejection = client_submission.map_or(
+                chat::PromptInsertError::NotInserted,
+                ClientSubmission::reject,
+            );
+            let message = rejection.to_string();
+            if let Some(accepted_to) = accepted_to {
+                let _ = accepted_to.send(Err(rejection));
+            }
+            let _ = respond_to.send(TurnOutcome::Error { message });
             return;
         };
         let Some(submission) = client_submission else {
@@ -1076,9 +1179,8 @@ impl SessionActor {
             return;
         };
         let Some(accepted_to) = accepted_to else {
-            submission.reclaim();
             let _ = respond_to.send(TurnOutcome::Error {
-                message: "prompt was not inserted".into(),
+                message: submission.reject().to_string(),
             });
             return;
         };
@@ -1109,9 +1211,9 @@ impl SessionActor {
             if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
                 self.local_hold = None;
             }
-            submission.reclaim();
+            let rejection = submission.reject();
             if let Some(accepted_to) = queued.accepted_to.take() {
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = accepted_to.send(Err(rejection));
             }
             let _ = queued.respond_to.send(TurnOutcome::Error {
                 message: "model switch failed".into(),
@@ -1122,9 +1224,9 @@ impl SessionActor {
             if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
                 self.local_hold = None;
             }
-            submission.reclaim();
+            let rejection = submission.reject();
             if let Some(accepted_to) = queued.accepted_to.take() {
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = accepted_to.send(Err(rejection));
             }
             let _ = queued.respond_to.send(TurnOutcome::Error {
                 message: "image attachment state invalid".into(),
@@ -1135,9 +1237,9 @@ impl SessionActor {
             if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
                 self.local_hold = None;
             }
-            submission.reclaim();
+            let rejection = submission.reject();
             if let Some(accepted_to) = queued.accepted_to.take() {
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = accepted_to.send(Err(rejection));
             }
             let _ = queued.respond_to.send(TurnOutcome::Error {
                 message: "prompt was not inserted".into(),
@@ -1162,9 +1264,9 @@ impl SessionActor {
                 if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
                     self.local_hold = None;
                 }
-                submission.reclaim();
+                let rejection = submission.reject();
                 if let Some(accepted) = queued.accepted_to.take() {
-                    let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = accepted.send(Err(rejection));
                 }
                 let _ = queued.respond_to.send(TurnOutcome::Error {
                     message: "content budget exceeded".into(),
@@ -1172,15 +1274,21 @@ impl SessionActor {
                 return;
             }
         };
-        let completion = match self.turn_ctx.events.prepare_completion(&queued.prompt_id) {
+        let completion = match if queued.local_only {
+            self.turn_ctx
+                .events
+                .prepare_local_completion(&queued.prompt_id)
+        } else {
+            self.turn_ctx.events.prepare_completion(&queued.prompt_id)
+        } {
             Ok(prepared) => prepared,
             Err(()) => {
                 if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
                     self.local_hold = None;
                 }
-                submission.reclaim();
+                let rejection = submission.reject();
                 if let Some(accepted) = queued.accepted_to.take() {
-                    let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = accepted.send(Err(rejection));
                 }
                 let _ = queued.respond_to.send(TurnOutcome::Error {
                     message: "content budget exceeded".into(),
@@ -1199,9 +1307,43 @@ impl SessionActor {
                     if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
                         self.local_hold = None;
                     }
-                    submission.reclaim();
+                    let rejection = submission.reject();
                     if let Some(accepted) = queued.accepted_to.take() {
-                        let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                        let _ = accepted.send(Err(rejection));
+                    }
+                    let _ = queued.respond_to.send(TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let local_start = if queued.local_only {
+            let generation = self.allocate_turn_generation();
+            let mut failure = None;
+            let start = self.turn_ctx.events.prepare_turn_start(
+                &queued.prompt_id,
+                generation,
+                SessionEvent::PromptStarted {
+                    prompt_id: queued.prompt_id.clone(),
+                    text: text.clone(),
+                    skill_name: None,
+                },
+                &mut failure,
+            );
+            match start {
+                Ok(start) if start.can_bind_start(&queued.prompt_id, generation) => {
+                    Some((generation, start))
+                }
+                _ => {
+                    if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                        self.local_hold = None;
+                    }
+                    let rejection = submission.reject();
+                    if let Some(accepted) = queued.accepted_to.take() {
+                        let _ = accepted.send(Err(rejection));
                     }
                     let _ = queued.respond_to.send(TurnOutcome::Error {
                         message: "content budget exceeded".into(),
@@ -1217,9 +1359,12 @@ impl SessionActor {
         let index = match self.turn_ctx.chat.reserve_prompt_index().await {
             Ok(index) => index,
             Err(_) => {
-                submission.reclaim();
+                if self.local_hold.as_deref() == Some(queued.prompt_id.as_str()) {
+                    self.local_hold = None;
+                }
+                let rejection = submission.reject();
                 if let Some(accepted_to) = queued.accepted_to.take() {
-                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = accepted_to.send(Err(rejection));
                 }
                 let _ = queued.respond_to.send(TurnOutcome::Error {
                     message: "prompt was not inserted".into(),
@@ -1227,6 +1372,8 @@ impl SessionActor {
                 return;
             }
         };
+        let local_cancel = (queued.local_only && !queued.release_to_turn)
+            .then(|| submission.turn_cancel().unwrap_or_default());
         let (prepared, meta) = submission.into_parts();
         let item = protocol::UserItem {
             content: text,
@@ -1244,7 +1391,6 @@ impl SessionActor {
             .await
         {
             Ok(mut accepted) => {
-                completion.commit();
                 accepted.prompt_id = queued.prompt_id.clone();
                 if let Some(accepted_to) = queued.accepted_to.take() {
                     if accepted_to.send(Ok(accepted)).is_err() {
@@ -1255,14 +1401,10 @@ impl SessionActor {
                         return;
                     }
                 }
+                completion.commit();
                 self.commit_queue_change(queue_prepared);
-                if queued.local_only {
-                    let echo = match &queued.request {
-                        TurnRequest::Prompt { text, .. } => text.clone(),
-                        TurnRequest::Skill { original_input, .. } => original_input.clone(),
-                    };
+                if let Some((generation, mut local_start)) = local_start {
                     let prompt_id = queued.prompt_id.clone();
-                    let generation = self.allocate_turn_generation();
                     if !self
                         .turn_ctx
                         .events
@@ -1281,11 +1423,23 @@ impl SessionActor {
                     if self.local_hold.is_none() {
                         self.local_hold = Some(prompt_id.clone());
                     }
-                    let _ = self.turn_ctx.events.send(SessionEvent::PromptStarted {
-                        prompt_id: prompt_id.clone(),
-                        text: echo,
-                        skill_name: None,
-                    });
+                    let started = local_start.bind_committed_start(&prompt_id, generation)
+                        && local_start.send(&mut None).is_ok();
+                    #[cfg(feature = "test-local-accepted")]
+                    {
+                        self.local_started_probe = Some((prompt_id.clone(), started));
+                    }
+                    if !started {
+                        self.turn_ctx
+                            .events
+                            .abandon_unpublished_start(&prompt_id, generation);
+                        self.local_hold = None;
+                        let _ = queued.respond_to.send(TurnOutcome::Error {
+                            message: "session event delivery unavailable".into(),
+                        });
+                        return;
+                    }
+                    self.local_finish = local_cancel.map(LocalFinish::Pending);
                     if queued.release_to_turn {
                         if let Some(run_completion) = run_completion {
                             run_completion.commit();
@@ -1481,10 +1635,11 @@ impl SessionActor {
                     prompt_id: row.prompt_id.clone(),
                     text: queued_text(row),
                 };
+                let mut failure = None;
                 match self
                     .turn_ctx
                     .events
-                    .prepare_event_reserved(event, Some(source))
+                    .prepare_event_reserved(event, Some(source), &mut failure)
                 {
                     Ok(event) => prepared.push(event),
                     Err(_) => {
@@ -1564,25 +1719,30 @@ impl SessionActor {
                 if self.queue_edit_hold.as_deref() == Some(row.prompt_id.as_str()) {
                     self.queue_edit_hold = None;
                 }
+                let mut failure = None;
                 let result =
                     if self.turn_ctx.events.queue_budget().is_some() {
                         match lease.prepared.iter().position(|event| {
                             event.steered_prompt_id() == Some(row.prompt_id.as_str())
                         }) {
-                            Some(index) => lease.prepared.remove(index).send(),
+                            Some(index) => lease.prepared.remove(index).send(&mut failure),
                             None => Err(SessionSendError::Budget(SessionEvent::PromptSteered {
                                 prompt_id: String::new(),
                                 text: String::new(),
-                            })),
+                            })
+                            .store(&mut failure)),
                         }
                     } else {
-                        self.turn_ctx.events.send(SessionEvent::PromptSteered {
-                            prompt_id: row.prompt_id.clone(),
-                            text: queued_text(&row),
-                        })
+                        self.turn_ctx
+                            .events
+                            .send(SessionEvent::PromptSteered {
+                                prompt_id: row.prompt_id.clone(),
+                                text: queued_text(&row),
+                            })
+                            .map_err(|error| error.store(&mut failure))
                     };
                 self.turn_ctx.events.finish_before_start(&row.prompt_id);
-                if matches!(result, Err(SessionSendError::Budget(_))) {
+                if matches!(result, Err(error) if error.is_budget()) {
                     self.turn_ctx.events.note_budget_failure();
                     self.signal_cancel_worker();
                     let _ = row.respond_to.send(TurnOutcome::Error {
@@ -1676,11 +1836,12 @@ impl SessionActor {
             self.complete_before_start(&queued.prompt_id, &outcome);
         }
         if queued.persisted_prompt_index.is_none() {
-            if let Some(submission) = queued.client_submission.take() {
-                submission.reclaim();
-            }
+            let rejection = queued.client_submission.take().map_or(
+                chat::PromptInsertError::NotInserted,
+                ClientSubmission::reject,
+            );
             if let Some(accepted_to) = queued.accepted_to.take() {
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = accepted_to.send(Err(rejection));
             }
         }
         if let TurnRequest::Skill { .. } = &queued.request {
@@ -1776,11 +1937,12 @@ impl SessionActor {
                 image_spans: queued_image_spans(&queued),
             });
             if queued.persisted_prompt_index.is_none() {
-                if let Some(submission) = queued.client_submission.take() {
-                    submission.reclaim();
-                }
+                let rejection = queued.client_submission.take().map_or(
+                    chat::PromptInsertError::NotInserted,
+                    ClientSubmission::reject,
+                );
                 if let Some(accepted_to) = queued.accepted_to.take() {
-                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = accepted_to.send(Err(rejection));
                 }
             }
             let _ = queued.respond_to.send(TurnOutcome::Cancelled);
@@ -1831,11 +1993,12 @@ impl SessionActor {
                     client_submission,
                     ..
                 } => {
-                    if let Some(submission) = client_submission {
-                        submission.reclaim();
-                    }
+                    let rejection = client_submission.map_or(
+                        chat::PromptInsertError::NotInserted,
+                        ClientSubmission::reject,
+                    );
                     if let Some(accepted_to) = accepted_to {
-                        let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                        let _ = accepted_to.send(Err(rejection));
                     }
                     self.capture_submit_during_episode(prompt_id, text, image_spans, respond_to);
                 }
@@ -1984,20 +2147,24 @@ impl SessionActor {
             text,
             skill_name,
         };
-        let mut prepared = match self
-            .turn_ctx
-            .events
-            .prepare_turn_start(&prompt_id, generation, event)
-        {
-            Ok(prepared) => prepared,
-            Err(_) => {
-                self.turn_ctx.events.note_budget_failure();
-                let outcome = TurnOutcome::Error {
-                    message: "content budget exceeded".into(),
-                };
-                self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
-                let _ = respond_to.send(outcome);
-                return false;
+        let mut prepared = {
+            let mut failure = None;
+            match self.turn_ctx.events.prepare_turn_start(
+                &prompt_id,
+                generation,
+                event,
+                &mut failure,
+            ) {
+                Ok(prepared) => prepared,
+                Err(_) => {
+                    self.turn_ctx.events.note_budget_failure();
+                    let outcome = TurnOutcome::Error {
+                        message: "content budget exceeded".into(),
+                    };
+                    self.complete_before_start_with_idle(&prompt_id, &outcome, report_idle);
+                    let _ = respond_to.send(outcome);
+                    return false;
+                }
             }
         };
         if !prepared.can_bind_start(&prompt_id, generation) {
@@ -2088,7 +2255,11 @@ impl SessionActor {
                 return false;
             }
         }
-        if prepared.send().is_err() {
+        let send_failed = {
+            let mut failure = None;
+            prepared.send(&mut failure).is_err()
+        };
+        if send_failed {
             self.turn_ctx
                 .events
                 .abandon_unpublished_start(&prompt_id, generation);
@@ -2490,12 +2661,14 @@ impl SessionActor {
             preview: first_line_truncated(text, 80),
         };
         if let Some(source) = source {
+            let mut failure = None;
             self.turn_ctx
                 .events
                 .send_queue_prepaid(
                     event,
                     source,
                     self.queue_funding.as_mut().expect("queue admission"),
+                    &mut failure,
                 )
                 .is_ok()
         } else {
@@ -2559,11 +2732,12 @@ impl SessionActor {
         ) {
             Ok(prepared) => prepared,
             Err(()) => {
-                if let Some(submission) = prompt.client_submission.take() {
-                    submission.reclaim();
-                }
+                let rejection = prompt.client_submission.take().map_or(
+                    chat::PromptInsertError::NotInserted,
+                    ClientSubmission::reject,
+                );
                 if let Some(accepted) = prompt.accepted_to.take() {
-                    let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = accepted.send(Err(rejection));
                 }
                 let _ = prompt.respond_to.send(TurnOutcome::Error {
                     message: "content budget exceeded".into(),
@@ -2573,11 +2747,12 @@ impl SessionActor {
         };
         self.commit_queue_change(prepared);
         if !self.publish_queued_notice(&prompt.prompt_id, &prompt.request) {
-            if let Some(submission) = prompt.client_submission.take() {
-                submission.reclaim();
-            }
+            let rejection = prompt.client_submission.take().map_or(
+                chat::PromptInsertError::NotInserted,
+                ClientSubmission::reject,
+            );
             if let Some(accepted) = prompt.accepted_to.take() {
-                let _ = accepted.send(Err(chat::PromptInsertError::NotInserted));
+                let _ = accepted.send(Err(rejection));
             }
             let _ = prompt.respond_to.send(TurnOutcome::Error {
                 message: "content budget exceeded".into(),
@@ -2843,7 +3018,11 @@ impl SessionActor {
             self.queue_edit_hold = None;
         }
         if self.running.is_none() {
-            self.local_hold = None;
+            match &self.local_finish {
+                Some(LocalFinish::Pending(cancel)) => cancel.cancel(),
+                Some(LocalFinish::Published) => {}
+                None => self.local_hold = None,
+            }
             if drop_queue {
                 self.begin_cancel_episode(quiet_drop);
                 self.drain_cancel_episode(quiet_drop);
@@ -3673,11 +3852,12 @@ impl SessionActor {
                 client_submission,
                 ..
             } => {
-                if let Some(submission) = client_submission {
-                    submission.reclaim();
-                }
+                let rejection = client_submission.map_or(
+                    chat::PromptInsertError::NotInserted,
+                    ClientSubmission::reject,
+                );
                 if let Some(accepted_to) = accepted_to {
-                    let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                    let _ = accepted_to.send(Err(rejection));
                 }
                 let _ = respond_to.send(TurnOutcome::Cancelled);
             }
@@ -3740,10 +3920,11 @@ impl SessionActor {
                 accepted_to,
                 ..
             } => {
-                if let Some(submission) = client_submission {
-                    submission.reclaim();
-                }
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let rejection = client_submission.map_or(
+                    chat::PromptInsertError::NotInserted,
+                    ClientSubmission::reject,
+                );
+                let _ = accepted_to.send(Err(rejection));
             }
             SessionCommand::FinishLocal { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
@@ -3755,8 +3936,8 @@ impl SessionActor {
                 respond_to,
                 ..
             } => {
-                client_submission.reclaim();
-                let _ = accepted_to.send(Err(chat::PromptInsertError::NotInserted));
+                let rejection = client_submission.reject();
+                let _ = accepted_to.send(Err(rejection));
                 let _ = respond_to.send(TurnOutcome::Cancelled);
             }
             _ => {}
@@ -4202,6 +4383,7 @@ impl SessionActor {
                     .collect();
                 let config =
                     self.committed_config_with_endpoint(endpoint, disabled.clone(), routes);
+                let mut failure = None;
                 self.turn_ctx
                     .events
                     .prepare_event_reserved(
@@ -4209,6 +4391,7 @@ impl SessionActor {
                             config: Box::new(config),
                         },
                         source,
+                        &mut failure,
                     )
                     .map_err(|_| "configuration notification admission failed".to_owned())
             });
@@ -4378,7 +4561,8 @@ impl SessionActor {
             self.fill_config_notification(&mut notification);
             notification.config().clone()
         });
-        if result.is_ok() && notification.send().is_err() {
+        let mut failure = None;
+        if result.is_ok() && notification.send(&mut failure).is_err() {
             self.turn_ctx.sampling_blocked = true;
             result = Err("configuration notification failed".into());
         }
@@ -4392,15 +4576,24 @@ impl SessionActor {
     /// lane even while the configuration transaction owns the safe point.
     async fn append_config_route(&mut self, route: protocol::RouteItem) -> Result<(), String> {
         let chat = self.turn_ctx.chat.clone();
-        let append = chat.append_route(route);
+        self.await_config_route(chat.append_route(route))
+            .await
+            .map_err(|_| "route save failed".to_owned())
+    }
+
+    async fn await_config_route(
+        &mut self,
+        append: impl std::future::Future<Output = chat::ChatResult<()>>,
+    ) -> chat::ChatResult<()> {
         tokio::pin!(append);
+        let mut listen = self.phase == CoreTurnPhase::CommittingConfig;
         loop {
             tokio::select! {
-                result = &mut append => return result.map_err(|_| "route save failed".to_string()),
-                command = self.mailbox.recv(), if self.phase == CoreTurnPhase::CommittingConfig => {
+                result = &mut append => return result,
+                command = self.mailbox.recv(), if listen => {
                     match command {
                         Some(command) => self.config_io_control(command),
-                        None => return Err("session closed".into()),
+                        None => listen = false,
                     }
                 }
             }
@@ -4429,7 +4622,10 @@ impl SessionActor {
             let result = match pending.change {
                 super::SessionConfigChange::Route { provider, model } => {
                     let (tx, rx) = oneshot::channel();
-                    self.apply_set_route(provider, model, tx).await;
+                    self.apply_set_route(provider, model, tx, || {
+                        !pending.cancel.is_cancelled() && !pending.reply.is_closed()
+                    })
+                    .await;
                     rx.await
                         .unwrap_or_else(|_| Err("configuration commit failed".into()))
                 }
@@ -4497,7 +4693,8 @@ impl SessionActor {
                 self.fill_config_notification(&mut notification);
                 notification.config().clone()
             });
-            if result.is_ok() && notification.send().is_err() {
+            let mut failure = None;
+            if result.is_ok() && notification.send(&mut failure).is_err() {
                 self.turn_ctx.sampling_blocked = true;
                 result = Err("configuration notification failed".into());
             }
@@ -4536,6 +4733,7 @@ impl SessionActor {
         route_name: String,
         model_id: String,
         respond_to: oneshot::Sender<Result<(), String>>,
+        request_live: impl Fn() -> bool,
     ) {
         if self.unavailable_providers().contains(&route_name) {
             let _ = respond_to.send(Err("provider is disabled".into()));
@@ -4560,55 +4758,33 @@ impl SessionActor {
         };
         let same = self.turn_ctx.route_name == route_name
             && self.turn_ctx.provider_scope.model == model_id;
-        if same && !self.turn_ctx.sampling_blocked {
-            if self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint {
-                self.bind_catalog_provider_origin();
-                let _ = respond_to.send(Ok(()));
-                return;
-            }
-            // The route row only stores provider, model, and thinking. An
-            // address change still has to move the sampler and the request scope.
-            let scope = match sampler::derive_provider_scope(
-                snapshot.endpoint.api_backend,
-                None,
-                snapshot.model_id.clone(),
-                &snapshot.endpoint.base_url,
-            ) {
-                Ok(scope) => scope,
-                Err(_) => {
-                    let _ = respond_to.send(Err("model switch failed".into()));
-                    return;
-                }
-            };
-            let thinking = clamp_retained_thinking(
-                snapshot.reasoning,
-                &snapshot.thinking_map,
-                self.stored_thinking(),
-            );
-            if self
-                .turn_ctx
-                .sampler
-                .update_endpoint_for_route(snapshot.endpoint.clone(), &snapshot.route_name)
-                .is_err()
-            {
-                let _ = respond_to.send(Err("model switch failed".into()));
-                return;
-            }
-            self.store_thinking(thinking);
-            publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
-            self.turn_ctx.thinking_map = snapshot.thinking_map;
-            self.turn_ctx.reasoning = snapshot.reasoning;
-            self.turn_ctx.accepts_images = snapshot.endpoint.accepts_images;
-            self.turn_ctx.provider_scope = scope;
+        if same
+            && !self.turn_ctx.sampling_blocked
+            && self.turn_ctx.sampler.current_endpoint() == snapshot.endpoint
+        {
             self.bind_catalog_provider_origin();
-            self.turn_ctx.compact.clear_sticky();
-            self.note_windows_and_usage().await;
             let _ = respond_to.send(Ok(()));
             return;
         }
-        // A blocked session must append again so the last route row matches the
-        // sampler. The same model keeps the level already chosen with /effort.
-        let thinking = if same {
+        // Reserve both control slots before saving or changing the route. The
+        // actual values still acquire their own processing/source claims.
+        let mut route_outbox = match self.turn_ctx.events.reserve_route_outbox() {
+            Ok(reservation) => reservation,
+            Err(()) => {
+                let _ = respond_to.send(Err("route notification budget exceeded".into()));
+                return;
+            }
+        };
+        // The route row only stores provider, model, and thinking. Updating
+        // the endpoint on the current route normally needs no new row.
+        let append_route = !same || self.turn_ctx.sampling_blocked;
+        let thinking = if !append_route {
+            clamp_retained_thinking(
+                snapshot.reasoning,
+                &snapshot.thinking_map,
+                self.stored_thinking(),
+            )
+        } else if same {
             self.stored_thinking()
         } else {
             thinking_for_snapshot(&snapshot, self.turn_ctx.default_thinking_level)
@@ -4618,15 +4794,13 @@ impl SessionActor {
             model: self.turn_ctx.provider_scope.model.clone(),
             thinking: self.stored_thinking(),
         };
-        let saved = protocol::RouteItem {
+        let saved = append_route.then(|| protocol::RouteItem {
             provider: snapshot.route_name.clone(),
             model: snapshot.model_id.clone(),
             thinking,
-        };
-        if self.append_config_route(saved).await.is_err() {
-            let _ = respond_to.send(Err("route save failed".into()));
-            return;
-        }
+        });
+        // Validate the target scope before appending a route.  An invalid
+        // endpoint has no sampler side effects and needs no compensating row.
         let scope = match sampler::derive_provider_scope(
             snapshot.endpoint.api_backend,
             None,
@@ -4635,19 +4809,99 @@ impl SessionActor {
         ) {
             Ok(scope) => scope,
             Err(_) => {
-                self.finish_failed_switch(previous, respond_to).await;
+                let _ = respond_to.send(Err("model switch failed".into()));
                 return;
             }
         };
+        let refresh = if self.turn_ctx.events.has_processing() {
+            let staged = match self.turn_ctx.chat.prepare_route_usage(saved).await {
+                Ok(staged) => staged,
+                Err(_) => {
+                    let _ = respond_to.send(Err("route usage snapshot unavailable".into()));
+                    return;
+                }
+            };
+            let context = crate::skill_extension_context(&self.turn_ctx.extensions.skills());
+            let usage = staged.ledger.effective_input_tokens(
+                chat::estimate_items_tokens_with_extension_context(&staged.context, &context),
+            );
+            let refresh = match self.turn_ctx.events.prepare_route_refresh(
+                snapshot.endpoint.context_window,
+                snapshot.endpoint.max_completion_tokens,
+                usage,
+                route_outbox.take().expect("reserved route output"),
+            ) {
+                Ok(refresh) => refresh,
+                Err(()) => {
+                    let _ = respond_to.send(Err("route notification budget exceeded".into()));
+                    return;
+                }
+            };
+            let committed = match staged.begin_commit(|| request_live() && !respond_to.is_closed())
+            {
+                Ok(committed) => committed,
+                Err(chat::ChatError::PreconditionRejected) => {
+                    let _ = respond_to.send(Err("cancelled".into()));
+                    return;
+                }
+                Err(_) => {
+                    let _ = respond_to.send(Err("route save failed".into()));
+                    return;
+                }
+            };
+            match self
+                .await_config_route(async {
+                    committed.await.map_err(|_| chat::ChatError::ActorClosed)?
+                })
+                .await
+            {
+                Ok(()) => {}
+                Err(chat::ChatError::ActorClosed) => {
+                    self.route_publication_unconfirmed = true;
+                    self.turn_ctx.sampling_blocked = true;
+                    let _ = respond_to.send(Err("route save unconfirmed".into()));
+                    return;
+                }
+                Err(_) => {
+                    let _ = respond_to.send(Err("route save failed".into()));
+                    return;
+                }
+            }
+            Some(refresh)
+        } else {
+            if !request_live() || respond_to.is_closed() {
+                let _ = respond_to.send(Err("cancelled".into()));
+                return;
+            }
+            if let Some(saved) = saved {
+                if let Err(error) = self.append_config_route(saved).await {
+                    let _ = respond_to.send(Err(error));
+                    return;
+                }
+            }
+            None
+        };
         let accepts_images = snapshot.endpoint.accepts_images;
-        if self
+        let result = self
             .turn_ctx
             .sampler
-            .update_endpoint_for_route(snapshot.endpoint.clone(), &snapshot.route_name)
-            .is_err()
-        {
-            self.finish_failed_switch(previous, respond_to).await;
-            return;
+            .try_update_route_endpoint(snapshot.endpoint.clone(), &snapshot.route_name);
+        match result {
+            Ok(()) => {}
+            Err(sampler::EndpointUpdateFailure::Unconfirmed) => {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                let _ = respond_to.send(Err("sampler route switch unconfirmed".into()));
+                return;
+            }
+            Err(sampler::EndpointUpdateFailure::Rejected(_)) => {
+                if append_route {
+                    self.finish_failed_switch(previous, respond_to).await;
+                } else {
+                    let _ = respond_to.send(Err("model switch failed".into()));
+                }
+                return;
+            }
         }
         publish_live(&self.turn_ctx.live_route, &snapshot, thinking);
         self.turn_ctx.thinking_map = snapshot.thinking_map;
@@ -4659,22 +4913,33 @@ impl SessionActor {
         self.turn_ctx.sampling_blocked = false;
         self.bind_catalog_provider_origin();
         self.turn_ctx.compact.clear_sticky();
-        self.note_windows_and_usage().await;
+        if let Some(refresh) = refresh {
+            if refresh.publish().is_err() {
+                self.route_publication_unconfirmed = true;
+                self.turn_ctx.sampling_blocked = true;
+                let _ = respond_to.send(Err("route notification unconfirmed".into()));
+                return;
+            }
+            self.windows_announced = true;
+        } else {
+            self.note_windows_and_usage(true, &mut route_outbox).await;
+        }
+        self.route_publication_unconfirmed = false;
         let _ = respond_to.send(Ok(()));
     }
 
     /// Returns true when the committed window changed and usage must be refreshed.
-    fn note_runtime_windows(&mut self) -> bool {
+    fn note_runtime_windows(&mut self, route_committed: bool) -> bool {
         let context_window = self.turn_ctx.sampler.context_window();
         let max_completion_tokens = self.turn_ctx.sampler.max_completion_tokens();
         let sampler_model = self.turn_ctx.sampler.model();
         let Some(slot) = self.turn_ctx.live_route.clone() else {
             return false;
         };
-        let changed = {
+        let (changed, aligned) = {
             let mut live = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let aligned = live.endpoint.model == sampler_model && live.model_id == sampler_model;
-            if !aligned {
+            let changed = if !aligned {
                 // A later window belongs to the route only after that route is committed.
                 // The first announce is the sampler the session is already executing on.
                 if self.windows_announced {
@@ -4689,7 +4954,8 @@ impl SessionActor {
                 live.endpoint.context_window = context_window;
                 live.endpoint.max_completion_tokens = max_completion_tokens;
                 true
-            }
+            };
+            (changed, aligned)
         };
         let first = !self.windows_announced;
         if !(changed || first) {
@@ -4699,16 +4965,40 @@ impl SessionActor {
             self.publish_live_config();
         }
         self.windows_announced = true;
-        let _ = self.turn_ctx.events.send(SessionEvent::ModelWindows {
+        let event = SessionEvent::ModelWindows {
             context_window,
             max_completion_tokens,
-        });
+        };
+        if route_committed && aligned {
+            let _ = self.turn_ctx.events.send_route_window(event);
+        } else {
+            let _ = self.turn_ctx.events.send(event);
+        }
         changed
     }
 
-    async fn note_windows_and_usage(&mut self) {
-        if self.note_runtime_windows() {
-            self.turn_ctx.emit_usage().await;
+    async fn note_windows_and_usage(
+        &mut self,
+        route_committed: bool,
+        reservation: &mut Option<super::events::RouteOutboxReservation>,
+    ) {
+        // Reproduce a same-model window change between route publication and
+        // the following window reconciliation without relying on task timing.
+        #[cfg(test)]
+        if route_committed && self.turn_ctx.sampler.model() == "route-window-reconcile-fixture" {
+            if let Some(slot) = &self.turn_ctx.live_route {
+                slot.lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .endpoint
+                    .context_window = 1;
+            }
+        }
+        // A route commit already published its window in the live slot.
+        // Refresh usage even when the sampler and the committed slot agree.
+        if self.note_runtime_windows(route_committed) || route_committed {
+            self.turn_ctx
+                .emit_usage_with_route_origin(route_committed, reservation)
+                .await;
         }
     }
 
@@ -4730,6 +5020,12 @@ impl SessionActor {
         level: protocol::ThinkingLevel,
         respond_to: oneshot::Sender<Result<(), String>>,
     ) {
+        if self.route_publication_unconfirmed {
+            let _ = respond_to.send(Err(
+                "route publication unconfirmed; reselect the route".into()
+            ));
+            return;
+        }
         if !self.turn_ctx.reasoning {
             let _ = respond_to.send(Err("does not support reasoning".into()));
             return;
@@ -4887,12 +5183,17 @@ impl SessionActor {
         let mut commands = Vec::with_capacity(count);
         commands
             .extend(command_fields(catalog.skills(), change).map(AvailableCommand::from_fields));
+        let mut failure = None;
         self.turn_ctx
             .events
-            .prepare_event_reserved(SessionEvent::CommandsChanged { commands }, reservation)
+            .prepare_event_reserved(
+                SessionEvent::CommandsChanged { commands },
+                reservation,
+                &mut failure,
+            )
             .map_err(|error| match error {
-                SessionSendError::Budget(_) => "content budget exceeded".to_owned(),
-                SessionSendError::Closed(_) => "session event channel closed".to_owned(),
+                error if error.is_budget() => "content budget exceeded".to_owned(),
+                _ => "session event channel closed".to_owned(),
             })
     }
 
@@ -4918,8 +5219,9 @@ impl SessionActor {
                 self.turn_ctx
                     .extensions
                     .publish_skills(&self.turn_ctx.bridge);
+                let mut failure = None;
                 let result = notification
-                    .send()
+                    .send(&mut failure)
                     .map_err(|_| "command catalog delivery failed".to_owned());
                 let _ = op.respond_to.send(result);
             }
@@ -4947,7 +5249,8 @@ impl SessionActor {
         self.turn_ctx.reasoning = bind.state.reasoning;
         self.turn_ctx.thinking_map = bind.state.thinking_map;
         self.store_thinking(bind.state.thinking);
-        self.turn_ctx.sampling_blocked = bind.sampling_blocked;
+        self.turn_ctx.sampling_blocked =
+            bind.sampling_blocked || self.route_publication_unconfirmed;
         if !bind.sampling_blocked {
             self.bind_provider_origin(origin);
             self.publish_bound_live();
@@ -5146,6 +5449,10 @@ impl SessionActor {
                         if self.resolve_steer_lease(lease_id, persisted_prompt_ids, reason).await {
                             shutting_down = true;
                         }
+                    }
+                    #[cfg(feature = "test-local-accepted")]
+                    Some(SessionCommand::InspectLocalAccepted { respond_to, exit_probe, finish_pause }) => {
+                        self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
                     }
                     Some(SessionCommand::InsertLocal { prompt_id, text, image_spans, client_submission, accepted_to }) => {
                         self.handle_insert_local(prompt_id, text, image_spans, client_submission, accepted_to).await;
@@ -5454,6 +5761,10 @@ impl SessionActor {
                             cancel.cancel();
                         }
                     }
+                    #[cfg(feature = "test-local-accepted")]
+                    Some(SessionCommand::InspectLocalAccepted { respond_to, exit_probe, finish_pause }) => {
+                        self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
+                    }
                     Some(SessionCommand::InsertLocal { prompt_id, text, image_spans, client_submission, accepted_to }) => {
                         self.handle_insert_local(prompt_id, text, image_spans, client_submission, accepted_to).await;
                     }
@@ -5653,7 +5964,7 @@ impl SessionActor {
         self.turn_ctx.emit_usage().await;
         let mut windows = self.turn_ctx.sampler.model_windows();
         windows.borrow_and_update();
-        self.note_runtime_windows();
+        self.note_runtime_windows(false);
         let mut windows_open = true;
         let mut stop = false;
         loop {
@@ -5682,7 +5993,8 @@ impl SessionActor {
                     }
                     changed = windows.changed(), if windows_open => {
                         match changed {
-                            Ok(()) => self.note_windows_and_usage().await,
+                            Ok(()) if !self.route_publication_unconfirmed => self.note_windows_and_usage(false, &mut None).await,
+                            Ok(()) => {},
                             Err(_) => windows_open = false,
                         }
                         continue;
@@ -5693,6 +6005,14 @@ impl SessionActor {
                 None => {
                     self.shutdown_session().await;
                     stop = true;
+                }
+                #[cfg(feature = "test-local-accepted")]
+                Some(SessionCommand::InspectLocalAccepted {
+                    respond_to,
+                    exit_probe,
+                    finish_pause,
+                }) => {
+                    self.inspect_local_accepted(respond_to, exit_probe, finish_pause);
                 }
                 Some(SessionCommand::InsertLocal {
                     prompt_id,
@@ -5971,8 +6291,9 @@ impl SessionActor {
                     self.turn_ctx
                         .extensions
                         .publish_skills(&self.turn_ctx.bridge);
+                    let mut failure = None;
                     let result = notification
-                        .send()
+                        .send(&mut failure)
                         .map_err(|_| "command catalog delivery failed".to_owned());
                     let _ = respond_to.send(result);
                 }
@@ -6015,7 +6336,8 @@ impl SessionActor {
                     model_id,
                     respond_to,
                 }) => {
-                    self.apply_set_route(route_name, model_id, respond_to).await;
+                    self.apply_set_route(route_name, model_id, respond_to, || true)
+                        .await;
                 }
                 Some(SessionCommand::SetEffort { level, respond_to }) => {
                     self.apply_set_effort(level, respond_to).await;
@@ -6152,6 +6474,10 @@ impl SessionActor {
                     self.release_turn(prompt_id);
                 }
             }
+        }
+        #[cfg(feature = "test-local-accepted")]
+        if let Some(probe) = self.local_actor_exit_probe.take() {
+            let _ = probe.send(());
         }
     }
 }
@@ -6925,7 +7251,10 @@ mod tests {
             assert!(request.contains("authorization: bearer synthetic-claim-token"));
             observed_hits.fetch_add(1, Ordering::SeqCst);
             let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CLAIMED_TURN_OK\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-            let response = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
             stream.write_all(response.as_bytes()).await.unwrap();
         });
         let scope = protocol::ProviderScope::new(

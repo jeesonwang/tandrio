@@ -11,6 +11,33 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+// Private probe for one selected unit-test session. It stores no terminal ID,
+// payload, or printable address. A process must run only the selected test.
+#[cfg(all(test, feature = "test-local-accepted"))]
+pub(crate) struct TestAnnounceProbe {
+    session: String,
+    identity: usize,
+    pub(crate) labels: usize,
+    pub(crate) releases: usize,
+    pub(crate) conflict: bool,
+    pub(crate) snapshot: usize, // 1: same Shared/None; 2: same/Some; 3: mismatch
+}
+#[cfg(all(test, feature = "test-local-accepted"))]
+impl TestAnnounceProbe {
+    pub(crate) fn new(session: String) -> Self {
+        Self {
+            session,
+            identity: 0,
+            labels: 0,
+            releases: 0,
+            conflict: false,
+            snapshot: 0,
+        }
+    }
+}
+#[cfg(all(test, feature = "test-local-accepted"))]
+pub(crate) static TEST_ANNOUNCE_PROBE: Mutex<Option<TestAnnounceProbe>> = Mutex::new(None);
+
 use agent_client_protocol::schema::v1;
 use async_trait::async_trait;
 use tokio::sync::{oneshot, watch, Notify};
@@ -136,8 +163,13 @@ pub struct TerminalDisplay {
 #[derive(Debug)]
 enum DisplayKind {
     Client,
-    Agent { log: Vec<u8>, chunks: Vec<Vec<u8>> },
-    Authoritative { snapshot: Vec<u8> },
+    Agent {
+        log: Vec<u8>,
+        chunk_ends: Vec<usize>,
+    },
+    Authoritative {
+        snapshot: Vec<u8>,
+    },
 }
 
 /// Private shell channel from Task 13. Exports stay in the helper.
@@ -179,7 +211,7 @@ impl TerminalDisplay {
             id: id.into(),
             kind: DisplayKind::Agent {
                 log: Vec::new(),
-                chunks: Vec::new(),
+                chunk_ends: Vec::new(),
             },
         }
     }
@@ -218,14 +250,11 @@ impl TerminalDisplay {
         let payload = match &self.kind {
             DisplayKind::Client => 0,
             DisplayKind::Authoritative { snapshot } => snapshot.capacity(),
-            DisplayKind::Agent { log, chunks } => log
-                .capacity()
-                .saturating_add(
-                    chunks
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<Vec<u8>>()),
-                )
-                .saturating_add(chunks.iter().map(Vec::capacity).sum::<usize>()),
+            DisplayKind::Agent { log, chunk_ends } => log.capacity().saturating_add(
+                chunk_ends
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<usize>()),
+            ),
         };
         self.id
             .capacity()
@@ -243,15 +272,19 @@ impl TerminalDisplay {
 
     /// Append real private-log bytes. The returned chunk is that suffix only.
     pub fn append_private(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        self.record_private(bytes).then(|| bytes.to_vec())
+    }
+
+    pub(crate) fn record_private(&mut self, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
-            return None;
+            return false;
         }
-        let DisplayKind::Agent { log, chunks } = &mut self.kind else {
-            return None;
+        let DisplayKind::Agent { log, chunk_ends } = &mut self.kind else {
+            return false;
         };
         log.extend_from_slice(bytes);
-        chunks.push(bytes.to_vec());
-        Some(bytes.to_vec())
+        chunk_ends.push(log.len());
+        true
     }
 
     /// Replace the terminal/output snapshot. Never synthesizes a delta.
@@ -264,7 +297,18 @@ impl TerminalDisplay {
 
     pub fn v2_replay(&self) -> TerminalReplay {
         let (snapshot, chunks) = match &self.kind {
-            DisplayKind::Agent { log, chunks } => (log.clone(), chunks.clone()),
+            DisplayKind::Agent { log, chunk_ends } => {
+                let mut start = 0;
+                let chunks = chunk_ends
+                    .iter()
+                    .map(|&end| {
+                        let chunk = log[start..end].to_vec();
+                        start = end;
+                        chunk
+                    })
+                    .collect();
+                (log.clone(), chunks)
+            }
             DisplayKind::Authoritative { snapshot } => (snapshot.clone(), Vec::new()),
             DisplayKind::Client => (Vec::new(), Vec::new()),
         };
@@ -607,7 +651,9 @@ impl CommandBackend for ClientTerminalBackend {
             None
         } else {
             match &self.inner.placement {
-                Placement::Shared(root) => Some(prepare_job(root, &spec)?),
+                Placement::Shared(root) => {
+                    Some(prepare_job(root, &spec).map_err(BackendError::io)?)
+                }
                 Placement::Remote => None,
             }
         };
@@ -871,6 +917,22 @@ async fn adopt_create(
 #[async_trait]
 impl CommandHandle for ClientHandle {
     fn terminal_label(&self) -> Option<String> {
+        #[cfg(all(test, feature = "test-local-accepted"))]
+        if let Some(probe) = TEST_ANNOUNCE_PROBE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            if self.shared.session_id == probe.session {
+                let identity = Arc::as_ptr(&self.shared) as usize;
+                probe.labels += 1;
+                if probe.identity == 0 {
+                    probe.identity = identity;
+                } else if probe.identity != identity {
+                    probe.conflict = true;
+                }
+            }
+        }
         self.shared.id.lock().expect("id").clone()
     }
 
@@ -883,7 +945,10 @@ impl CommandHandle for ClientHandle {
         }
         let value = self
             .shared
-            .rpc(ClientMethod::TerminalOutput, output_params(&self.shared)?)
+            .rpc(
+                ClientMethod::TerminalOutput,
+                output_params(&self.shared).map_err(BackendError::io)?,
+            )
             .await?;
         let response: v1::TerminalOutputResponse = serde_json::from_value(value)
             .map_err(|_| BackendError::io("terminal output response is invalid"))?;
@@ -914,7 +979,7 @@ impl CommandHandle for ClientHandle {
                     std::future::pending::<()>().await;
                 }
             } => WaitStop::Timeout,
-            result = self.shared.rpc_unbounded(ClientMethod::WaitForTerminalExit, id_params(&self.shared)?) => {
+            result = self.shared.rpc_unbounded(ClientMethod::WaitForTerminalExit, id_params(&self.shared).map_err(BackendError::io)?) => {
                 WaitStop::Rpc(result)
             }
         };
@@ -931,7 +996,9 @@ impl CommandHandle for ClientHandle {
                 }
                 self.shared.stop_and_confirm_exit().await?
             }
-            WaitStop::Rpc(result) => exit_from_response(&self.shared, result?)?,
+            WaitStop::Rpc(result) => {
+                exit_from_response(&self.shared, result?).map_err(BackendError::io)?
+            }
         };
         if let Some(shell) = self.shared.helper_shell().await? {
             exit.shell = Some(shell);
@@ -994,9 +1061,12 @@ impl Shared {
     async fn stop_and_confirm_exit(self: &Arc<Self>) -> BackendResult<CommandExit> {
         self.send_kill().await?;
         let response = self
-            .rpc(ClientMethod::WaitForTerminalExit, id_params(self)?)
+            .rpc(
+                ClientMethod::WaitForTerminalExit,
+                id_params(self).map_err(BackendError::io)?,
+            )
             .await?;
-        exit_from_response(self, response)
+        exit_from_response(self, response).map_err(BackendError::io)
     }
 
     fn remember_id(&self, id: String) {
@@ -1039,7 +1109,9 @@ impl Shared {
             stderr: 0,
         });
         let got = helper.output(&job, requested).await?;
-        output_from_helper(got, cursor).map(Some)
+        output_from_helper(got, cursor)
+            .map(Some)
+            .map_err(BackendError::io)
     }
 
     async fn helper_shell(&self) -> BackendResult<Option<ShellStateSnapshot>> {
@@ -1148,7 +1220,10 @@ impl Shared {
         }
         self.kill_unconfirmed.store(true, Ordering::SeqCst);
         match self
-            .rpc_unbounded(ClientMethod::KillTerminal, id_params(self)?)
+            .rpc_unbounded(
+                ClientMethod::KillTerminal,
+                id_params(self).map_err(BackendError::io)?,
+            )
             .await
         {
             Ok(_) => {
@@ -1208,6 +1283,27 @@ impl Shared {
             return Err(BackendError::io("terminal release was not confirmed"));
         }
         let presentation = self.presentation.lock().expect("presentation").clone();
+        #[cfg(all(test, feature = "test-local-accepted"))]
+        if let Some(probe) = TEST_ANNOUNCE_PROBE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            if self.session_id == probe.session {
+                probe.releases += 1;
+                let same = probe.identity != 0 && probe.identity == self as *const Self as usize;
+                if !same {
+                    probe.conflict = true;
+                }
+                probe.snapshot = if !same {
+                    3
+                } else if presentation.is_none() {
+                    1
+                } else {
+                    2
+                };
+            }
+        }
         if let Some(presentation) = presentation {
             let settled = tokio::select! {
                 status = presentation.settled() => status,
@@ -1239,7 +1335,10 @@ impl Shared {
             };
         }
         let result = self
-            .rpc_unbounded(ClientMethod::ReleaseTerminal, id_params(self)?)
+            .rpc_unbounded(
+                ClientMethod::ReleaseTerminal,
+                id_params(self).map_err(BackendError::io)?,
+            )
             .await;
         if result.is_err() {
             self.unconfirmed.store(true, Ordering::SeqCst);
@@ -1299,20 +1398,20 @@ fn terminal_request(
         .cwd(spec.cwd.clone())
 }
 
-fn id_params(shared: &Shared) -> BackendResult<serde_json::Value> {
+fn id_params(shared: &Shared) -> Result<serde_json::Value, String> {
     let id = shared
         .id
         .lock()
         .expect("id")
         .clone()
-        .ok_or_else(|| BackendError::io("terminal id is missing"))?;
+        .ok_or_else(|| "terminal id is missing".to_string())?;
     Ok(serde_json::json!({
         "sessionId": shared.session_id,
         "terminalId": id,
     }))
 }
 
-fn output_params(shared: &Shared) -> BackendResult<serde_json::Value> {
+fn output_params(shared: &Shared) -> Result<serde_json::Value, String> {
     id_params(shared)
 }
 
@@ -1345,9 +1444,9 @@ fn missing_receipt(error: &ProtocolError) -> bool {
         || detail.contains("reply was dropped")
 }
 
-fn exit_from_response(shared: &Shared, value: serde_json::Value) -> BackendResult<CommandExit> {
+fn exit_from_response(shared: &Shared, value: serde_json::Value) -> Result<CommandExit, String> {
     let response: v1::WaitForTerminalExitResponse = serde_json::from_value(value)
-        .map_err(|_| BackendError::io("terminal wait response is invalid"))?;
+        .map_err(|_| "terminal wait response is invalid".to_string())?;
     let code = response
         .exit_status
         .exit_code
@@ -1519,15 +1618,15 @@ fn slice_from(bytes: &[u8], from: u64) -> Vec<u8> {
     }
 }
 
-fn prepare_job(root: &Path, spec: &CommandSpec) -> BackendResult<JobPaths> {
+fn prepare_job(root: &Path, spec: &CommandSpec) -> Result<JobPaths, String> {
     let root = if root.starts_with(&spec.cwd) {
         private_terminal_root(&spec.cwd)
     } else {
         root.to_path_buf()
     };
-    make_private_dir(&root).map_err(|error| BackendError::io(error.to_string()))?;
+    make_private_dir(&root).map_err(|error| error.to_string())?;
     let dir = root.join(format!("job-{}", unique_id()));
-    make_private_dir(&dir).map_err(|error| BackendError::io(error.to_string()))?;
+    make_private_dir(&dir).map_err(|error| error.to_string())?;
     let job = JobPaths {
         script: dir.join("script.sh"),
         stdout: dir.join("stdout.log"),
@@ -1536,11 +1635,10 @@ fn prepare_job(root: &Path, spec: &CommandSpec) -> BackendResult<JobPaths> {
         dir,
     };
     let body = shared_script(spec, &job);
-    write_private(&job.script, body.as_bytes())
-        .map_err(|error| BackendError::io(error.to_string()))?;
-    write_private(&job.stdout, b"").map_err(|error| BackendError::io(error.to_string()))?;
-    write_private(&job.stderr, b"").map_err(|error| BackendError::io(error.to_string()))?;
-    write_private(&job.state, b"").map_err(|error| BackendError::io(error.to_string()))?;
+    write_private(&job.script, body.as_bytes()).map_err(|error| error.to_string())?;
+    write_private(&job.stdout, b"").map_err(|error| error.to_string())?;
+    write_private(&job.stderr, b"").map_err(|error| error.to_string())?;
+    write_private(&job.state, b"").map_err(|error| error.to_string())?;
     Ok(job)
 }
 
@@ -1556,7 +1654,7 @@ pub(crate) fn private_terminal_root(cwd: &Path) -> PathBuf {
 pub(crate) fn output_from_helper(
     got: HelperOutput,
     cursor: Option<OutputCursor>,
-) -> BackendResult<CommandOutput> {
+) -> Result<CommandOutput, String> {
     if cursor.is_some() {
         return Ok(CommandOutput {
             stdout: got.stdout,
@@ -1579,7 +1677,7 @@ pub(crate) fn output_from_helper(
     }
     let snapshot = got
         .snapshot
-        .ok_or_else(|| BackendError::io("helper snapshot unavailable"))?;
+        .ok_or_else(|| "helper snapshot unavailable".to_string())?;
     let (out, stdout_total) = helper_snapshot_projection(snapshot.stdout)?;
     let (err, stderr_total) = helper_snapshot_projection(snapshot.stderr)?;
     Ok(CommandOutput {
@@ -1607,9 +1705,9 @@ pub(crate) fn output_from_helper(
 
 fn helper_snapshot_projection(
     stream: tools::HelperStreamSnapshot,
-) -> BackendResult<(Projected, usize)> {
+) -> Result<(Projected, usize), String> {
     let total =
-        usize::try_from(stream.total).map_err(|_| BackendError::io("helper snapshot too large"))?;
+        usize::try_from(stream.total).map_err(|_| "helper snapshot too large".to_string())?;
     let truncated = total > STREAM_BUDGET;
     let expected = if truncated {
         (STREAM_BUDGET / 2, STREAM_BUDGET / 2)
@@ -1617,7 +1715,7 @@ fn helper_snapshot_projection(
         (total, 0)
     };
     if (stream.head.len(), stream.tail.len()) != expected {
-        return Err(BackendError::io("invalid helper snapshot ranges"));
+        return Err("invalid helper snapshot ranges".to_string());
     }
     let head_end = stream.head.len() as u64;
     let tail_start = stream.total - stream.tail.len() as u64;
@@ -1706,6 +1804,34 @@ fn unique_id() -> u64 {
 #[cfg(test)]
 mod helper_snapshot_fix_tests {
     use super::*;
+
+    #[test]
+    fn agent_terminal_retains_one_log_and_replays_each_original_chunk() {
+        let mut display = TerminalDisplay::agent_owned("fixture");
+        let empty = display.retained_bytes();
+        let chunks: Vec<_> = (0..128).map(|n| vec![n as u8; 1 + n % 7]).collect();
+        assert_eq!(display.append_private(&[]), None);
+        for chunk in &chunks {
+            assert_eq!(
+                display.append_private(chunk).as_deref(),
+                Some(chunk.as_slice())
+            );
+        }
+        let replay = display.v2_replay();
+        assert_eq!(replay.chunks, chunks);
+        assert_eq!(replay.snapshot, chunks.concat());
+        assert_eq!(display.cursor().stdout, replay.snapshot.len() as u64);
+
+        let DisplayKind::Agent { log, .. } = &display.kind else {
+            unreachable!("agent-owned terminal")
+        };
+        let boundary_bytes = chunks.len() * 2 * std::mem::size_of::<usize>();
+        assert!(
+            display.retained_bytes() <= empty + log.capacity() + boundary_bytes,
+            "chunk boundaries should fit without retaining duplicate payloads"
+        );
+    }
+
     fn stream(total: u64, head: u8, tail: u8) -> tools::HelperStreamSnapshot {
         tools::HelperStreamSnapshot {
             head: vec![head; 8192],

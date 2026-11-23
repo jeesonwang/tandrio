@@ -9,12 +9,15 @@ dependencies = [
  "agent",
  "agent-client-protocol",
  "agent-client-protocol-schema",
+ "async-task",
  "async-trait",
  "base64 0.22.1",
  "blocking",
  "chat",
  "futures",
  "mcp",
+ "miniz_oxide 0.8.9",
+ "piper",
  "protocol",
  "sampler",
  "serde",
@@ -442,6 +445,7 @@ dependencies = [
  "chrono",
  "libc",
  "protocol",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -451,6 +455,7 @@ dependencies = [
  "tools",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

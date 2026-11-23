@@ -56,8 +56,8 @@ fn normalize_value(value: &Value, depth: u32) -> NormalizedProviderError {
             if normalized.code.is_none() {
                 normalized.code = object
                     .get("code")
-                    .or_else(|| object.get("type"))
                     .and_then(Value::as_str)
+                    .or_else(|| object.get("type").and_then(Value::as_str))
                     // The Anthropic envelope's "type":"error" is not a code.
                     .filter(|code| *code != "error")
                     .map(str::to_string);
@@ -93,6 +93,31 @@ mod tests {
         let norm = normalize_provider_error(body);
         assert_eq!(norm.code.as_deref(), Some("invalid_request_error"));
         assert_eq!(norm.message.as_deref(), Some("prompt is too long"));
+    }
+
+    #[test]
+    fn null_provider_code_falls_back_to_authentication_type() {
+        let missing = normalize_provider_error(
+            r#"{"error":{"type":"authentication_error","message":"rejected"}}"#,
+        );
+        let null = normalize_provider_error(
+            r#"{"error":{"code":null,"type":"authentication_error","message":"rejected"}}"#,
+        );
+        assert_eq!(missing.code.as_deref(), Some("authentication_error"));
+        assert_eq!(null, missing);
+    }
+
+    #[test]
+    fn non_string_code_uses_type_without_promoting_error_envelope() {
+        for code in ["42", "true", "{}", "[]"] {
+            let body = format!(
+                r#"{{"error":{{"code":{code},"type":"authentication_error","message":"rejected"}}}}"#
+            );
+            let normalized = normalize_provider_error(&body);
+            assert_eq!(normalized.code.as_deref(), Some("authentication_error"));
+        }
+        let envelope = normalize_provider_error(r#"{"code":null,"type":"error"}"#);
+        assert_eq!(envelope.code, None);
     }
 
     #[test]

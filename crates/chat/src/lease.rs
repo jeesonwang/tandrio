@@ -15,9 +15,107 @@ use crate::ChatResult;
 pub struct SessionWriteLease {
     file: std::fs::File,
     path: PathBuf,
+    #[cfg(unix)]
+    images: std::sync::Mutex<ImageAdmission>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ImageAdmission {
+    active: usize,
+    deleting: bool,
+}
+
+#[cfg(unix)]
+pub(crate) struct ImageStagingPermit {
+    lease: Arc<SessionWriteLease>,
+}
+
+#[cfg(unix)]
+impl ImageStagingPermit {
+    #[cfg(test)]
+    pub(crate) fn lease(&self) -> &Arc<SessionWriteLease> {
+        &self.lease
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ImageStagingPermit {
+    fn drop(&mut self) {
+        let mut images = self
+            .lease
+            .images
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        images.active -= 1;
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct ImageDeleteAdmission<'a> {
+    lease: &'a SessionWriteLease,
+    committed: bool,
+}
+
+#[cfg(unix)]
+impl ImageDeleteAdmission<'_> {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ImageDeleteAdmission<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.lease
+                .images
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .deleting = false;
+        }
+    }
 }
 
 impl SessionWriteLease {
+    #[cfg(unix)]
+    pub(crate) fn image_staging_permit(self: Arc<Self>) -> Option<ImageStagingPermit> {
+        {
+            let mut images = self
+                .images
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if images.deleting {
+                return None;
+            }
+            images.active = images.active.checked_add(1)?;
+        }
+        Some(ImageStagingPermit { lease: self })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn begin_image_delete(&self) -> ChatResult<ImageDeleteAdmission<'_>> {
+        let mut images = self
+            .images
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if images.active != 0 || images.deleting {
+            return Err(crate::ChatError::ConcurrentMutation);
+        }
+        images.deleting = true;
+        Ok(ImageDeleteAdmission {
+            lease: self,
+            committed: false,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn retained_image_lease_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(self.path.capacity())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+    }
+
     pub(crate) fn session_path(&self) -> &Path {
         &self.path
     }
@@ -65,6 +163,8 @@ impl SessionWriteLease {
         Ok(Self {
             file,
             path: path.to_path_buf(),
+            #[cfg(unix)]
+            images: std::sync::Mutex::new(ImageAdmission::default()),
         })
     }
 }
@@ -107,6 +207,10 @@ pub enum WriterPause {
     HistoryBootstrap,
     HistoryClose,
     HistoryJoin,
+    #[cfg(test)]
+    ImageUnlink,
+    #[cfg(test)]
+    ImageUnlinkComplete,
 }
 
 #[derive(Clone)]

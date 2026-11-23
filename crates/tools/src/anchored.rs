@@ -125,7 +125,10 @@ pub fn filesystem_available_bytes(path: &Path) -> io::Result<u64> {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        // statvfs field types vary across Unix targets; retain the original casts.
+        #[allow(clippy::unnecessary_cast)]
+        let available = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
+        Ok(available)
     }
     #[cfg(not(unix))]
     {

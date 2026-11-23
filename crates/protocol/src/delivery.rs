@@ -104,6 +104,15 @@ impl ContentBudget {
         })
     }
 
+    /// Fund shared byte storage from the connection without using an entered
+    /// producer's prepaid workspace.
+    pub fn try_reserve_shared_bytes(
+        self: &Arc<Self>,
+        bytes: usize,
+    ) -> Result<ContentReservation, BudgetExceeded> {
+        self.reserve_direct(0, bytes)
+    }
+
     pub fn snapshot(&self) -> BudgetSnapshot {
         let guard = self
             .inner
@@ -170,6 +179,32 @@ impl ContentReservation {
 
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Join only credits with the same ledger and exact refund destination.
+    /// Unlike `merge_owned`, this preserves an entered workspace's refund.
+    pub fn merge_same_owner(&mut self, other: &mut Self) -> Result<(), BudgetExceeded> {
+        let same_owner = match (&self.return_to, &other.return_to) {
+            (None, None) => true,
+            (Some(left), Some(right)) => std::sync::Weak::ptr_eq(left, right),
+            _ => false,
+        };
+        let items = self.items.checked_add(other.items);
+        let bytes = self.bytes.checked_add(other.bytes);
+        if !Arc::ptr_eq(&self.budget, &other.budget)
+            || !same_owner
+            || items.is_none()
+            || bytes.is_none()
+        {
+            return Err(self
+                .budget
+                .exceeded(other.items, other.bytes, self.items, self.bytes));
+        }
+        self.items = items.expect("checked above");
+        self.bytes = bytes.expect("checked above");
+        other.items = 0;
+        other.bytes = 0;
+        Ok(())
     }
 
     /// Join credits into one actual long-lived allocation owner. Validation is
@@ -292,6 +327,25 @@ pub(crate) fn keep_encode_copy(reservation: ContentReservation) {
 #[cfg(test)]
 mod storage_owner_tests {
     use super::*;
+
+    #[test]
+    fn same_owner_merge_preserves_workspace_refund_and_rejects_foreign_owners() {
+        let budget = ContentBudget::new(8, 4096);
+        let first = crate::ContentWorkspace::reserve(&budget, 1024).unwrap();
+        let second = crate::ContentWorkspace::reserve(&budget, 512).unwrap();
+        let mut a = first.take(0, 300).unwrap();
+        let mut b = first.take(0, 200).unwrap();
+        let mut foreign = second.take(0, 200).unwrap();
+        let before = (a.bytes(), foreign.bytes(), budget.snapshot());
+        assert!(a.merge_same_owner(&mut foreign).is_err());
+        assert_eq!((a.bytes(), foreign.bytes(), budget.snapshot()), before);
+        a.merge_same_owner(&mut b).unwrap();
+        assert_eq!((a.bytes(), b.bytes()), (500, 0));
+        drop((a, b));
+        let reused = first.take(0, 1024).unwrap();
+        drop((reused, foreign, first, second));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
 
     #[test]
     fn native_storage_merge_moves_same_ledger_and_rejects_foreign_ledger_atomically() {

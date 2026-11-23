@@ -345,6 +345,7 @@ impl Tool for GrepTool {
         });
         let stdout_abort = stdout_task.abort_handle();
         let stderr_abort = stderr_task.abort_handle();
+        let _reader_guard = GrepReaderGuard(stdout_abort.clone(), stderr_abort.clone());
 
         let deadline = tokio::time::sleep(GREP_TIMEOUT);
         tokio::pin!(deadline);
@@ -358,6 +359,7 @@ impl Tool for GrepTool {
                     stdout_abort.abort();
                     stderr_abort.abort();
                     let _ = child.wait().await;
+                    let _ = tokio::join!(stdout_task, stderr_task);
                     return ToolRunResult::new(false, "grep cancelled", "grep cancelled");
                 }
                 _ = &mut deadline => {
@@ -365,16 +367,8 @@ impl Tool for GrepTool {
                     stdout_abort.abort();
                     stderr_abort.abort();
                     let _ = child.wait().await;
-                    return ToolRunResult::new(
-                        false,
-                        format!(
-                            "Ripgrep search timed out after {} seconds. \
-                             The search may have matched files but did not complete in time. \
-                             Try searching a more specific path or pattern.",
-                            GREP_TIMEOUT.as_secs()
-                        ),
-                        "grep failed",
-                    );
+                    let _ = tokio::join!(stdout_task, stderr_task);
+                    return grep_timeout_result();
                 }
                 signal = &mut capped_rx, if !cap_signal_observed => {
                     cap_signal_observed = true;
@@ -387,6 +381,9 @@ impl Tool for GrepTool {
         let status = match status {
             Ok(status) => status,
             Err(err) => {
+                stdout_abort.abort();
+                stderr_abort.abort();
+                let _ = tokio::join!(stdout_task, stderr_task);
                 return ToolRunResult::new(
                     false,
                     format!("Error calling tool: {err}"),
@@ -394,8 +391,16 @@ impl Tool for GrepTool {
                 );
             }
         };
-        let (stdout, read_capped) = stdout_task.await.unwrap_or_default();
-        let stderr = stderr_task.await.unwrap_or_default();
+        let ((stdout, read_capped), stderr) =
+            match finish_grep_readers(stdout_task, stderr_task, &ctx.cancel, deadline.as_mut())
+                .await
+            {
+                Ok(output) => output,
+                Err(GrepReaderStop::Cancelled) => {
+                    return ToolRunResult::new(false, "grep cancelled", "grep cancelled")
+                }
+                Err(GrepReaderStop::TimedOut) => return grep_timeout_result(),
+            };
         let mut stdout = String::from_utf8_lossy(&stdout).into_owned();
         if let Some(label) = stdin_label.as_deref() {
             stdout = relabel_stdin(&stdout, label);
@@ -1465,6 +1470,59 @@ fn match_ranges(
     re.find_iter(text).map(|m| m.start()..m.end()).collect()
 }
 
+struct GrepReaderGuard(tokio::task::AbortHandle, tokio::task::AbortHandle);
+
+impl Drop for GrepReaderGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+        self.1.abort();
+    }
+}
+
+#[derive(Debug)]
+enum GrepReaderStop {
+    Cancelled,
+    TimedOut,
+}
+
+fn grep_timeout_result() -> ToolRunResult {
+    ToolRunResult::new(
+        false,
+        format!(
+            "Ripgrep search timed out after {} seconds. \
+             The search may have matched files but did not complete in time. \
+             Try searching a more specific path or pattern.",
+            GREP_TIMEOUT.as_secs()
+        ),
+        "grep failed",
+    )
+}
+
+async fn finish_grep_readers(
+    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stderr_task: tokio::task::JoinHandle<Vec<u8>>,
+    cancel: &tokio_util::sync::CancellationToken,
+    mut deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> Result<((Vec<u8>, bool), Vec<u8>), GrepReaderStop> {
+    let stdout_abort = stdout_task.abort_handle();
+    let stderr_abort = stderr_task.abort_handle();
+    let readers = async {
+        let (stdout, stderr) = tokio::join!(stdout_task, stderr_task);
+        (stdout.unwrap_or_default(), stderr.unwrap_or_default())
+    };
+    tokio::pin!(readers);
+    let stop = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => GrepReaderStop::Cancelled,
+        _ = &mut deadline => GrepReaderStop::TimedOut,
+        output = &mut readers => return Ok(output),
+    };
+    stdout_abort.abort();
+    stderr_abort.abort();
+    let _ = readers.await;
+    Err(stop)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1475,6 +1533,167 @@ mod tests {
     };
     use crate::tool::Tool;
     use tokio_util::sync::CancellationToken;
+
+    struct ReaderDrop(tokio::sync::oneshot::Sender<()>);
+    impl Drop for ReaderDrop {
+        fn drop(&mut self) {
+            // Closing this channel proves the task's future was dropped.
+        }
+    }
+
+    async fn pending_reader<T: Default + Send + 'static>() -> (
+        tokio::task::JoinHandle<T>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let guard = ReaderDrop(tx);
+            let _ = &guard.0;
+            let _ = started_tx.send(());
+            std::future::pending::<T>().await
+        });
+        started_rx.await.unwrap();
+        (task, rx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grep_readers_owner_drop_requests_abort_in_both_phases() {
+        let mut results = Vec::new();
+        for draining in [false, true] {
+            let (out, out_dropped) = pending_reader().await;
+            let (err, err_dropped) = pending_reader().await;
+            let out_abort = out.abort_handle();
+            let err_abort = err.abort_handle();
+            let guard = GrepReaderGuard(out_abort.clone(), err_abort.clone());
+            let owner = async move {
+                let _guard = guard;
+                if draining {
+                    let cancel = CancellationToken::new();
+                    let deadline = tokio::time::sleep(GREP_TIMEOUT);
+                    tokio::pin!(deadline);
+                    let _ = finish_grep_readers(out, err, &cancel, deadline.as_mut()).await;
+                } else {
+                    let _tasks = (out, err);
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut owner = Box::pin(owner);
+            tokio::select! { biased; _ = &mut owner => panic!("owner still pending"), _ = tokio::task::yield_now() => {} }
+            drop(owner);
+            let result = tokio::time::timeout(Duration::from_millis(100), async {
+                let _ = tokio::join!(out_dropped, err_dropped);
+            })
+            .await;
+            if result.is_err() {
+                out_abort.abort();
+                err_abort.abort();
+            }
+            results.push(result.is_ok());
+        }
+        assert_eq!(results, [true, true], "reader futures remained alive");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grep_readers_cancel_after_child_exit() {
+        let (out, mut out_dropped) = pending_reader().await;
+        let (err, mut err_dropped) = pending_reader().await;
+        let out_abort = out.abort_handle();
+        let err_abort = err.abort_handle();
+        let cancel = CancellationToken::new();
+        let deadline = tokio::time::sleep(GREP_TIMEOUT);
+        tokio::pin!(deadline);
+        let result = finish_grep_readers(out, err, &cancel, deadline.as_mut());
+        tokio::pin!(result);
+        tokio::select! { biased; _ = &mut result => panic!("readers still pending"), _ = tokio::task::yield_now() => {} }
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(100), result).await;
+        if result.is_err() {
+            out_abort.abort();
+            err_abort.abort();
+        }
+        assert!(matches!(result, Ok(Err(GrepReaderStop::Cancelled))));
+        assert!(matches!(
+            out_dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            err_dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grep_readers_deadline_after_child_exit() {
+        let (out, mut out_dropped) = pending_reader().await;
+        let (err, mut err_dropped) = pending_reader().await;
+        let out_abort = out.abort_handle();
+        let err_abort = err.abort_handle();
+        let cancel = CancellationToken::new();
+        let deadline = tokio::time::sleep_until(tokio::time::Instant::now() - GREP_TIMEOUT);
+        tokio::pin!(deadline);
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            finish_grep_readers(out, err, &cancel, deadline.as_mut()),
+        )
+        .await;
+        if result.is_err() {
+            out_abort.abort();
+            err_abort.abort();
+        }
+        assert!(matches!(result, Ok(Err(GrepReaderStop::TimedOut))));
+        assert!(matches!(
+            out_dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            err_dropped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn grep_readers_preserve_both_eof_orders() {
+        use tokio::io::AsyncWriteExt;
+        for stdout_first in [true, false] {
+            let (mut out_writer, mut out_reader) = tokio::io::duplex(16);
+            let (mut err_writer, mut err_reader) = tokio::io::duplex(16);
+            let (out_done, out_observed) = tokio::sync::oneshot::channel();
+            let (err_done, err_observed) = tokio::sync::oneshot::channel();
+            let out = tokio::spawn(async move {
+                let result = read_capped(&mut out_reader, 16, usize::MAX).await;
+                let _ = out_done.send(());
+                result
+            });
+            let err = tokio::spawn(async move {
+                let result = read_capped(&mut err_reader, 16, usize::MAX).await.0;
+                let _ = err_done.send(());
+                result
+            });
+            let cancel = CancellationToken::new();
+            let deadline = tokio::time::sleep(GREP_TIMEOUT);
+            tokio::pin!(deadline);
+            let result = finish_grep_readers(out, err, &cancel, deadline.as_mut());
+            tokio::pin!(result);
+            out_writer.write_all(b"out").await.unwrap();
+            err_writer.write_all(b"err").await.unwrap();
+            if stdout_first {
+                drop(out_writer);
+                out_observed.await.unwrap();
+                tokio::select! { biased; _ = &mut result => panic!("stderr still open"), _ = tokio::task::yield_now() => {} }
+                drop(err_writer);
+            } else {
+                drop(err_writer);
+                err_observed.await.unwrap();
+                tokio::select! { biased; _ = &mut result => panic!("stdout still open"), _ = tokio::task::yield_now() => {} }
+                drop(out_writer);
+            }
+            assert_eq!(
+                result.await.unwrap(),
+                ((b"out".to_vec(), false), b"err".to_vec())
+            );
+        }
+    }
 
     fn require_rg(result: &ToolRunResult) {
         if !rg_available() || result.prompt_text.contains("rg not found") {

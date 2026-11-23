@@ -1022,8 +1022,10 @@ async fn v1_bash_burst_drains_written_events_under_a_small_budget() {
     let scripts = Scripts::new(vec![vec![script, done_turn()]]);
     let home = tempfile::tempdir().unwrap();
     let factory = scripts.factory(home.path(), None);
-    let mut limits = ServerLimits::default();
-    limits.content_resource_bytes = 4 * 1024 * 1024;
+    let limits = ServerLimits {
+        content_resource_bytes: 4 * 1024 * 1024,
+        ..ServerLimits::default()
+    };
     let mut gateway =
         AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, factory, home).await;
     assert!(gateway.initialize().await.get("result").is_some());
@@ -1304,7 +1306,7 @@ async fn v1_output_barrier_cancels_or_fails(fail: bool) {
             .session(&session)
             .expect("barrier session");
         assert!(
-            gateway.content_bytes() > 0,
+            gateway.content_bytes() > gateway.writer_idle_bytes(),
             "unwritten output must remain charged"
         );
         writer.failed.store(true, Ordering::SeqCst);
@@ -1401,7 +1403,7 @@ async fn v1_output_barrier_cancels_or_fails(fail: bool) {
         probe.requests.lock().expect("scripted requests").clear();
     }
     timeout(Duration::from_secs(3), async {
-        while gateway.content_bytes() != 0 {
+        while gateway.content_bytes() != gateway.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })

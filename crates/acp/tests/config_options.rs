@@ -604,3 +604,409 @@ async fn v1_unsynced_idle_commit_still_notifies_actual_mode() {
 async fn v2_unsynced_idle_commit_still_notifies_actual_mode() {
     unsynced_idle_commit_notifies_before_error(ProtocolFlavor::V2).await;
 }
+
+// Regression boundary: routing one session's config commit into another session's
+// sampler (or reusing a sampler across Gateways) must fail these assertions.
+// These probes observe real handle state; no provider request is sent.
+struct RouteOwnerProbe {
+    handle: sampler::SamplerHandle,
+    probe: sampler::ScriptedProbe,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn route_isolation_rig(
+    version: ProtocolFlavor,
+) -> (AcpTestRig, Arc<std::sync::Mutex<Vec<RouteOwnerProbe>>>) {
+    let home = tempfile::tempdir().unwrap();
+    let mut a = snapshot().route;
+    a.endpoint.base_url = "https://a.invalid/v1".into();
+    a.model_id = "model-a".into();
+    a.endpoint.model = "model-a".into();
+    let mut b = a.clone();
+    b.route_name = "provider/b".into();
+    b.model_id = "model-b".into();
+    b.endpoint.model = "model-b".into();
+    b.endpoint.base_url = "https://b.invalid/v1".into();
+    let mut c = a.clone();
+    c.route_name = "provider/c".into();
+    c.model_id = "model-c".into();
+    c.endpoint.model = "model-c".into();
+    c.endpoint.base_url = "https://c.invalid/v1".into();
+    let owners = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = owners.clone();
+    let factory = ShellSessionFactory::new(SessionStorageLayout {
+        root: home.path().into(),
+    })
+    .with_route(a)
+    .with_extra_routes(vec![b, c])
+    .with_sampler_factory(move || {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (handle, probe) = sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+            started: started.clone(),
+            release: release.clone(),
+            events: vec![sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("done", vec![]),
+            }],
+        }]);
+        captured.lock().unwrap().push(RouteOwnerProbe {
+            handle: handle.clone(),
+            probe,
+            started,
+            release,
+        });
+        handle
+    });
+    let mut rig =
+        AcpTestRig::start_with_factory(version, ServerLimits::default(), Arc::new(factory), home)
+            .await;
+    assert!(rig.initialize().await["result"].is_object());
+    (rig, owners)
+}
+
+fn assert_selected_route(options: &Value, version: ProtocolFlavor, expected: &str) {
+    let key = if version == ProtocolFlavor::V1 {
+        "id"
+    } else {
+        "configId"
+    };
+    let model = options
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o[key] == "model")
+        .unwrap();
+    assert_eq!(model["currentValue"], expected);
+    // Catalog availability is shared; selected route ownership is not.
+    for route in [
+        "[\"provider/a\",\"model-a\"]",
+        "[\"provider/b\",\"model-b\"]",
+        "[\"provider/c\",\"model-c\"]",
+    ] {
+        assert!(model["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["value"] == route));
+    }
+}
+
+async fn select_isolation_route(rig: &mut AcpTestRig, session: &str, value: &str) {
+    let response = rig
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId":session,"configId":"model","type":"id","value":value
+            }),
+        )
+        .await;
+    assert_selected_route(
+        &response["result"]["configOptions"],
+        rig.protocol_flavor(),
+        value,
+    );
+}
+
+fn assert_owner_endpoint(
+    owners: &Arc<std::sync::Mutex<Vec<RouteOwnerProbe>>>,
+    index: usize,
+    url: &str,
+    model: &str,
+    submits: u32,
+) {
+    let owners = owners.lock().unwrap();
+    let owner = &owners[index];
+    let endpoint = owner.handle.current_endpoint();
+    assert_eq!(endpoint.base_url, url);
+    assert_eq!(endpoint.model, model);
+    assert_eq!(
+        owner
+            .probe
+            .submits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        submits
+    );
+}
+
+async fn owner_completes_turn(
+    rig: &mut AcpTestRig,
+    session: &str,
+    owners: &Arc<std::sync::Mutex<Vec<RouteOwnerProbe>>>,
+    index: usize,
+    url: &str,
+    model: &str,
+) {
+    let (started, release) = {
+        let owners = owners.lock().unwrap();
+        (owners[index].started.clone(), owners[index].release.clone())
+    };
+    let before = rig.trace().frames.len();
+    rig.begin_call_id(
+        "isolation-turn",
+        "session/prompt",
+        json!({
+            "sessionId":session,"prompt":[{"type":"text","text":"hello"}]
+        }),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    // The real scripted producer has started, and this owner's endpoint has the
+    // committed model. This is handle ownership evidence, not an HTTP receipt.
+    assert_owner_endpoint(owners, index, url, model, 1);
+    release.notify_one();
+    let reply = rig.wait_id("isolation-turn").await;
+    assert!(reply.get("error").is_none());
+    if rig.protocol_flavor() == ProtocolFlavor::V1 {
+        assert_eq!(reply["result"]["stopReason"], "end_turn");
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                rig.collect().await;
+                if let Some(idle) = rig.trace().frames[before..].iter().find(|f| {
+                    f["params"]["sessionId"] == session && f["params"]["update"]["state"] == "idle"
+                }) {
+                    assert_eq!(idle["params"]["update"]["stopReason"], "end_turn");
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+async fn route_isolation_case(version: ProtocolFlavor, separate_gateways: bool) {
+    let (mut first, first_owners) = route_isolation_rig(version).await;
+    let a = first.open_session().await;
+    assert_eq!(first_owners.lock().unwrap().len(), 1);
+    let mut second_rig = if separate_gateways {
+        Some(route_isolation_rig(version).await)
+    } else {
+        None
+    };
+    let (b, second_owners, b_index) = if let Some((rig, owners)) = second_rig.as_mut() {
+        let b = rig.open_session().await;
+        assert_eq!(owners.lock().unwrap().len(), 1);
+        (b, owners.clone(), 0)
+    } else {
+        let b = first.open_session().await;
+        assert_eq!(first_owners.lock().unwrap().len(), 2);
+        (b, first_owners.clone(), 1)
+    };
+    assert_ne!(a, b);
+    let second = second_rig
+        .as_mut()
+        .map(|(rig, _)| rig)
+        .unwrap_or(&mut first);
+    select_isolation_route(second, &b, "[\"provider/b\",\"model-b\"]").await;
+    select_isolation_route(&mut first, &a, "[\"provider/c\",\"model-c\"]").await;
+    assert_owner_endpoint(&first_owners, 0, "https://c.invalid/v1", "model-c", 0);
+    assert_owner_endpoint(
+        &second_owners,
+        b_index,
+        "https://b.invalid/v1",
+        "model-b",
+        0,
+    );
+    let second = second_rig
+        .as_mut()
+        .map(|(rig, _)| rig)
+        .unwrap_or(&mut first);
+    // An unrelated no-op option returns the actor's complete committed config;
+    // do not re-select B, which could conceal route contamination.
+    let b_state = second
+        .call(
+            "session/set_config_option",
+            json!({
+                "sessionId":b,"configId":"auto-compact","type":"id","value":"85"
+            }),
+        )
+        .await;
+    assert_selected_route(
+        &b_state["result"]["configOptions"],
+        version,
+        "[\"provider/b\",\"model-b\"]",
+    );
+    owner_completes_turn(
+        second,
+        &b,
+        &second_owners,
+        b_index,
+        "https://b.invalid/v1",
+        "model-b",
+    )
+    .await;
+    assert_owner_endpoint(&first_owners, 0, "https://c.invalid/v1", "model-c", 0);
+    owner_completes_turn(
+        &mut first,
+        &a,
+        &first_owners,
+        0,
+        "https://c.invalid/v1",
+        "model-c",
+    )
+    .await;
+    assert_owner_endpoint(
+        &second_owners,
+        b_index,
+        "https://b.invalid/v1",
+        "model-b",
+        1,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_same_gateway_selected_routes_and_scripted_owners_are_isolated() {
+    route_isolation_case(ProtocolFlavor::V1, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_same_gateway_selected_routes_and_scripted_owners_are_isolated() {
+    route_isolation_case(ProtocolFlavor::V2, false).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_independent_gateways_selected_routes_and_scripted_owners_are_isolated() {
+    route_isolation_case(ProtocolFlavor::V1, true).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_independent_gateways_selected_routes_and_scripted_owners_are_isolated() {
+    route_isolation_case(ProtocolFlavor::V2, true).await;
+}
+
+async fn route_usage_checkpoint(
+    rig: &mut AcpTestRig,
+    handle: &shell::SessionHandle,
+    session: &str,
+    marker: &str,
+) -> usize {
+    handle
+        .frozen_event_sender_for_test()
+        .expect("live session event sender")
+        .send(shell::SessionEvent::CommandsChanged {
+            commands: vec![shell::slash_commands::AvailableCommand::from_fields((
+                marker,
+                "Usage checkpoint",
+                None,
+            ))],
+        })
+        .expect("queue usage checkpoint");
+    loop {
+        let frame = rig.wait_update("available_commands_update").await;
+        if frame["params"]["sessionId"] == session
+            && frame["params"]["update"]["availableCommands"][0]["name"] == marker
+        {
+            return rig.trace().frames.len() - 1;
+        }
+    }
+}
+
+fn route_usage_updates(frames: &[Value], session: &str) -> Vec<(u64, u64)> {
+    frames
+        .iter()
+        .filter(|frame| {
+            frame["method"] == "session/update"
+                && frame["params"]["sessionId"] == session
+                && frame["params"]["update"]["sessionUpdate"] == "usage_update"
+        })
+        .map(|frame| {
+            let update = &frame["params"]["update"];
+            (
+                update["used"].as_u64().expect("numeric used"),
+                update["size"].as_u64().expect("numeric window"),
+            )
+        })
+        .collect()
+}
+
+async fn same_window_model_switch_usage_case(version: ProtocolFlavor) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        const TARGET: &str = r#"["provider/a","usage-target"]"#;
+        let startup = snapshot().route;
+        let window = startup.endpoint.context_window;
+        let mut target = startup.clone();
+        target.model_id = "usage-target".into();
+        target.endpoint.model = target.model_id.clone();
+        let mut rig = AcpTestRig::start_with_routes(version, startup, vec![target]).await;
+        let initialized = rig.initialize().await;
+        assert_eq!(
+            initialized["result"]["protocolVersion"].as_u64(),
+            Some(u64::from(version.version()))
+        );
+        let opened = open_response(&mut rig).await;
+        let session = opened["result"]["sessionId"]
+            .as_str()
+            .expect("session/new must succeed");
+        let cell = rig.gateway().lifecycle().session(session).expect("session");
+        let handle = cell.handle();
+
+        // A fresh session has no provider usage baseline or excluded prompts.
+        let context = shell::skill_extension_context(&handle.extensions().skills());
+        let items = handle.items().await.expect("startup history");
+        let old_used = chat::estimate_items_tokens_with_extension_context(&items, &context);
+        let initial = route_usage_checkpoint(&mut rig, handle, session, "usage-test-startup").await;
+        let initial_usage = route_usage_updates(&rig.trace().frames[..initial], session);
+        assert_eq!(initial_usage.last(), Some(&(old_used, window)));
+
+        // The real chat append changes estimated usage without running a prompt.
+        handle
+            .push_item(protocol::ConversationItem::user("x".repeat(256)))
+            .await
+            .expect("append existing context");
+        let items = handle.items().await.expect("updated history");
+        let new_used = chat::estimate_items_tokens_with_extension_context(&items, &context);
+        assert_eq!(new_used, old_used + 64);
+        let before =
+            route_usage_checkpoint(&mut rig, handle, session, "usage-test-after-append").await;
+        assert!(route_usage_updates(&rig.trace().frames[initial + 1..before], session).is_empty());
+
+        let response = rig
+            .call(
+                "session/set_config_option",
+                json!({"sessionId":session,"configId":"model","type":"id","value":TARGET}),
+            )
+            .await;
+        let id_key = if version == ProtocolFlavor::V1 {
+            "id"
+        } else {
+            "configId"
+        };
+        let model = response["result"]["configOptions"]
+            .as_array()
+            .expect("model switch must succeed")
+            .iter()
+            .find(|option| option[id_key] == "model")
+            .expect("model config option");
+        assert_eq!(model["currentValue"].as_str(), Some(TARGET));
+
+        // The reply confirms the commit. Read the same session's FIFO wire marker
+        // to include usage sent on either side of the reply.
+        let after =
+            route_usage_checkpoint(&mut rig, handle, session, "usage-test-after-switch").await;
+        let usage = route_usage_updates(&rig.trace().frames[before + 1..after], session);
+        assert!(
+            usage.contains(&(new_used, window)),
+            "model switch missing fresh usage"
+        );
+        assert!(
+            !usage.contains(&(old_used, window)),
+            "same-window model switch replayed old usage: {usage:?}"
+        );
+        assert!(usage.iter().all(|pair| *pair == (new_used, window)));
+    })
+    .await
+    .expect("same-window usage fixture must complete within two seconds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_same_window_model_switch_publishes_only_fresh_usage() {
+    same_window_model_switch_usage_case(ProtocolFlavor::V1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_same_window_model_switch_publishes_only_fresh_usage() {
+    same_window_model_switch_usage_case(ProtocolFlavor::V2).await;
+}

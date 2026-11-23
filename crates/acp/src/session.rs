@@ -272,6 +272,22 @@ enum FallbackHistory {
     Complete(chat::NativeAppendReceipt),
 }
 
+// Preserve the distinction between the caller's soft wait expiring and an
+// error returned by the existing close worker. Other errors keep their
+// existing classification until their own completion semantics are known.
+enum CloseWaitError {
+    Deadline(ProtocolError),
+    Other(ProtocolError),
+}
+
+impl CloseWaitError {
+    fn into_protocol(self) -> ProtocolError {
+        match self {
+            Self::Deadline(error) | Self::Other(error) => error,
+        }
+    }
+}
+
 #[derive(Default)]
 struct CloseState {
     generation: u64,
@@ -289,9 +305,36 @@ struct SessionInner {
     failed_consumer: tokio::sync::Mutex<Option<FailedConsumer>>,
     live_ready: AtomicBool,
     live_notify: Notify,
-    v1_active: Mutex<Option<mpsc::UnboundedSender<DequeuedEvent>>>,
+    v1_active: V1Active,
     v1_pump_tx: Mutex<Option<mpsc::UnboundedSender<V1PumpCommand>>>,
+    #[cfg(test)]
+    v1_dispatch_latch: Mutex<Option<receipt_owner_tests::V1DispatchLatch>>,
+    #[cfg(test)]
+    v1_discard_terminal_once: Mutex<Option<oneshot::Sender<(String, String)>>>,
+    #[cfg(test)]
+    v1_sender_probe: Mutex<Option<receipt_owner_tests::V1SenderProbe>>,
+    #[cfg(test)]
+    v1_detach_probes: Mutex<receipt_owner_tests::V1DetachProbes>,
+    #[cfg(test)]
+    v1_idle_latch: Mutex<Option<receipt_owner_tests::V1IdleLatch>>,
+    #[cfg(test)]
+    v1_budget_latch: Mutex<Option<receipt_owner_tests::V1BudgetLatch>>,
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    v2_local_budget_latch: Mutex<Option<receipt_owner_tests::V1BudgetLatch>>,
+    #[cfg(test)]
+    v1_output_barrier_probe: Mutex<Option<receipt_owner_tests::V1OutputBarrierProbe>>,
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    v1_local_drop_spawn: Mutex<Option<receipt_owner_tests::LocalDropSpawn>>,
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    local_accepted_gate: Mutex<Option<receipt_owner_tests::LocalAcceptedGate>>,
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    v1_local_finished_probe: Mutex<Option<oneshot::Sender<bool>>>,
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    v1_local_drained_probe: Mutex<Option<(usize, oneshot::Sender<()>)>>,
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    v1_local_end_probe: Mutex<Option<Arc<AtomicBool>>>,
     v1_barrier_entries: AtomicU64,
+    v2_written_window_entries: AtomicU64,
     history_displays: Mutex<HistoryDisplays>,
     history_before_assistant: AtomicU64,
     history_turn: Mutex<Option<Arc<PaidBuffer<String>>>>,
@@ -374,6 +417,7 @@ struct PendingV2 {
 struct TurnTickets {
     tickets: Vec<WriteTicket>,
     ack: oneshot::Sender<bool>,
+    terminal_failed: bool,
 }
 
 enum TurnDone {
@@ -430,6 +474,32 @@ impl Drop for TurnGuard {
 }
 
 impl SessionCell {
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    pub(crate) fn take_local_drop_spawn(
+        &self,
+        wire_id: &str,
+        rpc: RpcToken,
+    ) -> Option<receipt_owner_tests::LocalDropSpawn> {
+        let mut slot = self
+            .inner
+            .v1_local_drop_spawn
+            .lock()
+            .expect("local drop spawn");
+        if slot.as_ref().is_none_or(|probe| probe.wire_id != wire_id) {
+            return None;
+        }
+        if let Some(gate) = self
+            .inner
+            .local_accepted_gate
+            .lock()
+            .expect("local accepted gate")
+            .as_mut()
+        {
+            gate.rpc = Some(rpc);
+        }
+        slot.take()
+    }
+
     pub(crate) fn active_provider(&self) -> Option<String> {
         self.inner.handle.live_route_slot().and_then(|slot| {
             let route = slot.lock().ok()?;
@@ -565,6 +635,12 @@ impl SessionCell {
     #[doc(hidden)]
     pub fn v1_barrier_entries_for_test(&self) -> u64 {
         self.inner.v1_barrier_entries.load(Ordering::SeqCst)
+    }
+
+    /// Number of live root windows that entered the v2 output barrier.
+    #[doc(hidden)]
+    pub fn v2_written_window_entries_for_test(&self) -> u64 {
+        self.inner.v2_written_window_entries.load(Ordering::SeqCst)
     }
 
     pub fn consumer_failure(&self) -> Option<ProtocolError> {
@@ -800,6 +876,12 @@ impl SessionCell {
     }
 
     pub async fn close(&self) -> AcpResult<crate::CleanupReport> {
+        self.close_for_resource()
+            .await
+            .map_err(CloseWaitError::into_protocol)
+    }
+
+    async fn close_for_resource(&self) -> Result<crate::CleanupReport, CloseWaitError> {
         self.clear_rewind_choice();
         close_interaction_permit(&self.inner);
         self.inner.closed.store(true, Ordering::SeqCst);
@@ -855,11 +937,13 @@ impl SessionCell {
                     let state = self.inner.close_state.lock().expect("close state");
                     if let Some((completed, result)) = &state.result {
                         if *completed == generation {
-                            return result.clone();
+                            return result.clone().map_err(CloseWaitError::Other);
                         }
                     }
                     if state.generation != generation {
-                        return Err(ProtocolError::internal("session cleanup retry in progress"));
+                        return Err(CloseWaitError::Other(ProtocolError::internal(
+                            "session cleanup retry in progress",
+                        )));
                     }
                 }
                 changed.await;
@@ -871,9 +955,11 @@ impl SessionCell {
             .limits
             .cleanup_soft
             .min(self.inner.links.limits.cleanup_hard);
-        tokio::time::timeout(deadline, wait)
-            .await
-            .map_err(|_| ProtocolError::internal("session shutdown not confirmed; retry close"))?
+        tokio::time::timeout(deadline, wait).await.map_err(|_| {
+            CloseWaitError::Deadline(ProtocolError::internal(
+                "session shutdown not confirmed; retry close",
+            ))
+        })?
     }
 
     async fn close_until_stopped(&self) -> AcpResult<crate::CleanupReport> {
@@ -918,13 +1004,7 @@ impl SessionCell {
                 // Keep the exact queue with the failed consumer across retries.
                 let held = held.get_or_insert_with(VecDeque::new);
                 while let Ok(event) = rx.try_recv() {
-                    held.push_back(DequeuedEvent::new(
-                        event,
-                        rx.last_write_token(),
-                        rx.processing_workspace(rx.last_write_token()),
-                        rx.processing_presentation(rx.last_write_token()),
-                        rx.processing_source(rx.last_write_token()),
-                    ));
+                    held.push_back(DequeuedEvent::from_receiver(event, rx));
                 }
                 admit_held_batch(self, &self.inner, rx, tickets, held).await;
                 if !held.is_empty() {
@@ -1209,9 +1289,36 @@ impl SessionCell {
                 failed_consumer: tokio::sync::Mutex::new(None),
                 live_ready: AtomicBool::new(false),
                 live_notify: Notify::new(),
-                v1_active: Mutex::new(None),
+                v1_active: V1Active::default(),
                 v1_pump_tx: Mutex::new(None),
+                #[cfg(test)]
+                v1_dispatch_latch: Mutex::new(None),
+                #[cfg(test)]
+                v1_discard_terminal_once: Mutex::new(None),
+                #[cfg(test)]
+                v1_sender_probe: Mutex::new(None),
+                #[cfg(test)]
+                v1_detach_probes: Mutex::new(receipt_owner_tests::V1DetachProbes::default()),
+                #[cfg(test)]
+                v1_idle_latch: Mutex::new(None),
+                #[cfg(test)]
+                v1_budget_latch: Mutex::new(None),
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                v2_local_budget_latch: Mutex::new(None),
+                #[cfg(test)]
+                v1_output_barrier_probe: Mutex::new(None),
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                v1_local_drop_spawn: Mutex::new(None),
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                local_accepted_gate: Mutex::new(None),
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                v1_local_finished_probe: Mutex::new(None),
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                v1_local_drained_probe: Mutex::new(None),
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                v1_local_end_probe: Mutex::new(None),
                 v1_barrier_entries: AtomicU64::new(0),
+                v2_written_window_entries: AtomicU64::new(0),
                 history_displays: Mutex::new((None, None)),
                 history_before_assistant: AtomicU64::new(0),
                 history_turn: Mutex::new(None),
@@ -1408,7 +1515,7 @@ impl SessionCell {
         let session_id = request.session_id.clone();
         if !matches!(intake, Intake::Prompt | Intake::Skill { .. }) {
             return self
-                .drive_local_v1(rpc, &session_id, prompt_id, prepared, intake)
+                .drive_local_v1(rpc, prompt_id, prepared, intake, turn_cancel)
                 .await;
         }
         let mut events = EventHold::take(&self.inner)?;
@@ -1535,17 +1642,26 @@ impl SessionCell {
             biased;
             _ = self.v2_cancel_wait(rpc) => {
                 prepare_cancel.cancel();
-                return Err(cancelled_error());
+                return match preparation.await {
+                    Ok(prepared) => match prepared.client_submission.reject() {
+                        PromptInsertError::NotInserted => Err(cancelled_error()),
+                        rejection => Err(ProtocolError::internal(rejection.to_string())),
+                    },
+                    Err(error) => Err(error),
+                };
             }
             result = &mut preparation => result?,
         };
         if self.v2_cancelled(rpc) {
-            prepared.client_submission.reclaim();
+            let rejection = prepared.client_submission.reject();
+            if rejection == PromptInsertError::NotInsertedCleanupUnconfirmed {
+                return Err(ProtocolError::internal(rejection.to_string()));
+            }
             return Err(cancelled_error());
         }
         if !matches!(intake, Intake::Prompt | Intake::Skill { .. }) {
             return self
-                .drive_local_v2(rpc, share, message_id, prepared, intake)
+                .drive_local_v2(rpc, share, message_id, prepared, intake, turn_cancel)
                 .await;
         }
         let (done_tx, done_rx) = oneshot::channel();
@@ -1605,12 +1721,16 @@ impl SessionCell {
             Ok(Ok(accepted)) => {
                 self.reply_v2(rpc, Ok(v2::PromptResponse::new(accepted.message_id)))?;
             }
-            Ok(Err(PromptInsertError::NotInserted)) => {
+            Ok(Err(
+                rejection @ (PromptInsertError::NotInserted
+                | PromptInsertError::NotInsertedCleanupUnconfirmed),
+            )) => {
                 self.forget_waiter(&message_id);
-                let error = if self.v2_cancelled(rpc) {
+                let error = if rejection == PromptInsertError::NotInserted && self.v2_cancelled(rpc)
+                {
                     cancelled_error()
                 } else {
-                    ProtocolError::internal("prompt was not inserted")
+                    ProtocolError::internal(rejection.to_string())
                 };
                 self.reply_v2(rpc, Err(error))?;
                 share.finish();
@@ -1756,6 +1876,7 @@ impl SessionCell {
             };
             let mut returned = std::collections::VecDeque::new();
             let mut stream_closed = false;
+            let mut eof_command_sender = None;
             let mut unconfirmed = None;
             // At most one non-completion command is deferred while a child
             // projection or physical write is pending; its FIFO position is
@@ -1769,20 +1890,51 @@ impl SessionCell {
                 tokio::select! {_ = ready=>{},_ = inner.pump_stop.cancelled()=>{drop(rx);inner.pump_finished.store(true,Ordering::SeqCst);inner.pump_done.notify_waiters();return;}}
             }
             loop {
+                #[cfg(test)]
+                {
+                    let latch = inner
+                        .v1_budget_latch
+                        .lock()
+                        .expect("v1 budget latch")
+                        .take();
+                    if let Some(latch) = latch {
+                        latch.exhaust().await;
+                    }
+                }
                 // Completion acknowledgements must not starve behind a busy
                 // producer that continually leaves events ready to receive.
-                if let Some(command) = deferred_command.take().or_else(|| commands.try_recv().ok())
-                {
-                    if handle_v1_pump_command(command, &mut rx, &mut unconfirmed, &mut returned)
-                        .await
+                let command = if let Some(command) = deferred_command.take() {
+                    Some(command)
+                } else {
+                    // An unpublished return can still be draining its old
+                    // receiver. Poll the command queue without blocking a thread.
+                    let can_dispatch = inner.v1_active.lock().pending_handoffs == 0;
+                    tokio::select! {
+                        biased;
+                        command = commands.recv() => {
+                            let Some(command) = command else { break; };
+                            Some(command)
+                        }
+                        _ = std::future::ready(()), if can_dispatch => None,
+                    }
+                };
+                if let Some(command) = command {
+                    if handle_v1_pump_command(
+                        &inner,
+                        command,
+                        &mut rx,
+                        &mut unconfirmed,
+                        &mut returned,
+                    )
+                    .await
                     {
                         break;
                     }
                     continue;
                 }
                 if inner.pump_stop.is_cancelled()
-                    && inner.v1_active.lock().expect("v1 active").is_none()
                     && returned.is_empty()
+                    && seal_v1_pump_if_idle(&inner)
                 {
                     break;
                 }
@@ -1791,20 +1943,52 @@ impl SessionCell {
                     Some(event)
                 } else if let Ok(event) = rx.try_recv() {
                     idle_pump.idle.store(false, Ordering::SeqCst);
-                    Some(DequeuedEvent::new(
-                        event,
-                        rx.last_write_token(),
-                        rx.processing_workspace(rx.last_write_token()),
-                        rx.processing_presentation(rx.last_write_token()),
-                        rx.processing_source(rx.last_write_token()),
-                    ))
+                    Some(DequeuedEvent::from_receiver(event, &rx))
                 } else {
                     idle_pump.idle.store(true, Ordering::SeqCst);
                     idle_pump.idle_notify.notify_waiters();
-                    tokio::select! {biased;
-                        command=commands.recv()=>{match command{Some(command)=>{if handle_v1_pump_command(command,&mut rx,&mut unconfirmed,&mut returned).await{break;}},None=>break,}continue;},
-                        _=inner.pump_stop.cancelled(),if inner.v1_active.lock().expect("v1 active").is_none()=>break,
-                        event=rx.recv(),if !stream_closed=>{if event.is_none(){stream_closed=true;inner.v1_active.lock().expect("v1 active").take();}event.map(|event|DequeuedEvent::new(event, rx.last_write_token(), rx.processing_workspace(rx.last_write_token()), rx.processing_presentation(rx.last_write_token()), rx.processing_source(rx.last_write_token())))},
+                    let can_stop = inner.v1_active.lock().can_stop();
+                    #[cfg(test)]
+                    let entered = {
+                        let latch = inner.v1_idle_latch.lock().expect("v1 idle latch").take();
+                        match latch {
+                            Some(latch) => latch.pause(can_stop).await,
+                            None => None,
+                        }
+                    };
+                    let command = commands.recv();
+                    #[cfg(test)]
+                    let command = receipt_owner_tests::observe_v1_idle_poll(command, entered);
+                    tokio::select! {
+                        biased;
+                        command = command => {
+                            let Some(command) = command else { break; };
+                            if handle_v1_pump_command(
+                                &inner, command, &mut rx, &mut unconfirmed, &mut returned,
+                            ).await {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ = inner.pump_stop.cancelled(), if can_stop => {
+                            if returned.is_empty() && seal_v1_pump_if_idle(&inner) {
+                                break;
+                            }
+                            continue;
+                        }
+                        _ = inner.v1_active.changed.notified() => continue,
+                        event = rx.recv(), if !stream_closed => {
+                            if event.is_none() {
+                                stream_closed = true;
+                                let mut active = inner.v1_active.lock();
+                                // Prevent registration after EOF. Keep servicing
+                                // the old holder and replay until orderly stop.
+                                eof_command_sender =
+                                    inner.v1_pump_tx.lock().expect("v1 pump").take();
+                                active.sender.take();
+                            }
+                            event.map(|event| DequeuedEvent::from_receiver(event, &rx))
+                        }
                     }
                 };
                 if event.is_some() {
@@ -1823,22 +2007,36 @@ impl SessionCell {
                         return false;
                     }
                     if matches!(&packet.event, SessionEvent::OutputBarrier { .. }) {
-                        let active = inner.v1_active.lock().expect("v1 active").clone();
-                        // With no active ACP consumer, this pump physically
-                        // confirms each preceding packet before reading the
-                        // next. Never infer that for an active or failed
-                        // handoff, or while an older source token is retained.
-                        let idle_prefix_confirmed = active.is_none()
-                            && !inner.busy.load(Ordering::SeqCst)
-                            && unconfirmed.is_none()
-                            && deferred_command.is_none()
-                            && rx.confirmed_prefix_before(token);
-                        if let Some(active) = active {
-                            match active.send(packet) {
-                                Ok(()) => return false,
-                                Err(error) => packet = error.0,
+                        #[cfg(test)]
+                        let barrier_probe =
+                            receipt_owner_tests::pause_v1_output_barrier(&inner, &packet).await;
+                        let idle_prefix_confirmed = {
+                            let active = inner.v1_active.lock();
+                            if active.pending_handoffs != 0 {
+                                drop(active);
+                                #[cfg(test)]
+                                if let Some(probe) = barrier_probe {
+                                    probe.pending(&rx, &packet);
+                                }
+                                returned.push_front(packet);
+                                return false;
                             }
-                        }
+                            if let Some(active) = active.sender.as_ref() {
+                                match active.send(packet) {
+                                    Ok(()) => return false,
+                                    Err(error) => packet = error.0,
+                                }
+                                false
+                            } else {
+                                // With no active ACP consumer, this pump physically
+                                // confirms each preceding packet before reading the
+                                // next. Never infer that while an older token is retained.
+                                !inner.busy.load(Ordering::SeqCst)
+                                    && unconfirmed.is_none()
+                                    && deferred_command.is_none()
+                                    && rx.confirmed_prefix_before(token)
+                            }
+                        };
                         if let SessionEvent::OutputBarrier { receipt } = &packet.event {
                             if idle_prefix_confirmed {
                                 receipt.confirm();
@@ -1866,7 +2064,7 @@ impl SessionCell {
                                     ProtocolError::internal("child journal append not confirmed"),
                                 );
                                 merge_tickets(&mut unconfirmed, packet.writes.clone());
-                                returned.push_back(packet);
+                                returned.push_front(packet);
                                 return true;
                             }
                             if let Err(error) = service_v1_finished_while(
@@ -1880,7 +2078,7 @@ impl SessionCell {
                             {
                                 consumer_fault(&inner, error);
                                 merge_tickets(&mut unconfirmed, packet.writes.clone());
-                                returned.push_back(packet);
+                                returned.push_front(packet);
                                 return true;
                             }
                             let projection =
@@ -1903,17 +2101,92 @@ impl SessionCell {
                             consumer_fault_for_event(&inner, error, &packet.event);
                             packet.writes.extend(cell.take_child_writes());
                             merge_tickets(&mut unconfirmed, packet.writes.clone());
-                            returned.push_back(packet);
+                            returned.push_front(packet);
                             return true;
                         }
                         Ok(None) => {}
                     }
-                    let active = inner.v1_active.lock().expect("v1 active").clone();
-                    if let Some(active) = active {
-                        match active.send(packet) {
-                            Ok(()) => return false,
-                            Err(error) => packet = error.0,
+                    // Test only: discard one genuine actor event before it reaches
+                    // the active v1 consumer, using the normal receipt/token owners.
+                    #[cfg(test)]
+                    if let SessionEvent::ToolTerminalAvailable {
+                        call_id,
+                        terminal_id,
+                        ..
+                    } = &packet.event
+                    {
+                        let probe = inner.v1_discard_terminal_once.lock().unwrap().take();
+                        if let Some(probe) = probe {
+                            let ids = (call_id.clone(), terminal_id.clone());
+                            confirm_terminal_write(&packet.event, false);
+                            finish_token(&mut rx, token);
+                            let _ = probe.send(ids);
+                            return false;
                         }
+                    }
+                    #[cfg(test)]
+                    if let Some(resume) =
+                        receipt_owner_tests::pause_before_v1_dispatch(&inner, &packet)
+                    {
+                        let _ = resume.await;
+                    }
+                    #[cfg(test)]
+                    if let Some((probe, observation)) =
+                        receipt_owner_tests::observe_v1_detach_dispatch(&inner, &packet, &rx)
+                    {
+                        probe.reach(observation).await;
+                    }
+                    #[cfg(test)]
+                    let send_observer =
+                        match receipt_owner_tests::observe_v1_sender(&inner, &packet, &rx) {
+                            Some((resume, observed)) => {
+                                let _ = resume.await;
+                                Some(observed)
+                            }
+                            None => None,
+                        };
+                    #[cfg(test)]
+                    let had_active;
+                    let (unsent, handoff_pending) = {
+                        // Check for an older prefix and route under the same
+                        // gate that removes the active sender.
+                        let active = inner.v1_active.lock();
+                        let handoff_pending = active.pending_handoffs != 0;
+                        #[cfg(test)]
+                        {
+                            had_active = active.sender.is_some();
+                        }
+                        let unsent = if handoff_pending {
+                            Some(packet)
+                        } else {
+                            match active.sender.as_ref() {
+                                Some(active) => active.send(packet).err().map(|error| error.0),
+                                None => Some(packet),
+                            }
+                        };
+                        (unsent, handoff_pending)
+                    };
+                    #[cfg(test)]
+                    if let Some(observed) = send_observer {
+                        use receipt_owner_tests::V1SenderOutcome;
+
+                        let outcome = if handoff_pending {
+                            V1SenderOutcome::HandoffPending
+                        } else if unsent.is_none() {
+                            V1SenderOutcome::Sent
+                        } else if had_active {
+                            V1SenderOutcome::Closed
+                        } else {
+                            V1SenderOutcome::NoActive
+                        };
+                        let _ = observed.send(outcome);
+                    }
+                    let Some(mut packet) = unsent else {
+                        return false;
+                    };
+                    if handoff_pending {
+                        returned.push_front(packet);
+                        return false;
                     }
                     if let Err(error) = admit_root_envelope(&inner, &mut packet).await {
                         let rejected = matches!(packet.event, SessionEvent::ConfigCommitted { .. })
@@ -1922,7 +2195,7 @@ impl SessionCell {
                                 .contains("injected config notification rejection");
                         consumer_fault_for_event(&inner, error, &packet.event);
                         merge_tickets(&mut unconfirmed, packet.writes.clone());
-                        returned.push_back(packet);
+                        returned.push_front(packet);
                         if rejected {
                             (inner.links.close_connection)();
                         }
@@ -1931,7 +2204,7 @@ impl SessionCell {
                     if let Err(error) = inner.links.outbox.barrier(&packet.writes).await {
                         consumer_fault(&inner, error);
                         merge_tickets(&mut unconfirmed, packet.writes.clone());
-                        returned.push_back(packet);
+                        returned.push_front(packet);
                         return true;
                     }
                     confirm_terminal_write(
@@ -1942,17 +2215,21 @@ impl SessionCell {
                     if packet.root_rejected {
                         return false;
                     }
-                    if let SessionEvent::TurnEnded { prompt_id, .. } = &packet.event {
+                    if let SessionEvent::TurnEnded { prompt_id, outcome } = &packet.event {
                         if let Some(waiter) = take_waiter(&inner, prompt_id) {
                             let (ack_tx, ack_rx) = oneshot::channel();
                             let done = TurnDone::Finished(TurnTickets {
                                 tickets: packet.writes.clone(),
                                 ack: ack_tx,
+                                terminal_failed: matches!(
+                                    outcome,
+                                    TurnOutcome::Error { .. } | TurnOutcome::Cancelled
+                                ),
                             });
                             if waiter.send(done).is_ok() {
                                 let _ = ack_rx.await;
                             }
-                        } else if inner.v1_active.lock().expect("v1 active").is_none() {
+                        } else if inner.v1_active.lock().sender.is_none() {
                             inner.handle.send(SessionCommand::ReleaseTurn {
                                 prompt_id: prompt_id.clone(),
                             });
@@ -1965,44 +2242,36 @@ impl SessionCell {
                     break;
                 }
             }
+            // Close registration and the current event sender before the
+            // ordered drain. A live holder can still return on its own clone.
+            let consumer_gone = {
+                let mut active = inner.v1_active.lock();
+                inner.v1_pump_tx.lock().expect("v1 pump").take();
+                active.sender.take().is_none()
+            };
+            drop(eof_command_sender);
             if let Some(command) = deferred_command.take() {
-                if matches!(command, V1PumpCommand::Unconfirmed { .. }) {
-                    inner.v1_active.lock().expect("v1 active").take();
-                }
-                let _ =
-                    handle_v1_pump_command(command, &mut rx, &mut unconfirmed, &mut returned).await;
+                handle_v1_pump_command(&inner, command, &mut rx, &mut unconfirmed, &mut returned)
+                    .await;
             }
-            let consumer_gone = inner.v1_active.lock().expect("v1 active").is_none();
             let damaged_idle =
                 consumer_gone && unconfirmed.is_some() && inner.pending_journal.is_damaged();
-            if unconfirmed.is_some() || consumer_gone {
-                // A live consumer blocked in recv must observe sender-close and
-                // drop its command sender; otherwise this drain waits forever.
-                if unconfirmed.is_some() {
-                    inner.v1_active.lock().expect("v1 active").take();
-                }
-                drain_v1_commands(&inner, &mut commands, &mut unconfirmed, &mut returned).await;
+            while let Some(command) = commands.recv().await {
+                handle_v1_pump_command(&inner, command, &mut rx, &mut unconfirmed, &mut returned)
+                    .await;
             }
             let mut parked = VecDeque::new();
             if unconfirmed.is_some() || !returned.is_empty() {
                 parked = std::mem::take(&mut returned);
                 if unconfirmed.is_some() {
                     while let Ok(event) = rx.try_recv() {
-                        parked.push_back(DequeuedEvent::new(
-                            event,
-                            rx.last_write_token(),
-                            rx.processing_workspace(rx.last_write_token()),
-                            rx.processing_presentation(rx.last_write_token()),
-                            rx.processing_source(rx.last_write_token()),
-                        ));
+                        parked.push_back(DequeuedEvent::from_receiver(event, &rx));
                     }
                 }
                 let mut tickets = unconfirmed.take().unwrap_or_default();
                 admit_held_batch(&cell, &inner, &mut rx, &mut tickets, &mut parked).await;
                 unconfirmed = Some(tickets);
             }
-            inner.v1_active.lock().expect("v1 active").take();
-            inner.v1_pump_tx.lock().expect("v1 pump").take();
             if let Some(tickets) = unconfirmed {
                 inner
                     .consumer_transport_pending
@@ -2074,6 +2343,17 @@ impl SessionCell {
             let mut child_held = VecDeque::new();
             let mut native_writes: Option<(Vec<WriteTicket>, Vec<EventWriteToken>, String)> = None;
             loop {
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                {
+                    let latch = inner
+                        .v2_local_budget_latch
+                        .lock()
+                        .expect("v2 budget latch")
+                        .take();
+                    if let Some(latch) = latch {
+                        latch.exhaust().await;
+                    }
+                }
                 let event = tokio::select! {
                     biased;
                     _ = inner.pump_stop.cancelled() => break,
@@ -2121,13 +2401,7 @@ impl SessionCell {
                     event = rx.recv() => match event { Some(event) => event, None => break },
                 };
                 let token = rx.last_write_token();
-                let mut packet = DequeuedEvent::new(
-                    event,
-                    token,
-                    rx.processing_workspace(token),
-                    rx.processing_presentation(token),
-                    rx.processing_source(token),
-                );
+                let mut packet = DequeuedEvent::from_receiver(event, &rx);
                 let stop =
                     protocol::with_content_workspace(rx.processing_workspace(token), async {
                         'event: {
@@ -2310,6 +2584,14 @@ impl SessionCell {
                                         let done = TurnDone::Finished(TurnTickets {
                                             tickets: tickets.clone(),
                                             ack: ack_tx,
+                                            terminal_failed: matches!(
+                                                event,
+                                                SessionEvent::TurnEnded {
+                                                    outcome: TurnOutcome::Error { .. }
+                                                        | TurnOutcome::Cancelled,
+                                                    ..
+                                                }
+                                            ),
                                         });
                                         let confirmed =
                                             if let Some(waiter) = take_waiter(&inner, &prompt_id) {
@@ -2379,6 +2661,9 @@ impl SessionCell {
                                 // are flushed, but need not wait for the whole turn. A
                                 // bounded written window also lets a paused output reader
                                 // acquire budget before it can finish the command.
+                                inner
+                                    .v2_written_window_entries
+                                    .fetch_add(1, Ordering::SeqCst);
                                 if let Err(error) =
                                     release_written(&inner, &mut rx, &mut tickets, &mut reads).await
                                 {
@@ -2729,6 +3014,7 @@ impl SessionCell {
             Some(crate::projection::plan_identity(
                 &self.inner.handle.session_path(),
                 self.inner.history_epoch.load(Ordering::SeqCst),
+                &self.inner.links.content_budget,
             )?)
         } else {
             None
@@ -2790,8 +3076,22 @@ impl SessionCell {
         };
         if let Some(events) = events {
             if barrier.is_ok() {
+                #[cfg(test)]
+                if let Some((probe, observation)) = receipt_owner_tests::observe_v1_detach_prefix(
+                    &self.inner,
+                    rpc,
+                    events,
+                    &tickets,
+                ) {
+                    probe.reach(observation).await;
+                }
                 events.finish_all();
-                events.detach_after_written().await?;
+                events
+                    .detach_after_written(
+                        #[cfg(test)]
+                        receipt_owner_tests::take_v1_detach_probe(&self.inner),
+                    )
+                    .await?;
             } else {
                 events.unconfirmed(tickets.clone());
             }
@@ -2804,6 +3104,12 @@ impl SessionCell {
         let _gate = self.inner.links.response_gate.lock().await;
         let ticket = self.submit_reply(rpc, result, Vec::new())?;
         drop(_gate);
+        #[cfg(test)]
+        if let Some(probe) = receipt_owner_tests::take_v1_detach_reply_probe(&self.inner) {
+            self.inner.links.outbox.written(ticket).await?;
+            probe.reach(ticket).await;
+            return Ok(());
+        }
         self.inner.links.outbox.written(ticket).await
     }
 
@@ -3188,7 +3494,10 @@ impl SessionCell {
         match accepted_rx.await {
             Ok(Ok(_)) => {}
             Ok(Err(PromptInsertError::NotInserted)) => {
-                return Err(ProtocolError::invalid_request("prompt was not inserted"))
+                return Err(ProtocolError::invalid_request("prompt was not inserted"));
+            }
+            Ok(Err(rejection @ PromptInsertError::NotInsertedCleanupUnconfirmed)) => {
+                return Err(ProtocolError::internal(rejection.to_string()));
             }
             Ok(Err(PromptInsertError::CommitUnknown)) | Err(_) => {
                 let _ = self.inner.handle.seal_uncertain_receipt().await;
@@ -3275,10 +3584,10 @@ impl SessionCell {
     async fn drive_local_v1(
         &self,
         rpc: RpcToken,
-        _session_id: &v1::SessionId,
         prompt_id: String,
         prepared: crate::content::PreparedPrompt,
         intake: Intake,
+        turn_cancel: CancellationToken,
     ) -> AcpResult<()> {
         let accepted = self
             .inner
@@ -3286,17 +3595,27 @@ impl SessionCell {
             .insert_local_client(
                 prompt_id.clone(),
                 prepared.text.clone(),
-                prepared.client_submission,
+                prepared
+                    .client_submission
+                    .with_turn_cancel(turn_cancel.clone()),
             )
             .map_err(ProtocolError::internal)?;
         match accepted.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(chat::PromptInsertError::NotInserted)) => {
+            Ok(Ok(accepted)) => {
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                self.pause_local_accepted(rpc, accepted, &prompt_id).await;
+                #[cfg(not(all(test, feature = "test-local-accepted")))]
+                let _ = accepted;
+            }
+            Ok(Err(
+                rejection @ (PromptInsertError::NotInserted
+                | PromptInsertError::NotInsertedCleanupUnconfirmed),
+            )) => {
                 self.clear_lifecycle_hold();
                 return self
                     .finish(
                         rpc,
-                        Err(ProtocolError::internal("prompt was not inserted")),
+                        Err(ProtocolError::internal(rejection.to_string())),
                         None,
                         Vec::new(),
                     )
@@ -3309,47 +3628,120 @@ impl SessionCell {
             }
         }
         let mut events = EventHold::take(&self.inner)?;
-        let executed = self.execute_intake(&prompt_id, intake).await;
+        let executed = self
+            .execute_local_intake(&prompt_id, intake, &turn_cancel)
+            .await;
         let (text, deferred, mut failed) = match executed {
             Ok(result) => (result.text(), result.after_flush, None),
             Err(error) => (error.message.clone(), None, Some(error)),
         };
-        let finished = self
+        let finish_result = self.admit_local_finish(prompt_id.clone(), text).await;
+        #[cfg(all(test, feature = "test-local-accepted"))]
+        if let Some(probe) = self
             .inner
-            .handle
-            .finish_local(prompt_id.clone(), text)
-            .map_err(ProtocolError::internal)?;
-        let _ = finished.await;
+            .v1_local_finished_probe
+            .lock()
+            .expect("local finish probe")
+            .take()
+        {
+            let _ = probe.send(finish_result.is_ok());
+        }
+        let terminal_admitted = finish_result.is_ok();
+        if let Err(error) = finish_result {
+            failed = Some(error);
+        }
+        let mut stop_reason = v1::StopReason::EndTurn;
         let mut tickets = Vec::new();
-        loop {
-            let Some(packet) = recv_event(&mut events).await else {
-                break;
-            };
-            let ended = matches!(&packet.event, SessionEvent::TurnEnded { prompt_id: id, .. } if id == &prompt_id);
-            let result = protocol::with_content_workspace(
-                packet.workspace.clone(),
-                admit_root_envelope(&self.inner, packet),
-            )
-            .await;
-            for ticket in &packet.writes {
-                if !tickets.contains(ticket) {
-                    tickets.push(*ticket);
+        if terminal_admitted {
+            loop {
+                let Some(packet) = recv_event(&mut events).await else {
+                    failed.get_or_insert_with(|| {
+                        ProtocolError::internal("local terminal stream closed")
+                    });
+                    break;
+                };
+                let ended = matches!(&packet.event, SessionEvent::TurnEnded { prompt_id: id, .. } if id == &prompt_id);
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                if ended {
+                    if let Some(probe) = self
+                        .inner
+                        .v1_local_end_probe
+                        .lock()
+                        .expect("local end probe")
+                        .as_ref()
+                    {
+                        probe.store(true, Ordering::SeqCst);
+                    }
+                }
+                let result = protocol::with_content_workspace(
+                    packet.workspace.clone(),
+                    admit_root_envelope(&self.inner, packet),
+                )
+                .await;
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                if result.is_ok()
+                    && matches!(
+                        &packet.event,
+                        SessionEvent::HistoryPosition {
+                            before_assistant_ordinal: 9001
+                        }
+                    )
+                {
+                    let mut probe = self
+                        .inner
+                        .v1_local_drained_probe
+                        .lock()
+                        .expect("local drain probe");
+                    if let Some((remaining, _)) = probe.as_mut() {
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            if let Some((_, signal)) = probe.take() {
+                                let _ = signal.send(());
+                            }
+                        }
+                    }
+                }
+                for ticket in &packet.writes {
+                    if !tickets.contains(ticket) {
+                        tickets.push(*ticket);
+                    }
+                }
+                if let Err(error) = result {
+                    consumer_fault(&self.inner, error.clone());
+                    failed = Some(error);
+                    break;
+                }
+                if ended {
+                    if packet.root_rejected {
+                        failed.get_or_insert_with(|| {
+                            ProtocolError::internal("local terminal source was rejected")
+                        });
+                    } else if let SessionEvent::TurnEnded { outcome, .. } = &packet.event {
+                        match outcome {
+                            TurnOutcome::Error { message } => {
+                                failed.get_or_insert_with(|| ProtocolError::internal(message));
+                            }
+                            TurnOutcome::Cancelled => {
+                                stop_reason = v1::StopReason::Cancelled;
+                                if failed.as_ref().is_some_and(|error| {
+                                    error.code == ProtocolError::REQUEST_CANCELLED
+                                }) {
+                                    failed = None;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
                 }
             }
-            if let Err(error) = result {
-                consumer_fault(&self.inner, error.clone());
-                failed = Some(error);
-                break;
-            }
-            if ended && !packet.root_rejected {
-                break;
-            }
         }
+        let local_failed = failed.is_some() || stop_reason == v1::StopReason::Cancelled;
         let undelivered_terminal = failed.as_ref().is_some_and(compaction_terminal_undelivered);
         let response = self
             .finish(
                 rpc,
-                failed.map_or(Ok(v1::PromptResponse::new(v1::StopReason::EndTurn)), Err),
+                failed.map_or(Ok(v1::PromptResponse::new(stop_reason)), Err),
                 Some(&mut events),
                 tickets,
             )
@@ -3358,7 +3750,8 @@ impl SessionCell {
             (self.inner.links.close_connection)();
         }
         drop(events);
-        if response.is_err() {
+        if response.is_err() || local_failed {
+            self.clear_lifecycle_hold();
             self.compensate_deferred(deferred).await;
             self.inner.handle.release_local(prompt_id, false);
             return response;
@@ -3374,6 +3767,7 @@ impl SessionCell {
         message_id: String,
         prepared: crate::content::PreparedPrompt,
         intake: Intake,
+        turn_cancel: CancellationToken,
     ) -> AcpResult<()> {
         self.ensure_pump().await;
         let (done_tx, done_rx) = oneshot::channel();
@@ -3393,18 +3787,28 @@ impl SessionCell {
             .insert_local_client(
                 message_id.clone(),
                 prepared.text.clone(),
-                prepared.client_submission,
+                prepared
+                    .client_submission
+                    .with_turn_cancel(turn_cancel.clone()),
             )
             .map_err(ProtocolError::internal)?;
         share.started.store(true, Ordering::SeqCst);
         match accepted.await {
             Ok(Ok(accepted)) => {
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                let observation = accepted.clone();
                 self.reply_v2(rpc, Ok(v2::PromptResponse::new(accepted.message_id)))?;
+                #[cfg(all(test, feature = "test-local-accepted"))]
+                self.pause_local_accepted(rpc, observation, &message_id)
+                    .await;
             }
-            Ok(Err(chat::PromptInsertError::NotInserted)) => {
+            Ok(Err(
+                rejection @ (PromptInsertError::NotInserted
+                | PromptInsertError::NotInsertedCleanupUnconfirmed),
+            )) => {
                 self.clear_lifecycle_hold();
                 self.forget_waiter(&message_id);
-                self.reply_v2(rpc, Err(ProtocolError::internal("prompt was not inserted")))?;
+                self.reply_v2(rpc, Err(ProtocolError::internal(rejection.to_string())))?;
                 share.finish();
                 return Ok(());
             }
@@ -3422,36 +3826,37 @@ impl SessionCell {
                 return Ok(());
             }
         }
-        let executed = self.execute_intake(&message_id, intake).await;
+        let executed = self
+            .execute_local_intake(&message_id, intake, &turn_cancel)
+            .await;
         let (text, deferred, failed) = match executed {
             Ok(result) => (result.text(), result.after_flush, false),
             Err(error) => (error.message.clone(), None, true),
         };
         let undelivered_terminal = failed && text.contains(shell::COMPACTION_TERMINAL_UNDELIVERED);
-        if let Ok(finished) = self.inner.handle.finish_local(message_id.clone(), text) {
-            let _ = finished.await;
-        }
-        let written = match done_rx.await {
-            Ok(TurnDone::Finished(done)) => {
-                share.submitted(&done.tickets);
-                let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
-                let _ = done.ack.send(barrier.is_ok());
-                barrier
+        let written = match self.admit_local_finish(message_id.clone(), text).await {
+            Ok(()) => self.confirm_local_v2_finish(&share, done_rx).await,
+            Err(error) => {
+                self.forget_waiter(&message_id);
+                Err(error)
             }
-            _ => Err(ProtocolError::internal(
-                "local command terminal was not written",
-            )),
         };
-        if let Err(error) = written {
-            self.compensate_deferred(deferred).await;
-            self.inner.handle.release_local(message_id, false);
-            share.hold_unfinished();
-            return Err(error);
-        }
+        let failed = match written {
+            Ok(terminal_failed) => failed || terminal_failed,
+            Err(error) => {
+                self.clear_lifecycle_hold();
+                self.compensate_deferred(deferred).await;
+                self.inner.handle.release_local(message_id, false);
+                share.hold_unfinished();
+                return Err(error);
+            }
+        };
         if failed {
             if undelivered_terminal {
                 (self.inner.links.close_connection)();
             }
+            self.clear_lifecycle_hold();
+            self.compensate_deferred(deferred).await;
             self.inner.handle.release_local(message_id, false);
             share.finish();
             return Ok(());
@@ -3459,6 +3864,75 @@ impl SessionCell {
         self.finish_deferred(message_id, deferred).await;
         share.finish();
         Ok(())
+    }
+
+    async fn admit_local_finish(&self, prompt_id: String, text: String) -> AcpResult<()> {
+        self.inner
+            .handle
+            .finish_local(prompt_id, text)
+            .map_err(ProtocolError::internal)?
+            .await
+            .map_err(|_| ProtocolError::internal("local finish acknowledgement closed"))?
+            .map_err(ProtocolError::internal)
+    }
+
+    async fn execute_local_intake(
+        &self,
+        prompt_id: &str,
+        intake: Intake,
+        cancelled: &CancellationToken,
+    ) -> AcpResult<crate::commands::CommandResult> {
+        if cancelled.is_cancelled() {
+            return Ok(crate::commands::literal(String::new()));
+        }
+        self.execute_intake(prompt_id, intake).await
+    }
+
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    async fn pause_local_accepted(
+        &self,
+        rpc: RpcToken,
+        accepted: chat::PromptAccepted,
+        prompt_id: &str,
+    ) {
+        let gate = {
+            let mut slot = self
+                .inner
+                .local_accepted_gate
+                .lock()
+                .expect("local accepted gate");
+            if slot
+                .as_ref()
+                .is_some_and(|gate| gate.rpc.is_none_or(|target| target == rpc))
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            let _ = gate.arrived.send((rpc, accepted, prompt_id.to_owned()));
+            let _ = gate.resume.await;
+            gate.continued.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn confirm_local_v2_finish(
+        &self,
+        share: &ForegroundShare,
+        done_rx: oneshot::Receiver<TurnDone>,
+    ) -> AcpResult<bool> {
+        match done_rx.await {
+            Ok(TurnDone::Finished(done)) => {
+                share.submitted(&done.tickets);
+                let barrier = self.inner.links.outbox.barrier(&done.tickets).await;
+                let _ = done.ack.send(barrier.is_ok());
+                barrier.map(|()| done.terminal_failed)
+            }
+            _ => Err(ProtocolError::internal(
+                "local command terminal was not written",
+            )),
+        }
     }
 
     async fn execute_intake(
@@ -3733,7 +4207,7 @@ impl RootSourceCursor {
             | SessionEvent::CompactionFinished { epoch, .. }
                 if *epoch != dto.history_epoch =>
             {
-                return false
+                return false;
             }
             _ => {}
         }
@@ -3826,8 +4300,20 @@ impl RootSourceCursor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteUsageKind {
+    None,
+    Window,
+    Usage,
+    PreparedWindowV1,
+    PreparedWindowV2,
+    PreparedUsageV1,
+    PreparedUsageV2,
+}
+
 struct DequeuedEvent {
     event: SessionEvent,
+    route_usage_kind: RouteUsageKind,
     token: Option<EventWriteToken>,
     workspace: Option<Arc<protocol::ContentWorkspace>>,
     presentation: Option<Arc<shell::EventPresentation>>,
@@ -3837,6 +4323,9 @@ struct DequeuedEvent {
     admitted: bool,
     root_prepared: bool,
     root_history_prepared: bool,
+    // Usage updates do not create journal rows. For a tagged route-usage
+    // packet, this slot instead retains the sampled context window until
+    // that packet commits; all other packets retain the history ordinal.
     root_before_assistant: u64,
     root_neutral_prepared: bool,
     root_checked: bool,
@@ -3845,6 +4334,64 @@ struct DequeuedEvent {
     root_translation_error: Option<ProtocolError>,
     background_registration: Option<Box<BackgroundOutputSource>>,
     root_idle: bool,
+}
+
+#[cfg(test)]
+mod packet_layout_check {
+    use super::*;
+
+    #[allow(dead_code)]
+    struct PreviousDequeuedEvent {
+        event: SessionEvent,
+        token: Option<EventWriteToken>,
+        workspace: Option<Arc<protocol::ContentWorkspace>>,
+        presentation: Option<Arc<shell::EventPresentation>>,
+        source: Option<Arc<shell::PresentationSource>>,
+        writes: Vec<WriteTicket>,
+        admitted: bool,
+        root_prepared: bool,
+        root_history_prepared: bool,
+        root_before_assistant: u64,
+        root_neutral_prepared: bool,
+        root_checked: bool,
+        root_rejected: bool,
+        root_updates: Option<PaidBuffer<VecDeque<RootUpdate>>>,
+        root_translation_error: Option<ProtocolError>,
+        background_registration: Option<Box<BackgroundOutputSource>>,
+        root_idle: bool,
+    }
+
+    #[test]
+    fn route_usage_packet_layout() {
+        assert!(
+            std::mem::size_of::<DequeuedEvent>() <= std::mem::size_of::<PreviousDequeuedEvent>()
+        );
+        assert!(
+            std::mem::align_of::<DequeuedEvent>() <= std::mem::align_of::<PreviousDequeuedEvent>()
+        );
+    }
+
+    #[test]
+    fn route_usage_origin_survives_packet_preparation() {
+        for window in [0, u64::MAX] {
+            for v2 in [false, true] {
+                let mut packet = DequeuedEvent::new(
+                    SessionEvent::Usage { used_tokens: 13 },
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let origin = shell::session::RouteUsageOrigin::Usage {
+                    context_window: window,
+                };
+                packet.set_usage_origin(Some(origin));
+                packet.mark_route_usage_prepared(v2);
+                assert_eq!(packet.usage_origin(), Some(origin));
+                assert_eq!(packet.prepared_route_is_v2(), Some(v2));
+            }
+        }
+    }
 }
 impl DequeuedEvent {
     fn new(
@@ -3856,6 +4403,7 @@ impl DequeuedEvent {
     ) -> Self {
         Self {
             event,
+            route_usage_kind: RouteUsageKind::None,
             token,
             workspace,
             presentation,
@@ -3874,10 +4422,110 @@ impl DequeuedEvent {
             root_idle: false,
         }
     }
+
+    fn from_receiver(event: SessionEvent, rx: &SessionEventReceiver) -> Self {
+        let token = rx.last_write_token();
+        let mut packet = Self::new(
+            event,
+            token,
+            rx.processing_workspace(token),
+            rx.processing_presentation(token),
+            rx.processing_source(token),
+        );
+        packet.set_usage_origin(rx.last_usage_origin());
+        packet
+    }
+
+    fn set_usage_origin(&mut self, origin: Option<shell::session::RouteUsageOrigin>) {
+        self.route_usage_kind = match origin {
+            None => RouteUsageKind::None,
+            Some(shell::session::RouteUsageOrigin::Window) => RouteUsageKind::Window,
+            Some(shell::session::RouteUsageOrigin::Usage { context_window }) => {
+                self.root_before_assistant = context_window;
+                RouteUsageKind::Usage
+            }
+        };
+    }
+
+    fn usage_origin(&self) -> Option<shell::session::RouteUsageOrigin> {
+        match self.route_usage_kind {
+            RouteUsageKind::None => None,
+            RouteUsageKind::Window
+            | RouteUsageKind::PreparedWindowV1
+            | RouteUsageKind::PreparedWindowV2 => Some(shell::session::RouteUsageOrigin::Window),
+            RouteUsageKind::Usage
+            | RouteUsageKind::PreparedUsageV1
+            | RouteUsageKind::PreparedUsageV2 => Some(shell::session::RouteUsageOrigin::Usage {
+                context_window: self.root_before_assistant,
+            }),
+        }
+    }
+
+    fn route_usage_is_sample(&self) -> bool {
+        matches!(
+            self.route_usage_kind,
+            RouteUsageKind::Usage
+                | RouteUsageKind::PreparedUsageV1
+                | RouteUsageKind::PreparedUsageV2
+        )
+    }
+
+    fn mark_route_usage_prepared(&mut self, v2: bool) {
+        self.route_usage_kind = match (self.route_usage_kind, v2) {
+            (RouteUsageKind::Window, false) => RouteUsageKind::PreparedWindowV1,
+            (RouteUsageKind::Window, true) => RouteUsageKind::PreparedWindowV2,
+            (RouteUsageKind::Usage, false) => RouteUsageKind::PreparedUsageV1,
+            (RouteUsageKind::Usage, true) => RouteUsageKind::PreparedUsageV2,
+            _ => unreachable!("route usage prepared once"),
+        };
+    }
+
+    fn prepared_route_is_v2(&self) -> Option<bool> {
+        match self.route_usage_kind {
+            RouteUsageKind::PreparedWindowV1 | RouteUsageKind::PreparedUsageV1 => Some(false),
+            RouteUsageKind::PreparedWindowV2 | RouteUsageKind::PreparedUsageV2 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct V1Active {
+    slot: Mutex<V1ActiveSlot>,
+    changed: Notify,
+}
+
+impl V1Active {
+    fn lock(&self) -> std::sync::MutexGuard<'_, V1ActiveSlot> {
+        self.slot.lock().expect("v1 active")
+    }
+}
+
+#[derive(Default)]
+struct V1ActiveSlot {
+    sender: Option<mpsc::UnboundedSender<DequeuedEvent>>,
+    // Includes a reserved Drop until publication, then every handoff until splice.
+    pending_handoffs: usize,
+}
+
+impl V1ActiveSlot {
+    fn can_stop(&self) -> bool {
+        self.sender.is_none() && self.pending_handoffs == 0
+    }
+}
+
+fn seal_v1_pump_if_idle(inner: &SessionInner) -> bool {
+    // EventHold::take uses the same active → command sender lock order.
+    let active = inner.v1_active.lock();
+    if !active.can_stop() {
+        return false;
+    }
+    inner.v1_pump_tx.lock().expect("v1 pump").take();
+    true
 }
 
 struct EventHold<'a> {
-    slot: &'a Mutex<Option<mpsc::UnboundedSender<DequeuedEvent>>>,
+    slot: &'a V1Active,
     rx: Option<mpsc::UnboundedReceiver<DequeuedEvent>>,
     pump: Option<mpsc::UnboundedSender<V1PumpCommand>>,
     reads: Vec<EventWriteToken>,
@@ -3897,10 +4545,11 @@ enum V1PumpCommand {
     Detach {
         rx: mpsc::UnboundedReceiver<DequeuedEvent>,
         done: oneshot::Sender<()>,
+        #[cfg(test)]
+        probe: Option<receipt_owner_tests::V1DetachAckProbe>,
     },
-    /// One failure command: tickets already admitted, plus envelopes dequeued
-    /// into this consumer but not yet read. Splitting them lets the pump exit
-    /// on the tickets and drop the envelopes.
+    /// Already admitted tickets and the original envelopes the pump must
+    /// reclaim before retaining the failed consumer.
     Unconfirmed {
         tickets: Vec<WriteTicket>,
         pending: Vec<DequeuedEvent>,
@@ -3909,20 +4558,20 @@ enum V1PumpCommand {
 
 impl<'a> EventHold<'a> {
     fn take(inner: &'a SessionInner) -> AcpResult<Self> {
-        let mut active = inner.v1_active.lock().expect("v1 active");
-        if active.is_some() {
+        let mut active = inner.v1_active.lock();
+        if active.sender.is_some() {
             return Err(ProtocolError::invalid_request(
                 "session event turn already active",
             ));
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        *active = Some(tx);
         let pump = inner
             .v1_pump_tx
             .lock()
             .expect("v1 pump")
             .clone()
             .ok_or_else(|| ProtocolError::internal("session consumer unavailable"))?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        active.sender = Some(tx);
         Ok(Self {
             slot: &inner.v1_active,
             rx: Some(rx),
@@ -3968,7 +4617,10 @@ impl<'a> EventHold<'a> {
             .map_err(|_| ProtocolError::internal("event release was not confirmed"))
     }
 
-    async fn detach_after_written(&mut self) -> AcpResult<()> {
+    async fn detach_after_written(
+        &mut self,
+        #[cfg(test)] probe: Option<receipt_owner_tests::V1DetachHandoffProbe>,
+    ) -> AcpResult<()> {
         let Some(rx) = self.rx.take() else {
             return Ok(());
         };
@@ -3977,18 +4629,44 @@ impl<'a> EventHold<'a> {
             return Err(ProtocolError::internal("event consumer unavailable"));
         };
         let (done, confirmed) = oneshot::channel();
-        if let Err(error) = pump.send(V1PumpCommand::Detach { rx, done }) {
+        #[cfg(test)]
+        let unread;
+        #[cfg(test)]
+        let (committed, probe) = match probe {
+            Some(probe) => (Some(probe.committed), Some(probe.ack)),
+            None => (None, None),
+        };
+        let sent = {
+            let mut active = self.slot.lock();
+            #[cfg(test)]
+            {
+                unread = rx.len();
+            }
+            let sent = pump.send(V1PumpCommand::Detach {
+                rx,
+                done,
+                #[cfg(test)]
+                probe,
+            });
+            if sent.is_ok() {
+                active.sender.take();
+                active.pending_handoffs += 1;
+            }
+            sent
+        };
+        if let Err(error) = sent {
             if let V1PumpCommand::Detach { rx, .. } = error.0 {
                 self.rx = Some(rx);
             }
             self.pump = Some(pump);
             return Err(ProtocolError::internal("event consumer unavailable"));
         }
-        // The pump drains the old receiver only after all transient senders
-        // observe this slot removal. It stays alive until that handoff ends.
-        self.slot.lock().expect("v1 active").take();
         self.detached = true;
         drop(pump);
+        #[cfg(test)]
+        if let Some(committed) = committed {
+            let _ = committed.send(unread);
+        }
         confirmed
             .await
             .map_err(|_| ProtocolError::internal("event consumer handoff unconfirmed"))
@@ -4005,10 +4683,26 @@ impl<'a> EventHold<'a> {
 
 impl Drop for EventHold<'_> {
     fn drop(&mut self) {
-        // Dropping a turn consumer is not an ACK. Read tokens stay with the
-        // receiver; unread envelopes return with their original token intact.
-        if !self.detached {
-            self.slot.lock().expect("v1 active").take();
+        if self.detached {
+            return;
+        }
+        let reserved = {
+            let mut active = self.slot.lock();
+            active.sender.take();
+            // Active sends finish under this gate. The count prevents later
+            // dispatch while the old receiver is drained outside the lock.
+            let reserved = self.failed.is_some()
+                || !self.packets.is_empty()
+                || self.rx.as_ref().is_some_and(|rx| !rx.is_empty());
+            if reserved {
+                active.pending_handoffs += 1;
+            }
+            reserved
+        };
+        if !reserved {
+            // One permit wakes a select whose stop branch had been disabled.
+            self.slot.changed.notify_one();
+            return;
         }
         let mut pending = std::mem::take(&mut self.packets);
         if let Some(mut rx) = self.rx.take() {
@@ -4016,12 +4710,17 @@ impl Drop for EventHold<'_> {
                 pending.push(event);
             }
         }
-        if let Some(pump) = &self.pump {
-            if let Some(tickets) = self.failed.take() {
-                let _ = pump.send(V1PumpCommand::Unconfirmed { tickets, pending });
-            } else if !pending.is_empty() {
-                let _ = pump.send(V1PumpCommand::Returned(pending));
-            }
+        let command = match self.failed.take() {
+            Some(tickets) => V1PumpCommand::Unconfirmed { tickets, pending },
+            None => V1PumpCommand::Returned(pending),
+        };
+        if self
+            .pump
+            .as_ref()
+            .is_none_or(|pump| pump.send(command).is_err())
+        {
+            self.slot.lock().pending_handoffs -= 1;
+            self.slot.changed.notify_one();
         }
     }
 }
@@ -4034,7 +4733,7 @@ struct V2Foreground {
 
 #[cfg(test)]
 #[path = "session_receipt_tests.rs"]
-mod receipt_owner_tests;
+pub(crate) mod receipt_owner_tests;
 
 struct ForegroundShare {
     inner: Arc<SessionInner>,
@@ -4157,7 +4856,18 @@ async fn service_v1_finished_while<F: std::future::Future>(
     }
 }
 
+fn finish_v1_handoff(
+    inner: &SessionInner,
+    returned: &mut VecDeque<DequeuedEvent>,
+    tail_len: usize,
+) {
+    // The newly appended prefix precedes both the selected packet and old tail.
+    returned.rotate_left(tail_len);
+    inner.v1_active.lock().pending_handoffs -= 1;
+}
+
 async fn handle_v1_pump_command(
+    inner: &SessionInner,
     command: V1PumpCommand,
     rx: &mut SessionEventReceiver,
     unconfirmed: &mut Option<Vec<WriteTicket>>,
@@ -4177,47 +4887,36 @@ async fn handle_v1_pump_command(
         }
         V1PumpCommand::Unconfirmed { tickets, pending } => {
             merge_tickets(unconfirmed, tickets);
+            let tail_len = returned.len();
             returned.extend(pending);
+            finish_v1_handoff(inner, returned, tail_len);
             true
         }
         V1PumpCommand::Returned(events) => {
+            let tail_len = returned.len();
             returned.extend(events);
+            finish_v1_handoff(inner, returned, tail_len);
             false
         }
-        V1PumpCommand::Detach { mut rx, done } => {
-            while let Some(event) = rx.recv().await {
+        V1PumpCommand::Detach {
+            rx: mut detached_rx,
+            done,
+            #[cfg(test)]
+            probe,
+        } => {
+            let tail_len = returned.len();
+            while let Some(event) = detached_rx.recv().await {
                 returned.push_back(event);
+            }
+            finish_v1_handoff(inner, returned, tail_len);
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                let (probe, observation) =
+                    probe.observe(rx, returned.iter().take(returned.len() - tail_len));
+                probe.reach(observation).await;
             }
             let _ = done.send(());
             false
-        }
-    }
-}
-
-/// Read every command still queued for this pump. The session sender clone is
-/// dropped first so the channel closes once the turn consumer drops its clone.
-async fn drain_v1_commands(
-    inner: &SessionInner,
-    commands: &mut mpsc::UnboundedReceiver<V1PumpCommand>,
-    unconfirmed: &mut Option<Vec<WriteTicket>>,
-    returned: &mut std::collections::VecDeque<DequeuedEvent>,
-) {
-    inner.v1_pump_tx.lock().expect("v1 pump").take();
-    loop {
-        match commands.recv().await {
-            Some(V1PumpCommand::Finished { .. }) => {}
-            Some(V1PumpCommand::Unconfirmed { tickets, pending }) => {
-                merge_tickets(unconfirmed, tickets);
-                returned.extend(pending);
-            }
-            Some(V1PumpCommand::Returned(events)) => returned.extend(events),
-            Some(V1PumpCommand::Detach { mut rx, done }) => {
-                while let Some(event) = rx.recv().await {
-                    returned.push_back(event);
-                }
-                let _ = done.send(());
-            }
-            None => break,
         }
     }
 }
@@ -4463,17 +5162,19 @@ async fn admit_root_envelope(
                     .fetch_max(source.display_source().history_epoch, Ordering::SeqCst);
             }
         }
-        packet.root_before_assistant = packet
-            .source
-            .as_ref()
-            .and_then(|source| {
-                inner
-                    .root_cursor
-                    .lock()
-                    .expect("root source cursor")
-                    .background_before(source, &packet.event)
-            })
-            .unwrap_or_else(|| inner.history_before_assistant.load(Ordering::SeqCst));
+        if !packet.route_usage_is_sample() {
+            packet.root_before_assistant = packet
+                .source
+                .as_ref()
+                .and_then(|source| {
+                    inner
+                        .root_cursor
+                        .lock()
+                        .expect("root source cursor")
+                        .background_before(source, &packet.event)
+                })
+                .unwrap_or_else(|| inner.history_before_assistant.load(Ordering::SeqCst));
+        }
         packet.root_history_prepared = true;
     }
     if !packet.root_prepared {
@@ -4558,12 +5259,24 @@ async fn admit_root_envelope(
         }
         if packet.root_updates.is_none() {
             let v2 = inner.protocol_v2.load(Ordering::SeqCst);
+            let optimized_terminal = v2
+                && packet.source.is_some()
+                && match &packet.event {
+                    SessionEvent::ToolOutputDelta { name, text, .. } => {
+                        !text.is_empty() && crate::events::is_terminal_tool(name)
+                    }
+                    SessionEvent::ToolOutputBytes { name, bytes, .. } => {
+                        !bytes.is_empty() && crate::events::is_terminal_tool(name)
+                    }
+                    _ => false,
+                };
             let retained = if v2 {
-                inner
-                    .usage_v2
-                    .lock()
-                    .expect("v2 usage")
-                    .retained_output_bound(&packet.event)
+                let usage = inner.usage_v2.lock().expect("v2 usage");
+                if optimized_terminal {
+                    usage.retained_root_output_bound(&packet.event)
+                } else {
+                    usage.retained_output_bound(&packet.event)
+                }
             } else if matches!(&packet.event, SessionEvent::CompactionFinished { .. }) {
                 inner.usage.lock().expect("usage").retained_bytes()
             } else {
@@ -4580,7 +5293,7 @@ async fn admit_root_envelope(
             } else {
                 0
             };
-            let bound = crate::subagents::event_allocation_bound(
+            let mut bound = crate::subagents::event_allocation_bound(
                 &packet.event,
                 inner.links.content_budget.snapshot().max_bytes,
             )
@@ -4588,42 +5301,67 @@ async fn admit_root_envelope(
             .saturating_add(retained.saturating_mul(4))
             .saturating_add(8192)
             .saturating_add(display_bytes.saturating_mul(8));
+            if optimized_terminal {
+                // Root cursor validation binds the frozen source to this
+                // session. Count the ID and derived terminal IDs for the
+                // simultaneous SDK objects and retained JSON values.
+                let limit = inner.links.content_budget.snapshot().max_bytes;
+                let session_id = &inner.owner.execution.session_id;
+                bound = bound.saturating_add(
+                    chat::projection_value_bound(session_id, limit).saturating_mul(6),
+                );
+                if let SessionEvent::ToolOutputDelta { call_id, .. }
+                | SessionEvent::ToolOutputBytes { call_id, .. } = &packet.event
+                {
+                    bound = bound.saturating_add(
+                        chat::projection_value_bound(call_id, limit)
+                            .saturating_add("agent-owned:".len())
+                            .saturating_mul(4),
+                    );
+                }
+            }
             // SDK DTOs, serialization and the retained JSON coexist at peak.
             let owner = root_buffer_owner(inner, bound)?;
             let translated = if v2 {
                 let mut translator = inner.usage_v2.lock().expect("v2 usage");
                 translator.prepare_translation(&packet.event)?;
-                translator
-                    .translate_prepared(&packet.event)
-                    .and_then(|updates| {
-                        updates
-                            .into_iter()
-                            .map(|update| {
-                                serde_json::to_value(v2::UpdateSessionNotification::new(
-                                    inner.handle.session_id(),
-                                    update,
-                                ))
-                                .map_err(|error| ProtocolError::internal(error.to_string()))
-                            })
-                            .collect::<AcpResult<Vec<_>>>()
-                    })
+                let updates = if let Some(origin) = packet.usage_origin() {
+                    translator.prepare_route_usage(&packet.event, origin)
+                } else {
+                    translator.translate_prepared(&packet.event)
+                };
+                updates.and_then(|updates| {
+                    updates
+                        .into_iter()
+                        .map(|update| {
+                            serde_json::to_value(v2::UpdateSessionNotification::new(
+                                inner.handle.session_id(),
+                                update,
+                            ))
+                            .map_err(|error| ProtocolError::internal(error.to_string()))
+                        })
+                        .collect::<AcpResult<Vec<_>>>()
+                })
             } else {
                 let mut translator = inner.usage.lock().expect("usage");
                 translator.prepare_translation(&packet.event)?;
-                translator
-                    .translate_prepared(&packet.event)
-                    .and_then(|updates| {
-                        updates
-                            .into_iter()
-                            .map(|update| {
-                                serde_json::to_value(v1::SessionNotification::new(
-                                    v1::SessionId::new(inner.handle.session_id()),
-                                    update,
-                                ))
-                                .map_err(|error| ProtocolError::internal(error.to_string()))
-                            })
-                            .collect::<AcpResult<Vec<_>>>()
-                    })
+                let updates = if let Some(origin) = packet.usage_origin() {
+                    translator.prepare_route_usage(&packet.event, origin)
+                } else {
+                    translator.translate_prepared(&packet.event)
+                };
+                updates.and_then(|updates| {
+                    updates
+                        .into_iter()
+                        .map(|update| {
+                            serde_json::to_value(v1::SessionNotification::new(
+                                v1::SessionId::new(inner.handle.session_id()),
+                                update,
+                            ))
+                            .map_err(|error| ProtocolError::internal(error.to_string()))
+                        })
+                        .collect::<AcpResult<Vec<_>>>()
+                })
             };
             let updates = match translated {
                 Ok(updates) => updates,
@@ -4669,8 +5407,14 @@ async fn admit_root_envelope(
                         .map(|row| json_storage(&row.params))
                         .sum::<usize>(),
                 );
-            packet.root_updates = Some(root_buffer(rows, owner, bytes));
+            let prepared = root_buffer(rows, owner, bytes);
+            if packet.usage_origin().is_some() {
+                packet.mark_route_usage_prepared(v2);
+            }
+            packet.root_updates = Some(prepared);
         }
+        let before_assistant =
+            (!packet.route_usage_is_sample()).then_some(packet.root_before_assistant);
         let updates = packet.root_updates.as_mut().expect("prepared root updates");
         while let Some(update) = updates.value.front_mut() {
             if update.journal.is_none() {
@@ -4680,14 +5424,18 @@ async fn admit_root_envelope(
                 );
                 let v2 = inner.protocol_v2.load(Ordering::SeqCst);
                 if v2 && update.params["update"]["sessionUpdate"] == "plan_update" {
-                    update.params["update"]["plan"]["planId"] = serde_json::json!(
-                        crate::projection::plan_identity(&inner.handle.session_path(), epoch)?
-                    );
+                    update.params["update"]["plan"]["planId"] =
+                        serde_json::json!(crate::projection::plan_identity(
+                            &inner.handle.session_path(),
+                            epoch,
+                            &inner.links.content_budget
+                        )?);
                 }
                 let plan = if !v2 && update.params["update"]["sessionUpdate"] == "plan" {
                     Some(crate::projection::plan_identity(
                         &inner.handle.session_path(),
                         epoch,
+                        &inner.links.content_budget,
                     )?)
                 } else {
                     None
@@ -4718,7 +5466,7 @@ async fn admit_root_envelope(
                     display,
                     &update.params["update"],
                     packet.source.as_deref(),
-                    Some(packet.root_before_assistant),
+                    before_assistant,
                 )?);
             }
             // Standard v1 prompts are already displayed by the client. A
@@ -4781,6 +5529,24 @@ async fn admit_root_envelope(
             .lock()
             .expect("neutral compaction")
             .remove(id);
+    }
+    // Keep the tentative state on the original packet through retries. It is
+    // committed only after its output and pending journal have been admitted.
+    if let Some(v2) = packet.prepared_route_is_v2() {
+        let origin = packet.usage_origin().expect("validated route usage origin");
+        if v2 {
+            inner
+                .usage_v2
+                .lock()
+                .expect("v2 usage")
+                .commit_route_usage(&packet.event, origin);
+        } else {
+            inner
+                .usage
+                .lock()
+                .expect("usage")
+                .commit_route_usage(&packet.event, origin);
+        }
     }
     {
         let mut cursor = inner.root_cursor.lock().expect("root source cursor");
@@ -4859,7 +5625,8 @@ fn emit_v2(
     if params["update"]["sessionUpdate"] == "plan_update" {
         params["update"]["plan"]["planId"] = serde_json::json!(crate::projection::plan_identity(
             &inner.handle.session_path(),
-            inner.history_epoch.load(Ordering::SeqCst)
+            inner.history_epoch.load(Ordering::SeqCst),
+            &inner.links.content_budget,
         )?);
     }
     let display_id = params["update"]["messageId"].as_str().map(str::to_string);
@@ -4926,10 +5693,15 @@ fn classify_stop(
 #[async_trait]
 impl OwnedResource for SessionCell {
     async fn cleanup(&mut self) -> Result<(), ResourceCleanupError> {
-        self.close()
+        self.close_for_resource()
             .await
             .map(|_| ())
-            .map_err(|error| ResourceCleanupError::new(ResourceId::raw_zero(), error.message))
+            .map_err(|error| match error {
+                CloseWaitError::Deadline(error) => ResourceCleanupError::unconfirmed(error.message),
+                CloseWaitError::Other(error) => {
+                    ResourceCleanupError::new(ResourceId::raw_zero(), error.message)
+                }
+            })
     }
 }
 
@@ -5183,7 +5955,7 @@ fn bind_neutral(entry: &PendingNeutral, binding: &RootBinding) -> AcpResult<()> 
         _ => {
             return Err(ProtocolError::internal(
                 "compaction recovery source mismatch",
-            ))
+            ));
         }
     }
     Ok(())
@@ -5600,7 +6372,7 @@ async fn commit_root_fallbacks(
                     std::task::Poll::Ready(Err(_)) => {
                         return std::task::Poll::Ready(Err(ProtocolError::internal(
                             "compaction fallback commit failed",
-                        )))
+                        )));
                     }
                     std::task::Poll::Ready(Ok(receipt)) => {
                         // This actual actor-selected occurrence also advances

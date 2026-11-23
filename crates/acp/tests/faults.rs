@@ -272,7 +272,7 @@ async fn review_disabled_provider_keeps_the_turn_snapshot() {
         .await
         .expect("provider/b is selectable before it is disabled");
     assert_eq!(
-        written_routes(&path).last().map(Clone::clone),
+        written_routes(&path).last().cloned(),
         Some(("provider/b".to_string(), "other/model".to_string())),
         "provider/b must be the route that was selected"
     );

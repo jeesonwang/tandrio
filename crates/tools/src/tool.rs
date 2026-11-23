@@ -335,23 +335,25 @@ impl ToolContext {
         }
     }
 
-    fn check_read_path(&self, path: &Path) -> Result<(), BackendError> {
+    fn check_read_path(&self, path: &Path) -> Result<(), Box<BackendError>> {
         if self.cancel.is_cancelled() {
-            return Err(BackendError::cancelled());
+            return Err(Box::new(BackendError::cancelled()));
         }
         if self
             .read_guard
             .as_ref()
             .is_some_and(|guard| guard.blocks_read(path, &self.read_phase))
         {
-            return Err(BackendError::denied("read denied by permission policy"));
+            return Err(Box::new(BackendError::denied(
+                "read denied by permission policy",
+            )));
         }
         Ok(())
     }
 
-    fn check_write_path(&self, path: &Path) -> Result<(), BackendError> {
+    fn check_write_path(&self, path: &Path) -> Result<(), Box<BackendError>> {
         if self.cancel.is_cancelled() {
-            return Err(BackendError::cancelled_before_start());
+            return Err(Box::new(BackendError::cancelled_before_start()));
         }
         if let Some(guard) = &self.write_guard {
             guard.check(path).map_err(BackendError::denied)?;
@@ -363,7 +365,7 @@ impl ToolContext {
         &self,
         path: &Path,
         authority: &str,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(), Box<BackendError>> {
         if matches!(authority, "local" | "native") {
             return Ok(());
         }
@@ -375,7 +377,9 @@ impl ToolContext {
                     .iter()
                     .any(|root| logical.starts_with(root))
             {
-                return Err(BackendError::denied("path is outside authorized workspace"));
+                return Err(Box::new(BackendError::denied(
+                    "path is outside authorized workspace",
+                )));
             }
         }
         Ok(())
@@ -388,25 +392,29 @@ impl ToolContext {
         requested: &Path,
         identity: &PathIdentity,
         authority: &str,
-    ) -> Result<(), BackendError> {
+    ) -> Result<(), Box<BackendError>> {
         if identity.authority != authority {
-            return Err(BackendError::denied("workspace backend authority mismatch"));
+            return Err(Box::new(BackendError::denied(
+                "workspace backend authority mismatch",
+            )));
         }
         if let Some(workspace) = &self.workspace {
             let local_alias = matches!(authority, "local" | "native")
                 && matches!(workspace.namespace(), "local" | "native")
                 && matches!(identity.namespace.as_str(), "local" | "native");
             if !local_alias && identity.namespace != workspace.namespace() {
-                return Err(BackendError::denied("workspace backend namespace mismatch"));
+                return Err(Box::new(BackendError::denied(
+                    "workspace backend namespace mismatch",
+                )));
             }
         }
         if authority != "local" && authority != "native" {
             let expected = crate::paths::logical_workspace_path(&self.cwd, requested);
             if !expected.is_absolute() || identity.logical_path.as_os_str() != expected.as_os_str()
             {
-                return Err(BackendError::denied(
+                return Err(Box::new(BackendError::denied(
                     "remote workspace path identity mismatch",
-                ));
+                )));
             }
         }
         Ok(())
@@ -569,13 +577,15 @@ impl LocalToolFiles {
         }
     }
 
-    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, BackendError> {
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>, Box<BackendError>> {
         if self
             .read_guard
             .as_ref()
             .is_some_and(|guard| guard.blocks_read(path, &self.phase))
         {
-            return Err(BackendError::denied("read denied by permission policy"));
+            return Err(Box::new(BackendError::denied(
+                "read denied by permission policy",
+            )));
         }
         let mut file = self.open_read(path).map_err(map_local_io)?;
         let mut buf = Vec::new();
@@ -583,7 +593,7 @@ impl LocalToolFiles {
         Ok(buf)
     }
 
-    fn snapshot(&self, path: &Path) -> Result<TextSnapshot, BackendError> {
+    fn snapshot(&self, path: &Path) -> Result<TextSnapshot, Box<BackendError>> {
         match self.read_bytes(path) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes)
@@ -674,6 +684,7 @@ impl FileBackend for LocalToolFiles {
             return Err(BackendError::cancelled());
         }
         self.snapshot(&path.logical_path)
+            .map_err(BackendError::from)
     }
 
     async fn read_binary(
@@ -685,6 +696,7 @@ impl FileBackend for LocalToolFiles {
             return Err(BackendError::cancelled());
         }
         self.read_bytes(&path.logical_path)
+            .map_err(BackendError::from)
     }
 
     async fn list_dir(

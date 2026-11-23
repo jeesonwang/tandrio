@@ -422,6 +422,54 @@ fn install_cleanup_gate(
     (lease, gate, attempts)
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sdk_delete_retries_after_staging_hands_off_image_cleanup() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let (mut rig, factory) = fault_rig(flavor).await;
+        let source = rig.open_session().await;
+        let handle = factory.handle(0);
+        let path = handle.session_path();
+        let budget = protocol::ContentBudget::new(1, 32 * 1024);
+        let mut images = chat::StagedImages::new(handle.image_store().unwrap())
+            .with_cleanup_budget(budget.clone());
+        let image = images
+            .store(&protocol::FittedImage {
+                bytes: b"image fixture".to_vec(),
+                mime: "image/png",
+                width: 1,
+                height: 1,
+                decoded_width: 1,
+                decoded_height: 1,
+            })
+            .unwrap();
+        let alias = image.with_extension("retained");
+        std::fs::hard_link(&image, &alias).unwrap();
+
+        let result = rig
+            .call("session/delete", json!({"sessionId": source}))
+            .await;
+        assert_code(&result, -32603);
+        assert!(rig.gateway().lifecycle().contains(&source));
+        assert!(path.is_file());
+        assert!(!chat::session_deletion_pending(&path));
+        assert!(image.is_file());
+        assert!(images.reclaim().is_err());
+        assert!(alias.is_file());
+        assert_ne!(budget.snapshot().bytes, 0);
+
+        let result = rig
+            .call("session/delete", json!({"sessionId": source}))
+            .await;
+        assert!(result["result"].is_object());
+        assert!(!rig.gateway().lifecycle().contains(&source));
+        assert!(!path.exists());
+        assert!(!alias.exists());
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert!(chat::SessionWriteLease::acquire(&path).is_ok());
+    }
+}
+
 // Removing the live entry before resource cleanup succeeds breaks both intent
 // recovery and the explicit retry of an unconfirmed resource.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

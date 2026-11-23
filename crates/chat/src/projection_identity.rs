@@ -200,7 +200,12 @@ pub(crate) fn read(
         let reader = BufReader::with_capacity(BUFFER, &mut limited);
         let mut records = serde_json::Deserializer::from_reader(reader).into_iter::<IdentityLine>();
         let header = records.next().transpose()?.ok_or_else(invalid)?;
-        if header.schema_version != Some(1) {
+        if !matches!(
+            header.schema_version,
+            Some(
+                crate::projection::LEGACY_SCHEMA_VERSION | crate::projection::PACKED_SCHEMA_VERSION
+            )
+        ) {
             return Err(invalid());
         }
         for row in records {

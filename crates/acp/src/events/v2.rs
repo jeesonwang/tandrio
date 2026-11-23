@@ -162,14 +162,14 @@ pub(crate) fn retained_growth(event: &SessionEvent) -> Option<usize> {
                 SessionEvent::ToolOutputBytes { bytes, .. } => bytes.len(),
                 _ => text.len(),
             };
-            // terminals key/value, logs key/display id; private log and chunk
-            // each own the new text, with a new Vec slot for the chunk.
+            // Terminals key/value, logs key/display id, and capacity for the
+            // log bytes and chunk boundary.
             hash_entry
                 .saturating_mul(2)
                 .saturating_add(call_id.len().saturating_mul(4))
                 .saturating_add("agent-owned:".len().saturating_mul(2))
                 .saturating_add(terminal_bytes.max(8).saturating_mul(2))
-                .saturating_add(4 * std::mem::size_of::<Vec<u8>>())
+                .saturating_add(4 * std::mem::size_of::<usize>())
                 .saturating_add(std::mem::size_of::<crate::client_terminal::TerminalDisplay>())
         }
         SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => {
@@ -278,6 +278,20 @@ impl V2Events {
         }
     }
 
+    /// Root conversion funds this snapshot four times. Child conversion uses
+    /// `retained_output_bound` because it has a different ownership peak.
+    pub(crate) fn retained_root_output_bound(&self, event: &SessionEvent) -> usize {
+        match event {
+            SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolOutputBytes { call_id, .. } => {
+                self.logs.get(call_id).map_or(0, |log| {
+                    log.snapshot_bytes().len().div_ceil(3).saturating_mul(4)
+                })
+            }
+            _ => self.retained_output_bound(event),
+        }
+    }
+
     pub(crate) fn set_cwd(&mut self, cwd: PathBuf) {
         self.cwd = cwd;
     }
@@ -292,6 +306,54 @@ impl V2Events {
 
     pub(crate) fn compaction_is_terminal(&self, id: &str) -> bool {
         self.compaction.is_terminal(id)
+    }
+
+    pub(crate) fn prepare_route_usage(
+        &self,
+        event: &SessionEvent,
+        origin: shell::session::RouteUsageOrigin,
+    ) -> AcpResult<Vec<v2::SessionUpdate>> {
+        let mut next = self.usage;
+        let pair = match (event, origin) {
+            (
+                SessionEvent::ModelWindows { context_window, .. },
+                shell::session::RouteUsageOrigin::Window,
+            ) => {
+                next.observe_route_window(*context_window);
+                None
+            }
+            (
+                SessionEvent::Usage { used_tokens },
+                shell::session::RouteUsageOrigin::Usage { context_window },
+            ) => Some(next.observe_route_used(*used_tokens, context_window)),
+            _ => return Err(ProtocolError::internal("route usage origin mismatch")),
+        };
+        Ok(usage_record(pair))
+    }
+
+    pub(crate) fn commit_route_usage(
+        &mut self,
+        event: &SessionEvent,
+        origin: shell::session::RouteUsageOrigin,
+    ) {
+        match (event, origin) {
+            (
+                SessionEvent::ModelWindows { context_window, .. },
+                shell::session::RouteUsageOrigin::Window,
+            ) => self.usage.observe_route_window(*context_window),
+            (
+                SessionEvent::Usage { used_tokens },
+                shell::session::RouteUsageOrigin::Usage { context_window },
+            ) => {
+                self.usage.observe_route_used(*used_tokens, context_window);
+            }
+            _ => unreachable!("validated route usage origin"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usage_snapshot(&self) -> UsagePair {
+        self.usage
     }
 
     pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
@@ -430,9 +492,12 @@ impl V2Events {
                     let display = self.logs.entry(call_id.clone()).or_insert_with(|| {
                         crate::client_terminal::TerminalDisplay::agent_owned(terminal_id.clone())
                     });
-                    if let Some(chunk) = display.append_private(terminal_bytes) {
+                    if display.record_private(terminal_bytes) {
                         updates.push(v2::SessionUpdate::TerminalOutputChunk(
-                            v2::TerminalOutputChunk::new(terminal_id.clone(), encode_bytes(&chunk)),
+                            v2::TerminalOutputChunk::new(
+                                terminal_id.clone(),
+                                encode_bytes(terminal_bytes),
+                            ),
                         ));
                         updates.push(v2::SessionUpdate::TerminalUpdate(
                             v2::TerminalUpdate::new(terminal_id).output(v2::TerminalOutput::new(
@@ -857,7 +922,7 @@ fn encode_bytes(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn is_terminal_tool(name: &str) -> bool {
+pub(crate) fn is_terminal_tool(name: &str) -> bool {
     matches!(name, "bash" | "get_task_output" | "kill_task")
 }
 
@@ -1176,6 +1241,43 @@ fn error_stop(message: &str) -> v2::StopReason {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn child_terminal_bound_covers_live_dto_and_json_snapshot() {
+        use super::*;
+        let mut events = V2Events::default();
+        let initial = SessionEvent::ToolOutputBytes {
+            call_id: "child-terminal".into(),
+            name: "bash".into(),
+            text: "x".repeat(8192),
+            bytes: vec![0xff; 8192],
+        };
+        events.translate(&initial).unwrap();
+        let suffix = SessionEvent::ToolOutputBytes {
+            call_id: "child-terminal".into(),
+            name: "bash".into(),
+            text: "y".into(),
+            bytes: vec![1],
+        };
+        let child_bound = events.retained_output_bound(&suffix);
+        let dto = events.translate(&suffix).unwrap();
+        let json = serde_json::to_value(&dto).unwrap();
+        let snapshot = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|update| {
+                (update["sessionUpdate"] == "terminal_update")
+                    .then(|| update["output"]["data"].as_str())
+                    .flatten()
+            })
+            .unwrap();
+        assert!(
+            child_bound >= snapshot.len() * 2,
+            "child transaction must fund simultaneous DTO and JSON snapshots"
+        );
+        assert!(!dto.is_empty());
+    }
+
     #[test]
     fn reported_unstarted_failure_never_closes_an_active_turn() {
         use super::*;

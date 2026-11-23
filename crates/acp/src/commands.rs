@@ -437,7 +437,7 @@ impl CommandExecutor {
         let submitted = cell.handle().submit_mcp_reconnect(server.clone());
         match submitted.completion.await {
             Ok(Ok(())) => Ok(done(format!("reconnected {server}"))),
-            Ok(Err(error)) => Err(ProtocolError::invalid_request(error)),
+            Ok(Err(error)) => Err(extension_operation_error(error)),
             Err(_) => Err(ProtocolError::internal("session actor closed")),
         }
     }
@@ -446,7 +446,7 @@ impl CommandExecutor {
         let submitted = cell.handle().submit_skills_reload();
         match submitted.completion.await {
             Ok(Ok(())) => Ok(done("skills reloaded".into())),
-            Ok(Err(error)) => Err(ProtocolError::invalid_request(error)),
+            Ok(Err(error)) => Err(extension_operation_error(error)),
             Err(_) => Err(ProtocolError::internal("session actor closed")),
         }
     }
@@ -564,6 +564,14 @@ fn record(text: String, after_flush: Option<DeferredCommandAction>) -> CommandRe
             payload: json!({"text": text}),
         }],
         after_flush,
+    }
+}
+
+fn extension_operation_error(error: String) -> ProtocolError {
+    if error == "cancelled" {
+        ProtocolError::new(ProtocolError::REQUEST_CANCELLED, error)
+    } else {
+        ProtocolError::invalid_request(error)
     }
 }
 

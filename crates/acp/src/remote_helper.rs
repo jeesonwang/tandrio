@@ -151,6 +151,7 @@ impl CommandHandle for RemoteHandle {
             stderr: 0,
         });
         output_from_helper(self.shared.helper.output(&job, requested).await?, cursor)
+            .map_err(BackendError::io)
     }
 
     async fn wait(&self) -> BackendResult<CommandExit> {
@@ -563,6 +564,56 @@ mod tests {
             assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
             assert!(helper.kills.load(Ordering::SeqCst) >= 1);
         }
+    }
+
+    #[tokio::test]
+    async fn missing_snapshot_preserves_error_and_live_owner() {
+        let helper = Arc::new(HeldHelper {
+            hold_prepare: false,
+            hold_start: false,
+            entered: Notify::new(),
+            resume: Notify::new(),
+            starts: AtomicUsize::new(0),
+            kills: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
+            killed: AtomicBool::new(false),
+        });
+        let registry = ResourceRegistry::new(
+            crate::transport::ConnectionId::fresh(),
+            CancellationToken::new(),
+        );
+        let backend = RemoteHelperBackend::new(
+            helper.clone(),
+            registry.clone(),
+            None,
+            Duration::from_secs(5),
+        );
+        let handle = backend
+            .spawn(spec(), CancellationToken::new())
+            .await
+            .unwrap();
+        let error = handle.output(None).await.unwrap_err();
+        assert_eq!(error, BackendError::io("helper snapshot unavailable"));
+        assert_eq!(registry.live_count(), 1);
+        assert_eq!(helper.kills.load(Ordering::SeqCst), 0);
+        assert_eq!(helper.releases.load(Ordering::SeqCst), 0);
+        let cursor = OutputCursor {
+            stdout: 7,
+            stderr: 11,
+        };
+        let chunk = handle.output(Some(cursor)).await.unwrap();
+        assert_eq!(chunk.cursor, cursor);
+        assert_eq!(chunk.view, tools::OutputView::Chunk);
+        handle.release().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while registry.live_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("release must actually retire the owner");
+        assert_eq!(registry.live_count(), 0);
+        assert_eq!(helper.releases.load(Ordering::SeqCst), 1);
     }
 
     #[test]

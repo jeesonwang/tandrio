@@ -498,6 +498,7 @@ impl RewindTransaction {
             self.journal.conversation_backup.as_deref(),
             &self.journal.conversation_tmp,
         ) {
+            persist::recover_history_stage(&self.journal.session_path)?;
             restore_session_artifact(
                 self.journal.session_path.clone(),
                 self.journal.conversation_backup.as_deref(),

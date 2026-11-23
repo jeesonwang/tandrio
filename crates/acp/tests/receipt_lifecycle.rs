@@ -1172,7 +1172,7 @@ async fn same_batch_close(version: ProtocolFlavor, fail: bool) {
         rig.gateway_ticket_flush(close_ticket)
     );
     tokio::time::timeout(Duration::from_secs(3), async {
-        while cell.is_busy() || rig.content_bytes() != 0 {
+        while cell.is_busy() || rig.content_bytes() != rig.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })

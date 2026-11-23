@@ -145,6 +145,8 @@ struct ForkCopyPlan {
     nodes: BTreeMap<PathBuf, ForkNativeIdentity>,
     turns: BTreeMap<PathBuf, BTreeMap<String, String>>,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
+    _projection_turns: Option<protocol::ContentReservation>,
+    projection_output: std::sync::Mutex<Option<protocol::ContentReservation>>,
 }
 impl ForkCopyPlan {
     fn new(
@@ -210,15 +212,22 @@ impl ForkCopyPlan {
         add(&mut nodes, source, target, None, tree)?;
         let mut turns = BTreeMap::<PathBuf, BTreeMap<String, String>>::new();
         let mut epochs = BTreeMap::new();
+        let mut projection_turns = budget
+            .as_ref()
+            .map(|budget| {
+                budget
+                    .try_reserve(0, 0)
+                    .map_err(|_| ChatError::ContentBudgetExceeded)
+            })
+            .transpose()?;
         for path in nodes.keys() {
             let epoch = crate::usage::read_meta(&crate::usage::meta_path_for(path))?
                 .map_or(0, |meta| meta.history_epoch);
             epochs.insert(path.clone(), epoch);
             let own = turns.entry(path.clone()).or_default();
-            for line in crate::ProjectionJournal::open(path)?
-                .transaction_snapshot()?
-                .1
-            {
+            let snapshot = crate::ProjectionJournal::open(path)?
+                .transaction_snapshot_with_budget(budget.as_ref())?;
+            for line in snapshot.lines {
                 let source = match line {
                     crate::projection::JournalLine::Reserve { source, .. }
                     | crate::projection::JournalLine::Record { source, .. } => source,
@@ -226,7 +235,24 @@ impl ForkCopyPlan {
                 };
                 if source.history_epoch == epoch {
                     if let Some(turn) = source.owner.turn_id {
-                        own.entry(turn).or_insert_with(new_display_id);
+                        if let std::collections::btree_map::Entry::Vacant(entry) = own.entry(turn) {
+                            if let (Some(budget), Some(hold)) = (&budget, &mut projection_turns) {
+                                // The key moves out of the snapshot and can be
+                                // cloned into the child-agent plan. Pay both
+                                // keys, values and two sparse map nodes first.
+                                let bytes = entry
+                                    .key()
+                                    .capacity()
+                                    .saturating_mul(2)
+                                    .saturating_add(2048);
+                                let mut extra = budget
+                                    .try_reserve(0, bytes)
+                                    .map_err(|_| ChatError::ContentBudgetExceeded)?;
+                                hold.merge_same_owner(&mut extra)
+                                    .map_err(|_| ChatError::ContentBudgetExceeded)?;
+                            }
+                            entry.insert(new_display_id());
+                        }
                     }
                 }
             }
@@ -313,8 +339,55 @@ impl ForkCopyPlan {
             budget,
             agents,
             epochs,
+            _projection_turns: projection_turns,
+            projection_output: std::sync::Mutex::new(None),
         })
     }
+    fn retain_projection_output(&self, mut work: protocol::ContentReservation) -> ChatResult<()> {
+        let mut credit = self
+            .projection_output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(existing) = &mut *credit {
+            existing
+                .merge_same_owner(&mut work)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        } else {
+            *credit = Some(work);
+        }
+        Ok(())
+    }
+
+    fn take_output_credit(
+        &self,
+        budget: &std::sync::Arc<protocol::ContentBudget>,
+        bytes: usize,
+    ) -> ChatResult<protocol::ContentReservation> {
+        let existing = self
+            .projection_output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let Some(mut hold) = existing else {
+            return budget
+                .try_reserve(0, bytes)
+                .map_err(|_| ChatError::ContentBudgetExceeded);
+        };
+        if hold.bytes() < bytes {
+            let mut extra = budget
+                .try_reserve(0, bytes - hold.bytes())
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+            hold.merge_same_owner(&mut extra)
+                .map_err(|_| ChatError::ContentBudgetExceeded)?;
+        } else {
+            drop(
+                hold.split(0, hold.bytes() - bytes)
+                    .map_err(|_| ChatError::ContentBudgetExceeded)?,
+            );
+        }
+        Ok(hold)
+    }
+
     fn agent(&self, parent: &Path, id: &str) -> Option<String> {
         self.agents
             .get(&(parent.into(), id.into()))
@@ -394,7 +467,8 @@ impl SessionTransactions {
         let mut guards = Vec::new();
         for artifact in [
             path.to_path_buf(),
-            crate::projection::projection_path(path),
+            // Projection rows are funded from the actual bytes at both fork
+            // reads, rather than keeping a second raw-file parse reservation.
             identity_path(path),
             crate::usage::meta_path_for(path),
             crate::persist::rewind_history_path(path),
@@ -733,7 +807,8 @@ impl SessionTransactions {
                 let mut bytes=0usize;
                 for (key,value) in &identity_map {bytes=bytes.saturating_add(crate::projection::allocation_bound(&(key,value),budget.snapshot().max_bytes));}
                 for node in plan.nodes.values(){bytes=bytes.saturating_add(crate::projection::allocation_bound(node,budget.snapshot().max_bytes));}
-                output_content=Some(budget.try_reserve(0,bytes).map_err(|_|ChatError::ContentBudgetExceeded)?);
+                for (key,value) in display_ids.iter().chain(child_ids.iter()) {bytes=bytes.saturating_add(crate::projection::allocation_bound(&(key,value),budget.snapshot().max_bytes));}
+                output_content=Some(plan.take_output_credit(budget,bytes)?);
             }
             let native_sessions=plan.nodes.values().cloned().collect::<Vec<_>>();
             let manifest=serde_json::json!({"version":1,"nativeSessions":native_sessions,"identities":identity_map.iter().collect::<Vec<_>>()});
@@ -937,14 +1012,18 @@ pub(crate) fn check_session_admission(path: &Path) -> ChatResult<()> {
     }
     Ok(())
 }
-pub(crate) fn prepare_owned_delete(lease: &SessionWriteLease) -> ChatResult<()> {
+pub(crate) fn prepare_owned_delete(lease: &SessionWriteLease) -> (ChatResult<()>, bool) {
     let path = lease.session_path();
-    let id = path
-        .file_stem()
-        .and_then(|id| id.to_str())
-        .ok_or_else(|| invalid("invalid session identity"))?;
-    valid_id(id)?;
-    write_intent(path, "delete", id)
+    let mut published = false;
+    let result = (|| {
+        let id = path
+            .file_stem()
+            .and_then(|id| id.to_str())
+            .ok_or_else(|| invalid("invalid session identity"))?;
+        valid_id(id)?;
+        write_intent_scoped_observed(path, "delete", id, None, &mut published)
+    })();
+    (result, published)
 }
 pub(crate) fn identity_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(
@@ -984,6 +1063,16 @@ fn write_intent_scoped(
     id: &str,
     namespace: Option<String>,
 ) -> ChatResult<()> {
+    write_intent_scoped_observed(path, kind, id, namespace, &mut false)
+}
+
+fn write_intent_scoped_observed(
+    path: &Path,
+    kind: &str,
+    id: &str,
+    namespace: Option<String>,
+    published: &mut bool,
+) -> ChatResult<()> {
     let intent = Intent {
         version: 1,
         kind: kind.into(),
@@ -1000,6 +1089,11 @@ fn write_intent_scoped(
     let bytes = serde_json::to_vec(&intent)?;
     write_private_file(&temp, &bytes)?;
     std::fs::rename(&temp, &destination)?;
+    *published = true;
+    #[cfg(test)]
+    if crate::persist::fault::take_fail_parent_sync(&destination) {
+        return Err(std::io::Error::other("injected parent directory sync failure").into());
+    }
     sync_parent(&destination)
 }
 fn read_intent(path: &Path) -> ChatResult<Intent> {
@@ -1103,7 +1197,10 @@ fn new_child_id() -> String {
 
 // These are schema positions, never recursive searches by key name. Unknown
 // updates, future private envelopes, content blocks and _meta remain opaque.
-fn update_schema(payload: &serde_json::Value) -> Option<(u64, &str)> {
+fn update_schema(payload: &serde_json::Value, packed: bool) -> Option<(u64, &str)> {
+    if packed && crate::projection::is_packed_terminal_projection(payload) {
+        return Some((2, "terminal_update"));
+    }
     if payload.get("acpPublic").and_then(|v| v.as_u64()) != Some(1)
         && payload.get("acpChild").and_then(|v| v.as_u64()) != Some(1)
     {
@@ -1191,6 +1288,7 @@ fn collect_projection_ids(
     root: &str,
     displays: &mut BTreeMap<String, String>,
     children: &mut BTreeMap<String, String>,
+    packed: bool,
 ) {
     if let Some(id) = neutral_compaction_id(payload) {
         displays.entry(id.into()).or_insert_with(new_display_id);
@@ -1208,7 +1306,7 @@ fn collect_projection_ids(
             }
         }
     }
-    let Some((flavor, kind)) = update_schema(payload) else {
+    let Some((flavor, kind)) = update_schema(payload, packed) else {
         return;
     };
     if let Some(id) = payload.get("displayId").and_then(|v| v.as_str()) {
@@ -1258,7 +1356,11 @@ fn rewrite_field(object: &mut serde_json::Value, field: &str, ids: &BTreeMap<Str
         }
     }
 }
-fn rewrite_projection(payload: &mut serde_json::Value, ids: &BTreeMap<String, String>) {
+fn rewrite_projection(
+    payload: &mut serde_json::Value,
+    ids: &BTreeMap<String, String>,
+    packed: bool,
+) {
     if payload.get("neutralCompaction").is_some() {
         if let Some(body) = payload.get_mut("neutralCompaction") {
             rewrite_field(body, "id", ids);
@@ -1272,7 +1374,8 @@ fn rewrite_projection(payload: &mut serde_json::Value, ids: &BTreeMap<String, St
         rewrite_field(payload, "sessionId", ids);
         rewrite_field(payload, "childSessionId", ids);
     }
-    let Some((flavor, kind)) = update_schema(payload).map(|(f, k)| (f, k.to_string())) else {
+    let Some((flavor, kind)) = update_schema(payload, packed).map(|(f, k)| (f, k.to_string()))
+    else {
         return;
     };
     rewrite_field(payload, "displayId", ids);
@@ -1480,7 +1583,7 @@ mod transaction_boundary_tests {
             .await
             .unwrap();
         writer.push_user_message("committed".into()).await.unwrap();
-        drop(writer);
+        writer.shutdown_history().await.unwrap();
         let target = SessionDescriptor {
             session_id: Uuid::now_v7().to_string(),
             workspace,
@@ -1742,7 +1845,39 @@ fn fork_journal(
     use crate::projection::JournalLine;
     use protocol::{DisplaySource, ExecutionOwner};
     let journal = crate::ProjectionJournal::open(source)?;
-    let (header, mut lines) = journal.transaction_snapshot()?;
+    let mut snapshot = journal.transaction_snapshot_with_budget(plan.budget.as_ref())?;
+    let legacy_rows = snapshot.header.packed_legacy_rows;
+    // The budget bound for the actual decoded journal protects that owner.
+    // Fund derived identity maps and writing separately, only while remapping.
+    let remap = plan
+        .budget
+        .as_ref()
+        .map(|budget| {
+            let bound =
+                crate::projection::allocation_bound(&snapshot.lines, budget.snapshot().max_bytes);
+            // The serialized rows include the identity fields, but not the
+            // independently cloned source path in each derived key. Allow
+            // four keys per record plus three per structural field/element
+            // (the counter charges 128 per delimiter), and up to three
+            // display/turn/child keys per native history item.
+            let path_owners = snapshot
+                .lines
+                .len()
+                .saturating_mul(4)
+                .saturating_add((bound / 128).saturating_mul(3))
+                .saturating_add(items.len().saturating_mul(3))
+                .saturating_add(4);
+            let path_bytes = source_path.as_os_str().len().saturating_mul(path_owners);
+            let bytes = bound
+                .saturating_mul(4)
+                .saturating_add(path_bytes)
+                .saturating_add(65536);
+            budget
+                .try_reserve(0, bytes)
+                .map_err(|_| ChatError::ContentBudgetExceeded)
+        })
+        .transpose()?;
+    let lines = &mut snapshot.lines;
     let mut map = BTreeMap::<ForkIdentityKey, String>::new();
     let mut displays = BTreeMap::new();
     let mut children = BTreeMap::new();
@@ -1850,7 +1985,7 @@ fn fork_journal(
             })
             .clone()
     }
-    for line in &lines {
+    for (index, line) in lines.iter().enumerate() {
         let (id, source, payload, display_kind) = match line {
             JournalLine::Unknown(_) => continue,
             JournalLine::Reserve {
@@ -1904,13 +2039,14 @@ fn fork_journal(
         if let Some(payload) = payload {
             let mut ds = BTreeMap::new();
             let mut cs = BTreeMap::new();
-            collect_projection_ids(payload, source_id, &mut ds, &mut cs);
+            let packed = legacy_rows.is_some_and(|boundary| index >= boundary);
+            collect_projection_ids(payload, source_id, &mut ds, &mut cs, packed);
             if let Some(id) = payload["nativeProjection"]["displayId"].as_str() {
                 ds.insert(id.into(), String::new());
             }
             for id in ds.keys() {
                 if source.owner.turn_id.as_deref() == Some(id)
-                    && update_schema(payload).is_some_and(|(_, kind)| {
+                    && update_schema(payload, packed).is_some_and(|(_, kind)| {
                         matches!(
                             kind,
                             "session_message"
@@ -2204,7 +2340,7 @@ fn fork_journal(
             );
         }
     }
-    for line in &mut lines {
+    for (index, line) in lines.iter_mut().enumerate() {
         let (id, source, payload, display_kind) = match line {
             JournalLine::Unknown(_) => continue,
             JournalLine::Reserve {
@@ -2264,7 +2400,8 @@ fn fork_journal(
         }
         scoped.insert(source_id.into(), target_id.into());
         if let Some(payload) = payload {
-            rewrite_projection(payload, &scoped);
+            let packed = legacy_rows.is_some_and(|boundary| index >= boundary);
+            rewrite_projection(payload, &scoped, packed);
             if payload["acpChildAssociation"] == 1 {
                 let old_parent = payload["parentPath"]
                     .as_str()
@@ -2354,7 +2491,7 @@ fn fork_journal(
             *turn = map[&key(source_path, &old_source, ForkIdentityKind::Turn, turn, "")].clone();
         }
     }
-    crate::ProjectionJournal::open(staged)?.write_transaction(&header, &lines)?;
+    crate::ProjectionJournal::open(staged)?.write_transaction(&snapshot.header, &snapshot.lines)?;
     // Compatibility lookups are only supplied for unambiguous literals. The
     // typed map above is the authority for callers handling multiple owners.
     let mut ambiguous = BTreeSet::new();
@@ -2376,6 +2513,9 @@ fn fork_journal(
         } else {
             displays.remove(&id);
         }
+    }
+    if let Some(hold) = remap {
+        plan.retain_projection_output(hold)?;
     }
     Ok((displays, children, map))
 }

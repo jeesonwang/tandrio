@@ -1,16 +1,27 @@
 //! This integration-test binary isolates the allocation witness from other tests.
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 struct Allocator;
 const TOKIO_FILE_CHUNK: usize = 2 * 1024 * 1024;
 static LIVE_CHUNKS: AtomicIsize = AtomicIsize::new(0);
+static WATCH_HISTORY_LOAD: AtomicBool = AtomicBool::new(false);
+static LARGE_LOAD_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+fn observe_load_allocation(size: usize) {
+    if size >= 1024 * 1024 && WATCH_HISTORY_LOAD.load(Ordering::Relaxed) {
+        LARGE_LOAD_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
-        if !pointer.is_null() && layout.size() == TOKIO_FILE_CHUNK {
-            LIVE_CHUNKS.fetch_add(1, Ordering::SeqCst);
+        if !pointer.is_null() {
+            observe_load_allocation(layout.size());
+            if layout.size() == TOKIO_FILE_CHUNK {
+                LIVE_CHUNKS.fetch_add(1, Ordering::SeqCst);
+            }
         }
         pointer
     }
@@ -23,6 +34,7 @@ unsafe impl GlobalAlloc for Allocator {
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let output = unsafe { System.realloc(pointer, layout, size) };
         if !output.is_null() {
+            observe_load_allocation(size);
             if layout.size() == TOKIO_FILE_CHUNK {
                 LIVE_CHUNKS.fetch_sub(1, Ordering::SeqCst);
             }
@@ -42,6 +54,7 @@ async fn actual_file_writer_does_not_retain_an_independent_content_chunk() {
     use chat::{arm_writer_pause_for_test, WriterPause};
     use std::io::Read;
     use std::time::Duration;
+    assert_sidecar_sweep_does_not_read_a_second_full_history().await;
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("history.jsonl");
     let before = LIVE_CHUNKS.load(Ordering::SeqCst);
@@ -175,4 +188,76 @@ async fn actual_file_writer_does_not_retain_an_independent_content_chunk() {
     drop(maximum);
     assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
     eprintln!("actual std File write_all chunk calls: bootstrap={bootstrap_calls}, ordinary={ordinary_calls}, temp={temp_calls}");
+}
+
+async fn assert_sidecar_sweep_does_not_read_a_second_full_history() {
+    use std::io::Write;
+
+    let mut allocations = [0; 2];
+    for (index, torn) in [false, true].into_iter().enumerate() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sweep.jsonl");
+        let chat = chat::ChatStateHandle::spawn(path.clone(), "system".into())
+            .await
+            .unwrap();
+        chat.shutdown_history().await.unwrap();
+        let store = chat::ClientContentStore::open(&path).unwrap();
+        let stage = store
+            .stage(vec![
+                serde_json::json!({"type":"text","text":"local fixture"}),
+            ])
+            .await
+            .unwrap();
+        let prepared = store.publish_ready(stage).await.unwrap();
+        let sidecar = store.resolve(prepared.content_ref()).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // Many short physical lines keep the parser's per-line buffer small.
+        let mut padding = [b' '; 8192];
+        for line in padding.chunks_exact_mut(256) {
+            line[255] = b'\n';
+        }
+        for _ in 0..160 {
+            file.write_all(&padding).unwrap();
+        }
+        if torn {
+            write!(
+                file,
+                "{{\"content_ref\":{:?}",
+                prepared.content_ref().relative_path
+            )
+            .unwrap();
+        }
+        drop(prepared);
+        file.sync_all().unwrap();
+        let expected_len = file.metadata().unwrap().len();
+        assert!(expected_len > 1024 * 1024);
+        drop(file);
+
+        let budget = protocol::ContentBudget::new(16, 64 * 1024);
+        LARGE_LOAD_ALLOCATIONS.store(0, Ordering::SeqCst);
+        WATCH_HISTORY_LOAD.store(true, Ordering::SeqCst);
+        let loaded = chat::ChatStateHandle::load_with_environment_budget(
+            path.clone(),
+            "system".into(),
+            None,
+            Some(budget.clone()),
+        )
+        .await;
+        WATCH_HISTORY_LOAD.store(false, Ordering::SeqCst);
+        allocations[index] = LARGE_LOAD_ALLOCATIONS.load(Ordering::SeqCst);
+        let loaded = loaded.unwrap();
+        assert_eq!(sidecar.is_file(), torn);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), expected_len);
+        loaded.shutdown_history().await.unwrap();
+        drop(loaded);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+    assert_eq!(
+        allocations,
+        [0, 0],
+        "sidecar verification allocated a full transcript"
+    );
 }

@@ -76,6 +76,12 @@ pub(crate) enum ChatCommand {
         item: RouteItem,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    PrepareRouteUsage {
+        item: Option<RouteItem>,
+        decision: oneshot::Receiver<()>,
+        snapshot: oneshot::Sender<ChatResult<(crate::HistorySnapshot, TokenLedger)>>,
+        committed: oneshot::Sender<ChatResult<()>>,
+    },
     PushBatch {
         items: Vec<ConversationItem>,
         reply: oneshot::Sender<ChatResult<()>>,
@@ -205,6 +211,9 @@ pub(crate) enum ChatCommand {
     },
     ModelContextItems {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
+    },
+    ModelContextAndUsage {
+        reply: oneshot::Sender<ChatResult<(crate::HistorySnapshot, TokenLedger)>>,
     },
     ExcludedPromptIndexes {
         reply: oneshot::Sender<ChatResult<BTreeSet<u64>>>,

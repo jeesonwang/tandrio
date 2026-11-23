@@ -108,8 +108,10 @@ async fn ordered_content_roundtrip_and_limits() {
 async fn nested_resource_metadata_uses_the_metadata_budget() {
     let home = tempfile::tempdir().unwrap();
     let store = chat::ClientContentStore::open(&home.path().join("s.jsonl")).unwrap();
-    let mut limits = ServerLimits::default();
-    limits.metadata_bytes = 100;
+    let limits = ServerLimits {
+        metadata_bytes: 100,
+        ..ServerLimits::default()
+    };
     let normalizer = acp::ContentNormalizer::new(
         limits,
         acp::ContentBudget::new(10, 1024 * 1024),
@@ -138,8 +140,10 @@ async fn nested_resource_metadata_uses_the_metadata_budget() {
 async fn text_budget_accepts_exact_boundary() {
     let home = tempfile::tempdir().unwrap();
     let store = chat::ClientContentStore::open(&home.path().join("s.jsonl")).unwrap();
-    let mut limits = ServerLimits::default();
-    limits.text_bytes = 4;
+    let limits = ServerLimits {
+        text_bytes: 4,
+        ..ServerLimits::default()
+    };
     let normalizer = acp::ContentNormalizer::new(
         limits,
         acp::ContentBudget::new(10, 1024 * 1024),
@@ -330,6 +334,212 @@ async fn binary_validation_and_cancel_have_no_committed_side_effects() {
         .is_err());
     assert!(!home.path().join("s.jsonl.client").exists());
     assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test]
+async fn unsupported_later_blocks_are_rejected_before_image_storage() {
+    use acp::{ContentNormalizer, InputCapabilities, ProtocolError, WireContent};
+    use tokio_util::sync::CancellationToken;
+
+    let home = tempfile::tempdir().unwrap();
+    let session = home.path().join("s.jsonl");
+    let store = chat::ClientContentStore::open(&session).unwrap();
+    let image_store = Arc::new(chat::SessionImageStore::open(&session).unwrap());
+    // Keep the opened directory handle, but remove the empty directory. An
+    // attempted image write must then fail, making the order observable without
+    // relying on a cleanup that could hide a prior write.
+    std::fs::remove_dir(chat::image_dir_for(&session)).unwrap();
+    let budget = acp::ContentBudget::new(100, 512 * 1024 * 1024);
+    let normalizer = ContentNormalizer::new(
+        ServerLimits::default(),
+        budget.clone(),
+        Some(image_store),
+        "m".into(),
+    );
+    let caps = InputCapabilities {
+        images: true,
+        embedded_text: true,
+        embedded_images: true,
+        audio: false,
+    };
+    let image = json!({"type":"image","mimeType":"image/gif","data":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="});
+    let storage_error = normalizer
+        .prepare(
+            vec![WireContent::Unknown(image.clone())],
+            &caps,
+            &store,
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("the removed storage directory must reject image creation");
+    assert_eq!(storage_error.code, ProtocolError::INTERNAL_ERROR);
+    assert_eq!(budget.snapshot().items, 0);
+    assert_eq!(budget.snapshot().bytes, 0);
+
+    for later in [
+        json!({"type":"audio","mimeType":"audio/wav","data":"YQ=="}),
+        json!({"type":"resource","resource":{"uri":"x:y","blob":"YQ==","mimeType":"application/octet-stream"}}),
+    ] {
+        let error = normalizer
+            .prepare(
+                vec![
+                    WireContent::Unknown(image.clone()),
+                    WireContent::Unknown(later),
+                ],
+                &caps,
+                &store,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .expect("unsupported content must be rejected");
+        assert_eq!(error.code, ProtocolError::INVALID_PARAMS);
+        assert_eq!(budget.snapshot().items, 0);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+}
+
+#[tokio::test]
+async fn typed_unsupported_blocks_are_rejected_before_image_storage() {
+    use acp::{ContentNormalizer, InputCapabilities, ProtocolError, WireContent};
+    use agent_client_protocol::schema::{v1, v2};
+    use tokio_util::sync::CancellationToken;
+
+    let home = tempfile::tempdir().unwrap();
+    let session = home.path().join("typed.jsonl");
+    let store = chat::ClientContentStore::open(&session).unwrap();
+    let image_store = Arc::new(chat::SessionImageStore::open(&session).unwrap());
+    std::fs::remove_dir(chat::image_dir_for(&session)).unwrap();
+    let budget = acp::ContentBudget::new(100, 512 * 1024 * 1024);
+    let normalizer = ContentNormalizer::new(
+        ServerLimits::default(),
+        budget.clone(),
+        Some(image_store),
+        "typed".into(),
+    );
+    let caps = InputCapabilities {
+        images: true,
+        embedded_text: false,
+        embedded_images: true,
+        audio: false,
+    };
+    let image = json!({"type":"image","mimeType":"image/gif","data":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="});
+    for version in [1, 2] {
+        let typed_image = if version == 1 {
+            WireContent::V1(serde_json::from_value::<v1::ContentBlock>(image.clone()).unwrap())
+        } else {
+            WireContent::V2(serde_json::from_value::<v2::ContentBlock>(image.clone()).unwrap())
+        };
+        let storage_error = normalizer
+            .prepare(vec![typed_image], &caps, &store, CancellationToken::new())
+            .await
+            .err()
+            .expect("the removed storage directory must reject image creation");
+        assert_eq!(storage_error.code, ProtocolError::INTERNAL_ERROR);
+        assert_eq!(budget.snapshot().items, 0);
+        assert_eq!(budget.snapshot().bytes, 0);
+
+        for (later, expected) in [
+            (
+                json!({"type":"audio","mimeType":"audio/wav","data":"YQ=="}),
+                "audio is not supported by the selected API encoder",
+            ),
+            (
+                json!({"type":"resource","resource":{"uri":"x:y","text":"synthetic"}}),
+                "embedded text is not supported by this model",
+            ),
+        ] {
+            let blocks = if version == 1 {
+                vec![
+                    WireContent::V1(
+                        serde_json::from_value::<v1::ContentBlock>(image.clone()).unwrap(),
+                    ),
+                    WireContent::V1(serde_json::from_value::<v1::ContentBlock>(later).unwrap()),
+                ]
+            } else {
+                vec![
+                    WireContent::V2(
+                        serde_json::from_value::<v2::ContentBlock>(image.clone()).unwrap(),
+                    ),
+                    WireContent::V2(serde_json::from_value::<v2::ContentBlock>(later).unwrap()),
+                ]
+            };
+            let error = normalizer
+                .prepare(blocks, &caps, &store, CancellationToken::new())
+                .await
+                .err()
+                .expect("typed unsupported content must be rejected");
+            assert_eq!(error.code, ProtocolError::INVALID_PARAMS);
+            assert_eq!(error.message, expected);
+            assert_eq!(budget.snapshot().items, 0);
+            assert_eq!(budget.snapshot().bytes, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn excessive_typed_images_are_rejected_before_image_storage() {
+    use acp::{ContentNormalizer, InputCapabilities, ProtocolError, WireContent};
+    use agent_client_protocol::schema::{v1, v2};
+    use tokio_util::sync::CancellationToken;
+
+    let home = tempfile::tempdir().unwrap();
+    let session = home.path().join("image-limit.jsonl");
+    let store = chat::ClientContentStore::open(&session).unwrap();
+    let image_store = Arc::new(chat::SessionImageStore::open(&session).unwrap());
+    std::fs::remove_dir(chat::image_dir_for(&session)).unwrap();
+    let budget = acp::ContentBudget::new(100, 512 * 1024 * 1024);
+    let limits = ServerLimits {
+        max_images: 1,
+        ..ServerLimits::default()
+    };
+    let normalizer =
+        ContentNormalizer::new(limits, budget.clone(), Some(image_store), "limit".into());
+    let caps = InputCapabilities {
+        images: true,
+        embedded_images: true,
+        ..Default::default()
+    };
+    let data = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let image = json!({"type":"image","mimeType":"image/gif","data":data});
+    let embedded = json!({"type":"resource","resource":{"uri":"test:image","mimeType":"image/gif","blob":data}});
+    for version in [1, 2] {
+        let wrap = |value: serde_json::Value| {
+            if version == 1 {
+                WireContent::V1(serde_json::from_value::<v1::ContentBlock>(value).unwrap())
+            } else {
+                WireContent::V2(serde_json::from_value::<v2::ContentBlock>(value).unwrap())
+            }
+        };
+        let error = normalizer
+            .prepare(
+                vec![wrap(image.clone())],
+                &caps,
+                &store,
+                CancellationToken::new(),
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ProtocolError::INTERNAL_ERROR);
+        for second in [image.clone(), embedded.clone()] {
+            let error = normalizer
+                .prepare(
+                    vec![wrap(image.clone()), wrap(second)],
+                    &caps,
+                    &store,
+                    CancellationToken::new(),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, ProtocolError::INVALID_PARAMS);
+            assert_eq!(error.message, "too many images");
+            assert_eq!(budget.snapshot().items, 0);
+            assert_eq!(budget.snapshot().bytes, 0);
+        }
+    }
 }
 
 #[tokio::test]

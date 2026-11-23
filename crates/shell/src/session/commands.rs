@@ -216,7 +216,33 @@ pub struct RouteCatalogOrigins {
     pub bind_active: Option<RouteOriginBinding>,
 }
 
+#[cfg(feature = "test-local-accepted")]
+#[derive(Debug)]
+pub struct LocalAcceptedSnapshot {
+    pub local_hold: Option<String>,
+    pub active_turn: String,
+    pub generation: u64,
+    pub running: bool,
+    pub queued: usize,
+    pub prompt_started: Option<(String, bool)>,
+    pub local_finish_sends: Option<(bool, bool)>,
+}
+
+#[cfg(feature = "test-local-accepted")]
+pub struct LocalFinishPause {
+    pub prompt_id: String,
+    pub before_text: bool,
+    pub reached: oneshot::Sender<bool>,
+    pub resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
 pub enum SessionCommand {
+    #[cfg(feature = "test-local-accepted")]
+    InspectLocalAccepted {
+        respond_to: oneshot::Sender<LocalAcceptedSnapshot>,
+        exit_probe: Option<oneshot::Sender<()>>,
+        finish_pause: Option<LocalFinishPause>,
+    },
     ForkBarrier {
         release: oneshot::Receiver<()>,
         respond_to: oneshot::Sender<Result<(), String>>,

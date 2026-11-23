@@ -37,7 +37,7 @@ impl ResourceId {
 pub struct ResourceCleanupError {
     pub resource: ResourceId,
     pub message: String,
-    /// The remote cleanup could not be sent. Local cleanup still ran.
+    /// Cleanup has not been confirmed.
     pub unconfirmed: bool,
 }
 
@@ -72,9 +72,13 @@ pub trait OwnedResource: Send {
 }
 
 struct Entry {
-    id: ResourceId,
+    identity: Arc<ResourceIdentity>,
     key: String,
     state: ResourceState,
+}
+
+struct ResourceIdentity {
+    id: ResourceId,
 }
 
 enum ResourceState {
@@ -88,20 +92,20 @@ enum ResourceState {
 /// Lease is the only handle that can drop the registration. Drop asks the
 /// supervisor to clean up and returns before that cleanup finishes.
 pub struct ResourceLease {
-    id: ResourceId,
-    tx: mpsc::UnboundedSender<ResourceId>,
+    identity: Arc<ResourceIdentity>,
+    tx: mpsc::UnboundedSender<Arc<ResourceIdentity>>,
 }
 
 impl Drop for ResourceLease {
     fn drop(&mut self) {
-        let _ = self.tx.send(self.id);
+        let _ = self.tx.send(Arc::clone(&self.identity));
     }
 }
 
 struct RegistryInner {
     connection: ConnectionId,
     entries: Mutex<Vec<Entry>>,
-    drop_tx: mpsc::UnboundedSender<ResourceId>,
+    drop_tx: mpsc::UnboundedSender<Arc<ResourceIdentity>>,
     hard: Duration,
 }
 
@@ -136,10 +140,10 @@ impl ResourceRegistry {
                         }
                         break;
                     }
-                    id = drop_rx.recv() => {
-                        let Some(id) = id else { break; };
+                    identity = drop_rx.recv() => {
+                        let Some(identity) = identity else { break; };
                         let Some(inner) = supervisor.upgrade() else { break; };
-                        let _ = cleanup_one(&inner, id).await;
+                        let _ = cleanup_one(&inner, identity).await;
                     }
                 }
             }
@@ -172,16 +176,25 @@ impl ResourceRegistry {
         owner: ResourceOwner,
         resource: Box<dyn OwnedResource>,
     ) -> AcpResult<ResourceLease> {
-        let id = ResourceId::fresh();
+        Ok(self.register_with_id(owner, resource, ResourceId::fresh()))
+    }
+
+    fn register_with_id(
+        &self,
+        owner: ResourceOwner,
+        resource: Box<dyn OwnedResource>,
+        id: ResourceId,
+    ) -> ResourceLease {
+        let identity = Arc::new(ResourceIdentity { id });
         self.inner.entries.lock().expect("resources").push(Entry {
-            id,
+            identity: Arc::clone(&identity),
             key: owner.key(),
             state: ResourceState::Ready(resource),
         });
-        Ok(ResourceLease {
-            id,
+        ResourceLease {
+            identity,
             tx: self.inner.drop_tx.clone(),
-        })
+        }
     }
 
     pub async fn cleanup(&self, owner: ResourceOwner) -> CleanupReport {
@@ -204,10 +217,13 @@ impl ResourceRegistry {
     }
 }
 
-async fn cleanup_one(inner: &Arc<RegistryInner>, id: ResourceId) -> CleanupReport {
+async fn cleanup_one(inner: &Arc<RegistryInner>, identity: Arc<ResourceIdentity>) -> CleanupReport {
     let (mut receipt, waiters) = {
         let mut entries = inner.entries.lock().expect("resources");
-        let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.identity, &identity))
+        else {
             return CleanupReport::default();
         };
         if let ResourceState::Cleaning { receipt, waiters } = &entry.state {
@@ -227,8 +243,9 @@ async fn cleanup_one(inner: &Arc<RegistryInner>, id: ResourceId) -> CleanupRepor
             };
             let key = entry.key.clone();
             let inner = Arc::clone(inner);
+            let identity = Arc::clone(&identity);
             tokio::spawn(async move {
-                let report = finish_one(&inner, id, key, resource).await;
+                let report = finish_one(&inner, identity, key, resource).await;
                 tx.send_replace(Some(report));
             });
             (rx, waiters)
@@ -247,7 +264,7 @@ async fn cleanup_one(inner: &Arc<RegistryInner>, id: ResourceId) -> CleanupRepor
         }
         if receipt.changed().await.is_err() {
             return CleanupReport {
-                unconfirmed: vec![id],
+                unconfirmed: vec![identity.id],
                 ..Default::default()
             };
         }
@@ -260,23 +277,24 @@ async fn cleanup_matching(inner: &Arc<RegistryInner>, key: Option<String>) -> Cl
         entries
             .iter()
             .filter(|entry| key.as_ref().is_none_or(|key| &entry.key == key))
-            .map(|entry| entry.id)
+            .map(|entry| Arc::clone(&entry.identity))
             .collect::<Vec<_>>()
     };
     let mut report = CleanupReport::default();
-    for id in taken {
-        merge(&mut report, cleanup_one(inner, id).await);
+    for identity in taken {
+        merge(&mut report, cleanup_one(inner, identity).await);
     }
     report
 }
 
 async fn finish_one(
     inner: &RegistryInner,
-    id: ResourceId,
+    identity: Arc<ResourceIdentity>,
     key: String,
     mut resource: Box<dyn OwnedResource>,
 ) -> CleanupReport {
     let mut report = CleanupReport::default();
+    let id = identity.id;
     match tokio::time::timeout(inner.hard, resource.cleanup()).await {
         Ok(Ok(())) => report.confirmed = 1,
         Ok(Err(mut error)) => {
@@ -291,11 +309,14 @@ async fn finish_one(
     }
     if !report.failed.is_empty() || !report.unconfirmed.is_empty() {
         let mut entries = inner.entries.lock().expect("resources");
-        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| Arc::ptr_eq(&entry.identity, &identity))
+        {
             entry.state = ResourceState::Ready(resource);
         } else {
             entries.push(Entry {
-                id,
+                identity,
                 key,
                 state: ResourceState::Ready(resource),
             });
@@ -305,7 +326,7 @@ async fn finish_one(
             .entries
             .lock()
             .expect("resources")
-            .retain(|entry| entry.id != id);
+            .retain(|entry| !Arc::ptr_eq(&entry.identity, &identity));
     }
     report
 }
@@ -402,5 +423,226 @@ impl Drop for TurnLease {
         if let Some(release) = self.release.take() {
             release();
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::Semaphore;
+
+    struct FakeResource {
+        calls: Arc<AtomicUsize>,
+        started: Arc<Semaphore>,
+        proceed: Arc<Semaphore>,
+        fail_first: bool,
+    }
+
+    #[async_trait]
+    impl OwnedResource for FakeResource {
+        async fn cleanup(&mut self) -> Result<(), ResourceCleanupError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.add_permits(1);
+            self.proceed.acquire().await.unwrap().forget();
+            if self.fail_first && call == 0 {
+                Err(ResourceCleanupError::new(ResourceId::raw_zero(), "retry"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    struct FakeHandle {
+        calls: Arc<AtomicUsize>,
+        started: Arc<Semaphore>,
+        proceed: Arc<Semaphore>,
+    }
+
+    impl FakeHandle {
+        async fn wait_started(&self) {
+            tokio::time::timeout(Duration::from_secs(5), self.started.acquire())
+                .await
+                .expect("cleanup did not start")
+                .unwrap()
+                .forget();
+        }
+    }
+
+    fn fake(fail_first: bool, permits: usize) -> (Box<dyn OwnedResource>, FakeHandle) {
+        let handle = FakeHandle {
+            calls: Arc::new(AtomicUsize::new(0)),
+            started: Arc::new(Semaphore::new(0)),
+            proceed: Arc::new(Semaphore::new(permits)),
+        };
+        let resource = FakeResource {
+            calls: Arc::clone(&handle.calls),
+            started: Arc::clone(&handle.started),
+            proceed: Arc::clone(&handle.proceed),
+            fail_first,
+        };
+        (Box::new(resource), handle)
+    }
+
+    fn registry() -> Arc<ResourceRegistry> {
+        ResourceRegistry::with_cleanup_hard(
+            ConnectionId::fresh(),
+            CancellationToken::new(),
+            Duration::from_secs(30),
+        )
+    }
+
+    #[tokio::test]
+    async fn colliding_ids_keep_owners_and_retry_resources_separate() {
+        let registry = registry();
+        let owner_a = ResourceOwner::new(registry.connection(), "a");
+        let owner_b = ResourceOwner::new(registry.connection(), "b");
+        let id = ResourceId(42);
+        let (a, a_handle) = fake(false, 1);
+        let (b, b_handle) = fake(true, 2);
+        let _a_lease = registry.register_with_id(owner_a.clone(), a, id);
+        let _b_lease = registry.register_with_id(owner_b.clone(), b, id);
+
+        let failed = registry.cleanup(owner_b.clone()).await;
+        assert_eq!(failed.failed.len(), 1);
+        assert_eq!(failed.failed[0].resource, id);
+        assert_eq!(registry.live_count(), 2);
+        assert_eq!(a_handle.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(b_handle.calls.load(Ordering::SeqCst), 1);
+
+        let retry = registry.cleanup(owner_b).await;
+        assert_eq!(retry.confirmed, 1);
+        assert!(retry.failed.is_empty());
+        assert_eq!(registry.live_identities(), vec![owner_a.key()]);
+        assert_eq!(a_handle.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(registry.cleanup(owner_a).await.confirmed, 1);
+        assert_eq!(a_handle.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b_handle.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(registry.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn colliding_ids_in_one_owner_snapshot_clean_each_resource() {
+        let registry = registry();
+        let owner = ResourceOwner::new(registry.connection(), "same-owner");
+        let (a, a_handle) = fake(false, 1);
+        let (b, b_handle) = fake(false, 1);
+        let _a_lease = registry.register_with_id(owner.clone(), a, ResourceId(7));
+        let _b_lease = registry.register_with_id(owner.clone(), b, ResourceId(7));
+
+        let report = registry.cleanup(owner).await;
+        assert_eq!(report.confirmed, 2);
+        assert_eq!(a_handle.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b_handle.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(registry.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn colliding_registration_does_not_share_receipt_or_late_success() {
+        let registry = registry();
+        let owner_a = ResourceOwner::new(registry.connection(), "a");
+        let owner_b = ResourceOwner::new(registry.connection(), "b");
+        let (a, a_handle) = fake(false, 0);
+        let (b, b_handle) = fake(false, 1);
+        let _a_lease = registry.register_with_id(owner_a.clone(), a, ResourceId(9));
+        let first = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let owner = owner_a.clone();
+            async move { registry.cleanup(owner).await }
+        });
+        a_handle.wait_started().await;
+        let _b_lease = registry.register_with_id(owner_b.clone(), b, ResourceId(9));
+        let second = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let owner = owner_a.clone();
+            async move { registry.cleanup(owner).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.cleanup_waiters(&owner_a) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cleanup callers did not share the receipt");
+        assert_eq!(registry.cleanup_waiters(&owner_b), 0);
+        assert_eq!(a_handle.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b_handle.calls.load(Ordering::SeqCst), 0);
+        a_handle.proceed.add_permits(1);
+        assert_eq!(first.await.unwrap().confirmed, 1);
+        assert_eq!(second.await.unwrap().confirmed, 1);
+        assert_eq!(registry.live_identities(), vec![owner_b.key()]);
+        assert_eq!(registry.cleanup(owner_b).await.confirmed, 1);
+        assert_eq!(b_handle.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn colliding_resources_have_independent_active_receipts() {
+        let registry = registry();
+        let owner_a = ResourceOwner::new(registry.connection(), "a");
+        let owner_b = ResourceOwner::new(registry.connection(), "b");
+        let (a, a_handle) = fake(false, 0);
+        let (b, b_handle) = fake(false, 0);
+        let _a_lease = registry.register_with_id(owner_a.clone(), a, ResourceId(10));
+        let _b_lease = registry.register_with_id(owner_b.clone(), b, ResourceId(10));
+        let first = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let owner = owner_a.clone();
+            async move { registry.cleanup(owner).await }
+        });
+        a_handle.wait_started().await;
+        let second = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let owner = owner_b.clone();
+            async move { registry.cleanup(owner).await }
+        });
+        b_handle.wait_started().await;
+        assert_eq!(registry.cleanup_waiters(&owner_a), 1);
+        assert_eq!(registry.cleanup_waiters(&owner_b), 1);
+        b_handle.proceed.add_permits(1);
+        assert_eq!(second.await.unwrap().confirmed, 1);
+        assert_eq!(registry.live_identities(), vec![owner_a.key()]);
+        a_handle.proceed.add_permits(1);
+        assert_eq!(first.await.unwrap().confirmed, 1);
+        assert_eq!(registry.live_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn late_lease_drop_does_not_clean_replacement_and_current_drop_does() {
+        let registry = registry();
+        let old_owner = ResourceOwner::new(registry.connection(), "old");
+        let new_owner = ResourceOwner::new(registry.connection(), "new");
+        let sentinel_owner = ResourceOwner::new(registry.connection(), "sentinel");
+        let (old, _) = fake(false, 1);
+        let old_lease = registry.register_with_id(old_owner.clone(), old, ResourceId(11));
+        assert_eq!(registry.cleanup(old_owner).await.confirmed, 1);
+
+        let (new, new_handle) = fake(false, 0);
+        let new_lease = registry.register_with_id(new_owner.clone(), new, ResourceId(11));
+        let (sentinel, sentinel_handle) = fake(false, 1);
+        let sentinel_lease = registry.register_with_id(sentinel_owner, sentinel, ResourceId(12));
+        drop(old_lease);
+        drop(sentinel_lease);
+        sentinel_handle.wait_started().await;
+        assert_eq!(new_handle.calls.load(Ordering::SeqCst), 0);
+        assert!(registry.live_identities().contains(&new_owner.key()));
+
+        drop(new_lease);
+        new_handle.wait_started().await;
+        assert_eq!(new_handle.calls.load(Ordering::SeqCst), 1);
+        let receipt = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let owner = new_owner.clone();
+            async move { registry.cleanup(owner).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.cleanup_waiters(&new_owner) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("drop cleanup did not share its receipt");
+        new_handle.proceed.add_permits(1);
+        assert_eq!(receipt.await.unwrap().confirmed, 1);
+        assert_eq!(registry.live_count(), 0);
     }
 }

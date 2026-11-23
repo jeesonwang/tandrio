@@ -288,12 +288,8 @@ async fn fork_load_preserves_child_identity_and_never_reexecutes() {
                 let loaded = r.call(method, params).await;
                 assert!(loaded.get("result").is_some(), "{loaded}");
                 if !replay {
-                    assert!(f
-                        .handles
-                        .lock()
-                        .unwrap()
-                        .last()
-                        .unwrap()
+                    let handle = f.handles.lock().unwrap().last().unwrap().clone();
+                    assert!(handle
                         .subagents()
                         .await
                         .unwrap()
@@ -1033,18 +1029,30 @@ async fn load_large_legacy_tree_declares_direct_parents_without_resident_childre
         }
     }
     let begin = r.trace().frames.len();
-    let loaded = r
-        .call(
+    let load_request = r
+        .begin_call(
             "session/load",
             json!({"sessionId":root,"cwd":r.cwd(),"mcpServers":[]}),
         )
         .await;
-    assert!(loaded.get("result").is_some(), "{loaded}");
+    let loaded = r
+        .try_wait_id(&load_request, std::time::Duration::from_secs(10))
+        .await;
     let frames = &r.trace().frames[begin..];
     let declarations: Vec<_> = frames
         .iter()
         .filter(|v| v["params"]["update"]["sessionUpdate"] == "subagent_update")
         .collect();
+    let loaded = loaded.unwrap_or_else(|| {
+        panic!(
+            "legacy tree load timed out after receiving {} declarations",
+            declarations.len()
+        )
+    });
+    assert!(
+        loaded.get("result").is_some(),
+        "legacy tree load did not return a result"
+    );
     assert_eq!(
         declarations.len(),
         72,
@@ -1059,8 +1067,14 @@ async fn load_large_legacy_tree_declares_direct_parents_without_resident_childre
         .iter()
         .find(|v| v["params"]["update"]["title"] == "grandchild duplicate native and manager ids")
         .unwrap();
-    assert_eq!(grand["params"]["sessionId"], parent);
-    assert_ne!(grand["params"]["update"]["sessionId"], parent);
+    assert!(
+        grand["params"]["sessionId"] == parent,
+        "grandchild declaration must be attached to its direct parent"
+    );
+    assert!(
+        grand["params"]["update"]["sessionId"] != parent,
+        "grandchild and parent must have distinct session IDs"
+    );
     let grand_id = &grand["params"]["update"]["sessionId"];
     assert!(frames
         .iter()
@@ -1152,7 +1166,7 @@ async fn child_reuse_waits_for_real_outer_writer_receipt() {
             "child must not reuse before outer bytes written"
         );
         assert!(
-            r.content_bytes() > 0,
+            r.content_bytes() > r.writer_idle_bytes(),
             "unwritten child content remains charged"
         );
         gate.resume();
@@ -1334,7 +1348,7 @@ async fn child_writer_failure_retains_credit_and_close_retry_retires_owner() {
         })
         .await
         .expect("real child barrier must time out");
-        assert!(r.content_bytes() > 0);
+        assert!(r.content_bytes() > r.writer_idle_bytes());
         assert!(r.outbox_queued_bytes() > 0);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), next.notified())
@@ -1346,13 +1360,13 @@ async fn child_writer_failure_retains_credit_and_close_retry_retires_owner() {
             .expect("bounded close")
             .expect_err("unconfirmed bytes cannot retire owner");
         assert!(error.message.contains("not confirmed"), "{error:?}");
-        assert!(r.content_bytes() > 0);
+        assert!(r.content_bytes() > r.writer_idle_bytes());
         assert_eq!(r.session_count(), 1);
         r.gate().resume();
         let closed = cell.close().await;
         assert!(closed.is_ok(), "{closed:?}");
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while r.content_bytes() != 0 {
+            while r.content_bytes() != r.writer_idle_bytes() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await
             }
         })
@@ -1877,9 +1891,11 @@ async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
     let (_origin, f, root, cwd, _) = fix1_generic_history(24).await;
     // Admission fails after a real prefix has entered a deliberately small
     // outbox. That prefix and the child snapshot stay owned until retry close.
-    let mut limits = acp::ServerLimits::default();
-    limits.outbound_items = 40;
-    limits.outbound_reserved_items = 32;
+    let limits = acp::ServerLimits {
+        outbound_items: 40,
+        outbound_reserved_items: 32,
+        ..acp::ServerLimits::default()
+    };
     let gate = Arc::new(common::write_gate::FinalGate {
         text: None,
         update: Some("subagent_update"),
@@ -1922,7 +1938,7 @@ async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
         "{error:?}"
     );
     assert!(
-        partial.content_bytes() > 0,
+        partial.content_bytes() > partial.writer_idle_bytes(),
         "partial child snapshot remains charged after failed close"
     );
     gate.blocked
@@ -1938,7 +1954,7 @@ async fn fix1_partial_replay_retains_snapshot_until_written_close_retry() {
         "{failed}"
     );
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while partial.content_bytes() != 0 {
+        while partial.content_bytes() != partial.writer_idle_bytes() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
@@ -1961,8 +1977,10 @@ impl acp::OwnedResource for Fix1QuiesceGate {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fix1_restore_slot_stolen_by_real_child_preserves_registry_and_admission() {
-    let mut limits = acp::ServerLimits::default();
-    limits.resident_sessions = 2;
+    let limits = acp::ServerLimits {
+        resident_sessions: 2,
+        ..acp::ServerLimits::default()
+    };
     let (mut r, f) = rig_limited(ProtocolFlavor::V2, true, limits).await;
     let second = r.open_session().await;
     let first = r.open_session().await;
@@ -2081,19 +2099,46 @@ async fn fix1_root_writer_failure_keeps_tokens_until_close_retry() {
 }
 
 async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writer: bool) {
-    let started = Arc::new(tokio::sync::Notify::new());
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const CHILD_MARKER: &str = "CHILD_SAMPLE_READY";
+    const ROOT_MARKER: &str = "ROOT_UNWRITTEN";
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some(ROOT_MARKER),
+        update: Some(match flavor {
+            ProtocolFlavor::V1 => "agent_message_chunk",
+            ProtocolFlavor::V2 => "agent_message",
+        }),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
     let release = Arc::new(tokio::sync::Notify::new());
-    let (mut r, f) = rig_scripts(
+    let child_sample = sampler::PreludeGate {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release: release.clone(),
+        prelude: vec![
+            sampler::SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: CHILD_MARKER.into(),
+            },
+            // A non-text event flushes the child's pending text batch.
+            sampler::SamplingEvent::StreamStarted {
+                request_id: String::new(),
+            },
+        ],
+        events: vec![sampler::SamplingEvent::Completed {
+            request_id: String::new(),
+            response: protocol::ConversationResponse::assistant("done", vec![]),
+        }],
+    };
+    let (mut r, f) = rig_scripts_with_gate(
         flavor,
         native,
-        vec![vec![sampler::ScriptedResponse::Gated {
-            started: started.clone(),
-            release: release.clone(),
-            events: vec![sampler::SamplingEvent::Completed {
-                request_id: String::new(),
-                response: protocol::ConversationResponse::assistant("done", vec![]),
-            }],
-        }]],
+        vec![vec![sampler::ScriptedResponse::PreludeGate(child_sample)]],
+        Some(writer.clone()),
     )
     .await;
     let root = r.open_session().await;
@@ -2113,18 +2158,28 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
         )
         .await
         .unwrap();
-    started.notified().await;
     let sender = h.frozen_event_sender_for_test().unwrap();
-    // A real actor/pump barrier ensures the initial child declarations and
-    // source association have reached the single receiver before pausing IO.
-    let (done, ack) = tokio::sync::oneshot::channel();
-    sender
-        .send(shell::SessionEvent::ForkBarrier {
-            done: Arc::new(Mutex::new(Some(done))),
-        })
-        .unwrap();
-    ack.await.unwrap();
-    let _ = r.collect().await;
+    // The child supervisor processes PromptStarted before forwarding this text.
+    // Its root declaration is now in the prefix covered by the pump checkpoint.
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if r.collect().await.iter().any(|frame| {
+                let update = &frame["params"]["update"];
+                if native {
+                    update["sessionUpdate"] == "session_message_chunk"
+                        && update["content"]["text"] == CHILD_MARKER
+                } else {
+                    update["sessionUpdate"] == "tool_call_update"
+                        && update["content"][0]["content"]["text"] == CHILD_MARKER
+                }
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("client receives the child sample before holding the root");
+    pump_checkpoint(&h).await;
     let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
     let (rows, _hold) =
         chat::ProjectionJournal::snapshot_reserved(&h.session_path(), &budget).unwrap();
@@ -2148,25 +2203,27 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
         let wire_id = row.payload["wireId"].as_str().unwrap();
         settle_live_native_child(&mut r, &h, &source, generation, &child.agent_id, wire_id).await;
     }
-    r.gate().pause();
-    let root_text = "ROOT_UNWRITTEN".repeat(1000);
+    let root_text = ROOT_MARKER.repeat(1000);
     sender
         .send(shell::SessionEvent::TextDelta {
             text: root_text.clone(),
         })
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        writer.entered.notified().await;
         while r.outbox_queued_bytes() < root_text.len() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap();
+    .expect("unwritten root reaches the physical writer at its charged size");
     // The wire pause does not freeze the independently owned journal row.
     // A real no-output child receipt passes the shared journal flush before
     // measuring source credit, without waiting for the unwritten root ticket.
     child_discard_checkpoint(&h, &source, generation, &child.agent_id).await;
-    assert_eq!(count_journal(&h.session_path(), "ROOT_UNWRITTEN"), 1);
+    assert_eq!(count_journal(&h.session_path(), ROOT_MARKER), 1);
+    r.collect().await;
+    assert_eq!(count_wire(&r.trace().frames, ROOT_MARKER), 0);
     let before = r.content_bytes();
     assert!(before >= root_text.len());
     // Both accepted auxiliary events (no wire output) and stale sources
@@ -2225,11 +2282,13 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
             .expect_err("failed writer cannot retire source owner");
         assert!(error.message.contains("not confirmed"), "{error:?}");
         assert!(r.content_bytes() >= root_text.len());
-        r.gate().resume();
+        writer.blocked.store(false, Ordering::SeqCst);
+        writer.waker.wake();
         cell.close().await.unwrap();
         r.wait_id(&prompt).await;
     } else {
-        r.gate().resume();
+        writer.blocked.store(false, Ordering::SeqCst);
+        writer.waker.wake();
         release.notify_one();
         f.release.notify_one();
         r.wait_id(&prompt).await;
@@ -2240,11 +2299,11 @@ async fn fix1_child_discard_case(flavor: ProtocolFlavor, native: bool, fail_writ
             .is_some());
     }
     assert!(
-        r.content_bytes() > 0,
+        r.content_bytes() > r.writer_idle_bytes(),
         "the explicit frozen sender still owns paid source identity after close"
     );
     drop(sender);
-    assert_eq!(r.content_bytes(), 0);
+    assert_eq!(r.content_bytes(), r.writer_idle_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2439,12 +2498,12 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
         "recovery must persist the original body exactly once"
     );
     assert!(
-        r.content_bytes() > 0,
+        r.content_bytes() > r.writer_idle_bytes(),
         "frozen sender retains the actual source until its final use ends"
     );
     drop(sender);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while r.content_bytes() != 0 {
+        while r.content_bytes() != r.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -2500,9 +2559,11 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
     });
     // 32 slots stay reserved for control. Data admission fails before the
     // parked root bodies can all be notified in one unbarriered pass.
-    let mut limits = acp::ServerLimits::default();
-    limits.outbound_items = 64;
-    limits.outbound_reserved_items = 32;
+    let limits = acp::ServerLimits {
+        outbound_items: 64,
+        outbound_reserved_items: 32,
+        ..acp::ServerLimits::default()
+    };
     let mut r = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
     r.set_client_capabilities(json!({"subagents":{}}));
     r.initialize().await;
@@ -2655,7 +2716,7 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
                     "{error:?}"
                 );
                 assert!(
-                    r.content_bytes() > 0,
+                    r.content_bytes() > r.writer_idle_bytes(),
                     "unconfirmed close must keep its source owner paid"
                 );
                 assert!(
@@ -2696,12 +2757,12 @@ async fn fix1_v1_failure_exit_keeps_roots_past_outbound_budget() {
         );
     }
     assert!(
-        r.content_bytes() > 0,
+        r.content_bytes() > r.writer_idle_bytes(),
         "frozen sender retains the actual source until its final use ends"
     );
     drop(sender);
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while r.content_bytes() != 0 {
+        while r.content_bytes() != r.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -2770,9 +2831,11 @@ async fn fix1_v1_partial_config_notify_keeps_mode_suffix() {
             sampler::scripted_handle(script).0
         }),
     });
-    let mut limits = acp::ServerLimits::default();
-    limits.outbound_items = 40;
-    limits.outbound_reserved_items = 32;
+    let limits = acp::ServerLimits {
+        outbound_items: 40,
+        outbound_reserved_items: 32,
+        ..acp::ServerLimits::default()
+    };
     let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
     rig.set_client_capabilities(json!({"subagents":{}}));
     rig.initialize().await;
@@ -2941,9 +3004,11 @@ async fn fix1_v1_rejected_text_delta_is_journaled_once() {
             sampler::scripted_handle(script).0
         }),
     });
-    let mut limits = acp::ServerLimits::default();
-    limits.outbound_items = 40;
-    limits.outbound_reserved_items = 32;
+    let limits = acp::ServerLimits {
+        outbound_items: 40,
+        outbound_reserved_items: 32,
+        ..acp::ServerLimits::default()
+    };
     let mut rig = AcpTestRig::start_with_factory(ProtocolFlavor::V1, limits, f.clone(), home).await;
     rig.set_client_capabilities(json!({"subagents":{}}));
     rig.initialize().await;
@@ -3209,9 +3274,11 @@ async fn idle_v1_pump(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fix1_v1_inline_partial_config_keeps_mode_suffix() {
-    let mut limits = acp::ServerLimits::default();
-    limits.outbound_items = 40;
-    limits.outbound_reserved_items = 32;
+    let limits = acp::ServerLimits {
+        outbound_items: 40,
+        outbound_reserved_items: 32,
+        ..acp::ServerLimits::default()
+    };
     let (mut rig, handle, root) = idle_v1_pump(limits).await;
     rig.gate().pause();
     let mut seen = rig.gateway().control().snapshot().internal_queued_items;
@@ -3714,7 +3781,7 @@ async fn v2_native_turn_releases_successor_only_after_real_write() {
     .expect("successor did not queue behind the unwritten first turn");
     assert_eq!(probe.submits.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(
-        rig.content_bytes() > 0,
+        rig.content_bytes() > rig.writer_idle_bytes(),
         "unwritten source must stay charged"
     );
     assert_eq!(count_wire(&rig.trace().frames, "GATED_NATIVE_FIRST"), 0);
@@ -3870,9 +3937,11 @@ async fn holding_root_with_writer(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fix1_v1_live_child_body_survives_partial_notify() {
-    let mut limits = acp::ServerLimits::default();
-    limits.outbound_items = 40;
-    limits.outbound_reserved_items = 32;
+    let limits = acp::ServerLimits {
+        outbound_items: 40,
+        outbound_reserved_items: 32,
+        ..acp::ServerLimits::default()
+    };
     let (mut rig, handle, root) = native_v1_holding_root(limits).await;
     let control = handle.subagent_control().unwrap();
     let child = control
@@ -4076,9 +4145,11 @@ async fn fix1_v1_live_child_body_survives_partial_notify() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fix1_v2_live_child_body_survives_partial_notify() {
-    let mut limits = acp::ServerLimits::default();
-    limits.outbound_items = 40;
-    limits.outbound_reserved_items = 32;
+    let limits = acp::ServerLimits {
+        outbound_items: 40,
+        outbound_reserved_items: 32,
+        ..acp::ServerLimits::default()
+    };
     let (mut rig, handle, root) = native_holding_root(ProtocolFlavor::V2, limits).await;
     let control = handle.subagent_control().unwrap();
     let child = control
@@ -4735,6 +4806,116 @@ async fn task3b_stateful_multi_update_keeps_terminal_snapshot_suffix_and_receipt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task3b_child_terminal_old_snapshot_survives_partial_send_retry() {
+    use base64::Engine;
+    let (mut rig, handle, root) =
+        native_holding_root(ProtocolFlavor::V2, acp::ServerLimits::default()).await;
+    let child = handle
+        .subagent_control()
+        .unwrap()
+        .spawn(
+            "terminal old snapshot".into(),
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let (source, generation, wire) = child_turn_source(&handle, &child.agent_id).await;
+    pump_checkpoint(&handle).await;
+    let (first_receipt, first_rx) = shell::SubagentWriteReceipt::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(first_receipt),
+            source: Some(source.clone()),
+            generation,
+            agent_id: child.agent_id.clone(),
+            event: Box::new(shell::SessionEvent::ToolOutputBytes {
+                call_id: "task3b-old-snapshot".into(),
+                name: "bash".into(),
+                text: "�".repeat(8192),
+                bytes: vec![0xff; 8192],
+            }),
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), first_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        shell::SubagentWriteStatus::Written
+    );
+    pump_checkpoint(&handle).await;
+    acp::script_child_notify_faults(&handle.session_path(), vec![false, true]);
+    let (receipt, mut rx) = shell::SubagentWriteReceipt::channel();
+    handle
+        .frozen_event_sender_for_test()
+        .unwrap()
+        .send(shell::SessionEvent::SubagentTranscript {
+            written: Some(receipt),
+            source: Some(source),
+            generation,
+            agent_id: child.agent_id,
+            event: Box::new(shell::SessionEvent::ToolOutputBytes {
+                call_id: "task3b-old-snapshot".into(),
+                name: "bash".into(),
+                text: "suffix".into(),
+                bytes: b"suffix".to_vec(),
+            }),
+        })
+        .unwrap();
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while cell.consumer_failure().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    cell.close().await.unwrap();
+    assert_eq!(rx.await.unwrap(), shell::SubagentWriteStatus::Written);
+    rig.collect().await;
+    let updates = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["params"]["sessionId"] == wire)
+        .map(|frame| &frame["params"]["update"])
+        .filter(|update| {
+            update["terminalId"]
+                .as_str()
+                .is_some_and(|id| id.contains("task3b-old-snapshot"))
+                || update["toolCallId"] == "task3b-old-snapshot"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        updates.len(),
+        6,
+        "both three-frame updates appear exactly once"
+    );
+    let first_snapshot = base64::engine::general_purpose::STANDARD
+        .decode(updates[1]["output"]["data"].as_str().unwrap())
+        .unwrap();
+    let last_chunk = base64::engine::general_purpose::STANDARD
+        .decode(updates[3]["data"].as_str().unwrap())
+        .unwrap();
+    let last_snapshot = base64::engine::general_purpose::STANDARD
+        .decode(updates[4]["output"]["data"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(first_snapshot, vec![0xff; 8192]);
+    assert_eq!(last_chunk, b"suffix");
+    assert_eq!(
+        last_snapshot,
+        [first_snapshot.as_slice(), b"suffix"].concat()
+    );
+    assert_eq!(updates[5]["content"]["content"]["text"], "suffix");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn task3b_child_translator_retains_terminal_bytes_in_shared_budget() {
     let (mut rig, handle, root) =
         native_holding_root(ProtocolFlavor::V2, acp::ServerLimits::default()).await;
@@ -4915,7 +5096,7 @@ async fn task3b_retains_large_committed_source_metadata_until_child_retirement()
         .await
         .unwrap();
     rig.collect().await;
-    assert_eq!(rig.content_bytes(), 0);
+    assert_eq!(rig.content_bytes(), rig.writer_idle_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5001,7 +5182,7 @@ async fn task3b_first_announcement_rejection_recovers_same_envelope() {
                 .count(),
             recovered
         );
-        assert_eq!(rig.content_bytes(), 0);
+        assert_eq!(rig.content_bytes(), rig.writer_idle_bytes());
     }
 }
 
@@ -5261,7 +5442,8 @@ async fn task3b_nested_receipts_follow_exact_prefix_and_suffix() {
         drop(control);
         drop(handle);
         drop(cell);
-        assert_eq!(rig.content_bytes(), 0, "all real owners retired");
+        let remaining = if failed { 0 } else { rig.writer_idle_bytes() };
+        assert_eq!(rig.content_bytes(), remaining, "all session owners retired");
     }
 }
 
@@ -5359,7 +5541,7 @@ async fn task3b_config_translation_preflights_redacted_endpoint_copies() {
     rig.collect().await;
     assert_eq!(
         rig.content_bytes(),
-        0,
+        rig.writer_idle_bytes(),
         "rejected private source and actual session owners retire"
     );
 }
@@ -5482,11 +5664,11 @@ async fn task3b_small_budget_persistent_append_stops_input_and_recovers_once() {
     assert_eq!(count_wire(&rig.trace().frames, &marker), 1);
     assert_eq!(count_journal(&handle.session_path(), &marker), 1);
     assert!(
-        rig.content_bytes() > 0,
+        rig.content_bytes() > rig.writer_idle_bytes(),
         "the explicit frozen sender still owns paid source identity after close"
     );
     drop(sender);
-    assert_eq!(rig.content_bytes(), 0);
+    assert_eq!(rig.content_bytes(), rig.writer_idle_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5631,12 +5813,18 @@ async fn task3b_dropped_close_keeps_exact_pending_envelope_and_tickets() {
             count_wire(&rig.trace().frames, "CLOSE_DROP_BODY"),
             usize::from(!failed)
         );
+        let remaining = if failed {
+            rig.join_agent().await;
+            0
+        } else {
+            rig.writer_idle_bytes()
+        };
         assert!(
-            rig.content_bytes() > 0,
+            rig.content_bytes() > remaining,
             "the explicit frozen sender still owns paid source identity after close"
         );
         drop(sender);
-        assert_eq!(rig.content_bytes(), 0);
+        assert_eq!(rig.content_bytes(), remaining);
     }
 }
 
@@ -5732,7 +5920,7 @@ async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
         }
         rig.gateway().lifecycle().close(&root).await.unwrap();
         assert!(
-            rig.content_bytes() > 0,
+            rig.content_bytes() > rig.writer_idle_bytes(),
             "the explicit frozen sender still owns paid source identity after close"
         );
         drop(sender);
@@ -5740,7 +5928,7 @@ async fn task3b_partial_terminal_preserves_wire_title_and_full_updates() {
         // Its final reader must disappear before asserting the entire ledger is free.
         drop(control);
         drop(handle);
-        assert_eq!(rig.content_bytes(), 0);
+        assert_eq!(rig.content_bytes(), rig.writer_idle_bytes());
     }
 }
 
@@ -5846,7 +6034,7 @@ async fn child_next_sample_waits_for_actual_outer_bash_output() {
             "child sampled again before its outer output was written: {flavor:?}"
         );
         assert!(
-            rig.content_bytes() > 0,
+            rig.content_bytes() > rig.writer_idle_bytes(),
             "unwritten child output stays charged"
         );
         writer.blocked.store(false, Ordering::SeqCst);
@@ -6142,7 +6330,7 @@ async fn child_background_output_keeps_its_original_turn_after_idle_and_reuse() 
             factory.handles.lock().unwrap().clear();
             factory.catalogs.lock().unwrap().clear();
             timeout(Duration::from_secs(5), async {
-                while rig.content_bytes() != 0 {
+                while rig.content_bytes() != rig.writer_idle_bytes() {
                     tokio::task::yield_now().await;
                 }
             })
@@ -6453,7 +6641,7 @@ async fn v2_child_write_timeout_retains_later_accepted_events_for_close_retry() 
         "a stalled writer is not a physical receipt"
     );
     assert!(
-        rig.content_bytes() > 0,
+        rig.content_bytes() > rig.writer_idle_bytes(),
         "the admitted events remain paid while stalled"
     );
     writer.blocked.store(false, Ordering::SeqCst);
@@ -6483,7 +6671,7 @@ async fn v2_child_write_timeout_retains_later_accepted_events_for_close_retry() 
     .expect("both admitted events must be written once after recovery");
     drop((sender, control, handle, cell));
     timeout(Duration::from_secs(5), async {
-        while rig.content_bytes() != 0 {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -6522,6 +6710,8 @@ async fn v2_root_write_timeout_drains_later_accepted_events_on_close_retry() {
     timeout(Duration::from_secs(5), writer.entered.notified())
         .await
         .expect("root frame reaches writer");
+    let cell = rig.gateway().lifecycle().session(&root).unwrap();
+    let windows_before = cell.v2_written_window_entries_for_test();
     for index in 0..64 {
         sender
             .send(shell::SessionEvent::TextDelta {
@@ -6534,16 +6724,29 @@ async fn v2_root_write_timeout_drains_later_accepted_events_on_close_retry() {
             text: "ROOT-AFTER-WINDOW-WITNESS".into(),
         })
         .unwrap();
-    let cell = rig.gateway().lifecycle().session(&root).unwrap();
-    timeout(Duration::from_secs(15), async {
-        while cell.consumer_failure().is_none() {
-            tokio::task::yield_now().await;
+    timeout(Duration::from_secs(10), async {
+        while cell.v2_written_window_entries_for_test() == windows_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the active consumer must enter the real written-window barrier");
+    let failure = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(failure) = cell.consumer_failure() {
+                break failure;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the written-window barrier must time out on the real paused writer");
+    assert_eq!(
+        failure.message,
+        "write barrier timed out before the ticket was flushed"
+    );
     assert!(
-        rig.content_bytes() > 0,
+        rig.content_bytes() > rig.writer_idle_bytes(),
         "accepted sources remain charged while the writer is stalled"
     );
     writer.blocked.store(false, Ordering::SeqCst);
@@ -6572,7 +6775,7 @@ async fn v2_root_write_timeout_drains_later_accepted_events_on_close_retry() {
     }
     drop((sender, handle, cell));
     timeout(Duration::from_secs(5), async {
-        while rig.content_bytes() != 0 {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })

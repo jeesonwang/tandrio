@@ -827,6 +827,11 @@ pub(crate) fn finish_child_session(
     handle
 }
 
+struct SessionWorkspaceScopes {
+    workspace: WorkspaceIdentity,
+    authorized_workspace: WorkspaceIdentity,
+}
+
 impl AgentHost {
     pub async fn new_session(
         cwd: PathBuf,
@@ -843,14 +848,16 @@ impl AgentHost {
             WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
                 .map_err(|err| HostError::Resume(err.to_string()))?;
         Self::new_session_in_workspace_with_authorized_scope(
-            workspace,
+            SessionWorkspaceScopes {
+                workspace,
+                authorized_workspace,
+            },
             definition,
             sampler,
             permission,
             resume_path,
             None,
             wiring,
-            authorized_workspace,
         )
         .await
     }
@@ -871,14 +878,16 @@ impl AgentHost {
             WorkspaceIdentity::new("native".into(), cwd, wiring.policy.writable_roots.clone())
                 .map_err(|err| HostError::Resume(err.to_string()))?;
         Self::new_session_in_workspace_with_authorized_scope(
-            workspace,
+            SessionWorkspaceScopes {
+                workspace,
+                authorized_workspace,
+            },
             definition,
             sampler,
             permission,
             resume_path,
             max_turns,
             wiring,
-            authorized_workspace,
         )
         .await
     }
@@ -894,28 +903,33 @@ impl AgentHost {
     ) -> Result<SessionHandle, HostError> {
         let authorized_workspace = workspace.clone();
         Self::new_session_in_workspace_with_authorized_scope(
-            workspace,
+            SessionWorkspaceScopes {
+                workspace,
+                authorized_workspace,
+            },
             definition,
             sampler,
             permission,
             resume_path,
             max_turns,
             wiring,
-            authorized_workspace,
         )
         .await
     }
 
     async fn new_session_in_workspace_with_authorized_scope(
-        workspace: WorkspaceIdentity,
+        scopes: SessionWorkspaceScopes,
         definition: AgentDefinition,
         sampler: SamplerConfig,
         permission: Arc<dyn PermissionHandle>,
         resume_path: Option<PathBuf>,
         max_turns: Option<u32>,
         mut wiring: SessionWiring,
-        authorized_workspace: WorkspaceIdentity,
     ) -> Result<SessionHandle, HostError> {
+        let SessionWorkspaceScopes {
+            workspace,
+            authorized_workspace,
+        } = scopes;
         let remote_workspace = !matches!(workspace.namespace(), "native" | "local");
         wiring.policy.policy = wiring
             .policy

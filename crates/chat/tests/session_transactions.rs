@@ -616,6 +616,95 @@ async fn fork_preserves_unknown_projection_rows_and_rekeys_legacy_image_identity
 }
 
 #[tokio::test]
+async fn fork_remaps_only_the_versioned_terminal_envelope() {
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir().unwrap();
+    let (layout, workspace, id, path) = history(home.path()).await;
+    let journal = chat::ProjectionJournal::open(&path).unwrap();
+    let projection = chat::projection_path(&path);
+    let source = protocol::DisplaySource {
+        owner: protocol::ExecutionOwner {
+            session_id: id.clone(),
+            executor_id: None,
+            turn_id: None,
+        },
+        history_epoch: 0,
+    };
+    let kind = protocol::DisplayKind::Tool;
+    let packed = json!({
+        "acpPublic": 2, "flavor": 2,
+        "update": {"sessionUpdate":"terminal_update", "terminalId":"shared-terminal",
+            "output":{"data":{"codec":chat::PACKED_TERMINAL_CODEC,
+                "size":96, "data":"eJxLTKQtAADk6iRh"}}}
+    });
+    let legacy = json!({
+        "type":"record", "id":"legacy-opaque", "kind":kind, "source":source, "payload":packed,
+    });
+    // Legacy header fields are opaque, including numbers outside Value's range.
+    let old_header = r#"{ "schema_version": 1, "acp_packed_legacy_rows":{"opaque":1e400} }"#;
+    let old_rows = format!("{legacy}\n\n");
+    std::fs::write(&projection, format!("{old_header}\n{old_rows}")).unwrap();
+    let cap = std::fs::metadata(&projection).unwrap().len();
+    let before = journal.snapshot_bounded_with_packing(cap).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(!before[0].1 && before[0].0.payload == packed);
+    let budget = protocol::ContentBudget::new(32, 2 * 1024 * 1024);
+    let prepared = journal
+        .prepare_packed_terminal_append("packed-new", kind, &source, &packed, &budget, None)
+        .unwrap();
+    journal
+        .append_packed_terminal_once_prepared("packed-new", kind, &source, &packed, &prepared)
+        .unwrap();
+    drop(prepared);
+
+    let fork = SessionTransactions::new(layout)
+        .with_budget(budget.clone())
+        .fork(&id, target(workspace))
+        .await
+        .unwrap();
+    let fork_projection = chat::projection_path(&fork.path);
+    let bytes = std::fs::read_to_string(&fork_projection).unwrap();
+    let header = bytes.lines().next().unwrap();
+    assert!(header.contains(old_header));
+    let copied = chat::ProjectionJournal::open(&fork.path)
+        .unwrap()
+        .snapshot_bounded_with_packing(bytes.len() as u64)
+        .await
+        .unwrap();
+    assert_eq!(copied.len(), 2);
+    assert!(!copied[0].1);
+    assert_eq!(copied[0].0.payload, packed);
+    assert!(copied[1].1);
+    assert_ne!(
+        copied[1].0.payload["update"]["terminalId"],
+        "shared-terminal"
+    );
+    assert_eq!(
+        copied[1].0.payload["update"]["output"]["data"],
+        packed["update"]["output"]["data"]
+    );
+    assert_eq!(
+        copied[1].0.payload["update"]["terminalId"],
+        Value::String(fork.display_ids["shared-terminal"].clone())
+    );
+    journal
+        .append_public(
+            kind,
+            source,
+            json!({"acpChildAssociation":1,"parentPath":path,"agentId":"fixture-child","wireId":"fixture-wire"}),
+        )
+        .unwrap();
+    let (identity, hold) =
+        chat::ProjectionJournal::association_identity(&path, &path, "fixture-child", &budget)
+            .unwrap();
+    assert_eq!(identity.as_deref(), Some("fixture-wire"));
+    drop(hold);
+    drop(fork);
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
+#[tokio::test]
 async fn delete_cannot_unlink_an_independent_child_writer_anchor() {
     let home = tempfile::tempdir().unwrap();
     let (layout, _, id, path) = history(home.path()).await;

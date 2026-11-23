@@ -17,7 +17,7 @@ use tools::{
     parse_agents_md_discovery_reminder, workspace_display_path, TaskSnapshot, AGENTS_MD_FILENAME,
 };
 
-use super::events::{CompactionSummaryOp, CompactionTerminal, SessionSendError};
+use super::events::{CompactionSummaryOp, CompactionTerminal};
 use super::turn::{drain_sample, fail_content_budget, CurrentRequestGuard, SampleOut};
 use super::{
     session_event_channel, SessionEvent, SessionEventSender, SessionOperation, TurnCtx, TurnOutcome,
@@ -425,17 +425,20 @@ fn deliver_compaction_reserved(
         }
         return Err(fault);
     }
+    let mut failure = None;
     let sent = match reservation {
-        Some(hold) => events.send_with_reservations(event, vec![hold]),
-        None => events.send(event),
+        Some(hold) => events.send_with_reservations(event, vec![hold], &mut failure),
+        None => events
+            .send(event)
+            .map_err(|error| error.store(&mut failure)),
     };
     match sent {
         Ok(()) => Ok(()),
-        Err(SessionSendError::Budget(_)) => {
+        Err(error) if error.is_budget() => {
             fail_content_budget(ctx, cancel);
             Err(CompactionNotifyFault::Budget)
         }
-        Err(SessionSendError::Closed(_)) => Err(CompactionNotifyFault::Closed),
+        Err(_) => Err(CompactionNotifyFault::Closed),
     }
 }
 

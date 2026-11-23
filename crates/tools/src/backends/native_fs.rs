@@ -82,20 +82,20 @@ impl NativeFileBackend {
     /// Pin trusted directory inodes before publishing a private service.
     /// Initialization follows no symlink components. All subsequent file I/O
     /// uses these same handles; clone/drop share/close them through RAII.
-    pub fn with_pinned_roots(mut self) -> BackendResult<Self> {
+    pub fn with_pinned_roots(mut self) -> Result<Self, Box<BackendError>> {
         let roots = self
             .workspace
             .roots()
             .iter()
-            .map(|root| PinnedRoot::open(root).map_err(map_read_error))
-            .collect::<BackendResult<Vec<_>>>()?;
+            .map(|root| PinnedRoot::open(root).map_err(|err| Box::new(map_read_error(err))))
+            .collect::<Result<Vec<_>, _>>()?;
         self.pinned_roots = Some(std::sync::Arc::new(roots));
         Ok(self)
     }
 
     /// Derive narrower write roots from the same pinned read authority, so
     /// startup cannot bind read and write to different root generations.
-    pub fn with_pinned_roots_from(mut self, source: &Self) -> BackendResult<Self> {
+    pub fn with_pinned_roots_from(mut self, source: &Self) -> Result<Self, Box<BackendError>> {
         let roots = self
             .workspace
             .roots()
@@ -105,20 +105,20 @@ impl NativeFileBackend {
                     .pinned_root(path)?
                     .ok_or_else(|| BackendError::unsupported("source roots are not pinned"))?
                     .descendant(path)
-                    .map_err(map_read_error)
+                    .map_err(|err| Box::new(map_read_error(err)))
             })
-            .collect::<BackendResult<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, Box<BackendError>>>()?;
         self.pinned_roots = Some(std::sync::Arc::new(roots));
         Ok(self)
     }
 
-    fn pinned_root(&self, path: &Path) -> BackendResult<Option<&PinnedRoot>> {
+    fn pinned_root(&self, path: &Path) -> Result<Option<&PinnedRoot>, Box<BackendError>> {
         match &self.pinned_roots {
             Some(roots) => roots
                 .iter()
                 .find(|root| path.starts_with(root.path()))
                 .map(Some)
-                .ok_or_else(|| BackendError::denied("path is outside pinned roots")),
+                .ok_or_else(|| Box::new(BackendError::denied("path is outside pinned roots"))),
             None => Ok(None),
         }
     }
@@ -129,33 +129,33 @@ impl NativeFileBackend {
         self
     }
 
-    fn ensure_active(op: &BackendOperationContext) -> BackendResult<()> {
+    fn ensure_active(op: &BackendOperationContext) -> Result<(), Box<BackendError>> {
         if op.cancel.is_cancelled() {
-            Err(BackendError::cancelled())
+            Err(Box::new(BackendError::cancelled()))
         } else {
             Ok(())
         }
     }
 
     /// Cancel before the write is issued. This is not an in-flight commit.
-    fn ensure_write_not_started(op: &BackendOperationContext) -> BackendResult<()> {
+    fn ensure_write_not_started(op: &BackendOperationContext) -> Result<(), Box<BackendError>> {
         if op.cancel.is_cancelled() {
-            Err(BackendError::cancelled_before_start())
+            Err(Box::new(BackendError::cancelled_before_start()))
         } else {
             Ok(())
         }
     }
 
-    fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
+    fn ensure_identity(&self, path: &PathIdentity) -> Result<(), Box<BackendError>> {
         if path.authority != NATIVE_AUTHORITY || path.namespace != self.workspace.namespace() {
-            return Err(BackendError::denied(
+            return Err(Box::new(BackendError::denied(
                 "path identity is not from this backend",
-            ));
+            )));
         }
         Ok(())
     }
 
-    fn logical(&self, path: &Path) -> BackendResult<PathBuf> {
+    fn logical(&self, path: &Path) -> Result<PathBuf, Box<BackendError>> {
         let primary = self
             .workspace
             .roots()
@@ -169,43 +169,51 @@ impl NativeFileBackend {
         logical: &Path,
         intent: FileIntent,
         op: &BackendOperationContext,
-    ) -> BackendResult<()> {
+    ) -> Result<(), Box<BackendError>> {
         if !path_within_roots(logical, &self.boundary) {
-            return Err(BackendError::denied("path is outside workspace roots"));
+            return Err(Box::new(BackendError::denied(
+                "path is outside workspace roots",
+            )));
         }
         match intent {
             FileIntent::Read => {
                 if self.read_guard.blocks_read(logical, &op.phase) {
-                    return Err(BackendError::denied("read denied by permission policy"));
+                    return Err(Box::new(BackendError::denied(
+                        "read denied by permission policy",
+                    )));
                 }
             }
             FileIntent::Write => {
                 if let Err(reason) = self.write_guard.check(logical) {
-                    return Err(BackendError::denied(reason));
+                    return Err(Box::new(BackendError::denied(reason)));
                 }
             }
         }
         Ok(())
     }
 
-    fn anchor(&self, logical: &Path) -> BackendResult<PathBuf> {
+    fn anchor(&self, logical: &Path) -> Result<PathBuf, Box<BackendError>> {
         anchored_workspace_root(logical, &self.boundary)
             .map(Path::to_path_buf)
-            .ok_or_else(|| BackendError::denied("path is outside workspace roots"))
+            .ok_or_else(|| Box::new(BackendError::denied("path is outside workspace roots")))
     }
 
-    fn verified_identity(&self, logical: &Path) -> BackendResult<String> {
+    fn verified_identity(&self, logical: &Path) -> Result<String, Box<BackendError>> {
         if let Some(root) = self.pinned_root(logical)? {
-            return root.verify(logical).map_err(map_read_error);
+            return root
+                .verify(logical)
+                .map_err(|err| Box::new(map_read_error(err)));
         }
         let verified = canonicalize_nearest_existing(logical).map_err(map_read_error)?;
         if !path_within_roots(&verified, &self.boundary) {
-            return Err(BackendError::denied("path is outside workspace roots"));
+            return Err(Box::new(BackendError::denied(
+                "path is outside workspace roots",
+            )));
         }
         Ok(verified.to_string_lossy().into_owned())
     }
 
-    fn read_bytes(&self, logical: &Path) -> BackendResult<Vec<u8>> {
+    fn read_bytes(&self, logical: &Path) -> Result<Vec<u8>, Box<BackendError>> {
         let root = self.anchor(logical)?;
         let mut file = if let Some(root) = self.pinned_root(logical)? {
             root.open_read(logical, self.read_limits.is_some())
@@ -225,9 +233,9 @@ impl NativeFileBackend {
                 .read_to_end(&mut buf)
                 .map_err(map_read_error)?;
             if buf.len() > max_bytes {
-                return Err(BackendError::unsupported(
+                return Err(Box::new(BackendError::unsupported(
                     "native read content limit exceeded",
-                ));
+                )));
             }
         } else {
             file.read_to_end(&mut buf).map_err(map_read_error)?;
@@ -235,7 +243,7 @@ impl NativeFileBackend {
         Ok(buf)
     }
 
-    fn read_snapshot(&self, logical: &Path) -> BackendResult<TextSnapshot> {
+    fn read_snapshot(&self, logical: &Path) -> Result<TextSnapshot, Box<BackendError>> {
         match self.read_bytes(logical) {
             Ok(bytes) => {
                 let text = String::from_utf8(bytes)
@@ -286,6 +294,7 @@ impl FileBackend for NativeFileBackend {
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
         self.read_snapshot(&path.logical_path)
+            .map_err(BackendError::from)
     }
 
     async fn read_binary(
@@ -297,6 +306,7 @@ impl FileBackend for NativeFileBackend {
         self.ensure_identity(path)?;
         self.authorize(&path.logical_path, FileIntent::Read, op)?;
         self.read_bytes(&path.logical_path)
+            .map_err(BackendError::from)
     }
 
     async fn read_image(

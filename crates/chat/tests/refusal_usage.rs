@@ -72,7 +72,8 @@ async fn reload_keeps_refused_user_text_out_of_the_usage_estimate() {
         }))
         .await
         .unwrap();
-    let recorded = loaded.usage_snapshot().await.unwrap();
+    let (current_context, recorded) = loaded.model_context_usage_snapshot().await.unwrap();
+    assert_eq!(current_context, context);
     assert_eq!(recorded.usage_anchor_item_count, full_len);
     assert_eq!(recorded.estimate_at_last_response, filtered_estimate);
     assert_eq!(recorded.estimated_since_model, 0);

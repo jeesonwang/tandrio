@@ -564,6 +564,8 @@ pub enum ProviderStateError {
         bytes: usize,
         limit: usize,
     },
+    /// The encoded JSON length cannot be represented as a `usize`.
+    EncodedValueSizeOverflow,
     UnsupportedImageUrl,
     UnfinishedToolGroup {
         missing_call_ids: Vec<String>,
@@ -601,6 +603,9 @@ impl fmt::Display for ProviderStateError {
             Self::BudgetExceeded { bytes, limit } => {
                 write!(f, "content budget exceeded: {bytes} bytes exceeds {limit}")
             }
+            Self::EncodedValueSizeOverflow => {
+                write!(f, "encoded JSON length exceeds usize::MAX")
+            }
             Self::UnsupportedImageUrl => write!(f, "unsupported image URL"),
             Self::UnfinishedToolGroup { missing_call_ids } => {
                 write!(
@@ -617,14 +622,185 @@ pub mod notice;
 
 pub use notice::normalize_subagent_notices;
 
+#[derive(Default)]
+struct EncodedSizeCounter {
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl std::io::Write for EncodedSizeCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Keep serializing after overflow so a later serializer error cannot
+        // hide an unrepresentable length behind the ordinary zero fallback.
+        match self.bytes.checked_add(buf.len()) {
+            Some(bytes) => self.bytes = bytes,
+            None => self.overflowed = true,
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl EncodedSizeCounter {
+    fn finish(self, result: serde_json::Result<()>) -> Result<usize, ProviderStateError> {
+        if self.overflowed {
+            return Err(ProviderStateError::EncodedValueSizeOverflow);
+        }
+        Ok(result.map(|()| self.bytes).unwrap_or(0))
+    }
+}
+
+fn encoded_value_size(value: &impl Serialize) -> Result<usize, ProviderStateError> {
+    let mut counter = EncodedSizeCounter::default();
+    let result = serde_json::to_writer(&mut counter, value);
+    counter.finish(result)
+}
+
 pub(crate) fn charge_encoded_value(body: &serde_json::Value) -> Result<(), ProviderStateError> {
-    let bytes = serde_json::to_vec(body)
-        .map(|encoded| encoded.len())
-        .unwrap_or(0);
+    let bytes = encoded_value_size(body)?;
     crate::charge_copy(bytes).map_err(|error| ProviderStateError::BudgetExceeded {
         bytes: error.requested_bytes,
         limit: error.max_bytes,
     })
+}
+
+#[cfg(test)]
+mod encoded_size_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn encoded_size_matches_compact_json_bytes() {
+        for value in [
+            serde_json::json!(null),
+            serde_json::json!(42),
+            serde_json::json!("中文 🦀\n\t\"\\\u{0001}"),
+            serde_json::json!({"nested": [true, null, {"键": "值\n"}], "empty": {}}),
+        ] {
+            assert_eq!(
+                encoded_value_size(&value).unwrap(),
+                serde_json::to_vec(&value).unwrap().len()
+            );
+        }
+    }
+
+    #[test]
+    fn encoded_size_overflow_cannot_be_zero_fallback() {
+        struct Fails;
+        impl Serialize for Fails {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(&"written before failure")?;
+                Err(serde::ser::Error::custom("serialization failed"))
+            }
+        }
+        assert_eq!(encoded_value_size(&Fails).unwrap(), 0);
+
+        let mut counter = EncodedSizeCounter {
+            bytes: usize::MAX - 1,
+            overflowed: false,
+        };
+        assert_eq!(counter.write(b"ab").unwrap(), 2);
+        assert_eq!(counter.write(b"c").unwrap(), 1);
+        let error = serde_json::Error::io(std::io::Error::other("serialization failed"));
+        assert_eq!(
+            counter.finish(Err(error)),
+            Err(ProviderStateError::EncodedValueSizeOverflow)
+        );
+        let counter = EncodedSizeCounter {
+            bytes: usize::MAX,
+            overflowed: true,
+        };
+        assert_eq!(
+            counter.finish(Ok(())),
+            Err(ProviderStateError::EncodedValueSizeOverflow)
+        );
+        assert_eq!(
+            ProviderStateError::EncodedValueSizeOverflow.to_string(),
+            "encoded JSON length exceeds usize::MAX"
+        );
+    }
+
+    #[test]
+    fn encoded_charge_is_atomic_and_held_until_guard_drop() {
+        let body = serde_json::json!({"text": "中\n\""});
+        let bytes = serde_json::to_vec(&body).unwrap().len();
+
+        crate::enter_encode_budget(None);
+        charge_encoded_value(&body).unwrap();
+        assert!(crate::take_encode_charges().unwrap().is_empty());
+
+        let exact = crate::ContentBudget::new(1, bytes);
+        crate::enter_encode_budget(Some(exact.clone()));
+        charge_encoded_value(&body).unwrap();
+        let paid = exact.snapshot();
+        assert_eq!((paid.items, paid.bytes), (1, bytes));
+        let guards = crate::take_encode_charges().unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!((guards[0].items(), guards[0].bytes()), (1, bytes));
+        assert_eq!(exact.snapshot(), paid);
+        drop(guards);
+        assert_eq!((exact.snapshot().items, exact.snapshot().bytes), (0, 0));
+
+        let short = crate::ContentBudget::new(1, bytes - 1);
+        let before = short.snapshot();
+        crate::enter_encode_budget(Some(short.clone()));
+        assert!(
+            matches!(charge_encoded_value(&body), Err(ProviderStateError::BudgetExceeded { bytes: n, limit }) if n == bytes && limit == bytes - 1)
+        );
+        assert_eq!(short.snapshot(), before);
+        assert!(crate::take_encode_charges().unwrap().is_empty());
+
+        // Keep enough byte quota for two copies so the second failure is solely
+        // due to the item limit, independent of the exact-byte boundary above.
+        let item_limited = crate::ContentBudget::new(1, 2 * bytes);
+        crate::enter_encode_budget(Some(item_limited.clone()));
+        charge_encoded_value(&body).unwrap();
+        let paid = item_limited.snapshot();
+        assert!(
+            matches!(charge_encoded_value(&body), Err(ProviderStateError::BudgetExceeded { bytes: n, limit }) if n == bytes && limit == 2 * bytes)
+        );
+        assert_eq!(item_limited.snapshot(), paid);
+        let guards = crate::take_encode_charges().unwrap();
+        assert_eq!(guards.len(), 1);
+        drop(guards);
+        assert_eq!(
+            (item_limited.snapshot().items, item_limited.snapshot().bytes),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn encoded_charge_uses_and_recycles_prepaid_workspace() {
+        let body = serde_json::json!({"text": "workspace"});
+        let bytes = serde_json::to_vec(&body).unwrap().len();
+        let budget = crate::ContentBudget::new(2, 4096);
+        let workspace = crate::ContentWorkspace::reserve_with_items(&budget, 1, bytes).unwrap();
+        let reserved = budget.snapshot();
+        let pressure = budget
+            .try_reserve(1, reserved.max_bytes - reserved.bytes)
+            .unwrap();
+        let full = budget.snapshot();
+
+        crate::enter_encode_budget(Some(budget.clone()));
+        crate::with_content_workspace_sync(Some(&workspace), || charge_encoded_value(&body))
+            .unwrap();
+        assert_eq!(budget.snapshot(), full);
+        let guards = crate::take_encode_charges().unwrap();
+        assert_eq!(guards.len(), 1);
+        assert_eq!((guards[0].items(), guards[0].bytes()), (1, bytes));
+        assert!(workspace.take(1, bytes).is_err());
+        drop(guards);
+        let recycled = workspace.take(1, bytes).unwrap();
+        drop(recycled);
+        drop((pressure, workspace));
+        assert_eq!((budget.snapshot().items, budget.snapshot().bytes), (0, 0));
+    }
 }
 
 pub(crate) fn prepared_image(

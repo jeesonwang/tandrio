@@ -38,6 +38,8 @@ struct Script {
     hold_kill: AtomicBool,
     hold_release: AtomicBool,
     kill_without_exit: AtomicBool,
+    hold_output: AtomicBool,
+    hold_wait: AtomicBool,
     output_error: AtomicBool,
     wait_error: AtomicBool,
     wait_error_message: Mutex<String>,
@@ -65,6 +67,8 @@ impl Script {
             hold_kill: AtomicBool::new(false),
             hold_release: AtomicBool::new(false),
             kill_without_exit: AtomicBool::new(false),
+            hold_output: AtomicBool::new(false),
+            hold_wait: AtomicBool::new(false),
             output_error: AtomicBool::new(false),
             wait_error: AtomicBool::new(false),
             wait_error_message: Mutex::new("wait failed".into()),
@@ -413,6 +417,106 @@ async fn terminal_output_is_authoritative_and_private_cursor_is_real() {
     let client = TerminalDisplay::client_reference("client-term-9");
     assert_eq!(client.v1_terminal_id(), Some("client-term-9"));
     assert_ne!(client.v1_terminal_id(), Some("call-1"));
+}
+
+#[tokio::test]
+async fn stalled_terminal_output_times_out_without_losing_owner_and_allows_a_fresh_read() {
+    let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"terminal": true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let owner = owner_for(gateway.connection_id(), "output-timeout-sess");
+    let script = Script::new();
+    let caps = TerminalCaps::new(true)
+        .with_timeout(Duration::from_millis(250))
+        .with_peer(gateway.peer(), "output-timeout-sess")
+        .remote();
+    let terminal = Arc::new(ClientTerminalBackend::new(caps, registry.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = command_spec(dir.path(), "printf output", "output-timeout-sess");
+    spec.capture_shell_state = false;
+    let spawned = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_until_fast(&mut rig, &script, || spawned.is_finished()).await;
+    let handle = spawned.await.unwrap().unwrap();
+    let terminal_id = handle.terminal_label().expect("created terminal id");
+    assert_eq!(registry.live_count(), 1);
+
+    script.hold_output.store(true, Ordering::SeqCst);
+    let mut first = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.output(None).await }
+    });
+    drive_until_fast(&mut rig, &script, || {
+        script
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|frame| frame.contains("terminal/output"))
+    })
+    .await;
+    let old_id = rig
+        .trace()
+        .frames
+        .iter()
+        .find(|frame| frame["method"] == "terminal/output")
+        .and_then(|frame| frame.get("id"))
+        .expect("actual output request id")
+        .to_string();
+    assert!(!script.answered.lock().unwrap().contains(&old_id));
+    let error = tokio::time::timeout(Duration::from_secs(2), &mut first)
+        .await
+        .expect("stalled output must honor the short RPC timeout")
+        .unwrap()
+        .expect_err("stalled output cannot succeed");
+    assert_eq!(error.kind(), tools::BackendErrorKind::Io);
+    assert_eq!(error.to_string(), "terminal rpc timed out");
+    assert_eq!(
+        registry.live_count(),
+        1,
+        "timeout must retain terminal ownership"
+    );
+    assert_eq!(
+        handle.terminal_label().as_deref(),
+        Some(terminal_id.as_str())
+    );
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 0);
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 0);
+
+    *script.output_text.lock().unwrap() = "late-output".into();
+    script.hold_output.store(false, Ordering::SeqCst);
+    answer(&mut rig, &script).await;
+    assert!(script.answered.lock().unwrap().contains(&old_id));
+    *script.output_text.lock().unwrap() = "fresh-output".into();
+    let second = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.output(None).await }
+    });
+    drive_until_fast(&mut rig, &script, || second.is_finished()).await;
+    assert_eq!(second.await.unwrap().unwrap().stdout, b"fresh-output");
+    assert_eq!(registry.live_count(), 1);
+
+    script.exited.lock().unwrap().insert(terminal_id);
+    let waiting = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.wait().await }
+    });
+    drive_until_fast(&mut rig, &script, || waiting.is_finished()).await;
+    assert_eq!(waiting.await.unwrap().unwrap().code, Some(0));
+    let release = tokio::spawn(async move { handle.release().await });
+    drive_until_fast(&mut rig, &script, || release.is_finished()).await;
+    release.await.unwrap().unwrap();
+    assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
+    assert_eq!(script.release_before_exit.load(Ordering::SeqCst), 0);
+    let cleanup_registry = registry.clone();
+    let cleanup = tokio::spawn(async move { cleanup_registry.cleanup(owner).await });
+    drive_until_fast(&mut rig, &script, || cleanup.is_finished()).await;
+    assert!(cleanup.await.unwrap().unconfirmed.is_empty());
+    assert_eq!(registry.live_count(), 0);
 }
 
 #[tokio::test]
@@ -1916,6 +2020,21 @@ async fn drive_until_fast(rig: &mut AcpTestRig, script: &Script, done: impl Fn()
     }
 }
 
+async fn drive_without_frames(rig: &mut AcpTestRig, script: &Script, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+        answer(rig, script).await;
+        if done() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "terminal test stalled"
+        );
+    }
+}
+
 async fn drive_until(rig: &mut AcpTestRig, script: &Script, done: impl Fn() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
@@ -2066,6 +2185,14 @@ async fn reply_frame(rig: &mut AcpTestRig, script: &Script, frame: &Value) {
         return;
     }
     if method == "terminal/output" {
+        if script.hold_output.load(Ordering::SeqCst) {
+            script
+                .answered
+                .lock()
+                .expect("answered")
+                .remove(&id.to_string());
+            return;
+        }
         if script.output_error.load(Ordering::SeqCst) {
             rig.send_value(json!({
                 "jsonrpc": "2.0",
@@ -2085,6 +2212,14 @@ async fn reply_frame(rig: &mut AcpTestRig, script: &Script, frame: &Value) {
         return;
     }
     if method == "terminal/wait_for_exit" {
+        if script.hold_wait.load(Ordering::SeqCst) {
+            script
+                .answered
+                .lock()
+                .expect("answered")
+                .remove(&id.to_string());
+            return;
+        }
         if script.wait_error.load(Ordering::SeqCst) {
             let message = script
                 .wait_error_message
@@ -2843,6 +2978,147 @@ async fn terminal_release_waits_for_concurrent_cleanup_kill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_release_retries_after_reverse_rpc_capacity() {
+    let limits = ServerLimits {
+        reverse_rpcs_per_connection: 1,
+        ..ServerLimits::default()
+    };
+    let mut rig = AcpTestRig::start_with(acp::ProtocolFlavor::V1, limits).await;
+    rig.set_client_capabilities(json!({"terminal":true}));
+    assert!(rig.initialize().await.get("result").is_some());
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let owner = owner_for(gateway.connection_id(), "release-capacity");
+    let lease_root = tempfile::tempdir().unwrap();
+    let lease = lease_root.path().join("lease");
+    std::fs::create_dir(&lease).unwrap();
+    let sentinel = lease.join("sentinel");
+    std::fs::write(&sentinel, b"retained").unwrap();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "release-capacity")
+            .remote()
+            .with_helper_lease(lease.clone()),
+        registry.clone(),
+    ));
+    let script = Script::new();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = command_spec(dir.path(), "printf running", "release-capacity");
+    let spawn = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    drive_without_frames(&mut rig, &script, || spawn.is_finished()).await;
+    let handle = spawn.await.unwrap().unwrap();
+    let kill = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.kill().await }
+    });
+    drive_without_frames(&mut rig, &script, || kill.is_finished()).await;
+    kill.await.unwrap().unwrap();
+    drive_without_frames(&mut rig, &script, || registry.live_count() == 1).await;
+
+    script.hold_output.store(true, Ordering::SeqCst);
+    let terminal_id = handle.terminal_label().unwrap();
+    let blocker = tokio::spawn({
+        let peer = gateway.peer();
+        let blocker_owner = owner_for(gateway.connection_id(), "capacity-blocker");
+        async move {
+            peer.request(
+                acp::ClientMethod::TerminalOutput,
+                json!({"sessionId":"release-capacity", "terminalId":terminal_id}),
+                blocker_owner,
+                CancellationToken::new(),
+            )
+            .await
+        }
+    });
+    drive_without_frames(&mut rig, &script, || {
+        gateway.pending_reverse_requests() == 1
+            && script
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|frame| frame.contains("terminal/output"))
+    })
+    .await;
+
+    let (presentation_ack, presentation) = tools::TerminalPresentation::channel(None);
+    handle.attach_presentation(presentation);
+    let first = tokio::spawn({
+        let registry = registry.clone();
+        let owner = owner.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    let second = tokio::spawn({
+        let registry = registry.clone();
+        let owner = owner.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    drive_without_frames(&mut rig, &script, || registry.cleanup_waiters(&owner) >= 2).await;
+    presentation_ack.confirm(tools::TerminalPresentationStatus::Written);
+    drive_without_frames(&mut rig, &script, || {
+        first.is_finished() && second.is_finished()
+    })
+    .await;
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    let lease_after_capacity = sentinel.exists();
+    let cleanups_after_capacity = terminal.client_cleanups();
+    let release_count_after_capacity = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "terminal/release")
+        .count();
+    script.hold_output.store(false, Ordering::SeqCst);
+    drive_without_frames(&mut rig, &script, || blocker.is_finished()).await;
+    blocker.await.unwrap().unwrap();
+    drive_without_frames(&mut rig, &script, || {
+        gateway.pending_reverse_requests() == 0 && registry.live_count() == 1
+    })
+    .await;
+    let retry = tokio::spawn({
+        let registry = registry.clone();
+        async move { registry.cleanup(owner).await }
+    });
+    drive_without_frames(&mut rig, &script, || retry.is_finished()).await;
+    let report = retry.await.unwrap();
+    let release_count = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| frame["method"] == "terminal/release")
+        .count();
+    assert_eq!(
+        report.confirmed, 1,
+        "retry must receive release confirmation"
+    );
+    assert_eq!(first.confirmed, 0);
+    assert_eq!(second.confirmed, 0);
+    assert_eq!(first.failed.len() + first.unconfirmed.len(), 1);
+    assert_eq!(second.failed.len() + second.unconfirmed.len(), 1);
+    assert_eq!(
+        cleanups_after_capacity, 1,
+        "cleanup callers share an owner receipt"
+    );
+    assert_eq!(release_count_after_capacity, 0);
+    assert_eq!(release_count, 1);
+    assert_eq!(registry.live_count(), 0);
+    assert_eq!(script.kill_count.load(Ordering::SeqCst), 1);
+    assert!(
+        lease_after_capacity,
+        "capacity rejection must retain the local lease"
+    );
+    assert!(
+        !lease.exists(),
+        "confirmed release may remove the local lease"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_terminal_kill_retains_owner_and_retries_before_release() {
     let mut rig = AcpTestRig::start(acp::ProtocolFlavor::V1).await;
     rig.set_client_capabilities(json!({"terminal":true}));
@@ -3032,4 +3308,242 @@ async fn aborted_terminal_kill_keeps_physical_request_owned_until_reply() {
     );
     assert_eq!(script.release_count.load(Ordering::SeqCst), 1);
     assert_eq!(registry.live_count(), 0);
+}
+
+// Old-order diagnostic only. It must be replaced by a drain-gate test for GREEN.
+// No helper in this diagnostic formats trace frames or RPC values.
+async fn diagnostic_init_without_trace(rig: &mut AcpTestRig) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        rig.begin_call_id(
+            "init-1",
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientInfo": {"name":"nanobuild-client", "version":"0.1.0"},
+                "clientCapabilities": {"terminal":true}
+            }),
+        )
+        .await;
+        loop {
+            if let Some(value) = rig.take_matching("init-1") {
+                return value.get("result").is_some();
+            }
+            if rig.trace().closed {
+                return false;
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn diagnostic_drive(rig: &mut AcpTestRig, script: &Script, done: impl Fn() -> bool) -> bool {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+            answer(rig, script).await;
+            if done() {
+                return;
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn diagnostic_release_response_precedes_held_wait_input_close() {
+    let mut rig = tokio::time::timeout(
+        Duration::from_secs(10),
+        AcpTestRig::start(acp::ProtocolFlavor::V1),
+    )
+    .await
+    .expect("diagnostic rig start timed out");
+    assert!(
+        diagnostic_init_without_trace(&mut rig).await,
+        "diagnostic initialization failed"
+    );
+    let gateway = rig.gateway();
+    let registry = gateway.lifecycle().registry();
+    let root = tempfile::tempdir().expect("diagnostic temp directory");
+    let lease = root.path().join("lease");
+    std::fs::create_dir(&lease).expect("diagnostic lease directory");
+    let sentinel = lease.join("sentinel");
+    std::fs::write(&sentinel, b"owned").expect("diagnostic sentinel");
+    let helper = Arc::new(HeldPrepareHelper {
+        entered: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+        kills: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+        fail_releases: 0,
+    });
+    helper.resume.notify_one();
+    let terminal = Arc::new(ClientTerminalBackend::new(
+        TerminalCaps::new(true)
+            .with_timeout(Duration::from_secs(3))
+            .with_peer(gateway.peer(), "gate-diagnostic")
+            .remote()
+            .with_helper(helper.clone())
+            .with_helper_lease(lease),
+        registry.clone(),
+    ));
+    let script = Script::new();
+    script.hold_wait.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir().expect("diagnostic command directory");
+    let mut spec = command_spec(dir.path(), "ignored", "gate-diagnostic");
+    spec.deadline = Duration::MAX;
+    let spawn = tokio::spawn({
+        let terminal = terminal.clone();
+        async move { terminal.spawn(spec, CancellationToken::new()).await }
+    });
+    assert!(
+        diagnostic_drive(&mut rig, &script, || spawn.is_finished()).await,
+        "diagnostic create did not settle"
+    );
+    let handle = match spawn.await {
+        Ok(Ok(handle)) => handle,
+        _ => panic!("diagnostic create failed"),
+    };
+    // A single owner key after create's pending count reaches zero can still
+    // have a stale create lease. Wait for exactly one entry, identifying the
+    // terminal entry before introducing the wait request.
+    let owner_key = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let ids = registry.live_identities();
+            if gateway.pending_reverse_requests() == 0
+                && ids.len() == 1
+                && ids[0].ends_with(":gate-diagnostic")
+            {
+                break ids[0].clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("diagnostic terminal owner did not stabilize");
+    let mut wait = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.wait().await }
+    });
+    assert!(
+        diagnostic_drive(&mut rig, &script, || {
+            script
+                .frames
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.contains("terminal/wait_for_exit"))
+        })
+        .await,
+        "diagnostic wait was not dispatched"
+    );
+    let wait_was_pending = !wait.is_finished();
+    let release = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.release().await }
+    });
+    let release_completed = diagnostic_drive(&mut rig, &script, || release.is_finished()).await;
+    let release_ok = if release_completed {
+        matches!(release.await, Ok(Ok(())))
+    } else {
+        release.abort();
+        false
+    };
+    let release_frames = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["method"] == "terminal/release")
+        .count();
+    // ResourceLease::drop queues cleanup: wait for that actual owner set to
+    // stabilize, rather than sampling live_count immediately after release.
+    let owner_drained = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let owners = registry.live_identities();
+            let matching = owners.iter().filter(|key| **key == owner_key).count();
+            if matching == 2
+                && owners.len() == 2
+                && gateway.pending_reverse_requests() == 1
+                && !wait.is_finished()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    let helper_releases_before_close = helper.releases.load(Ordering::SeqCst);
+    let helper_kills_before_close = helper.kills.load(Ordering::SeqCst);
+    let lease_before_close = sentinel.exists();
+    let wait_pending_before_close = !wait.is_finished();
+    let close_ok = matches!(
+        tokio::time::timeout(Duration::from_secs(3), rig.try_close_client()).await,
+        Ok(Ok(()))
+    );
+    // Collect output-side closure, agent task status, and wait status separately.
+    // Input half-close can trigger registry cleanup; no result identifies whether
+    // SDK cancellation, transport EOF, or another error settled the wait.
+    let owner = owner_for(gateway.connection_id(), "gate-diagnostic");
+    let mut cleanup_observed = false;
+    let _ = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let _ = tokio::time::timeout(Duration::from_millis(5), rig.collect()).await;
+            cleanup_observed |= registry.cleanup_waiters(&owner) > 0;
+            if rig.trace().closed && rig.agent_finished() && wait.is_finished() {
+                break;
+            }
+        }
+    })
+    .await;
+    let output_closed = rig.trace().closed;
+    let output_clean_eof = rig.observed_clean_eof();
+    let agent_join = rig.agent_join_status(Duration::from_millis(5)).await;
+    let wait_status = match tokio::time::timeout(Duration::from_millis(5), &mut wait).await {
+        Err(_) => 0_u32,     // no completed user wait
+        Ok(Err(_)) => 1,     // task ended without a result
+        Ok(Ok(Err(_))) => 2, // wait returned an opaque error
+        Ok(Ok(Ok(_))) => 3,  // wait returned success
+    };
+    if wait_status == 0 {
+        wait.abort();
+    }
+    // Every invariant gets its own bit, so a wait/closure timeout cannot mask
+    // early helper or lease retirement. Only fixed text and integers are shown.
+    let mut failures = 0_u32;
+    if !wait_was_pending {
+        failures |= 1 << 0;
+    }
+    if !release_ok || release_frames != 1 {
+        failures |= 1 << 1;
+    }
+    if !owner_drained {
+        failures |= 1 << 2;
+    }
+    if !wait_pending_before_close {
+        failures |= 1 << 3;
+    }
+    if helper_releases_before_close != 0 {
+        failures |= 1 << 4;
+    }
+    if helper_kills_before_close != 0 {
+        failures |= 1 << 5;
+    }
+    if !lease_before_close {
+        failures |= 1 << 6;
+    }
+    if !close_ok {
+        failures |= 1 << 7;
+    }
+    let observations = u32::from(output_closed)
+        | (u32::from(output_clean_eof) << 1)
+        | (u32::from(agent_join == Some(true)) << 2)
+        | (u32::from(agent_join == Some(false)) << 3)
+        | (wait_status << 4)
+        | (u32::from(cleanup_observed) << 6);
+    assert_eq!(
+        failures, 0,
+        "diagnostic invariant failures; observation bits={observations}"
+    );
 }

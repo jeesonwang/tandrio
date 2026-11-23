@@ -98,7 +98,7 @@ impl HelperClient {
         let value = serde_json::to_value(&params)
             .map_err(|_| BackendError::io("helper prepare could not be encoded"))?;
         let text = self.call(TOOL_PREPARE, value).await?;
-        decode(&text)
+        decode(&text).map_err(BackendError::from)
     }
 
     pub async fn start(&self, job: &HelperJobId) -> BackendResult<()> {
@@ -107,7 +107,7 @@ impl HelperClient {
 
     pub async fn status(&self, job: &HelperJobId) -> BackendResult<HelperJobStatus> {
         let text = self.job_call(TOOL_STATUS, job).await?;
-        decode(&text)
+        decode(&text).map_err(BackendError::from)
     }
 
     pub async fn output(
@@ -123,7 +123,7 @@ impl HelperClient {
         let value = serde_json::to_value(&params)
             .map_err(|_| BackendError::io("helper output could not be encoded"))?;
         let text = self.call(TOOL_OUTPUT, value).await?;
-        decode_output(decode(&text)?, cursor)
+        decode_output(decode(&text)?, cursor).map_err(BackendError::from)
     }
 
     pub async fn state(&self, job: &HelperJobId) -> BackendResult<ShellStateSnapshot> {
@@ -145,7 +145,7 @@ impl HelperClient {
 
     pub async fn heartbeat(&self) -> BackendResult<HeartbeatReport> {
         let text = self.call(TOOL_HEARTBEAT, serde_json::json!({})).await?;
-        decode(&text)
+        decode(&text).map_err(BackendError::from)
     }
 
     async fn job_call(&self, tool: &str, job: &HelperJobId) -> BackendResult<String> {
@@ -180,7 +180,9 @@ impl Drop for HelperClient {
     }
 }
 
-fn utf8_env(env: &BTreeMap<OsString, OsString>) -> BackendResult<BTreeMap<String, String>> {
+fn utf8_env(
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<BTreeMap<String, String>, Box<BackendError>> {
     let mut out = BTreeMap::new();
     for (key, value) in env {
         let key = key
@@ -194,11 +196,14 @@ fn utf8_env(env: &BTreeMap<OsString, OsString>) -> BackendResult<BTreeMap<String
     Ok(out)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(text: &str) -> BackendResult<T> {
-    serde_json::from_str(text).map_err(|_| BackendError::io("invalid helper response"))
+fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Box<BackendError>> {
+    serde_json::from_str(text).map_err(|_| BackendError::io("invalid helper response").into())
 }
 
-fn decode_output(wire: OutputWire, cursor: OutputCursor) -> BackendResult<HelperOutput> {
+fn decode_output(
+    wire: OutputWire,
+    cursor: OutputCursor,
+) -> Result<HelperOutput, Box<BackendError>> {
     let stdout = decode_b64_limited(&wire.stdout_b64, 64 * 1024)?;
     let stderr = decode_b64_limited(&wire.stderr_b64, 64 * 1024)?;
     let snapshot = match wire.snapshot_v1 {
@@ -207,7 +212,7 @@ fn decode_output(wire: OutputWire, cursor: OutputCursor) -> BackendResult<Helper
             stderr: decode_snapshot(wire.stderr)?,
         }),
         None if cursor.stdout != 0 || cursor.stderr != 0 => None,
-        _ => return Err(BackendError::io("invalid helper snapshot response")),
+        _ => return Err(BackendError::io("invalid helper snapshot response").into()),
     };
     if (stdout.is_empty() && wire.stdout_cursor > cursor.stdout)
         || (stderr.is_empty() && wire.stderr_cursor > cursor.stderr)
@@ -224,7 +229,7 @@ fn decode_output(wire: OutputWire, cursor: OutputCursor) -> BackendResult<Helper
                 .unwrap_or(u64::MAX)
             && !stderr.is_empty()
     {
-        return Err(BackendError::io("invalid helper output cursor"));
+        return Err(BackendError::io("invalid helper output cursor").into());
     }
     Ok(HelperOutput {
         stdout,
@@ -238,20 +243,22 @@ fn decode_output(wire: OutputWire, cursor: OutputCursor) -> BackendResult<Helper
     })
 }
 
-fn decode_b64_limited(text: &str, limit: usize) -> BackendResult<Vec<u8>> {
+fn decode_b64_limited(text: &str, limit: usize) -> Result<Vec<u8>, Box<BackendError>> {
     if text.len() > limit.div_ceil(3) * 4 {
-        return Err(BackendError::io("helper output exceeds limit"));
+        return Err(BackendError::io("helper output exceeds limit").into());
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(text)
         .map_err(|_| BackendError::io("invalid helper output"))?;
     if bytes.len() > limit {
-        return Err(BackendError::io("helper output exceeds limit"));
+        return Err(BackendError::io("helper output exceeds limit").into());
     }
     Ok(bytes)
 }
 
-fn decode_snapshot(wire: tools::StreamSnapshotWire) -> BackendResult<tools::HelperStreamSnapshot> {
+fn decode_snapshot(
+    wire: tools::StreamSnapshotWire,
+) -> Result<tools::HelperStreamSnapshot, Box<BackendError>> {
     let budget = tools::HELPER_SNAPSHOT_BUDGET;
     let total =
         usize::try_from(wire.total).map_err(|_| BackendError::io("helper snapshot too large"))?;
@@ -263,7 +270,7 @@ fn decode_snapshot(wire: tools::StreamSnapshotWire) -> BackendResult<tools::Help
         (budget / 2, budget / 2)
     };
     if (head.len(), tail.len()) != expected {
-        return Err(BackendError::io("invalid helper snapshot ranges"));
+        return Err(BackendError::io("invalid helper snapshot ranges").into());
     }
     Ok(tools::HelperStreamSnapshot {
         head,
@@ -327,6 +334,38 @@ fn helper_tool_error(text: &str) -> BackendError {
 #[cfg(test)]
 mod helper_error_tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn invalid_env_is_unsupported_without_private_values() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let invalid = OsString::from_vec(b"private-env-\xff".to_vec());
+        for env in [
+            BTreeMap::from([(invalid.clone(), OsString::from("private-value"))]),
+            BTreeMap::from([(OsString::from("PRIVATE_KEY"), invalid)]),
+        ] {
+            let error = utf8_env(&env).unwrap_err();
+            assert_eq!(error.kind(), tools::BackendErrorKind::Unsupported);
+            assert!(!error.message.contains("private"));
+            assert!(!error.message.contains("PRIVATE_KEY"));
+        }
+        let env = BTreeMap::from([(OsString::from("KEY"), OsString::from("value"))]);
+        assert_eq!(
+            utf8_env(&env).unwrap(),
+            BTreeMap::from([("KEY".into(), "value".into())])
+        );
+    }
+
+    #[test]
+    fn decode_errors_keep_private_response_out_of_diagnostics() {
+        let error = decode::<StateWire>("private-response-not-json").unwrap_err();
+        assert_eq!(error.kind(), tools::BackendErrorKind::Io);
+        assert_eq!(error.message, "invalid helper response");
+        let error = decode_b64_limited("private-output-not-base64!", 1024).unwrap_err();
+        assert_eq!(error.kind(), tools::BackendErrorKind::Io);
+        assert_eq!(error.message, "invalid helper output");
+    }
+
     #[test]
     fn malformed_snapshot_and_cursor_are_safe_io_errors() {
         let mut wire = OutputWire {
@@ -394,8 +433,8 @@ mod helper_error_tests {
         }
         let owner = tools::ExecutionOwner {
             session_id: "s".into(),
-            executor_id: None,
-            turn_id: None,
+            executor_id: Some("executor".into()),
+            turn_id: Some("turn".into()),
         };
         let wire=serde_json::json!({"helper_error_v1":{"kind":"commit_unknown","operation_id":"operation-1","owner":owner}}).to_string();
         let err = helper_tool_error(&wire);

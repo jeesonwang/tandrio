@@ -225,15 +225,13 @@ impl HistoryProjector {
             return Err(budget_error());
         }
         let path = handle.session_path();
-        let (projection, cap) = tokio::task::spawn_blocking(move || {
+        let (_, cap) = tokio::task::spawn_blocking(move || {
             chat::projection_replay_bound(&path, remaining - native)
         })
         .await
         .map_err(|_| ProtocolError::internal("history preflight failed"))?
         .map_err(content_error)?;
-        let reservation = budget
-            .try_reserve(1, native.saturating_add(projection))
-            .map_err(|_| budget_error())?;
+        let reservation = budget.try_reserve(1, native).map_err(|_| budget_error())?;
         drop(scan);
         Ok((reservation, cap))
     }
@@ -753,6 +751,14 @@ fn legacy_id(
     let encoded = serde_json::to_string(item)
         .map_err(|_| ProtocolError::internal("legacy identity encoding failed"))?;
     journal
-        .legacy_id(&format!("{index}:{role}:{encoded}"), kind, source.clone())
-        .map_err(|_| ProtocolError::internal("legacy identity persistence failed"))
+        .legacy_id_reserved(
+            &format!("{index}:{role}:{encoded}"),
+            kind,
+            source.clone(),
+            budget,
+        )
+        .map_err(|error| match error {
+            chat::ChatError::ContentBudgetExceeded => budget_error(),
+            _ => ProtocolError::internal("legacy identity persistence failed"),
+        })
 }

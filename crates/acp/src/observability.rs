@@ -308,7 +308,7 @@ impl UsageRecord {
 
 /// Pairs root context occupancy with the committed model window.
 /// A changed window does not publish until a fresh used value arrives.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UsagePair {
     used: Option<u64>,
     window: Option<u64>,
@@ -316,6 +316,19 @@ pub struct UsagePair {
 }
 
 impl UsagePair {
+    pub(crate) fn observe_route_window(&mut self, window: u64) {
+        self.window = Some(window);
+        self.used = None;
+        self.stale = true;
+    }
+
+    pub(crate) fn observe_route_used(&mut self, used: u64, window: u64) -> (u64, u64) {
+        self.window = Some(window);
+        self.used = Some(used);
+        self.stale = false;
+        (used, window)
+    }
+
     pub fn observe_used(&mut self, used: u64) -> Option<(u64, u64)> {
         self.used = Some(used);
         self.stale = false;
@@ -627,6 +640,33 @@ mod tests {
         let v2 = ClientObservability::from_capabilities(true, &json!({}));
         assert!(v2.compaction && v2.notices);
         assert!(!v2.boolean_config);
+    }
+
+    #[test]
+    fn used_before_first_window_pairs_when_window_arrives() {
+        let mut pair = UsagePair::default();
+        assert_eq!(pair.observe_used(40), None);
+        assert_eq!(pair.observe_window(100), Some((40, 100)));
+    }
+
+    #[test]
+    fn repeated_same_window_republishes_the_current_pair() {
+        let mut pair = UsagePair::default();
+        assert_eq!(pair.observe_window(100), None);
+        assert_eq!(pair.observe_used(40), Some((40, 100)));
+        assert_eq!(pair.observe_window(100), Some((40, 100)));
+        assert_eq!(pair.observe_window(100), Some((40, 100)));
+    }
+
+    #[test]
+    fn repeated_changed_window_waits_until_used_is_refreshed() {
+        let mut pair = UsagePair::default();
+        assert_eq!(pair.observe_window(100), None);
+        assert_eq!(pair.observe_used(40), Some((40, 100)));
+        assert_eq!(pair.observe_window(200), None);
+        assert_eq!(pair.observe_window(200), None);
+        assert_eq!(pair.observe_used(41), Some((41, 200)));
+        assert_eq!(pair.observe_window(200), Some((41, 200)));
     }
 
     #[test]

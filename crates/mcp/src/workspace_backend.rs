@@ -125,7 +125,7 @@ impl McpWorkspaceBackend {
         self
     }
 
-    fn session_id(&self) -> BackendResult<String> {
+    fn session_id(&self) -> Result<String, Box<BackendError>> {
         if let Some(slot) = &self.session_slot {
             let id = slot.lock().expect("session").clone();
             if !id.is_empty() && id != "pending" {
@@ -135,14 +135,12 @@ impl McpWorkspaceBackend {
         if !self.source.session_id.is_empty() && self.source.session_id != "pending" {
             return Ok(self.source.session_id.clone());
         }
-        Err(BackendError::denied("workspace session id is not bound"))
+        Err(BackendError::denied("workspace session id is not bound").into())
     }
 
-    fn ensure_identity(&self, path: &PathIdentity) -> BackendResult<()> {
+    fn ensure_identity(&self, path: &PathIdentity) -> Result<(), Box<BackendError>> {
         if path.authority != self.authority() || path.namespace != self.binding.namespace {
-            return Err(BackendError::denied(
-                "path identity is not from this backend",
-            ));
+            return Err(BackendError::denied("path identity is not from this backend").into());
         }
         Ok(())
     }
@@ -246,7 +244,7 @@ impl FileBackend for McpWorkspaceBackend {
                 op,
             )
             .await?;
-        snapshot_from_value(&value)
+        snapshot_from_value(&value).map_err(BackendError::from)
     }
 
     async fn write_text(
@@ -496,15 +494,15 @@ fn has_failure_indicator(value: &Value) -> bool {
             .is_some_and(|error| error.as_bool() != Some(false))
 }
 
-fn snapshot_from_value(value: &Value) -> BackendResult<TextSnapshot> {
+fn snapshot_from_value(value: &Value) -> Result<TextSnapshot, Box<BackendError>> {
     if value.get("missing").and_then(Value::as_bool) == Some(true) {
         return Ok(TextSnapshot::Missing);
     }
     let Some(text) = value.get("text").and_then(Value::as_str) else {
-        return Err(BackendError::io("workspace snapshot is missing text"));
+        return Err(BackendError::io("workspace snapshot is missing text").into());
     };
     let Some(revision) = value.get("revision").and_then(Value::as_str) else {
-        return Err(BackendError::io("workspace snapshot is missing revision"));
+        return Err(BackendError::io("workspace snapshot is missing revision").into());
     };
     Ok(TextSnapshot::Present {
         text: text.to_string(),

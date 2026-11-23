@@ -289,7 +289,7 @@ async fn permission_scope_and_late_reply() {
     decisions_and_new_connection().await;
     let unknown_outcome = unknown_and_illegal().await;
     assert_eq!(unknown_outcome, PermissionDecision::Deny);
-    let late_reply = late_reply_executes_nothing().await;
+    let late_reply = late_reply_executes_nothing(ProtocolFlavor::V1).await;
     assert_eq!(late_reply.executions, 0);
     let hard_denied = hard_deny_beats_bypass().await;
     assert_eq!(hard_denied.client_requests, 0);
@@ -616,36 +616,137 @@ async fn unknown_and_illegal() -> PermissionDecision {
     }
 }
 
-async fn late_reply_executes_nothing() -> LateReply {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_late_permission_reply_preserves_same_session_followup() {
+    let late_reply = late_reply_executes_nothing(ProtocolFlavor::V2).await;
+    assert_eq!(late_reply.executions, 0);
+}
+
+// A regression that lets a retired permission owner resume would create late.ran;
+// a stuck session after cancellation would prevent the ordinary follow-up turn.
+async fn late_reply_executes_nothing(flavor: ProtocolFlavor) -> LateReply {
     let scripts = Scripts::new(vec![vec![
         bash("late-1", "touch late.ran"),
         done("late-done"),
     ]]);
-    let (mut gateway, _) = start(ProtocolFlavor::V1, scripts).await;
+    let (mut gateway, _) = start(flavor, scripts).await;
     let session = gateway.open_session().await;
     let output = gateway.cwd().join("late.ran");
     gateway
         .begin_call_id("late", "session/prompt", prompt(&session, "late"))
         .await;
     let asked = wait_permission(&mut gateway, 0).await;
+    assert_eq!(asked["params"]["sessionId"], session);
+    assert!(!wire_id(&asked).is_empty());
+    assert!(asked["params"]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|option| option["optionId"] == "allow-once"));
+    assert_eq!(gateway.pending_reverse_requests(), 1);
+    assert!(!output.exists());
+    let cancel_start = gateway.trace().frames.len();
     gateway
         .notify("session/cancel", json!({"sessionId": session}))
         .await;
     let cancelled = settle(&mut gateway, "late").await;
-    assert_eq!(
-        cancelled["result"]["stopReason"], "cancelled",
-        "{cancelled}"
-    );
+    if flavor == ProtocolFlavor::V1 {
+        assert_eq!(
+            cancelled["result"]["stopReason"], "cancelled",
+            "{cancelled}"
+        );
+    } else {
+        assert!(cancelled["result"]["messageId"].is_string());
+        wait_late_permission_idle(&mut gateway, &session, cancel_start, "cancelled").await;
+    }
+    let cancelled_ticket = gateway.response_ticket("late").await;
+    gateway
+        .written(cancelled_ticket)
+        .await
+        .expect("prompt response Written");
+    assert_eq!(gateway.pending_reverse_requests(), 0);
+    assert!(!output.exists());
     gateway
         .reply(
             asked["id"].as_str().unwrap(),
             json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    gateway.collect().await;
+    // The follow-up travels after the matching late reply on the same ordered
+    // input stream. Its real completion is the processing barrier, not a sleep.
+    let followup_start = gateway.trace().frames.len();
+    gateway
+        .begin_call_id(
+            "late-followup",
+            "session/prompt",
+            prompt(&session, "ordinary followup"),
+        )
+        .await;
+    let followup = settle(&mut gateway, "late-followup").await;
+    if flavor == ProtocolFlavor::V1 {
+        assert_eq!(followup["result"]["stopReason"], "end_turn", "{followup}");
+    } else {
+        assert!(followup["result"]["messageId"].is_string());
+        wait_late_permission_idle(&mut gateway, &session, followup_start, "end_turn").await;
+    }
+    let followup_ticket = gateway.response_ticket("late-followup").await;
+    gateway
+        .written(followup_ticket)
+        .await
+        .expect("followup response Written");
+    assert!(
+        gateway.trace().frames[followup_start..]
+            .iter()
+            .any(|frame| {
+                frame["method"] == "session/update"
+                    && frame["params"]["sessionId"] == session
+                    && if flavor == ProtocolFlavor::V1 {
+                        frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                            && frame["params"]["update"]["content"]["text"] == "late-done"
+                    } else {
+                        frame["params"]["update"]["sessionUpdate"] == "agent_message"
+                            && frame["params"]["update"]["content"].as_array().is_some_and(
+                                |blocks| {
+                                    blocks.iter().any(|block| {
+                                        block["type"] == "text" && block["text"] == "late-done"
+                                    })
+                                },
+                            )
+                    }
+            }),
+        "the ordinary followup must consume the remaining sampler response"
+    );
+    assert_eq!(gateway.pending_reverse_requests(), 0);
+    assert_eq!(permission_frames(&gateway).len(), 1);
     let executions = u64::from(output.exists());
     LateReply { executions }
+}
+
+// Receipt attribution for this v2 notification stays OPEN (Task 2A). This
+// checks only the actual decoded event for the same session and turn slice.
+async fn wait_late_permission_idle(
+    gateway: &mut AcpTestRig,
+    session: &str,
+    start: usize,
+    reason: &str,
+) {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if gateway.trace().frames[start..].iter().any(|frame| {
+                frame["method"] == "session/update"
+                    && frame["params"]["sessionId"] == session
+                    && frame["params"]["update"]["sessionUpdate"] == "state_update"
+                    && frame["params"]["update"]["state"] == "idle"
+                    && frame["params"]["update"]["stopReason"] == reason
+            }) {
+                break;
+            }
+            gateway.collect().await;
+            assert!(!gateway.trace().closed, "EOF before v2 idle");
+        }
+    })
+    .await
+    .expect("same-session v2 idle event");
 }
 
 async fn hard_deny_beats_bypass() -> HardDenied {

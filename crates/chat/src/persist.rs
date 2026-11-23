@@ -1,9 +1,14 @@
+mod history_stage;
 use std::fmt;
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use protocol::{ConversationItem, RouteItem};
 use serde::Serialize;
+#[cfg(unix)]
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{ChatError, ChatResult};
@@ -73,6 +78,10 @@ pub fn ensure_private_session_dir(path: &Path) -> io::Result<()> {
     tighten_dir_mode(path)
 }
 
+pub(crate) fn recover_history_stage(path: &Path) -> io::Result<()> {
+    history_stage::Stage::recover(path)
+}
+
 /// Sidecar holding the pre-compaction conversation used by `/rewind`.
 pub fn rewind_history_path(session: &Path) -> PathBuf {
     let mut name = session.file_name().unwrap_or_default().to_os_string();
@@ -117,8 +126,51 @@ pub fn session_artifact_paths(session_path: &Path) -> [PathBuf; 11] {
 /// a symlink (without following it), removed if it is a directory, or ignored
 /// if it is already absent.
 pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
-    if let Some(child_dir) = subagent_dir_for(session_path) {
-        remove_subagent_tree(&child_dir).await?;
+    recover_history_stage(session_path)?;
+    let child_dir = subagent_dir_for(session_path);
+    let image_dir = crate::images::image_dir_for(session_path);
+    #[cfg(unix)]
+    let mut observation = DeleteImageObservation {
+        image_dir: &image_dir,
+        child_tree: child_dir.as_deref(),
+        completed: false,
+    };
+    let result = remove_artifacts(session_path, &image_dir, child_dir.as_deref()).await;
+    #[cfg(unix)]
+    {
+        observation.completed = true;
+    }
+    result
+}
+
+#[cfg(unix)]
+static CANCELLED_DELETES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+struct DeleteImageObservation<'a> {
+    image_dir: &'a Path,
+    child_tree: Option<&'a Path>,
+    completed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for DeleteImageObservation<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            CANCELLED_DELETES.fetch_add(1, Ordering::SeqCst);
+        }
+        // A failed or cancelled delete may have already unlinked an image.
+        crate::images::settle_deleted_images(Some(self.image_dir), self.child_tree);
+    }
+}
+
+async fn remove_artifacts(
+    session_path: &Path,
+    image_dir: &Path,
+    child_dir: Option<&Path>,
+) -> io::Result<()> {
+    if let Some(child_dir) = child_dir {
+        remove_subagent_tree(child_dir).await?;
     }
     for path in session_artifact_paths(session_path) {
         match tokio::fs::remove_file(&path).await {
@@ -128,7 +180,7 @@ pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
         }
     }
     remove_changes_temps(session_path).await?;
-    remove_image_dir(&crate::images::image_dir_for(session_path)).await?;
+    remove_image_dir(image_dir).await?;
     remove_client_dir(&crate::client_content::client_dir_for(session_path)).await?;
     match tokio::fs::remove_file(crate::projection::projection_path(session_path)).await {
         Ok(()) => Ok(()),
@@ -140,7 +192,7 @@ pub async fn remove_session_artifacts(session_path: &Path) -> io::Result<()> {
 async fn remove_client_dir(path: &Path) -> io::Result<()> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(meta) if meta.file_type().is_symlink() => tokio::fs::remove_file(path).await,
-        Ok(meta) if meta.is_dir() => remove_dir_nofollow(path).await,
+        Ok(meta) if meta.is_dir() => remove_dir_nofollow(path, None).await,
         Ok(_) => tokio::fs::remove_file(path).await,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -203,15 +255,19 @@ async fn remove_subagent_tree(path: &Path) -> io::Result<()> {
         Err(error) => return Err(error),
     };
     if meta.file_type().is_symlink() {
-        return tokio::fs::remove_file(path).await;
+        return DeleteMutation::File
+            .remove(path, Some(ImageUnlinkScope::DescendantTree(0)))
+            .await;
     }
     if meta.is_dir() {
-        return remove_dir_nofollow(path).await;
+        return remove_dir_nofollow(path, Some(0)).await;
     }
-    tokio::fs::remove_file(path).await
+    DeleteMutation::File
+        .remove(path, Some(ImageUnlinkScope::DescendantTree(0)))
+        .await
 }
 
-async fn remove_dir_nofollow(path: &Path) -> io::Result<()> {
+async fn remove_dir_nofollow(path: &Path, descendant_depth: Option<usize>) -> io::Result<()> {
     let mut entries = tokio::fs::read_dir(path).await?;
     while let Some(entry) = entries.next_entry().await? {
         let child = entry.path();
@@ -227,15 +283,19 @@ async fn remove_dir_nofollow(path: &Path) -> io::Result<()> {
             return Err(io::Error::other("injected remove failure"));
         }
         let meta = tokio::fs::symlink_metadata(&child).await?;
-        if meta.file_type().is_symlink() {
-            tokio::fs::remove_file(&child).await?;
-        } else if meta.is_dir() {
-            Box::pin(remove_dir_nofollow(&child)).await?;
+        let child_depth = descendant_depth.map(|depth| depth + 1);
+        if meta.is_dir() {
+            Box::pin(remove_dir_nofollow(&child, child_depth)).await?;
         } else {
-            tokio::fs::remove_file(&child).await?;
+            DeleteMutation::File
+                .remove(&child, child_depth.map(ImageUnlinkScope::DescendantTree))
+                .await?;
         }
     }
-    match tokio::fs::remove_dir(path).await {
+    match DeleteMutation::Directory
+        .remove(path, descendant_depth.map(ImageUnlinkScope::DescendantTree))
+        .await
+    {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
         result => result,
     }
@@ -243,14 +303,118 @@ async fn remove_dir_nofollow(path: &Path) -> io::Result<()> {
 
 async fn remove_image_dir(path: &Path) -> io::Result<()> {
     match tokio::fs::symlink_metadata(path).await {
-        Ok(meta) if meta.file_type().is_symlink() => tokio::fs::remove_file(path).await,
-        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await,
+        Ok(meta) if meta.file_type().is_symlink() => {
+            DeleteMutation::File
+                .remove(path, Some(ImageUnlinkScope::ImageDir))
+                .await
+        }
+        Ok(meta) if meta.is_dir() => {
+            DeleteMutation::DirectoryTree
+                .remove(path, Some(ImageUnlinkScope::ImageDir))
+                .await
+        }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "image storage is not a directory",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImageUnlinkScope {
+    ImageDir,
+    // The number of ancestors between the mutation and the already authorized
+    // descendant tree. Carry the offset, not a second allocated pathname.
+    DescendantTree(usize),
+}
+
+enum DeleteMutation {
+    File,
+    Directory,
+    DirectoryTree,
+}
+
+impl DeleteMutation {
+    async fn remove(self, path: &Path, scope: Option<ImageUnlinkScope>) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(scope) = scope {
+            return observe_image_unlink(path, scope, move |path| match self {
+                Self::File => std::fs::remove_file(path),
+                Self::Directory => std::fs::remove_dir(path),
+                Self::DirectoryTree => std::fs::remove_dir_all(path),
+            })
+            .await;
+        }
+        #[cfg(not(unix))]
+        if let Some(ImageUnlinkScope::DescendantTree(depth)) = scope {
+            let _ = depth;
+        }
+        match self {
+            Self::File => tokio::fs::remove_file(path).await,
+            Self::Directory => tokio::fs::remove_dir(path).await,
+            Self::DirectoryTree => tokio::fs::remove_dir_all(path).await,
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn observe_image_unlink(
+    path: &Path,
+    scope: ImageUnlinkScope,
+    remove: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let path = path.to_owned();
+    let generation = CANCELLED_DELETES.load(Ordering::SeqCst);
+    // Just as with tokio::fs, only a filesystem operation that was already
+    // submitted can outlive its waiter. When cancellation overlaps this
+    // operation, the worker observes links after the filesystem action.
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        crate::lease::pause_if_armed_blocking(&path, crate::lease::WriterPause::ImageUnlink);
+        let result = {
+            let _completion = ImageUnlinkCompletion {
+                path: &path,
+                scope,
+                generation,
+            };
+            remove(&path)
+        };
+        #[cfg(test)]
+        crate::lease::pause_if_armed_blocking(
+            &path,
+            crate::lease::WriterPause::ImageUnlinkComplete,
+        );
+        result
+    })
+    .await
+    .map_err(|_| io::Error::other("background task failed"))?
+}
+
+#[cfg(unix)]
+struct ImageUnlinkCompletion<'a> {
+    path: &'a Path,
+    scope: ImageUnlinkScope,
+    generation: u64,
+}
+
+#[cfg(unix)]
+impl Drop for ImageUnlinkCompletion<'_> {
+    fn drop(&mut self) {
+        // If no cancellation was seen yet, a later cancellation's waiter can
+        // already observe this completed syscall. Ordinary deletion scans once.
+        if CANCELLED_DELETES.load(Ordering::SeqCst) == self.generation {
+            return;
+        }
+        match self.scope {
+            ImageUnlinkScope::ImageDir => {
+                crate::images::settle_deleted_images(Some(self.path), None)
+            }
+            ImageUnlinkScope::DescendantTree(depth) => {
+                crate::images::settle_deleted_images(None, self.path.ancestors().nth(depth));
+            }
+        }
     }
 }
 
@@ -396,11 +560,101 @@ pub(crate) enum PrivateFile {
         file: std::fs::File,
         scratch: std::sync::Arc<HistoryScratch>,
         budget: std::sync::Arc<HistoryIoFunding>,
+        raw_tail: Option<RawTailSpan>,
+        tail_reader: Option<std::fs::File>,
     },
     Async(tokio::fs::File),
 }
 
 impl PrivateFile {
+    pub(crate) fn raw_tail(&self) -> Option<RawTailSpan> {
+        match self {
+            Self::Direct { raw_tail, .. } => *raw_tail,
+            Self::Async(_) => None,
+        }
+    }
+
+    fn refresh_tail_boundary(&mut self, path: &Path, separator: &mut bool) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Self::Direct {
+            tail_reader: Some(file),
+            raw_tail: Some(span),
+            ..
+        } = self
+        {
+            use std::os::unix::fs::FileExt;
+            if span.sealed {
+                return Ok(());
+            }
+            let meta = file.metadata()?;
+            span.verify(&meta)?;
+            span.verify(&std::fs::symlink_metadata(path)?)?;
+            let end = span.end()?;
+            if meta.len() > end {
+                let mut first = [0u8];
+                file.read_exact_at(&mut first, end)?;
+                let mut last = [0u8];
+                file.read_exact_at(&mut last, meta.len() - 1)?;
+                *separator = last != *b"\n";
+                let crlf = first == *b"\r" && end + 1 < meta.len() && {
+                    file.read_exact_at(&mut first, end + 1)?;
+                    first == *b"\n"
+                };
+                if crlf || first == *b"\n" {
+                    span.sealed = true;
+                    span.crlf = crlf;
+                } else if let Self::Direct {
+                    raw_tail,
+                    tail_reader,
+                    ..
+                } = self
+                {
+                    // The old incomplete row was continued in place.
+                    *raw_tail = None;
+                    *tail_reader = None;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (path, separator);
+        Ok(())
+    }
+    pub(crate) fn mark_raw_tail_sealed(&mut self) {
+        if let Self::Direct {
+            raw_tail: Some(span),
+            ..
+        } = self
+        {
+            span.sealed = true;
+        }
+    }
+
+    fn direct_file(&self) -> io::Result<&std::fs::File> {
+        match self {
+            Self::Direct { file, .. } => Ok(file),
+            Self::Async(_) => Err(io::Error::other("raw history requires its direct IO lane")),
+        }
+    }
+
+    pub(crate) fn verify_raw_tail(&self, path: &Path, tail: Option<RawTailSpan>) -> io::Result<()> {
+        let Some(tail) = tail else { return Ok(()) };
+        let file = self.direct_file()?;
+        let described = file.metadata()?;
+        let named = std::fs::symlink_metadata(path)?;
+        tail.verify(&described)?;
+        tail.verify(&named)?;
+        let Self::Direct {
+            tail_reader: Some(reader),
+            ..
+        } = self
+        else {
+            return Err(io::Error::other("missing raw history read descriptor"));
+        };
+        tail.verify(&reader.metadata()?)?;
+        tail.verify_delimiter(reader, &described)?;
+        Ok(())
+    }
+
     pub(crate) fn history_budget(&self) -> Option<std::sync::Arc<HistoryIoFunding>> {
         match self {
             Self::Direct { budget, .. } => Some(std::sync::Arc::clone(budget)),
@@ -512,6 +766,8 @@ pub(crate) async fn open_private_create(path: &Path) -> ChatResult<PrivateFile> 
             file,
             scratch,
             budget,
+            raw_tail: None,
+            tail_reader: None,
         });
     }
     let mut opts = tokio::fs::OpenOptions::new();
@@ -525,6 +781,13 @@ pub(crate) async fn open_private_create(path: &Path) -> ChatResult<PrivateFile> 
 
 /// Append a session artifact, creating it at `0600` if needed (Unix).
 pub(crate) async fn open_private_append(path: &Path) -> ChatResult<PrivateFile> {
+    open_private_append_with_tail(path, None).await
+}
+
+pub(crate) async fn open_private_append_with_tail(
+    path: &Path,
+    tail: Option<RawTailSpan>,
+) -> ChatResult<PrivateFile> {
     if HISTORY_IO_LANE.get() {
         let budget = HISTORY_IO_BUDGET
             .with(|slot| slot.borrow().clone().expect("owned history IO budget slot"));
@@ -535,14 +798,37 @@ pub(crate) async fn open_private_append(path: &Path) -> ChatResult<PrivateFile> 
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(UNIX_FILE_MODE);
+            if tail.is_some() {
+                opts.create(false)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
         }
         let file = opts.open(path)?;
-        tighten_file_mode(path)?;
-        return Ok(PrivateFile::Direct {
+        let tail_reader = if tail.is_some() {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            Some(options.open(path)?)
+        } else {
+            None
+        };
+        let writer = PrivateFile::Direct {
             file,
+            tail_reader,
             scratch,
             budget,
-        });
+            raw_tail: tail,
+        };
+        writer.verify_raw_tail(path, tail)?;
+        tighten_file_mode(path)?;
+        return Ok(writer);
+    }
+    if tail.is_some() {
+        return Err(io::Error::other("raw history requires its direct IO lane").into());
     }
     let mut opts = tokio::fs::OpenOptions::new();
     opts.create(true).write(true).append(true);
@@ -684,9 +970,258 @@ fn parse_schema_header(trimmed: &str) -> Option<u32> {
     u32::try_from(n).ok()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RawTailSpan {
+    start: u64,
+    len: u64,
+    sealed: bool,
+    crlf: bool,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    digest: [u8; 32],
+}
+
+impl RawTailSpan {
+    fn from_parse(file: &std::fs::File, start: u64, bytes: &[u8]) -> io::Result<Option<Self>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata()?;
+            let span = Self {
+                start,
+                len: bytes.len() as u64,
+                sealed: false,
+                crlf: false,
+                device: meta.dev(),
+                inode: meta.ino(),
+                digest: Sha256::digest(bytes).into(),
+            };
+            span.verify(&meta)?;
+            Ok(Some(span))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, start, bytes);
+            Ok(None)
+        }
+    }
+
+    fn end(self) -> io::Result<u64> {
+        self.start
+            .checked_add(self.len)
+            .ok_or_else(|| io::Error::other("invalid raw history range"))
+    }
+
+    fn verify(self, meta: &std::fs::Metadata) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file()
+                && (meta.dev(), meta.ino()) == (self.device, self.inode)
+                && meta.len() >= self.end()?
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        Err(io::Error::other(
+            "raw history range or file identity changed",
+        ))
+    }
+
+    fn verify_delimiter(self, file: &std::fs::File, meta: &std::fs::Metadata) -> io::Result<()> {
+        if !self.sealed && meta.len() == self.end()? {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        if self.sealed {
+            use std::os::unix::fs::FileExt;
+            let mut delimiter = [0];
+            file.read_exact_at(&mut delimiter, self.end()?)?;
+            if self.crlf {
+                if delimiter != *b"\r" {
+                    return Err(io::Error::other("raw history line delimiter changed"));
+                }
+                file.read_exact_at(&mut delimiter, self.end()? + 1)?;
+            }
+            if delimiter == *b"\n" {
+                return Ok(());
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+        Err(io::Error::other("raw history line delimiter changed"))
+    }
+
+    fn stream(
+        self,
+        source: &PrivateFile,
+        write: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let PrivateFile::Direct {
+                tail_reader: Some(file),
+                scratch,
+                ..
+            } = source
+            else {
+                return Err(io::Error::other("raw history requires its direct IO lane"));
+            };
+            self.stream_reader(file, scratch, write)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (source, write);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    #[cfg(unix)]
+    fn stream_reader(
+        self,
+        file: &std::fs::File,
+        scratch: &HistoryScratch,
+        mut write: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let meta = file.metadata()?;
+        self.verify(&meta)?;
+        self.verify_delimiter(file, &meta)?;
+        let mut buffer = scratch
+            .buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut digest = Sha256::new();
+        let end = self.end()?;
+        let mut offset = self.start;
+        while offset < end {
+            let count = (end - offset).min(buffer.len() as u64) as usize;
+            let part = &mut buffer[..count];
+            file.read_exact_at(part, offset)?;
+            if part.contains(&b'\n') {
+                return Err(io::Error::other("raw history line boundary changed"));
+            }
+            digest.update(&*part);
+            write(part)?;
+            offset += count as u64;
+        }
+        let observed: [u8; 32] = digest.finalize().into();
+        if observed != self.digest {
+            return Err(io::Error::other("raw history content changed"));
+        }
+        Ok(())
+    }
+
+    fn copy(self, source: &PrivateFile, output: &mut PrivateFile) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::io::{Seek, Write};
+            use std::os::unix::fs::MetadataExt;
+            let PrivateFile::Direct { file, .. } = output else {
+                return Err(io::Error::other("raw history requires its direct IO lane"));
+            };
+            let meta = file.metadata()?;
+            let source_meta = source.direct_file()?.metadata()?;
+            if (meta.dev(), meta.ino()) == (source_meta.dev(), source_meta.ino()) {
+                return Err(io::Error::other("raw history destination aliases source"));
+            }
+            let start = file.stream_position()?;
+            self.stream(source, |bytes| file.write_all(bytes))?;
+            file.write_all(if self.crlf { b"\r\n" } else { b"\n" })?;
+            Ok(Self {
+                start,
+                device: meta.dev(),
+                inode: meta.ino(),
+                sealed: true,
+                ..self
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (source, output);
+            Err(io::Error::other(
+                "raw history is unavailable on this platform",
+            ))
+        }
+    }
+}
+
+struct HistoryPublishGuard {
+    stage: history_stage::Stage,
+    reader: std::fs::File,
+    scratch: std::sync::Arc<HistoryScratch>,
+    span: RawTailSpan,
+    source_len: u64,
+}
+
+impl HistoryPublishGuard {
+    fn new(
+        stage: &history_stage::Stage,
+        source: &PrivateFile,
+        span: RawTailSpan,
+        source_len: u64,
+    ) -> io::Result<Self> {
+        let PrivateFile::Direct {
+            tail_reader: Some(reader),
+            scratch,
+            ..
+        } = source
+        else {
+            return Err(io::Error::other("missing history source for publication"));
+        };
+        Ok(Self {
+            stage: stage.publication_guard()?,
+            reader: reader.try_clone()?,
+            scratch: scratch.clone(),
+            span,
+            source_len,
+        })
+    }
+    fn verify(&self, path: &Path) -> ChatResult<()> {
+        #[cfg(unix)]
+        {
+            let meta = self.reader.metadata()?;
+            self.span.verify(&std::fs::symlink_metadata(path)?)?;
+            if meta.len() != self.source_len {
+                return Err(ChatError::ConcurrentMutation);
+            }
+            self.span
+                .stream_reader(&self.reader, &self.scratch, |_| Ok(()))?;
+            self.stage.verify()?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(io::Error::from(io::ErrorKind::Unsupported).into())
+        }
+    }
+}
+
+pub(crate) fn verify_first_raw_append(
+    path: &Path,
+    writer: &mut PrivateFile,
+    separator: &mut bool,
+) -> io::Result<()> {
+    writer.refresh_tail_boundary(path, separator)?;
+    if let Some(raw) = writer.raw_tail().filter(|raw| !raw.sealed) {
+        writer.verify_raw_tail(path, Some(raw))?;
+        raw.stream(writer, |_| Ok(()))?;
+    }
+    Ok(())
+}
+
 pub(crate) struct JsonlTranscript {
+    pub malformed_tail: Option<RawTailSpan>,
     pub version: u32,
     pub items: Vec<ConversationItem>,
+    ends_without_newline: bool,
+    pub separate_next_record: bool,
     pub skipped_terminated_line: bool,
     /// Newline-terminated lines that failed to parse, including their delimiter.
     pub skipped_raw_lines: Vec<Vec<u8>>,
@@ -698,13 +1233,24 @@ pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)
 }
 
 pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> {
+    read_history_transcript(path, false)
+}
+
+pub(crate) fn read_history_transcript(
+    path: &Path,
+    track_tail: bool,
+) -> ChatResult<JsonlTranscript> {
     let file = std::fs::File::open(path)?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = std::io::BufReader::new(&file);
     let mut items = Vec::new();
     let mut buf = Vec::new();
     let mut line = 0u64;
     let mut version = 1u32;
+    let mut consumed = 0u64;
+    let mut malformed_tail = None;
     let mut seen_nonempty = false;
+    let mut ends_without_newline = false;
+    let mut separate_next_record = false;
     let mut skipped_terminated_line = false;
     let mut skipped_raw_lines = Vec::new();
     loop {
@@ -717,7 +1263,10 @@ pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> 
             break;
         }
         line += 1;
+        let line_start = consumed;
+        consumed += n as u64;
         let has_newline = buf.ends_with(b"\n");
+        ends_without_newline = !has_newline;
         let content = line_content(&buf);
         if content.len() > MAX_JSONL_LINE_BYTES {
             tracing::warn!(
@@ -739,12 +1288,17 @@ pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> 
                     skipped_terminated_line = true;
                     skipped_raw_lines.push(buf.clone());
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Utf8).warn();
+                } else if track_tail {
+                    malformed_tail = RawTailSpan::from_parse(&file, line_start, &buf)?;
                 }
                 continue;
             }
         };
         let trimmed = text.trim();
         if trimmed.is_empty() {
+            // Whitespace alone can already occupy the full physical line.
+            // Separate the next record before its bytes can exceed that limit.
+            separate_next_record = !has_newline;
             continue;
         }
         if !seen_nonempty {
@@ -752,23 +1306,32 @@ pub(crate) fn read_jsonl_transcript(path: &Path) -> ChatResult<JsonlTranscript> 
             if let Some(found) = parse_schema_header(trimmed) {
                 unsupported_schema(found, JSONL_SCHEMA_VERSION)?;
                 version = found;
+                separate_next_record = !has_newline;
                 continue;
             }
         }
         match serde_json::from_str(trimmed) {
-            Ok(item) => items.push(item),
+            Ok(item) => {
+                items.push(item);
+                separate_next_record = !has_newline;
+            }
             Err(_) => {
                 if has_newline {
                     skipped_terminated_line = true;
                     skipped_raw_lines.push(buf.clone());
                     MalformedJsonlSkip::new(line, n, JsonlErrorKind::Json).warn();
+                } else if track_tail {
+                    malformed_tail = RawTailSpan::from_parse(&file, line_start, &buf)?;
                 }
             }
         }
     }
     Ok(JsonlTranscript {
+        malformed_tail,
         version,
         items,
+        ends_without_newline,
+        separate_next_record,
         skipped_terminated_line,
         skipped_raw_lines,
     })
@@ -913,6 +1476,7 @@ pub(crate) async fn write_file_item(
     path: &Path,
     writer: &mut PrivateFile,
     item: &ConversationItem,
+    prepend_separator: bool,
 ) -> ChatResult<()> {
     if let PrivateFile::Direct { file, scratch, .. } = writer {
         use io::Write;
@@ -982,6 +1546,9 @@ pub(crate) async fn write_file_item(
             len: 0,
             path,
         };
+        if prepend_separator {
+            stream.write_all(b"\n")?;
+        }
         serde_json::to_writer(&mut stream, item).map_err(stream_json_error)?;
         stream.write_all(b"\n")?;
         stream.flush()?;
@@ -989,13 +1556,14 @@ pub(crate) async fn write_file_item(
         // File owner until its actual close, including errors/caller Drop.
         Ok(())
     } else {
-        write_item(writer, item).await
+        write_item_after_separator(writer, item, prepend_separator).await
     }
 }
 
 pub(crate) async fn write_file_short_item(
     writer: &mut PrivateFile,
     item: &ConversationItem,
+    prepend_separator: bool,
 ) -> ChatResult<()> {
     if let PrivateFile::Direct { file, .. } = writer {
         use io::Write;
@@ -1015,6 +1583,9 @@ pub(crate) async fn write_file_short_item(
             }
         }
         let bytes = jsonl_item_bytes(item)?;
+        if prepend_separator {
+            file.write_all(b"\n")?;
+        }
         let mut prefix = Prefix {
             file,
             remaining: bytes.div_ceil(2).max(1),
@@ -1024,6 +1595,9 @@ pub(crate) async fn write_file_short_item(
     } else {
         let mut bytes = serialize_jsonl_item(item)?;
         bytes.push(b'\n');
+        if prepend_separator {
+            writer.write_all(b"\n").await?;
+        }
         writer.write_all(&bytes[..(bytes.len() / 2).max(1)]).await?;
         writer.flush().await?;
     }
@@ -1034,8 +1608,19 @@ pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
     item: &ConversationItem,
 ) -> ChatResult<()> {
+    write_item_after_separator(writer, item, false).await
+}
+
+async fn write_item_after_separator<W: AsyncWrite + Unpin + ?Sized>(
+    writer: &mut W,
+    item: &ConversationItem,
+    prepend_separator: bool,
+) -> ChatResult<()> {
     let mut line = serialize_jsonl_item(item)?;
     line.push(b'\n');
+    if prepend_separator {
+        writer.write_all(b"\n").await?;
+    }
     writer.write_all(&line).await?;
     writer.flush().await?;
     Ok(())
@@ -1112,12 +1697,30 @@ pub(crate) async fn rewrite_jsonl_keeping_raw(
 
 /// Upgrade a v1/v2 transcript by rewriting it with the new route under header 3.
 /// An existing v3 file appends one JSON line. A failed upgrade leaves the old bytes.
+/// An append error may leave a separator or a partial new record in the existing file.
 pub async fn append_route_item(path: &Path, item: RouteItem) -> ChatResult<()> {
-    let (version, mut items) = read_jsonl(path)?;
+    let mut transcript = read_jsonl_transcript(path)?;
+    let _upgrade_lease = if transcript.version < JSONL_SCHEMA_VERSION {
+        // Replacing the canonical inode needs the same authority as a
+        // supervised rewrite. V3 appends keep their original direct path.
+        drop(transcript);
+        let lease = crate::SessionWriteLease::acquire(path)?;
+        recover_history_stage(path)?;
+        transcript = read_jsonl_transcript(path)?;
+        Some(lease)
+    } else {
+        None
+    };
+    let JsonlTranscript {
+        version,
+        mut items,
+        ends_without_newline,
+        ..
+    } = transcript;
     let route = ConversationItem::Route(item);
     if version >= JSONL_SCHEMA_VERSION {
         let mut file = open_private_append(path).await?;
-        write_item(&mut file, &route).await?;
+        write_item_after_separator(&mut file, &route, ends_without_newline).await?;
         file.sync_data().await?;
         return Ok(());
     }
@@ -1153,13 +1756,62 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
     admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
     commit: Option<crate::commands::WaitingCommit>,
 ) -> ChatResult<Option<PrivateFile>> {
-    let tmp = {
+    write_jsonl_file_atomic_keeping_raw_and_tail_if(
+        path,
+        items,
+        raw_lines,
+        None,
+        precondition,
+        admit,
+        commit,
+    )
+    .await
+    .map(|(file, _)| file)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+    tail: Option<(&PrivateFile, RawTailSpan)>,
+    precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    commit: Option<crate::commands::WaitingCommit>,
+) -> ChatResult<(Option<PrivateFile>, Option<RawTailSpan>)> {
+    // Retire a prior committed witness while the canonical name still
+    // authenticates it. Sidecars and ordinary histories have no such stage.
+    recover_history_stage(path)?;
+    if let Some((source, span)) = tail {
+        source.verify_raw_tail(path, Some(span))?;
+    }
+    let source_len = tail
+        .map(|(source, _)| source.direct_file()?.metadata().map(|meta| meta.len()))
+        .transpose()?
+        .unwrap_or(0);
+    let mut stage = tail
+        .is_some()
+        .then(|| history_stage::Stage::prepare(path))
+        .transpose()?;
+    let tmp = if let Some(stage) = &stage {
+        stage.path()
+    } else {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".tmp");
         path.with_file_name(name)
     };
+    let mut own_tmp = stage.is_none();
     let result = async {
-        write_jsonl_file_keeping_raw(&tmp, items, raw_lines).await?;
+        let output = if let Some(stage) = &stage {
+            open_private_history_temp(&stage.birth())?
+        } else {
+            open_private_create(&tmp).await?
+        };
+        own_tmp = true;
+        if let Some(stage) = &mut stage {
+            stage.own(output.direct_file()?)?;
+        }
+        let rewritten_tail = write_jsonl_raw_into(&tmp, output, items, raw_lines, tail).await?;
         // A waiting-answer commit must not leave the question consumed if a
         // subsequent reopen fails. Open and fund the exact replacement inode
         // before admission and rename; the handle follows the atomic rename.
@@ -1169,7 +1821,7 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
                     "injected waiting writer preparation failure".into(),
                 ));
             }
-            Some(open_private_append(&tmp).await?)
+            Some(open_private_append_with_tail(&tmp, rewritten_tail).await?)
         } else {
             None
         };
@@ -1188,6 +1840,19 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
                 "injected atomic replace failure".into(),
             ));
         }
+        if let Some((source, span)) = tail {
+            source.verify_raw_tail(path, Some(span))?;
+        }
+        // Allocate/clone the bounded descriptors before claiming waiting authority.
+        let guard = match (&stage, tail) {
+            (Some(stage), Some((source, span))) => {
+                Some(HistoryPublishGuard::new(stage, source, span, source_len)?)
+            }
+            _ => None,
+        };
+        if let Some(guard) = &guard {
+            guard.verify(path)?;
+        }
         if admit.is_some_and(|claim| {
             !std::panic::catch_unwind(std::panic::AssertUnwindSafe(claim)).unwrap_or(false)
         }) {
@@ -1201,6 +1866,9 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
             let from = tmp.clone();
             let to = path.to_path_buf();
             tokio::task::spawn_blocking(move || {
+                if let Some(guard) = guard {
+                    guard.verify(&to)?;
+                }
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&from, &to)))
                     .unwrap_or_else(|_| {
                         Err(ChatError::PersistenceFailed("waiting commit failed".into()))
@@ -1208,6 +1876,9 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
             })
             .await
             .map_err(|_| ChatError::PersistenceFailed("waiting commit task failed".into()))??;
+        } else if let Some(guard) = guard {
+            guard.verify(path)?;
+            std::fs::rename(&tmp, path)?;
         } else {
             tokio::fs::rename(&tmp, path).await?;
         }
@@ -1215,10 +1886,12 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
         // like an uncommitted write: the destination already has the new bytes.
         let _ = tighten_file_mode(path);
         let _ = sync_parent_dir(path);
-        Ok(replacement)
+        Ok((replacement, rewritten_tail))
     }
     .await;
-    if result.is_err() {
+    if let Some(stage) = stage {
+        stage.finish(path);
+    } else if result.is_err() && own_tmp {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     result
@@ -1233,10 +1906,61 @@ pub(crate) async fn write_jsonl_file_keeping_raw(
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
 ) -> ChatResult<()> {
-    let mut file = open_private_create(path).await?;
+    write_jsonl_file_keeping_raw_with_tail(path, items, raw_lines, None)
+        .await
+        .map(|_| ())
+}
+
+fn open_private_history_temp(path: &Path) -> ChatResult<PrivateFile> {
+    let budget = HISTORY_IO_BUDGET.with(|slot| slot.borrow().clone());
+    let budget =
+        budget.ok_or_else(|| io::Error::other("raw history requires its direct IO lane"))?;
+    let scratch = budget.scratch()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(UNIX_FILE_MODE);
+    }
+    let file = opts.open(path)?;
+    Ok(PrivateFile::Direct {
+        file,
+        scratch,
+        budget,
+        raw_tail: None,
+        tail_reader: None,
+    })
+}
+
+pub(crate) async fn write_jsonl_file_keeping_raw_with_tail(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+    tail: Option<(&PrivateFile, RawTailSpan)>,
+) -> ChatResult<Option<RawTailSpan>> {
+    let file = if tail.is_some() {
+        open_private_history_temp(path)?
+    } else {
+        open_private_create(path).await?
+    };
+    let result = write_jsonl_raw_into(path, file, items, raw_lines, tail).await;
+    if tail.is_some() && result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
+}
+
+async fn write_jsonl_raw_into(
+    path: &Path,
+    mut file: PrivateFile,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+    tail: Option<(&PrivateFile, RawTailSpan)>,
+) -> ChatResult<Option<RawTailSpan>> {
     write_file_header(&mut file, jsonl_header_for_items(items)).await?;
     for item in items {
-        write_file_item(path, &mut file, item).await?;
+        write_file_item(path, &mut file, item, false).await?;
     }
     for line in raw_lines {
         file.write_all(line).await?;
@@ -1244,11 +1968,14 @@ pub(crate) async fn write_jsonl_file_keeping_raw(
             file.write_all(b"\n").await?;
         }
     }
+    let written_tail = tail
+        .map(|(source, span)| span.copy(source, &mut file))
+        .transpose()?;
     file.flush().await?;
     crate::lease::pause_if_armed_blocking(path, crate::lease::WriterPause::HistoryTempFlush);
     file.sync_data().await?;
     tighten_file_mode(path)?;
-    Ok(())
+    Ok(written_tail)
 }
 
 pub(crate) fn write_private_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -1270,6 +1997,23 @@ pub(crate) fn write_private_stream_atomic(
     path: &Path,
     write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_private_stream_atomic_impl(path, write, || Ok(()), false)
+}
+
+pub(crate) fn write_private_projection_atomic(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    before_replace: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    write_private_stream_atomic_impl(path, write, before_replace, true)
+}
+
+fn write_private_stream_atomic_impl(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+    before_replace: impl FnOnce() -> io::Result<()>,
+    order_projection_write: bool,
+) -> io::Result<()> {
     use std::io::Write;
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".atomic-{}.tmp", uuid::Uuid::now_v7()));
@@ -1278,20 +2022,100 @@ pub(crate) fn write_private_stream_atomic(
         let mut file = open_private_create_new_sync(&tmp)?;
         write(&mut file)?;
         file.flush()?;
-        file.sync_all()?;
+        #[cfg(target_os = "macos")]
+        let ordered_parent = if order_projection_write {
+            order_projection_replacement(path, &file)?
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        if ordered_parent.is_none() {
+            file.sync_all()?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = order_projection_write;
+            file.sync_all()?;
+        }
         tighten_file_mode(&tmp)?;
         if fault::take_fail_atomic_replace(path) {
             return Err(io::Error::other("injected atomic replace failure"));
         }
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = &ordered_parent {
+            use std::os::unix::fs::MetadataExt;
+
+            let held = parent.metadata()?;
+            let named = std::fs::metadata(path.parent().expect("ordered parent path"))?;
+            if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
+                return Err(io::Error::other(
+                    "projection parent changed before replacement",
+                ));
+            }
+        }
+        before_replace()?;
         std::fs::rename(&tmp, path)?;
         tighten_file_mode(path)?;
-        sync_parent_dir(path)?;
-        Ok(())
+        #[cfg(target_os = "macos")]
+        if let Some(parent) = ordered_parent {
+            check_parent_sync_fault(path)?;
+            return macos_sync(&parent, libc::F_FULLFSYNC);
+        }
+        sync_parent_dir(path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(target_os = "macos")]
+fn order_projection_replacement(
+    path: &Path,
+    staged_file: &std::fs::File,
+) -> io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    let directory = std::fs::File::open(parent)?;
+    if directory.metadata()?.dev() != staged_file.metadata()?.dev() {
+        return Err(io::Error::other(
+            "projection stage and parent are on different devices",
+        ));
+    }
+    // The barrier fsyncs the stage and orders those writes ahead of the
+    // rename's metadata. The subsequent full sync on the same device is
+    // still required before reporting a durable append.
+    match macos_sync(staged_file, libc::F_BARRIERFSYNC) {
+        Ok(()) => Ok(Some(directory)),
+        Err(error)
+            if [libc::EINVAL, libc::ENOTTY, libc::ENOTSUP, libc::EOPNOTSUPP]
+                .into_iter()
+                .any(|code| error.raw_os_error() == Some(code)) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_sync(file: &std::fs::File, command: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        // SAFETY: the descriptor stays open for the call. Both commands
+        // ignore the optional fcntl argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), command) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 pub(crate) fn copy_private_file(from: &Path, to: &Path) -> io::Result<()> {
@@ -1300,14 +2124,19 @@ pub(crate) fn copy_private_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn sync_parent_dir(path: &Path) -> io::Result<()> {
-    if fault::take_fail_parent_sync(path) {
-        return Err(io::Error::other("injected parent directory sync failure"));
-    }
+    check_parent_sync_fault(path)?;
     let Some(parent) = path.parent() else {
         return Ok(());
     };
     let dir = std::fs::File::open(parent)?;
     dir.sync_all()
+}
+
+fn check_parent_sync_fault(path: &Path) -> io::Result<()> {
+    if fault::take_fail_parent_sync(path) {
+        return Err(io::Error::other("injected parent directory sync failure"));
+    }
+    Ok(())
 }
 
 pub mod fault {
@@ -1530,6 +2359,134 @@ mod tests {
     use crate::handle::ChatStateHandle;
 
     const SENTINEL: &str = "SECRET_PAYLOAD_SHOULD_NOT_APPEAR";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_delete_still_settles_the_admitted_image_unlink() {
+        use crate::lease::{arm_writer_pause_for_test, WriterPause, WriterPauseGate};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct ReleaseOnDrop(WriterPauseGate);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        struct Case {
+            pause: ReleaseOnDrop,
+            session: PathBuf,
+            remaining_link: PathBuf,
+            later_artifact: PathBuf,
+            budget: Arc<protocol::ContentBudget>,
+            reserved: usize,
+            descendant: bool,
+            unlinked_first: bool,
+            waiter: tokio::task::JoinHandle<io::Result<()>>,
+            _home: tempfile::TempDir,
+        }
+
+        let mut cases = Vec::new();
+        for (descendant, unlinked_first) in [(false, false), (true, false), (false, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let session = home.path().join("session.jsonl");
+            std::fs::write(&session, b"fixture").unwrap();
+            let image_session = if descendant {
+                let tree = subagent_dir_for(&session).unwrap();
+                std::fs::create_dir_all(&tree).unwrap();
+                tree.join("child.jsonl")
+            } else {
+                session.clone()
+            };
+            let client_dir = crate::client_content::client_dir_for(&session);
+            std::fs::create_dir(&client_dir).unwrap();
+            let later_artifact = client_dir.join("later");
+            std::fs::write(&later_artifact, b"still owned").unwrap();
+            let store = Arc::new(crate::SessionImageStore::open(&image_session).unwrap());
+            let budget = protocol::ContentBudget::new(1, 4096);
+            let mut images = crate::StagedImages::new(store).with_cleanup_budget(budget.clone());
+            let image = images
+                .store(&protocol::FittedImage {
+                    bytes: b"image fixture".to_vec(),
+                    mime: "image/png",
+                    width: 1,
+                    height: 1,
+                    decoded_width: 1,
+                    decoded_height: 1,
+                })
+                .unwrap();
+            let remaining_link = image.with_extension("retained");
+            std::fs::hard_link(&image, &remaining_link).unwrap();
+            assert!(images.reclaim().is_err());
+            let reserved = budget.snapshot().bytes;
+            assert_ne!(reserved, 0);
+            let mutation = if descendant {
+                remaining_link.clone()
+            } else {
+                crate::images::image_dir_for(&image_session)
+            };
+            let point = if unlinked_first {
+                WriterPause::ImageUnlinkComplete
+            } else {
+                WriterPause::ImageUnlink
+            };
+            let pause = ReleaseOnDrop(arm_writer_pause_for_test(&mutation, point));
+            let task_session = session.clone();
+            let generation = CANCELLED_DELETES.load(Ordering::SeqCst);
+            let waiter = tokio::spawn(async move { remove_session_artifacts(&task_session).await });
+            tokio::time::timeout(Duration::from_secs(2), pause.0.wait_entered())
+                .await
+                .unwrap();
+            assert_eq!(remaining_link.is_file(), !unlinked_first);
+            if !unlinked_first || CANCELLED_DELETES.load(Ordering::SeqCst) == generation {
+                assert_eq!(budget.snapshot().bytes, reserved);
+            }
+            cases.push(Case {
+                pause,
+                session,
+                remaining_link,
+                later_artifact,
+                budget,
+                reserved,
+                descendant,
+                unlinked_first,
+                waiter,
+                _home: home,
+            });
+        }
+        for case in &cases {
+            case.waiter.abort();
+        }
+        for case in &mut cases {
+            assert!((&mut case.waiter).await.unwrap_err().is_cancelled());
+            assert_eq!(case.remaining_link.is_file(), !case.unlinked_first);
+            let expected = if case.unlinked_first {
+                0
+            } else {
+                case.reserved
+            };
+            assert_eq!(case.budget.snapshot().bytes, expected);
+        }
+        for case in cases.iter().rev() {
+            case.pause.0.release();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while case.budget.snapshot().bytes != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!case.remaining_link.exists());
+            assert_eq!(case.session.is_file(), case.descendant);
+            assert_eq!(std::fs::read(&case.later_artifact).unwrap(), b"still owned");
+            if case.descendant {
+                let root = &cases[0];
+                assert_eq!(root.budget.snapshot().bytes, root.reserved);
+                assert!(root.remaining_link.is_file());
+            }
+        }
+    }
 
     fn parse_jsonl_line(raw: &[u8]) -> Result<Option<ConversationItem>, JsonlErrorKind> {
         let text = std::str::from_utf8(raw).map_err(|_| JsonlErrorKind::Utf8)?;
@@ -2169,6 +3126,115 @@ mod tests {
         let item: ConversationItem = serde_json::from_str(extra[0]).unwrap();
         assert_eq!(item, ConversationItem::Route(sample_route(None)));
         assert!(text.contains("extra_ignored"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn direct_route_append_separates_complete_and_malformed_v3_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        for tail in [
+            &user_line("complete row").into_bytes()[..],
+            &b"{\"broken\":"[..],
+            &b"\xff\xfe"[..],
+        ] {
+            let path = dir.path().join("synthetic.jsonl");
+            let mut bytes = b"{\"schema_version\":3}\n".to_vec();
+            bytes.extend_from_slice(tail);
+            std::fs::write(&path, &bytes).unwrap();
+            let (version, mut expected) = read_jsonl(&path).unwrap();
+            append_route_item(&path, sample_route(None)).await.unwrap();
+            expected.push(ConversationItem::Route(sample_route(None)));
+            let written = std::fs::read(&path).unwrap();
+            assert!(written.starts_with(&bytes));
+            assert_eq!(written.get(bytes.len()), Some(&b'\n'));
+            assert_eq!(read_jsonl(&path).unwrap(), (version, expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_route_append_oversize_leaves_unterminated_v3_history_byte_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.jsonl");
+        let original = b"{\"schema_version\":3}\n{\"broken\":";
+        std::fs::write(&path, original).unwrap();
+        let mut route = sample_route(None);
+        route.model = "x".repeat(MAX_JSONL_LINE_BYTES);
+        assert!(matches!(
+            append_route_item(&path, route).await,
+            Err(ChatError::OversizedJsonlItem { .. })
+        ));
+        assert!(std::fs::read(path).unwrap() == original);
+    }
+
+    #[tokio::test]
+    async fn direct_route_append_keeps_unterminated_unknown_rows_and_their_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.jsonl");
+        let store = crate::ClientContentStore::open(&path).unwrap();
+        let stage = store
+            .stage(vec![
+                serde_json::json!({"type":"text","text":"local fixture"}),
+            ])
+            .await
+            .unwrap();
+        let prepared = store.publish_ready(stage).await.unwrap();
+        let sidecar = store.resolve(prepared.content_ref()).unwrap();
+        let system = serde_json::to_string(&ConversationItem::system("system")).unwrap();
+        let original = format!(
+            "{{\"schema_version\":3}}\n{system}\n{{\"content_ref\":{}",
+            serde_json::to_string(prepared.content_ref()).unwrap(),
+        );
+        drop(prepared);
+        std::fs::write(&path, &original).unwrap();
+        append_route_item(&path, sample_route(None)).await.unwrap();
+        let written = std::fs::read(&path).unwrap();
+        assert!(written.starts_with(original.as_bytes()));
+        assert_eq!(written.get(original.len()), Some(&b'\n'));
+        let actor = crate::ChatStateHandle::load(path.clone(), "system".into())
+            .await
+            .unwrap();
+        assert!(sidecar.is_file());
+        assert!(actor
+            .items()
+            .await
+            .unwrap()
+            .contains(&ConversationItem::Route(sample_route(None))));
+        actor
+            .replace_items(vec![
+                ConversationItem::system("system"),
+                ConversationItem::Route(sample_route(None)),
+                ConversationItem::user("new item in atomic rewrite"),
+            ])
+            .await
+            .unwrap();
+        actor.shutdown_history().await.unwrap();
+        let (_, original_raw) = original.rsplit_once('\n').unwrap();
+        let current = std::fs::read(&path).unwrap();
+        assert!(current
+            .windows(original_raw.len())
+            .any(|bytes| bytes == original_raw.as_bytes()));
+        let actor = crate::ChatStateHandle::load(path, "system".into())
+            .await
+            .unwrap();
+        assert!(sidecar.is_file());
+        actor.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_append_write_failure_leaves_unterminated_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.jsonl");
+        let original = b"{\"schema_version\":3}\n{\"broken\":";
+        std::fs::write(&path, original).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut read_only = tokio::fs::File::from_std(file);
+        let result = write_item_after_separator(
+            &mut read_only,
+            &ConversationItem::Route(sample_route(None)),
+            true,
+        )
+        .await;
+        assert!(matches!(result, Err(ChatError::Io(_))));
+        assert!(std::fs::read(path).unwrap() == original);
     }
 
     #[tokio::test]

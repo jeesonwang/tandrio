@@ -1,4 +1,6 @@
 //! Public history projection excludes provider state and internal context.
+
+mod packed_terminal;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -177,22 +179,24 @@ impl JournalQueue {
         kind: protocol::DisplayKind,
         source: &protocol::DisplaySource,
         payload: &Value,
-    ) -> crate::AcpResult<std::sync::Arc<Mutex<chat::ProjectionAppendWorkspace>>> {
+    ) -> chat::ChatResult<std::sync::Arc<Mutex<chat::ProjectionAppendWorkspace>>> {
         let mut shared = self.workspace.lock().expect("append workspace");
-        let workspace = chat::ProjectionJournal::open(session)
-            .and_then(|journal| {
-                journal.prepare_public_append(
-                    id,
-                    kind,
-                    source,
-                    payload,
-                    &self.budget,
-                    shared.upgrade(),
-                )
-            })
-            .map_err(|_| {
-                crate::ProtocolError::internal("history append workspace budget exhausted")
-            })?;
+        let workspace = chat::ProjectionJournal::open(session).and_then(|journal| {
+            let prepare = if payload["acpPublic"] == 2 {
+                chat::ProjectionJournal::prepare_packed_terminal_append
+            } else {
+                chat::ProjectionJournal::prepare_public_append
+            };
+            prepare(
+                &journal,
+                id,
+                kind,
+                source,
+                payload,
+                &self.budget,
+                shared.upgrade(),
+            )
+        })?;
         *shared = std::sync::Arc::downgrade(&workspace);
         Ok(workspace)
     }
@@ -214,7 +218,9 @@ impl JournalQueue {
             ),
             history_epoch: 0,
         };
-        let workspace = self.prepare_workspace(session, &id, kind, &source, &payload)?;
+        let workspace = self
+            .prepare_workspace(session, &id, kind, &source, &payload)
+            .map_err(workspace_error)?;
         Ok(PreparedRow {
             id,
             kind,
@@ -245,7 +251,9 @@ impl JournalQueue {
             history_epoch: epoch,
         };
         let payload = json!({"neutralCompaction": body});
-        let workspace = self.prepare_workspace(session, &id, kind, &source, &payload)?;
+        let workspace = self
+            .prepare_workspace(session, &id, kind, &source, &payload)
+            .map_err(workspace_error)?;
         Ok(PreparedRow {
             id,
             kind,
@@ -313,9 +321,29 @@ impl JournalQueue {
         } else if kind == "user_message_chunk" {
             public_update["content"] = text("");
         }
+        #[cfg(target_os = "macos")]
+        let packed = kind == "terminal_update"
+            && flavor == ProtocolFlavor::V2
+            && packed_terminal::pack(&mut public_update, &self.budget);
+        #[cfg(not(target_os = "macos"))]
+        let packed = false;
+        let acp_public = if packed { 2 } else { 1 };
         let id = chat::ProjectionJournal::public_append_id();
-        let payload = json!({"acpPublic":1,"flavor":flavor.version(),"displayId":display_id,"beforeAssistantOrdinal":before_assistant,"update":public_update});
-        let workspace = self.prepare_workspace(session, &id, display_kind, &source, &payload)?;
+        let mut payload = json!({"acpPublic":acp_public,"flavor":flavor.version(),"displayId":display_id,"beforeAssistantOrdinal":before_assistant,"update":public_update});
+        let prepared = self.prepare_workspace(session, &id, display_kind, &source, &payload);
+        let workspace =
+            if packed && matches!(prepared, Err(chat::ChatError::ContentBudgetExceeded)) {
+                // The original row already owns its full value budget. Compression
+                // may decline if its header cannot be prepaid in the append workspace.
+                payload["acpPublic"] = json!(1);
+                let data = &mut payload["update"]["output"]["data"];
+                *data = Value::Null;
+                *data = update["output"]["data"].clone();
+                self.prepare_workspace(session, &id, display_kind, &source, &payload)
+            } else {
+                prepared
+            }
+            .map_err(workspace_error)?;
         Ok(Some(PreparedRow {
             id,
             kind: display_kind,
@@ -342,7 +370,13 @@ impl JournalQueue {
         }
         chat::ProjectionJournal::open(session)
             .and_then(|journal| {
-                journal.append_public_once_prepared(
+                let append = if row.payload["acpPublic"] == 2 {
+                    chat::ProjectionJournal::append_packed_terminal_once_prepared
+                } else {
+                    chat::ProjectionJournal::append_public_once_prepared
+                };
+                append(
+                    &journal,
                     &row.id,
                     row.kind,
                     &row.source,
@@ -384,6 +418,10 @@ impl JournalQueue {
     }
 }
 
+fn workspace_error(_: chat::ChatError) -> crate::ProtocolError {
+    crate::ProtocolError::internal("history append workspace budget exhausted")
+}
+
 fn take_journal_append_fault(session: &Path) -> bool {
     take_fault(journal_append_faults(), session)
 }
@@ -414,23 +452,33 @@ pub(crate) struct ReplayRecord {
     pub before_assistant: Option<u64>,
 }
 
-pub(crate) fn plan_identity(session: &std::path::Path, epoch: u64) -> crate::AcpResult<String> {
+pub(crate) fn plan_identity(
+    session: &std::path::Path,
+    epoch: u64,
+    budget: &std::sync::Arc<protocol::ContentBudget>,
+) -> crate::AcpResult<String> {
     let id = session
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     chat::ProjectionJournal::open(session)
         .and_then(|journal| {
-            journal.legacy_id(
+            journal.legacy_id_reserved(
                 "active-plan",
                 protocol::DisplayKind::Plan,
                 protocol::DisplaySource {
                     owner: crate::factory::execution_owner(id),
                     history_epoch: epoch,
                 },
+                budget,
             )
         })
-        .map_err(|_| crate::ProtocolError::internal("plan identity persistence failed"))
+        .map_err(|error| match error {
+            chat::ChatError::ContentBudgetExceeded => {
+                crate::ProtocolError::internal("history projection content budget exceeded")
+            }
+            _ => crate::ProtocolError::internal("plan identity persistence failed"),
+        })
 }
 
 #[cfg(test)]
@@ -512,6 +560,111 @@ pub(crate) fn append_at_position(
         .map_err(|_| crate::ProtocolError::internal("history projection persistence failed"))
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn packed_terminal_roundtrips_actual_replay() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().join("session.jsonl");
+    let budget = protocol::ContentBudget::new(100, 4 * 1024 * 1024);
+    let queue = JournalQueue::new(Arc::clone(&budget));
+    let raw = [0, 255, 12, 78, 0].repeat(1000);
+    let original = json!({
+        "sessionUpdate":"terminal_update",
+        "terminalId":"terminal-probe",
+        "output":{
+            "data":base64::engine::general_purpose::STANDARD.encode(raw),
+            "truncated":true
+        }
+    });
+    let row = queue
+        .prepare_public(
+            PublicRowContext {
+                session: &session,
+                epoch: 0,
+                flavor: ProtocolFlavor::V2,
+                turn_id: "turn-probe",
+                display_id: None,
+                before_assistant: None,
+                source: None,
+            },
+            &original,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.payload["acpPublic"], 2);
+    assert!(row.payload["update"]["output"]["data"].is_object());
+    assert!(original["output"]["data"].is_string());
+    queue.append_prepared(&session, &row).unwrap();
+    let (_, cap) = chat::projection_replay_bound(&session, usize::MAX).unwrap();
+    let replay_from =
+        |flavor, budget| snapshot_budgeted(&session, 0, flavor, cap, dir.path(), Some(budget));
+    // Fund the measured stored rows and read scratch, leaving no space
+    // for their much larger decoded terminal output.
+    let (stored, stored_hold) = chat::ProjectionJournal::open(&session)
+        .unwrap()
+        .snapshot_bounded_with_packing_reserved(cap, &budget)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1);
+    let compact_read_peak = stored_hold.bytes() + 8192;
+    drop((stored, stored_hold));
+    let too_small = protocol::ContentBudget::new(100, compact_read_peak);
+    assert!(replay_from(ProtocolFlavor::V2, Arc::clone(&too_small))
+        .await
+        .is_err());
+    assert_eq!(too_small.snapshot().bytes, 0);
+    let (replay, holds) = replay_from(ProtocolFlavor::V2, Arc::clone(&budget))
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].update, original);
+    assert_eq!(holds.len(), 2);
+    let (v1, v1_holds) = replay_from(ProtocolFlavor::V1, Arc::clone(&budget))
+        .await
+        .unwrap();
+    let mut has_bytes = false;
+    let mut has_original = false;
+    for record in v1 {
+        let resource = &record.update["content"]["resource"];
+        match resource["mimeType"].as_str() {
+            Some("application/octet-stream") => {
+                assert_eq!(resource["blob"], original["output"]["data"]);
+                has_bytes = true;
+            }
+            Some("application/json") => {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(resource["blob"].as_str().unwrap())
+                    .unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(), original);
+                has_original = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(has_bytes && has_original);
+    drop(v1_holds);
+
+    let mut unsuitable_budget = original.clone();
+    let empty = protocol::ContentBudget::new(0, 0);
+    assert!(!packed_terminal::pack(&mut unsuitable_budget, &empty));
+    assert_eq!(unsuitable_budget, original);
+    let mut bad = row.payload["update"].clone();
+    bad["output"]["data"]["size"] = json!(5001);
+    assert!(packed_terminal::unpack(&mut bad, &budget).is_err());
+    let mut bad = row.payload["update"].clone();
+    let mut appended = base64::engine::general_purpose::STANDARD
+        .decode(bad["output"]["data"]["data"].as_str().unwrap())
+        .unwrap();
+    appended.push(0);
+    bad["output"]["data"]["data"] =
+        json!(base64::engine::general_purpose::STANDARD.encode(appended));
+    assert!(packed_terminal::unpack(&mut bad, &budget).is_err());
+    drop((replay, holds, row, queue));
+    assert_eq!(budget.snapshot().bytes, 0);
+}
+
 #[cfg(test)]
 pub(crate) async fn snapshot(
     session: &std::path::Path,
@@ -543,18 +696,55 @@ pub(crate) async fn snapshot_budgeted(
     cwd: &std::path::Path,
     budget: Option<std::sync::Arc<protocol::ContentBudget>>,
 ) -> crate::AcpResult<(Vec<ReplayRecord>, Vec<protocol::ContentReservation>)> {
-    let rows = chat::ProjectionJournal::open(session)
-        .map_err(|_| crate::ProtocolError::internal("history projection unavailable"))?
-        .snapshot_bounded(cap)
-        .await
-        .map_err(|_| crate::ProtocolError::internal("history projection damaged"))?;
-    let mut updates = Vec::new();
+    fn projection_error(error: chat::ChatError) -> crate::ProtocolError {
+        match error {
+            chat::ChatError::ContentBudgetExceeded => {
+                crate::ProtocolError::internal("history replay content budget exceeded")
+            }
+            _ => crate::ProtocolError::internal("history projection damaged"),
+        }
+    }
+    let journal = chat::ProjectionJournal::open(session)
+        .map_err(|_| crate::ProtocolError::internal("history projection unavailable"))?;
     let mut state = CrossProjection::with_cwd(cwd.to_path_buf());
     state.budget = budget;
+    let rows = if let Some(budget) = &state.budget {
+        let (rows, hold) = journal
+            .snapshot_bounded_with_packing_reserved(cap, budget)
+            .await
+            .map_err(projection_error)?;
+        if hold.bytes() != 0 {
+            state.reservations.push(hold);
+        }
+        rows
+    } else {
+        journal
+            .snapshot_bounded_with_packing(cap)
+            .await
+            .map_err(projection_error)?
+    };
+    let mut updates = Vec::new();
     let mut previous_turn = None;
-    for row in rows {
+    for (mut row, packing_enabled) in rows {
         if row.source.history_epoch != epoch {
             continue;
+        }
+        let packed = packing_enabled && row.payload["acpPublic"] == 2;
+        if packed {
+            if row.payload["flavor"] != ProtocolFlavor::V2.version()
+                || row.payload.get("neutralCompaction").is_some()
+                || row.payload.get("nativeProjection").is_some()
+                || row.payload["acpTurnComplete"] == 1
+            {
+                return Err(crate::ProtocolError::internal(
+                    "invalid packed terminal projection",
+                ));
+            }
+            let budget = state.budget.as_ref().ok_or_else(|| {
+                crate::ProtocolError::internal("packed projection requires funded replay")
+            })?;
+            let hold = packed_terminal::unpack(&mut row.payload["update"], budget)?;
+            state.reservations.push(hold);
         }
         if let Some(neutral) = row.payload.get("neutralCompaction") {
             for update in crate::observability::neutral_compaction(neutral) {
@@ -580,7 +770,7 @@ pub(crate) async fn snapshot_budgeted(
             });
             continue;
         }
-        if row.payload["acpPublic"] != 1 {
+        if row.payload["acpPublic"] != 1 && !packed {
             continue;
         }
         if previous_turn != row.source.owner.turn_id {
@@ -1024,6 +1214,160 @@ pub(crate) fn text(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journal_queue_keeps_failed_suffix_and_reservations_until_retry() {
+        struct ClearTextFault(PathBuf);
+        impl Drop for ClearTextFault {
+            fn drop(&mut self) {
+                fail_journal_appends_with_text(&self.0, String::new(), 0);
+            }
+        }
+
+        let home = tempfile::tempdir().expect("temporary session");
+        let session = home.path().join("queue-prefix.jsonl");
+        let budget = protocol::ContentBudget::new(32, 4 * 1024 * 1024);
+        let baseline = budget.snapshot();
+        let journal = chat::ProjectionJournal::open(&session).expect("journal");
+        let queue = JournalQueue::new(budget.clone());
+        let markers = ["queue-first", "queue-second-fault", "queue-third"];
+        let mut ids = Vec::new();
+        let mut holds = Vec::new();
+
+        for marker in markers {
+            let update = json!({"sessionUpdate":"agent_message_chunk","content":text(marker)});
+            let row = queue
+                .prepare_public(
+                    PublicRowContext {
+                        session: &session,
+                        epoch: 0,
+                        flavor: ProtocolFlavor::V1,
+                        turn_id: "queue-prefix-turn",
+                        display_id: Some("queue-prefix-display"),
+                        before_assistant: None,
+                        source: None,
+                    },
+                    &update,
+                )
+                .expect("prepare paid row")
+                .expect("ordinary public update is journalled");
+            assert!(row._hold.belongs_to(&budget));
+            ids.push(row.id.clone());
+            holds.push((row._hold.items(), row._hold.bytes()));
+            queue.commit(row);
+        }
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            3
+        );
+        assert!(holds.iter().all(|(items, bytes)| *items > 0 && *bytes > 0));
+
+        let (workspace_owner, scanner_before) = {
+            let rows = queue.rows.lock().expect("journal queue");
+            assert_eq!(rows.len(), 3);
+            let owner = std::sync::Arc::clone(&rows[0].workspace);
+            for row in rows.iter() {
+                assert!(std::sync::Arc::ptr_eq(&row.workspace, &owner));
+            }
+            assert_eq!(
+                rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+                ids
+            );
+            let reserved = owner.lock().expect("append workspace").reserved_bytes();
+            (owner, reserved)
+        };
+        let before = budget.snapshot();
+        let workspace_items = before
+            .items
+            .checked_sub(holds.iter().map(|(items, _)| items).sum::<usize>())
+            .expect("row items belong to the measured budget");
+        assert!(workspace_items > baseline.items);
+        assert_eq!(
+            before.bytes,
+            baseline.bytes + holds.iter().map(|(_, bytes)| bytes).sum::<usize>() + scanner_before
+        );
+
+        fail_journal_appends_with_text(&session, markers[1].to_string(), 1);
+        let _fault_reset = ClearTextFault(session.clone());
+        assert!(!queue.flush(&session), "the second row must fail once");
+        assert!(
+            !text_journal_faults()
+                .lock()
+                .expect("text journal faults")
+                .contains_key(&session),
+            "the targeted fault must actually be consumed"
+        );
+
+        let first_snapshot = journal.snapshot().await.expect("first snapshot");
+        assert_eq!(first_snapshot.len(), 1);
+        assert_eq!(first_snapshot[0].id, ids[0]);
+        assert_eq!(
+            first_snapshot[0].payload["update"]["content"]["text"],
+            markers[0]
+        );
+
+        let scanner_after = {
+            let rows = queue.rows.lock().expect("journal queue");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].id, ids[1]);
+            assert_eq!(rows[1].id, ids[2]);
+            assert_eq!((rows[0]._hold.items(), rows[0]._hold.bytes()), holds[1]);
+            assert_eq!((rows[1]._hold.items(), rows[1]._hold.bytes()), holds[2]);
+            assert!(rows[0]._hold.belongs_to(&budget));
+            assert!(rows[1]._hold.belongs_to(&budget));
+            for row in rows.iter() {
+                assert!(std::sync::Arc::ptr_eq(&row.workspace, &workspace_owner));
+            }
+            let reserved = rows[0]
+                .workspace
+                .lock()
+                .expect("append workspace")
+                .reserved_bytes();
+            reserved
+        };
+        let after_failure = budget.snapshot();
+        assert_eq!(after_failure.items + holds[0].0, before.items);
+        assert_eq!(
+            after_failure.bytes,
+            baseline.bytes + holds[1].1 + holds[2].1 + scanner_after
+        );
+
+        assert!(
+            queue.flush(&session),
+            "the retained suffix must be retryable"
+        );
+        assert!(queue.rows.lock().expect("journal queue").is_empty());
+        let completed = journal.snapshot().await.expect("completed snapshot");
+        assert_eq!(
+            completed
+                .iter()
+                .map(|row| row.id.clone())
+                .collect::<Vec<_>>(),
+            ids
+        );
+        for (row, marker) in completed.iter().zip(markers) {
+            assert_eq!(row.payload["update"]["content"]["text"], marker);
+        }
+        assert!(queue.flush(&session), "an empty retry remains successful");
+        assert_eq!(
+            journal.snapshot().await.expect("repeat snapshot"),
+            completed
+        );
+        let retained_bytes = workspace_owner
+            .lock()
+            .expect("external scanner owner")
+            .reserved_bytes();
+        let after_queue = budget.snapshot();
+        assert!(retained_bytes > 0);
+        assert_eq!(after_queue.items, workspace_items);
+        assert_eq!(after_queue.bytes, baseline.bytes + retained_bytes);
+        drop(queue);
+        assert_eq!(budget.snapshot(), after_queue);
+        drop(workspace_owner);
+        let after_owner = budget.snapshot();
+        assert_eq!(after_owner.items, baseline.items);
+        assert_eq!(after_owner.bytes, baseline.bytes);
+    }
     #[tokio::test]
     async fn interleaved_tool_chunks_flush_in_source_order_before_later_content() {
         let home = tempfile::tempdir().unwrap();

@@ -138,6 +138,27 @@ pub fn capture_content_workspace(budget: &Arc<ContentBudget>) -> Option<Arc<Cont
     })
 }
 
+impl ContentReservation {
+    /// Whether refunding this owner could fund a byte-only allocation in the
+    /// current scope. The caller must still drop the owner and reserve again.
+    pub fn release_can_fund_current_bytes(&self, bytes: usize) -> bool {
+        let returning = self.return_to.as_ref().and_then(std::sync::Weak::upgrade);
+        let available = match (capture_content_workspace(&self.budget), returning) {
+            (Some(current), Some(owner)) if Arc::ptr_eq(&current, &owner) => current
+                .available
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .bytes(),
+            (None, None) => {
+                let budget = self.budget.snapshot();
+                budget.max_bytes.saturating_sub(budget.bytes)
+            }
+            _ => return false,
+        };
+        bytes <= available.saturating_add(self.bytes())
+    }
+}
+
 /// Enter explicit prepaid ownership for a synchronous handoff. No context
 /// escapes the call, including when the callback unwinds.
 pub fn with_content_workspace_sync<T>(

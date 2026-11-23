@@ -605,7 +605,16 @@ async fn remote_gitignore_inside_cwd_is_honored_when_git_root_is_above_cwd() {
     let backend = Arc::new(FixtureBackend::from_directory(root.path()));
     let cwd = root.path().join("project");
     let native = ToolContext::new(cwd.clone(), CancellationToken::new());
-    let remote = ToolContext::new(cwd, CancellationToken::new()).with_files(backend.clone());
+    // Parent Git discovery requires an explicitly authorized additional root.
+    let workspace = tools::WorkspaceIdentity::new(
+        "remote-grep-test".into(),
+        cwd.clone(),
+        vec![root.path().to_path_buf()],
+    )
+    .unwrap();
+    let remote = ToolContext::new(cwd, CancellationToken::new())
+        .with_files(backend.clone())
+        .with_workspace(workspace);
     let input = serde_json::json!({"pattern":"needle"});
     let expected = GrepTool.run(&native, args(input.clone())).await;
     let actual = GrepTool.run(&remote, args(input)).await;
@@ -629,6 +638,67 @@ async fn remote_gitignore_inside_cwd_is_honored_when_git_root_is_above_cwd() {
                 .iter()
                 .any(|read| read.ends_with(hidden)),
             "ignored file was read: {hidden}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn remote_cwd_gitignore_works_without_reading_unauthorized_parent() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    write(root.path(), ".gitignore", "parent-hidden.txt\n");
+    write(root.path(), "project/.gitignore", "local-hidden.txt\n");
+    write(root.path(), "project/visible.txt", "needle\n");
+    write(root.path(), "project/parent-hidden.txt", "needle\n");
+    write(root.path(), "project/local-hidden.txt", "needle\n");
+    let cwd = root.path().join("project");
+    // A local Git marker makes the cwd rule effective without parent discovery.
+    std::fs::create_dir(cwd.join(".git")).unwrap();
+    for declare_cwd in [false, true] {
+        let backend = Arc::new(FixtureBackend::from_directory(root.path()));
+        let mut remote =
+            ToolContext::new(cwd.clone(), CancellationToken::new()).with_files(backend.clone());
+        if declare_cwd {
+            remote = remote.with_workspace(
+                tools::WorkspaceIdentity::new("remote-grep-test".into(), cwd.clone(), vec![])
+                    .unwrap(),
+            );
+        }
+        let actual = GrepTool
+            .run(&remote, args(serde_json::json!({"pattern":"needle"})))
+            .await;
+        assert!(actual.ok, "cwd-only search failed: {actual:?}");
+        assert!(actual.prompt_text.contains("visible.txt"));
+        assert!(
+            actual.prompt_text.contains("parent-hidden.txt"),
+            "unauthorized parent rules must not affect cwd search"
+        );
+        assert!(
+            !actual.prompt_text.contains("local-hidden.txt"),
+            "cwd-local Git ignore rule must remain effective"
+        );
+        let reads = backend.reads.lock().unwrap();
+        assert!(
+            reads.iter().all(|path| path.starts_with(&cwd)),
+            "cwd search read an unauthorized parent: {reads:?}"
+        );
+        assert!(
+            reads.contains(&cwd.join(".gitignore")),
+            "cwd ignore rule was not read"
+        );
+        assert!(
+            !reads.contains(&cwd.join("local-hidden.txt")),
+            "ignored local file must be filtered before reading"
+        );
+        assert!(
+            reads.contains(&cwd.join("parent-hidden.txt")),
+            "parent rule must not hide a cwd file without authority"
+        );
+        let lists = backend.lists.lock().unwrap();
+        assert!(!lists.is_empty());
+        assert!(
+            lists.iter().all(|path| path.starts_with(&cwd)),
+            "cwd search listed an unauthorized parent: {lists:?}"
         );
     }
 }

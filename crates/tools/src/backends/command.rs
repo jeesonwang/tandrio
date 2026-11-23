@@ -263,12 +263,15 @@ pub trait CommandBackend: Send + Sync {
 }
 
 /// Client terminal capability and ACP confirmation are not an OS sandbox.
-pub fn ensure_command_sandbox(spec: &CommandSpec, os_sandbox: bool) -> BackendResult<()> {
+pub fn ensure_command_sandbox(
+    spec: &CommandSpec,
+    os_sandbox: bool,
+) -> Result<(), Box<BackendError>> {
     let _ignored = (spec.acp_confirmed, spec.client_terminal);
     if spec.sandbox == SandboxRequirement::Required && !os_sandbox {
-        Err(BackendError::denied(
+        Err(Box::new(BackendError::denied(
             "sandbox required but no OS sandbox is available",
-        ))
+        )))
     } else {
         Ok(())
     }

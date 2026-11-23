@@ -19,8 +19,8 @@ use crate::client::{apply_auth, apply_headers, endpoint_url};
 use crate::config::{derive_provider_scope, SamplerConfig};
 use crate::events::{is_context_overflow_hint, SamplingError, SamplingEvent};
 use crate::handle::{
-    lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate, SamplerCommand,
-    SamplerRuntimeConfig,
+    lock_endpoint, lock_runtime, publish_model_windows, spawn_model_discovery, EndpointUpdate,
+    SamplerCommand, SamplerRuntimeConfig,
 };
 use crate::provider_error::{normalize_provider_error, truncate_provider_error_body};
 use crate::redact::ErrorRedactor;
@@ -51,7 +51,10 @@ pub async fn run(
     let mut pending_cancels: HashSet<String> = HashSet::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
+        match cmd.resolve_model_update() {
+            SamplerCommand::UpdateModel { .. } => {
+                unreachable!("model update is resolved before dispatch")
+            }
             SamplerCommand::Submit {
                 request_id,
                 request,
@@ -161,7 +164,12 @@ pub async fn run(
                 tokens.remove(&request_id);
                 pending_cancels.remove(&request_id);
             }
-            SamplerCommand::UpdateEndpoint { update, scope, ack } => {
+            SamplerCommand::UpdateEndpoint {
+                update,
+                scope,
+                endpoint,
+                ack,
+            } => {
                 let auto_compact = match config.as_ref() {
                     Some(current) => current.auto_compact_threshold_percent,
                     None => lock_runtime(&runtime).auto_compact_threshold_percent,
@@ -170,17 +178,18 @@ pub async fn run(
                     Some(current) => current.generation,
                     None => 0,
                 };
-                let mut built = match config_from_endpoint_update(
-                    &update,
-                    auto_compact,
-                    generation.saturating_add(1),
-                ) {
-                    Ok(built) => built,
-                    Err(error) => {
-                        let _ = ack.send(Err(error));
-                        continue;
-                    }
+                let Some(next_generation) = generation.checked_add(1) else {
+                    let _ = ack.send(Err("sampler endpoint generation exhausted".to_string()));
+                    continue;
                 };
+                let mut built =
+                    match config_from_endpoint_update(&update, auto_compact, next_generation) {
+                        Ok(built) => built,
+                        Err(error) => {
+                            let _ = ack.send(Err(error));
+                            continue;
+                        }
+                    };
                 let explicit_scope = scope.is_some();
                 if let Some(scope) = scope {
                     built.provider_scope = scope;
@@ -211,6 +220,18 @@ pub async fn run(
                 }
                 maybe_spawn_rediscovery(&built, &client, &cmd_tx, access.clone());
                 config = Some(built);
+                // Publish in actor order before acknowledging; concurrent callers
+                // must not overwrite a later accepted endpoint after an earlier ack.
+                #[cfg(test)]
+                let drop_ack = update.model == crate::handle::DROP_APPLIED_ENDPOINT_ACK_MODEL
+                    && crate::handle::DROP_APPLIED_ENDPOINT_ACK
+                        .swap(false, std::sync::atomic::Ordering::SeqCst);
+                *lock_endpoint(&endpoint) = Arc::new(update);
+                #[cfg(test)]
+                if drop_ack {
+                    drop(ack);
+                    continue;
+                }
                 let _ = ack.send(Ok(()));
             }
             SamplerCommand::DiscoveryFinished {
@@ -722,7 +743,12 @@ pub(crate) fn encode_prepared_body(
         }
         ApiBackend::Messages => encode_messages_with_options(prepared, Some(max_completion_tokens)),
     }
-    .map_err(SamplingError::from)?;
+    .map_err(|error| match error {
+        budget_error @ protocol::ProviderStateError::BudgetExceeded { .. } => {
+            SamplingError::from_provider_state(budget_error)
+        }
+        other => SamplingError::from(other),
+    })?;
     if crate::image_prepare::request_has_images(prepared) {
         crate::image_prepare::reject_encoded_body(&body)
             .map_err(|message| SamplingError::Image { message })?;
@@ -1217,7 +1243,9 @@ mod tests {
 
     use protocol::{ApiBackend, AuthScheme};
 
-    use super::{merge_discovered_windows, select_blocking, AttemptOutcome};
+    use super::{
+        finish_session, merge_discovered_windows, select_blocking, AttemptOutcome, StreamSession,
+    };
 
     fn merge(current: &mut SamplerConfig, discovered: &SamplerConfig) -> bool {
         merge_discovered_windows(
@@ -1234,7 +1262,143 @@ mod tests {
         derive_provider_scope, SamplerConfig, DEFAULT_AUTO_COMPACT_THRESHOLD_PERCENT,
         DEFAULT_MAX_COMPLETION_TOKENS,
     };
+    use crate::retry::{classify_stream_payload, RetryClass};
+    use crate::stream::{ParsedSseEvent, StreamKind};
     use crate::SamplingError;
+
+    fn stream_error_outcome(backend: ApiBackend, raw_data: &str) -> AttemptOutcome {
+        stream_error_outcome_with_event(backend, "error", raw_data)
+    }
+
+    fn stream_error_outcome_with_event(
+        backend: ApiBackend,
+        event_name: &str,
+        raw_data: &str,
+    ) -> AttemptOutcome {
+        let scope = derive_provider_scope(backend, None, "model", "https://example.invalid/v1")
+            .expect("test provider scope");
+        let mut session = StreamSession::new(StreamKind::from_backend(backend), scope);
+        let event = ParsedSseEvent {
+            event: event_name.into(),
+            raw_data: raw_data.into(),
+        };
+        assert!(session.apply(&event).expect("valid event").is_empty());
+        assert!(session.is_finished());
+        assert!(!session.saw_output());
+        assert!(!session.fault().expect("provider fault").fatal);
+        finish_session(session)
+    }
+
+    fn assert_fatal_auth_stream(case: &'static str, outcome: AttemptOutcome) {
+        match outcome {
+            AttemptOutcome::Fatal(SamplingError::Stream {
+                message,
+                error_code,
+                should_retry,
+            }) => {
+                assert_eq!(
+                    error_code.as_deref(),
+                    Some("authentication_error"),
+                    "{case}"
+                );
+                assert_eq!(should_retry, Some(false), "{case}");
+                assert_eq!(
+                    classify_stream_payload(&message, error_code.as_deref()),
+                    RetryClass::FatalAuth,
+                    "{case}"
+                );
+            }
+            _ => panic!("{case}: expected fatal authentication stream error"),
+        }
+    }
+
+    #[test]
+    fn null_provider_code_stream_matches_missing_code_auth_outcome() {
+        for (backend, missing_case, null_case) in [
+            (
+                ApiBackend::ChatCompletions,
+                "chat missing code",
+                "chat null code",
+            ),
+            (
+                ApiBackend::Responses,
+                "responses missing code",
+                "responses null code",
+            ),
+            (
+                ApiBackend::Messages,
+                "messages missing code",
+                "messages null code",
+            ),
+        ] {
+            let missing =
+                r#"{"type":"error","error":{"type":"authentication_error","message":"rejected"}}"#;
+            let null = r#"{"type":"error","error":{"code":null,"type":"authentication_error","message":"rejected"}}"#;
+            assert_fatal_auth_stream(missing_case, stream_error_outcome(backend, missing));
+            assert_fatal_auth_stream(null_case, stream_error_outcome(backend, null));
+        }
+    }
+
+    #[test]
+    fn null_provider_code_response_failed_is_fatal_auth() {
+        let body = r#"{"type":"response.failed","response":{"error":{"code":null,"type":"authentication_error","message":"rejected"}}}"#;
+        assert_fatal_auth_stream(
+            "response.failed null code",
+            stream_error_outcome_with_event(ApiBackend::Responses, "response.failed", body),
+        );
+    }
+
+    #[test]
+    fn provider_stream_valid_code_takes_priority_over_type() {
+        let body = r#"{"type":"error","error":{"code":"server_error","type":"authentication_error","message":"rejected"}}"#;
+        match stream_error_outcome(ApiBackend::Messages, body) {
+            AttemptOutcome::Retry {
+                retry_after_ms,
+                final_error:
+                    SamplingError::Stream {
+                        message,
+                        error_code,
+                        should_retry,
+                    },
+                ..
+            } => {
+                assert_eq!(retry_after_ms, None);
+                assert_eq!(error_code.as_deref(), Some("server_error"));
+                assert_eq!(should_retry, None);
+                assert_eq!(
+                    classify_stream_payload(&message, error_code.as_deref()),
+                    RetryClass::RetryTransient
+                );
+            }
+            _ => panic!("expected transient stream retry"),
+        }
+    }
+
+    #[test]
+    fn provider_stream_generic_error_type_is_not_a_code() {
+        let body = r#"{"type":"error","error":{"type":"error","message":"rejected"}}"#;
+        match stream_error_outcome(ApiBackend::Messages, body) {
+            AttemptOutcome::Retry {
+                retry_after_ms,
+                final_error:
+                    SamplingError::Stream {
+                        message,
+                        error_code,
+                        should_retry,
+                    },
+                ..
+            } => {
+                assert_eq!(retry_after_ms, None);
+                assert_eq!(error_code, None);
+                assert_eq!(should_retry, None);
+                assert_eq!(
+                    classify_stream_payload(&message, None),
+                    RetryClass::RetryTransient
+                );
+            }
+            _ => panic!("expected transient stream retry without a code"),
+        }
+    }
 
     pub(super) fn scoped(url: &str, generation: u64, context_window: u64) -> SamplerConfig {
         let model = "shared-model";
@@ -1309,6 +1473,300 @@ mod tests {
         let merged = merge(&mut current, &other_backend);
         assert_eq!(current.context_window, 50_000);
         assert!(!merged);
+    }
+
+    #[tokio::test]
+    async fn exhausted_generation_cannot_accept_update_that_reuses_discovery_identity() {
+        use crate::delivery::SamplingSink;
+        use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
+        use std::sync::Mutex;
+        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+        // Inject the old completion to initialise a real unguarded actor at
+        // the otherwise unreachable generation boundary. No network is used.
+        let mut old = scoped("https://example.invalid/v1", u64::MAX, 50_000);
+        old.model_discovery = false;
+        let endpoint = Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&old))));
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
+            context_window: old.context_window,
+            max_completion_tokens: old.max_completion_tokens,
+            auto_compact_threshold_percent: old.auto_compact_threshold_percent,
+        }));
+        let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
+        let (events, _) = broadcast::channel(8);
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(super::run(
+            rx,
+            commands.clone(),
+            SamplingSink::new(events),
+            runtime.clone(),
+            windows,
+            reqwest::Client::new(),
+            None,
+        ));
+        let completion = |config: SamplerConfig| SamplerCommand::DiscoveryFinished {
+            generation: config.generation,
+            backend: config.api_backend,
+            provider_id: config.provider_scope.provider_id.clone(),
+            model: config.model.clone(),
+            discovered: config,
+            permit: None,
+        };
+        let observation = tokio::time::timeout(Duration::from_secs(3), async {
+            commands.send(completion(old.clone())).ok()?;
+            let mut replacement = EndpointUpdate::from_config(&old);
+            replacement.context_window = 60_000;
+            let (ack, rx) = oneshot::channel();
+            commands
+                .send(SamplerCommand::UpdateEndpoint {
+                    update: replacement,
+                    scope: None,
+                    endpoint: endpoint.clone(),
+                    ack,
+                })
+                .ok()?;
+            let result = rx.await.ok()?;
+            let after_update = runtime.lock().unwrap().context_window;
+            let endpoint_unchanged =
+                *endpoint.lock().unwrap().as_ref() == EndpointUpdate::from_config(&old);
+            if result.is_ok() {
+                // A completion from the old update has the same saturated
+                // generation, model and provider as the new one.
+                let mut stale = old.clone();
+                stale.context_window = 42_000;
+                commands.send(completion(stale)).ok()?;
+                let mut invalid = EndpointUpdate::from_config(&old);
+                invalid.base_url = "invalid URL".into();
+                let (ack, rx) = oneshot::channel();
+                commands
+                    .send(SamplerCommand::UpdateEndpoint {
+                        update: invalid,
+                        scope: None,
+                        endpoint: endpoint.clone(),
+                        ack,
+                    })
+                    .ok()?;
+                let _ = rx.await.ok()?;
+            }
+            Some((
+                result,
+                after_update,
+                runtime.lock().unwrap().context_window,
+                endpoint_unchanged,
+            ))
+        })
+        .await;
+        let _ = commands.send(SamplerCommand::Stop);
+        let joined = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+        if joined.is_err() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+        }
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "sampler actor did not stop cleanly"
+        );
+        let Some((result, after_update, after_stale, endpoint_unchanged)) =
+            observation.ok().flatten()
+        else {
+            panic!("sampler boundary test did not complete");
+        };
+        assert!(
+            result.is_err() || (after_update == 60_000 && after_stale == 60_000),
+            "an accepted update reused an old discovery identity"
+        );
+        assert!(
+            matches!(result, Err(ref error) if error == "sampler endpoint generation exhausted"),
+            "generation exhaustion was not rejected"
+        );
+        assert_eq!(after_update, 50_000, "rejected update changed the runtime");
+        assert!(endpoint_unchanged, "rejected update changed the endpoint");
+    }
+
+    #[tokio::test]
+    async fn final_generation_accepts_once_and_ignores_previous_discovery() {
+        use crate::delivery::SamplingSink;
+        use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
+        use std::sync::Mutex;
+        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+        let mut old = scoped("https://example.invalid/v1", u64::MAX - 1, 50_000);
+        old.model_discovery = false;
+        let endpoint = Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&old))));
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
+            context_window: old.context_window,
+            max_completion_tokens: old.max_completion_tokens,
+            auto_compact_threshold_percent: old.auto_compact_threshold_percent,
+        }));
+        let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
+        let (events, _) = broadcast::channel(8);
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(super::run(
+            rx,
+            commands.clone(),
+            SamplingSink::new(events),
+            runtime.clone(),
+            windows,
+            reqwest::Client::new(),
+            None,
+        ));
+        let completion = |config: SamplerConfig| SamplerCommand::DiscoveryFinished {
+            generation: config.generation,
+            backend: config.api_backend,
+            provider_id: config.provider_scope.provider_id.clone(),
+            model: config.model.clone(),
+            discovered: config,
+            permit: None,
+        };
+        let observation = tokio::time::timeout(Duration::from_secs(3), async {
+            commands.send(completion(old.clone())).ok()?;
+            let mut replacement = EndpointUpdate::from_config(&old);
+            replacement.context_window = 60_000;
+            let (ack, rx) = oneshot::channel();
+            commands
+                .send(SamplerCommand::UpdateEndpoint {
+                    update: replacement.clone(),
+                    scope: None,
+                    endpoint: endpoint.clone(),
+                    ack,
+                })
+                .ok()?;
+            let first = rx.await.ok()?;
+            let mut stale = old.clone();
+            stale.context_window = 42_000;
+            commands.send(completion(stale)).ok()?;
+            let mut another = replacement.clone();
+            another.context_window = 70_000;
+            let (ack, rx) = oneshot::channel();
+            commands
+                .send(SamplerCommand::UpdateEndpoint {
+                    update: another,
+                    scope: None,
+                    endpoint: endpoint.clone(),
+                    ack,
+                })
+                .ok()?;
+            let second = rx.await.ok()?;
+            let window = runtime.lock().unwrap().context_window;
+            let endpoint_matches = *endpoint.lock().unwrap().as_ref() == replacement;
+            Some((first, second, window, endpoint_matches))
+        })
+        .await;
+        let _ = commands.send(SamplerCommand::Stop);
+        let joined = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+        if joined.is_err() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+        }
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "sampler actor did not stop cleanly"
+        );
+        let Some((first, second, window, endpoint_matches)) = observation.ok().flatten() else {
+            panic!("sampler final-generation test did not complete");
+        };
+        assert!(first.is_ok(), "last available generation must be accepted");
+        assert!(
+            matches!(second, Err(ref error) if error == "sampler endpoint generation exhausted"),
+            "the next generation must be rejected"
+        );
+        assert_eq!(
+            window, 60_000,
+            "stale discovery or rejected update changed the window"
+        );
+        assert!(endpoint_matches, "rejected update changed the endpoint");
+    }
+
+    #[tokio::test]
+    async fn exhausted_guarded_generation_rejects_before_changing_scope() {
+        use crate::access::{
+            GuardedAccess, SamplingAccess, SamplingAccessError, SamplingAuthority, SamplingOwner,
+            SamplingPermit,
+        };
+        use crate::delivery::SamplingSink;
+        use crate::handle::{EndpointUpdate, SamplerCommand, SamplerRuntimeConfig};
+        use protocol::ProviderScope;
+        use std::sync::Mutex;
+        use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+        struct NoPermit(SamplingAuthority);
+        impl SamplingAccess for NoPermit {
+            fn owner(&self) -> SamplingOwner {
+                self.0.owner()
+            }
+            fn begin_turn(&self, _: &ProviderScope) -> Result<SamplingPermit, SamplingAccessError> {
+                Err(SamplingAccessError::AuthRequired)
+            }
+            fn is_current(&self, _: &SamplingPermit) -> bool {
+                false
+            }
+        }
+        let mut old = scoped("https://example.invalid/v1", u64::MAX, 50_000);
+        old.model_discovery = false;
+        let access = Arc::new(GuardedAccess::new(
+            Arc::new(NoPermit(SamplingAuthority::new())),
+            old.provider_scope.clone(),
+        ));
+        let endpoint = Arc::new(Mutex::new(Arc::new(EndpointUpdate::from_config(&old))));
+        let runtime = Arc::new(Mutex::new(SamplerRuntimeConfig {
+            context_window: old.context_window,
+            max_completion_tokens: old.max_completion_tokens,
+            auto_compact_threshold_percent: old.auto_compact_threshold_percent,
+        }));
+        let (windows, _) = watch::channel((old.context_window, old.max_completion_tokens));
+        let (events, _) = broadcast::channel(8);
+        let (commands, rx) = mpsc::unbounded_channel();
+        let mut task = tokio::spawn(super::run(
+            rx,
+            commands.clone(),
+            SamplingSink::new(events),
+            runtime.clone(),
+            windows,
+            reqwest::Client::new(),
+            Some((access.clone(), old.clone())),
+        ));
+        let mut replacement = EndpointUpdate::from_config(&old);
+        replacement.model = "another-model".into();
+        replacement.context_window = 60_000;
+        let replacement_scope = crate::derive_provider_scope(
+            replacement.api_backend,
+            Some("different-provider"),
+            replacement.model.clone(),
+            &replacement.base_url,
+        )
+        .unwrap();
+        let (ack, rx) = oneshot::channel();
+        let sent = commands
+            .send(SamplerCommand::UpdateEndpoint {
+                update: replacement,
+                scope: Some(replacement_scope),
+                endpoint: endpoint.clone(),
+                ack,
+            })
+            .is_ok();
+        let result = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        let scope_unchanged = *access.scope.lock().unwrap() == old.provider_scope;
+        let endpoint_unchanged =
+            *endpoint.lock().unwrap().as_ref() == EndpointUpdate::from_config(&old);
+        let window = runtime.lock().unwrap().context_window;
+        let _ = commands.send(SamplerCommand::Stop);
+        let joined = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+        if joined.is_err() {
+            task.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(3), &mut task).await;
+        }
+        assert!(
+            matches!(joined, Ok(Ok(()))),
+            "sampler actor did not stop cleanly"
+        );
+        assert!(sent, "guarded update could not be sent");
+        assert!(
+            matches!(result, Ok(Ok(Err(ref error))) if error == "sampler endpoint generation exhausted"),
+            "guarded generation exhaustion was not rejected"
+        );
+        assert!(scope_unchanged, "rejected update changed the guarded scope");
+        assert!(endpoint_unchanged, "rejected update changed the endpoint");
+        assert_eq!(window, 50_000, "rejected update changed the runtime");
     }
 
     #[tokio::test]

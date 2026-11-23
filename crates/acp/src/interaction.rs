@@ -513,33 +513,7 @@ fn action_of(value: &Value) -> &str {
         .unwrap_or("")
 }
 
-fn schema_is_secret(schema: &Value) -> bool {
-    schema
-        .get("properties")
-        .and_then(Value::as_object)
-        .is_some_and(|properties| properties.keys().any(|name| secret_name(name)))
-}
-
-fn secret_name(name: &str) -> bool {
-    let name = name
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .flat_map(|ch| ch.to_lowercase())
-        .collect::<String>();
-    matches!(
-        name.as_str(),
-        "apikey"
-            | "token"
-            | "password"
-            | "secret"
-            | "credential"
-            | "accesstoken"
-            | "refreshtoken"
-            | "authorization"
-    ) || name.contains("password")
-        || name.contains("secret")
-        || name.contains("apikey")
-}
+use tools::implementations::ask_user::{question_may_request_secret, schema_is_secret};
 
 fn contains_pattern(value: &Value) -> bool {
     match value {
@@ -695,7 +669,10 @@ impl AcpInteraction {
                 requested_schema,
                 ..
             } => {
-                if schema_is_secret(&requested_schema) || contains_pattern(&requested_schema) {
+                if question_may_request_secret(&message)
+                    || schema_is_secret(&requested_schema)
+                    || contains_pattern(&requested_schema)
+                {
                     return Err(McpInteractionError::Failed(
                         "unsupported elicitation schema".into(),
                     ));
@@ -851,6 +828,209 @@ fn map_error(error: InteractionError) -> McpInteractionError {
     match error {
         InteractionError::Cancelled => McpInteractionError::Cancelled,
         _ => McpInteractionError::Failed("interaction failed".into()),
+    }
+}
+
+#[cfg(test)]
+mod secret_token_field_tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct RejectUnexpectedForm;
+    impl InteractionNotifier for RejectUnexpectedForm {
+        fn opened(&self, _: &str) {
+            panic!("unexpected elicitation request");
+        }
+        fn closed(&self, _: &str) {}
+    }
+
+    fn schema(field: &str, field_type: &str) -> Value {
+        json!({"type": "object", "properties": {(field): {"type": field_type}}})
+    }
+
+    async fn rejects_mcp_request(message: &str, requested_schema: Value) {
+        let home = tempfile::tempdir().unwrap();
+        let storage = crate::SessionStorageLayout {
+            root: home.path().to_path_buf(),
+        };
+        let shutdown = CancellationToken::new();
+        let gateway = crate::Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            crate::AcpServerOptions {
+                limits: crate::ServerLimits::default(),
+                storage,
+                workspace: crate::WorkspaceProfile {
+                    namespace: "test".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: shutdown.clone(),
+            },
+        );
+        let interaction = AcpInteraction::new(
+            Arc::new(SessionPermit::default()),
+            gateway.peer(),
+            gateway.connection_id(),
+            json!({"elicitation": {"form": {}}}),
+            None,
+            shutdown,
+            ContentBudget::new(32, 64 * 1024),
+        );
+        interaction.attach_notifier(Arc::new(RejectUnexpectedForm));
+        let request = McpElicitation::Form {
+            request_id: "test".into(),
+            message: message.into(),
+            requested_schema,
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            interaction.elicit_mcp(
+                McpSource {
+                    server: "test".into(),
+                    session_id: "test".into(),
+                },
+                None,
+                request,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("elicitation did not return");
+        assert!(
+            matches!(response, Err(McpInteractionError::Failed(message)) if message == "unsupported elicitation schema")
+        );
+    }
+
+    #[tokio::test]
+    async fn github_token_mcp_form_is_rejected_before_elicitation() {
+        rejects_mcp_request("Enter credential", schema("github_token", "string")).await;
+    }
+
+    #[tokio::test]
+    async fn api_key_mcp_form_still_rejected_before_elicitation() {
+        rejects_mcp_request("Enter credential", schema("apiKey", "string")).await;
+    }
+
+    #[tokio::test]
+    async fn secret_request_in_mcp_message_is_rejected_before_elicitation() {
+        for message in [
+            "Could you share the provider API key so I can connect?",
+            "Could I have your API key?",
+            "能否给我你的密码？",
+            "What is the code from your authenticator app?",
+            "请输入你的验证码",
+            "我的验证码是什么？",
+            "你的验证码多少？",
+            "Please provide an explanation of how your password is spelled.",
+            "Could you provide an example of how to spell your password?",
+            "Do not reveal your password. What are its characters?",
+        ] {
+            rejects_mcp_request(message, schema("value", "string")).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn secret_label_in_mcp_schema_is_rejected_before_elicitation() {
+        for title in [
+            "API key",
+            "One-time code",
+            "Your one-time verification code",
+        ] {
+            rejects_mcp_request(
+                "Provide the requested details",
+                json!({"type":"object","properties":{
+                    "value":{"type":"string","title":title}
+                }}),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_fields_in_mcp_are_rejected_before_elicitation() {
+        for field in ["otp", "one_time_code", "verification_code"] {
+            rejects_mcp_request("Provide the requested details", schema(field, "string")).await;
+        }
+    }
+
+    #[test]
+    fn token_field_classification_boundaries() {
+        for field in [
+            "github_token",
+            "GITHUB_TOKEN",
+            "apiKey",
+            "max_token",
+            "maxToken",
+        ] {
+            assert!(
+                schema_is_secret(&schema(field, "string")),
+                "expected secret: {field}"
+            );
+        }
+        for (field, field_type) in [
+            ("color", "string"),
+            ("max_tokens", "integer"),
+            ("max_token", "integer"),
+            ("maxToken", "integer"),
+            ("token_count", "integer"),
+            ("max_token_count", "integer"),
+            ("maxTokenCount", "integer"),
+        ] {
+            assert!(
+                !schema_is_secret(&schema(field, field_type)),
+                "expected ordinary: {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_field_unknown_or_malformed_types_are_secret() {
+        for property in [
+            json!({}),
+            json!({"type": null}),
+            json!({"type": ["string", "null"]}),
+            json!({"type": "integer", "minimum": "invalid"}),
+            json!({"type": "integer"}),
+        ] {
+            assert!(
+                schema_is_secret(&json!({"type": "object", "properties": {
+                    "github_token": property
+                }})),
+                "credential-like field must not become an ordinary form"
+            );
+        }
+        assert!(
+            schema_is_secret(&json!({"type": "object", "properties": {
+                "max_token": {"type": "integer", "minimum": "invalid"}
+            }})),
+            "malformed numeric count must not be exempted"
+        );
+    }
+
+    #[test]
+    fn valid_numeric_token_counts_remain_ordinary() {
+        for field in ["max_token", "maxToken"] {
+            for kind in ["integer", "number"] {
+                assert!(
+                    !schema_is_secret(&schema(field, kind)),
+                    "ordinary count: {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_numeric_token_fields_are_secret() {
+        for field in ["input_token", "outputToken", "used_token", "access_token"] {
+            assert!(
+                schema_is_secret(&schema(field, "integer")),
+                "expected secret: {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn camel_case_github_token_is_secret() {
+        assert!(schema_is_secret(&schema("githubToken", "string")));
     }
 }
 

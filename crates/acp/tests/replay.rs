@@ -1343,7 +1343,7 @@ async fn abort_first_replay_barrier_holds_history_budget_until_actual_write() {
     let closed = rig.call("session/close", json!({"sessionId":id})).await;
     assert!(closed.get("result").is_some(), "{closed}");
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while rig.content_bytes() != 0 {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -1626,7 +1626,7 @@ async fn replay_rejects_shared_content_budget_before_unbounded_snapshot_and_refu
     let closed = rig.call("session/close", json!({"sessionId":id})).await;
     assert!(closed.get("result").is_some(), "{closed}");
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while rig.content_bytes() != 0 {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -1695,6 +1695,11 @@ async fn failed_load_holds_session_until_error_reply_is_physically_written() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_native_tool_barrier_waits_for_real_write_then_continues() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    const PLAN_TEXT: &str = "idle plan";
+
     let home = tempfile::tempdir().unwrap();
     let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let factory = std::sync::Arc::new(LegacyFactory {
@@ -1720,17 +1725,39 @@ async fn idle_native_tool_barrier_waits_for_real_write_then_continues() {
             }),
         handles: handles.clone(),
     });
-    let mut rig = AcpTestRig::start_with_factory(
+    let writer = std::sync::Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some(PLAN_TEXT),
+        update: Some("plan"),
+        blocked: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        entered: tokio::sync::Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut rig = AcpTestRig::start_with_write_gate(
         ProtocolFlavor::V1,
         acp::ServerLimits::default(),
         factory,
         home,
+        "native",
+        Some(writer.clone()),
     )
     .await;
     assert!(rig.initialize().await["result"].is_object());
     let id = rig.open_session().await;
     let handle = handles.lock().unwrap()[0].clone();
-    rig.gate().pause();
+    let admission = handle
+        .processing_admission()
+        .expect("native events must use the prepared processing admission");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while admission.pending_claims_for_test() != 0 || rig.queued_bytes() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup events must drain before the native turn");
+    let baseline = rig.content_bytes();
+
     let (reply, mut receipt) = tokio::sync::oneshot::channel();
     handle.send(shell::SessionCommand::Prompt {
         prompt_id: "idle-native-tool-barrier".into(),
@@ -1741,25 +1768,73 @@ async fn idle_native_tool_barrier_waits_for_real_write_then_continues() {
         accepted_to: None,
         client_submission: None,
     });
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while rig.queued_bytes() == 0 {
+    let reached_writer = tokio::time::timeout(Duration::from_secs(3), writer.entered.notified())
+        .await
+        .is_ok();
+    let early_outcome = if reached_writer {
+        tokio::time::timeout(Duration::from_millis(100), &mut receipt)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    // Processing claims remain observable after the receiver dequeues their events.
+    let retained_claims = admission.pending_claims_for_test();
+    let retained_bytes = rig.content_bytes().saturating_sub(baseline);
+    let was_blocked = early_outcome.is_none();
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+
+    let outcome = match early_outcome {
+        Some(result) => Ok(result),
+        None => tokio::time::timeout(Duration::from_secs(3), &mut receipt).await,
+    };
+    let close = tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.call("session/close", json!({"sessionId":id})),
+    )
+    .await;
+
+    assert!(
+        reached_writer,
+        "the plan frame did not reach the physical writer"
+    );
+    assert!(
+        was_blocked,
+        "the native turn completed while its plan frame was blocked"
+    );
+    assert!(
+        retained_claims > 0 && retained_bytes > 0,
+        "unwritten plan output must remain charged: claims={retained_claims}, bytes={retained_bytes}"
+    );
+    assert!(
+        matches!(outcome, Ok(Ok(shell::TurnOutcome::Completed { .. }))),
+        "the native turn must complete after releasing the physical writer"
+    );
+    let close_error = close
+        .as_ref()
+        .ok()
+        .and_then(|response| response["error"]["code"].as_i64());
+    assert!(
+        matches!(close, Ok(ref response) if response.get("result").is_some()),
+        "confirmed native turn must close successfully: error_code={close_error:?}"
+    );
+    assert!(
+        rig.trace().frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            frame["method"] == "session/update"
+                && update["sessionUpdate"] == "plan"
+                && update["entries"].as_array().is_some_and(|entries| {
+                    entries.iter().any(|entry| entry["content"] == PLAN_TEXT)
+                })
+        }),
+        "the client must receive the plan frame that was blocked"
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while admission.pending_claims_for_test() != 0 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the physical writer was not reached");
-    let was_blocked = tokio::time::timeout(std::time::Duration::from_millis(100), &mut receipt)
-        .await
-        .is_err();
-    let retained = handle.pending_event_content_bytes();
-    rig.gate().resume();
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), &mut receipt).await;
-    let close = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        rig.call("session/close", json!({"sessionId":id})),
-    )
-    .await;
-    assert!(was_blocked && retained > 0 && matches!(outcome, Ok(Ok(shell::TurnOutcome::Completed { .. })))
-        && matches!(close, Ok(ref response) if response.get("result").is_some()),
-        "idle native turn must wait for the real write and then continue: blocked={was_blocked}, retained={retained}, outcome={outcome:?}, close={close:?}");
+    .expect("confirmed close must retire the source claims");
 }

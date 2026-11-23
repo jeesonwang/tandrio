@@ -43,6 +43,58 @@ impl V1Events {
         self.compaction.is_terminal(id)
     }
 
+    pub(crate) fn prepare_route_usage(
+        &self,
+        event: &SessionEvent,
+        origin: shell::session::RouteUsageOrigin,
+    ) -> AcpResult<Vec<v1::SessionUpdate>> {
+        let mut next = self.usage;
+        let pair = match (event, origin) {
+            (
+                SessionEvent::ModelWindows { context_window, .. },
+                shell::session::RouteUsageOrigin::Window,
+            ) => {
+                next.observe_route_window(*context_window);
+                None
+            }
+            (
+                SessionEvent::Usage { used_tokens },
+                shell::session::RouteUsageOrigin::Usage { context_window },
+            ) => Some(next.observe_route_used(*used_tokens, context_window)),
+            _ => {
+                return Err(crate::ProtocolError::internal(
+                    "route usage origin mismatch",
+                ))
+            }
+        };
+        Ok(self.usage_record(pair))
+    }
+
+    pub(crate) fn commit_route_usage(
+        &mut self,
+        event: &SessionEvent,
+        origin: shell::session::RouteUsageOrigin,
+    ) {
+        match (event, origin) {
+            (
+                SessionEvent::ModelWindows { context_window, .. },
+                shell::session::RouteUsageOrigin::Window,
+            ) => self.usage.observe_route_window(*context_window),
+            (
+                SessionEvent::Usage { used_tokens },
+                shell::session::RouteUsageOrigin::Usage { context_window },
+            ) => {
+                self.usage.observe_route_used(*used_tokens, context_window);
+            }
+            _ => unreachable!("validated route usage origin"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usage_snapshot(&self) -> UsagePair {
+        self.usage
+    }
+
     pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
         if matches!(
             event,

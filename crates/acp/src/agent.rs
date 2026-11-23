@@ -140,6 +140,8 @@ fn v1_agent(
                     inner.lifecycle.retain_receipt(rpc, &session_id, crate::session_lifecycle::ReceiptOwner::turn(guard_turn));
                     inner.lifecycle.bind_receipt_batch(rpc, responder.batch_id());
                     let operation = inner.lifecycle.receipt_operation(rpc);
+                    #[cfg(all(test, feature = "test-local-accepted"))]
+                    let local_probe = cell.take_local_drop_spawn(&wire_id, rpc);
                     cell.arm_reply(
                         rpc,
                         wire_id,
@@ -148,17 +150,29 @@ fn v1_agent(
                             Err(error) => responder.respond_with_error(to_sdk(error)),
                         }),
                     );
-                    if connection
-                        .spawn(async move {
-                            let _operation = operation;
-                            if let Err(error) = task_cell.prompt_v1(request, rpc).await {
-                                task_cell.fail_reply(rpc, error);
-                            }
-                            drop(guard);
-                            Ok(())
-                        })
-                        .is_err()
-                    {
+                    #[cfg(all(test, feature = "test-local-accepted"))]
+                    let (test_control, test_sentinel) = match local_probe {
+                        Some(probe) => (Some(probe.control), Some(probe.sentinel)),
+                        None => (None, None),
+                    };
+                    let task = async move {
+                        #[cfg(all(test, feature = "test-local-accepted"))]
+                        let _test_sentinel = test_sentinel;
+                        let _operation = operation;
+                        if let Err(error) = task_cell.prompt_v1(request, rpc).await {
+                            task_cell.fail_reply(rpc, error);
+                        }
+                        drop(guard);
+                        Ok(())
+                    };
+                    #[cfg(all(test, feature = "test-local-accepted"))]
+                    let spawned = match test_control {
+                        Some(control) => connection.spawn_with_test_drop(task, control),
+                        None => connection.spawn(task),
+                    };
+                    #[cfg(not(all(test, feature = "test-local-accepted")))]
+                    let spawned = connection.spawn(task);
+                    if spawned.is_err() {
                         cell.fail_reply(
                             rpc,
                             crate::ProtocolError::internal("prompt task did not start"),
@@ -1356,7 +1370,7 @@ async fn drive_peer<C, T, F, N>(
 ) where
     T: Serialize + Send + 'static,
     F: FnOnce(&C, &str, &Value) -> agent_client_protocol::SentRequest<T>,
-    N: FnOnce(&C, &str, &Value) -> Result<(), Error>,
+    N: FnOnce(&C, &str, &Value, &crate::transport::NotificationTransfer) -> Result<(), Error>,
 {
     match cmd {
         PeerCmd::Request(request) => {
@@ -1394,7 +1408,12 @@ async fn drive_peer<C, T, F, N>(
             content,
         } => {
             let sent = protocol::with_content_workspace_sync(workspace.as_ref(), || {
-                notify(connection, &method, &params)
+                notify(
+                    connection,
+                    &method,
+                    &params,
+                    &outbox.notification_transfer(ticket),
+                )
             });
             drop(content);
             if sent.is_err() {
@@ -1436,40 +1455,48 @@ fn v1_notify(
     connection: &agent_client_protocol::ConnectionTo<agent_client_protocol::Client>,
     method: &str,
     params: &Value,
+    transfer: &crate::transport::NotificationTransfer,
 ) -> Result<(), Error> {
     if method == "session/update" {
-        return connection
-            .send_notification(agent_client_protocol::UntypedMessage::new(method, params)?);
+        return connection.send_notification_with_context(
+            agent_client_protocol::UntypedMessage::new(method, params)?,
+            transfer,
+        );
     }
     if method == "mcp/message" {
-        return connection.send_notification(
+        return connection.send_notification_with_context(
             serde_json::from_value::<v1::MessageMcpNotification>(params.clone())
                 .map_err(|_| Error::invalid_params())?,
+            transfer,
         );
     }
 
     let notification = v1::AgentNotification::parse_message(method, params)?;
-    connection.send_notification(notification)
+    connection.send_notification_with_context(notification, transfer)
 }
 
 fn v2_notify(
     connection: &agent_client_protocol::V2ConnectionTo<agent_client_protocol::Client>,
     method: &str,
     params: &Value,
+    transfer: &crate::transport::NotificationTransfer,
 ) -> Result<(), Error> {
     if method == "session/update" {
-        return connection
-            .send_notification(agent_client_protocol::UntypedMessage::new(method, params)?);
+        return connection.send_notification_with_context(
+            agent_client_protocol::UntypedMessage::new(method, params)?,
+            transfer,
+        );
     }
     if method == "mcp/message" {
-        return connection.send_notification(
+        return connection.send_notification_with_context(
             serde_json::from_value::<v2::MessageMcpNotification>(params.clone())
                 .map_err(|_| Error::invalid_params())?,
+            transfer,
         );
     }
 
     let notification = v2::AgentNotification::parse_message(method, params)?;
-    connection.send_notification(notification)
+    connection.send_notification_with_context(notification, transfer)
 }
 
 fn v2_permission(

@@ -150,7 +150,7 @@ async fn close_cancel_config_and_fork_share_one_outcome() {
         TurnTrace::from_frames(&rig.trace().frames).final_outcomes_per_turn,
         1
     );
-    assert_eq!(rig.content_bytes(), 0);
+    assert_eq!(rig.content_bytes(), rig.writer_idle_bytes());
     assert_eq!(
         rig.outbox_queued_bytes(),
         0,

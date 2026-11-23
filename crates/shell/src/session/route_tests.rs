@@ -152,6 +152,40 @@ struct FailCompensatingWriter {
     armed: bool,
 }
 
+struct SwitchRouteDeliveryWriter(Arc<Mutex<Option<super::SessionEventSender>>>);
+
+impl AsyncWrite for SwitchRouteDeliveryWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if bytes
+            .windows(b"\"model\":\"next-model\"".len())
+            .any(|part| part == b"\"model\":\"next-model\"")
+        {
+            if let Some(producer) = self.0.lock().unwrap().take() {
+                producer.with_policy(super::EventDeliveryPolicy::Native);
+            }
+        }
+        std::task::Poll::Ready(Ok(bytes.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 impl AsyncWrite for FailCompensatingWriter {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
@@ -224,6 +258,115 @@ async fn session_route_write_failure_keeps_endpoint() {
     let disk = std::fs::read_to_string(kit.handle.session_path()).unwrap();
     assert!(disk.starts_with("{\"schema_version\":2}\n"));
     assert!(!disk.contains("other-model"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_route_scope_is_rejected_before_route_persistence() {
+    let kit = spawn_kit(vec![]).await;
+    let before_endpoint = kit.sampler.current_endpoint();
+    let before_rows = route_rows(&kit.handle).await;
+    let before_disk = std::fs::read(kit.handle.session_path()).unwrap();
+    kit.handle
+        .replace_routes(
+            vec![route_snapshot(
+                "invalid",
+                endpoint(
+                    ApiBackend::ChatCompletions,
+                    "invalid-model",
+                    "not a url",
+                    42_000,
+                    false,
+                ),
+                false,
+                None,
+                BTreeMap::new(),
+            )],
+            ThinkingLevel::Medium,
+        )
+        .await;
+
+    let result = timeout(
+        Duration::from_secs(2),
+        kit.handle
+            .set_route("invalid".into(), "invalid-model".into()),
+    )
+    .await
+    .expect("route validation timed out");
+    let after_rows = route_rows(&kit.handle).await;
+    let after_endpoint = kit.sampler.current_endpoint();
+    let after_disk = std::fs::read(kit.handle.session_path()).unwrap();
+    kit.handle.send(SessionCommand::Shutdown);
+
+    assert_eq!(result, Err("model switch failed".into()));
+    assert_eq!(
+        after_endpoint, before_endpoint,
+        "invalid route changed sampler endpoint"
+    );
+    assert_eq!(after_rows, before_rows, "invalid route wrote route history");
+    assert_eq!(
+        after_disk, before_disk,
+        "invalid route changed persisted history"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_same_route_endpoint_keeps_committed_state() {
+    let kit = spawn_kit(vec![]).await;
+    let mut route = route_snapshot(
+        "alpha",
+        endpoint(
+            ApiBackend::ChatCompletions,
+            "alpha-model",
+            "https://alpha.example/v1",
+            42_000,
+            false,
+        ),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    kit.handle
+        .replace_routes(vec![route.clone()], ThinkingLevel::Medium)
+        .await;
+    timeout(
+        Duration::from_secs(2),
+        kit.handle.set_route("alpha".into(), "alpha-model".into()),
+    )
+    .await
+    .expect("initial route timed out")
+    .expect("initial route failed");
+    let before_endpoint = kit.sampler.current_endpoint();
+    let before_rows = route_rows(&kit.handle).await;
+    let before_disk = std::fs::read(kit.handle.session_path()).unwrap();
+    route.endpoint.base_url = "not a url".into();
+    kit.handle
+        .replace_routes(vec![route], ThinkingLevel::Medium)
+        .await;
+
+    let result = timeout(
+        Duration::from_secs(2),
+        kit.handle.set_route("alpha".into(), "alpha-model".into()),
+    )
+    .await
+    .expect("route validation timed out");
+    let after_rows = route_rows(&kit.handle).await;
+    let after_endpoint = kit.sampler.current_endpoint();
+    let after_disk = std::fs::read(kit.handle.session_path()).unwrap();
+    kit.handle.send(SessionCommand::Shutdown);
+
+    assert_eq!(result, Err("model switch failed".into()));
+    assert_eq!(
+        after_endpoint, before_endpoint,
+        "invalid route changed sampler endpoint"
+    );
+    assert_eq!(
+        after_rows, before_rows,
+        "invalid route changed route history"
+    );
+    assert_eq!(
+        after_disk, before_disk,
+        "invalid route changed persisted history"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1863,6 +2006,971 @@ async fn session_route_same_model_endpoint_change_clamps_retained_thinking() {
     assert_eq!(
         probe.captured_requests().last().unwrap().reasoning,
         ReasoningRequest::Omit
+    );
+    handle.send(SessionCommand::Shutdown);
+}
+
+const USAGE_STARTUP_WINDOW: u64 = 100_000;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_reconciliation_preserves_window_when_chat_snapshot_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat_budget = protocol::ContentBudget::new(256, 8 * 1024 * 1024);
+    let chat = timeout(
+        Duration::from_secs(3),
+        ChatStateHandle::spawn_with_environment_budget(
+            cwd.join("session.jsonl"),
+            "system".into(),
+            None,
+            Some(chat_budget.clone()),
+        ),
+    )
+    .await
+    .expect("chat startup deadline")
+    .unwrap();
+    let (sampler, _) = sampler::scripted_handle_with_limits(Vec::new(), USAGE_STARTUP_WINDOW, 1024);
+    let mut initial_endpoint = sampler.current_endpoint();
+    initial_endpoint.model = "route-window-reconcile-fixture".into();
+    sampler
+        .update_endpoint(initial_endpoint.clone())
+        .expect("initial endpoint");
+    let startup = route_snapshot("acme", initial_endpoint, false, None, BTreeMap::new());
+    let mut target = startup.clone();
+    target.endpoint.context_window = 200_000;
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        startup.model_id.clone(),
+    ))
+    .with_route_catalog(vec![target.clone()], ThinkingLevel::Medium)
+    .with_active_route(startup.clone())
+    .with_route_slots(startup, live.clone())
+    .with_skills(skills::SkillsConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition {
+            agents_md: false,
+            ..AgentDefinition::builtin()
+        },
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let exit = handle.actor_exit_probe();
+    let commands = handle.command_sender();
+    let mut task = tokio::spawn(async move {
+        let mut events = handle.subscribe().expect("event receiver");
+        timeout(Duration::from_secs(2), handle.config_snapshot())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut startup_drained = false;
+        for _ in 0..512 {
+            match events.try_recv() {
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    startup_drained = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("startup receiver closed")
+                }
+            }
+        }
+        assert!(startup_drained, "startup queue did not drain");
+        let before = chat_budget.snapshot();
+        let pressure = chat_budget
+            .try_reserve(
+                before.max_items - before.items,
+                before.max_bytes - before.bytes,
+            )
+            .expect("chat pressure reservation");
+        let rejected = timeout(Duration::from_secs(2), chat.model_context_usage_snapshot())
+            .await
+            .expect("chat snapshot deadline")
+            .is_err();
+        let route_ok = timeout(
+            Duration::from_secs(2),
+            handle.set_route(target.route_name, target.model_id),
+        )
+        .await
+        .expect("route deadline")
+        .is_ok();
+        timeout(Duration::from_secs(2), handle.config_snapshot())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut windows = 0usize;
+        let mut usages = 0usize;
+        let mut drained = false;
+        for _ in 0..512 {
+            match events.try_recv() {
+                Ok(event) => match (events.last_usage_origin(), event) {
+                    (
+                        Some(super::RouteUsageOrigin::Window),
+                        SessionEvent::ModelWindows {
+                            context_window: 200_000,
+                            ..
+                        },
+                    ) => windows += 1,
+                    (Some(super::RouteUsageOrigin::Usage { .. }), SessionEvent::Usage { .. }) => {
+                        usages += 1
+                    }
+                    _ => {}
+                },
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    drained = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("route receiver closed")
+                }
+            }
+        }
+        let live_window = slot_snapshot(&live).endpoint.context_window;
+        drop(pressure);
+        (rejected, route_ok, windows, usages, drained, live_window)
+    });
+    let outcome = timeout(Duration::from_secs(10), &mut task).await;
+    let abort_joined = if outcome.is_err() {
+        task.abort();
+        matches!(timeout(Duration::from_secs(3), &mut task).await, Ok(Err(error)) if error.is_cancelled())
+    } else {
+        true
+    };
+    let _ = commands.send(SessionCommand::Shutdown);
+    let exited = timeout(Duration::from_secs(3), async {
+        while !exit.exited() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !exited || !abort_joined {
+        eprintln!("route snapshot failure cleanup unconfirmed");
+    }
+    let (rejected, route_ok, windows, usages, drained, live_window) = match outcome {
+        Ok(Ok(observed)) => observed,
+        Ok(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Ok(Err(_)) => panic!("route snapshot failure task ended unexpectedly"),
+        Err(_) => panic!("route snapshot failure deadline exceeded"),
+    };
+    assert!(exited && abort_joined && rejected && route_ok && drained && live_window == 200_000,
+        "route snapshot failure fixture inconclusive: exited={exited} abort_joined={abort_joined} rejected={rejected} route_ok={route_ok} drained={drained} live_aligned={}", live_window == 200_000);
+    assert!(
+        windows == 1 && usages == 0,
+        "route snapshot rejection lost the standalone window: windows={windows} usages={usages}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_notification_conflict_requires_route_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let replacement = Arc::new(Mutex::new(None));
+    let chat = timeout(
+        Duration::from_secs(3),
+        ChatStateHandle::spawn_with_writer(
+            cwd.join("session.jsonl"),
+            SwitchRouteDeliveryWriter(replacement.clone()),
+            "sys".into(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (sampler, _) = sampler::scripted_handle_with_limits(Vec::new(), USAGE_STARTUP_WINDOW, 1024);
+    let startup = route_snapshot(
+        "acme",
+        sampler.current_endpoint(),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let mut target = startup.clone();
+    target.model_id = "next-model".into();
+    target.endpoint.model = target.model_id.clone();
+    target.reasoning = true;
+    target.thinking_map = thinking_map(&[
+        (ThinkingLevel::Medium, "medium"),
+        (ThinkingLevel::High, "high"),
+    ]);
+    let budget = protocol::ContentBudget::new(256, 8 * 1024 * 1024);
+    let admission = super::EventProcessingAdmission::new(budget.clone(), |_, _| {
+        super::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 64,
+            retained_growth: 0,
+        }
+    })
+    .unwrap();
+    let policy = super::EventDeliveryPolicy::ReliablePrepared(budget, admission.clone());
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        startup.model_id.clone(),
+    ))
+    .with_route_catalog(vec![startup.clone(), target.clone()], ThinkingLevel::Medium)
+    .with_active_route(startup)
+    .with_delivery_policy(policy.clone());
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition {
+            agents_md: false,
+            ..AgentDefinition::builtin()
+        },
+        sampler.clone(),
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let mut events = handle.subscribe().unwrap();
+    let observed = timeout(Duration::from_secs(8), async {
+        handle.config_snapshot().await.unwrap();
+        while events.try_recv().is_ok() {
+            events.finish_write();
+        }
+        let producer = handle
+            .frozen_event_sender_for_test()
+            .expect("route event producer");
+        *replacement.lock().unwrap() = Some(producer.clone());
+        let result = handle
+            .set_route(target.route_name.clone(), target.model_id.clone())
+            .await;
+        assert!(
+            result
+                .as_ref()
+                .err()
+                .is_some_and(|error| error == "route notification unconfirmed"),
+            "route conflict result"
+        );
+        assert!(
+            replacement.lock().unwrap().is_none(),
+            "writer did not switch delivery policy"
+        );
+        assert!(
+            sampler.current_endpoint() == target.endpoint,
+            "target endpoint after post-commit conflict"
+        );
+        assert!(
+            route_rows(&handle)
+                .await
+                .last()
+                .is_some_and(|row| row.model == target.model_id),
+            "target row after post-commit conflict"
+        );
+        assert!(
+            handle
+                .set_effort(ThinkingLevel::High)
+                .await
+                .as_ref()
+                .err()
+                .is_some_and(|error| {
+                    error == "route publication unconfirmed; reselect the route"
+                }),
+            "effort write bypassed unconfirmed route"
+        );
+        while events.try_recv().is_ok() {
+            assert!(
+                events.last_usage_origin().is_none(),
+                "route conflict published a partial refresh"
+            );
+            events.finish_write();
+        }
+        assert_eq!(admission.pending_claims_for_test(), 0);
+
+        producer.with_policy(policy);
+        assert!(
+            handle
+                .set_route(target.route_name, target.model_id)
+                .await
+                .is_ok(),
+            "route retry"
+        );
+        let mut published = Vec::new();
+        while events.try_recv().is_ok() {
+            published.extend(events.last_usage_origin());
+            events.finish_write();
+        }
+        assert!(
+            matches!(
+                published.as_slice(),
+                [
+                    super::RouteUsageOrigin::Window,
+                    super::RouteUsageOrigin::Usage { .. }
+                ]
+            ),
+            "route retry did not publish the exact pair"
+        );
+        assert!(
+            handle.set_effort(ThinkingLevel::High).await.is_ok(),
+            "route retry did not release effort"
+        );
+    })
+    .await;
+    drop(events);
+    assert!(
+        matches!(
+            timeout(Duration::from_secs(3), handle.shutdown()).await,
+            Ok(Ok(()))
+        ),
+        "route conflict fixture shutdown"
+    );
+    observed.expect("route conflict observation deadline");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_usage_processing_rejection_precedes_route_side_effect() {
+    observe_route_usage_admission(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_cancellation_during_usage_admission_precedes_route_side_effect() {
+    observe_route_usage_admission(true).await;
+}
+
+async fn observe_route_usage_admission(cancel_on_usage: bool) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = timeout(
+        Duration::from_secs(3),
+        ChatStateHandle::spawn_with_writer(
+            cwd.join("session.jsonl"),
+            tokio::io::sink(),
+            "system".into(),
+        ),
+    )
+    .await
+    .expect("chat startup deadline")
+    .unwrap();
+    let (sampler, _) = sampler::scripted_handle_with_limits(Vec::new(), USAGE_STARTUP_WINDOW, 1024);
+    let startup = route_snapshot(
+        "acme",
+        sampler.current_endpoint(),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let mut target = startup.clone();
+    target.model_id = "next-model".into();
+    target.endpoint.model = target.model_id.clone();
+    let watch = sampler.clone();
+    let budget = protocol::ContentBudget::new(256, 8 * 1024 * 1024);
+    let reject_usage = Arc::new(AtomicBool::new(false));
+    let rejected_estimates = Arc::new(AtomicUsize::new(0));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let admission = super::EventProcessingAdmission::new(budget.clone(), {
+        let reject_usage = reject_usage.clone();
+        let rejected_estimates = rejected_estimates.clone();
+        let cancel = cancel.clone();
+        move |event, _| {
+            let reject =
+                reject_usage.load(Ordering::SeqCst) && matches!(event, SessionEvent::Usage { .. });
+            if reject {
+                rejected_estimates.fetch_add(1, Ordering::SeqCst);
+                if cancel_on_usage {
+                    cancel.cancel();
+                }
+            }
+            super::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: if reject && !cancel_on_usage {
+                    16 * 1024 * 1024
+                } else if matches!(event, SessionEvent::ModelWindows { .. }) {
+                    128
+                } else {
+                    0
+                },
+                retained_growth: 0,
+            }
+        }
+    })
+    .unwrap();
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        startup.model_id.clone(),
+    ))
+    .with_route_catalog(vec![startup.clone(), target.clone()], ThinkingLevel::Medium)
+    .with_active_route(startup)
+    .with_delivery_policy(super::EventDeliveryPolicy::ReliablePrepared(
+        budget.clone(),
+        admission.clone(),
+    ))
+    .with_skills(skills::SkillsConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition {
+            agents_md: false,
+            ..AgentDefinition::builtin()
+        },
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let exit = handle.actor_exit_probe();
+    let commands = handle.command_sender();
+    let mut task = tokio::spawn(async move {
+        let mut events = handle.subscribe().unwrap();
+        timeout(Duration::from_secs(2), handle.config_snapshot())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut empty = false;
+        for _ in 0..2048 {
+            match events.try_recv() {
+                Ok(_) => {
+                    if let Some(token) = events.last_write_token() {
+                        events.finish_write_token(token);
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    empty = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("startup receiver closed")
+                }
+            }
+        }
+        assert!(
+            empty && admission.pending_claims_for_test() == 0,
+            "startup claims did not retire"
+        );
+        let old_endpoint = watch.current_endpoint();
+        let target_endpoint = target.endpoint.clone();
+        let rows_before = timeout(Duration::from_secs(2), route_rows(&handle))
+            .await
+            .expect("route history baseline deadline");
+        let budget_before = budget.snapshot();
+        reject_usage.store(true, Ordering::SeqCst);
+        let result = timeout(Duration::from_secs(2), async {
+            if cancel_on_usage {
+                handle
+                    .submit_config(
+                        super::SessionConfigChange::Route {
+                            provider: target.route_name,
+                            model: target.model_id,
+                        },
+                        cancel,
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                handle.set_route(target.route_name, target.model_id).await
+            }
+        })
+        .await;
+        let route_result = match result {
+            Ok(Ok(())) => 1_u8,
+            Ok(Err(_)) => 2,
+            Err(_) => 3,
+        };
+        timeout(Duration::from_secs(2), handle.config_snapshot())
+            .await
+            .unwrap()
+            .unwrap();
+        let endpoint = watch.current_endpoint();
+        let endpoint_unchanged = endpoint == old_endpoint;
+        let endpoint_is_target = endpoint == target_endpoint;
+        let rows_after = timeout(Duration::from_secs(2), route_rows(&handle))
+            .await
+            .expect("route history observation deadline");
+        let rows_unchanged = rows_before == rows_after;
+        let mut windows = 0usize;
+        let mut usages = 0usize;
+        let mut windows_with_token_workspace = 0usize;
+        let mut windows_with_source = 0usize;
+        let mut tokens_retired = 0usize;
+        let mut drained = false;
+        for _ in 0..2048 {
+            match events.try_recv() {
+                Ok(event) => {
+                    assert!(
+                        !matches!(event, SessionEvent::ConfigCommitted { .. }),
+                        "aborted route published a config notification"
+                    );
+                    match events.last_usage_origin() {
+                        Some(super::RouteUsageOrigin::Window) => {
+                            windows += 1;
+                            let token = events.last_write_token();
+                            windows_with_token_workspace += usize::from(
+                                token.is_some() && events.processing_workspace(token).is_some(),
+                            );
+                            windows_with_source += usize::from(events.last_source().is_some());
+                        }
+                        Some(super::RouteUsageOrigin::Usage { .. }) => usages += 1,
+                        None => {}
+                    }
+                    if let Some(token) = events.last_write_token() {
+                        events.finish_write_token(token);
+                        tokens_retired += 1;
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    drained = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("route receiver closed")
+                }
+            }
+        }
+        let claims_retired = admission.pending_claims_for_test() == 0;
+        let budget_restored = budget.snapshot() == budget_before;
+        (
+            route_result,
+            endpoint_unchanged,
+            endpoint_is_target,
+            rows_unchanged,
+            rejected_estimates.load(Ordering::SeqCst),
+            windows,
+            usages,
+            windows_with_token_workspace,
+            windows_with_source,
+            tokens_retired,
+            drained,
+            claims_retired,
+            budget_restored,
+        )
+    });
+    let outcome = timeout(Duration::from_secs(10), &mut task).await;
+    let abort_joined = if outcome.is_err() {
+        task.abort();
+        matches!(timeout(Duration::from_secs(3), &mut task).await, Ok(Err(error)) if error.is_cancelled())
+    } else {
+        true
+    };
+    let _ = commands.send(SessionCommand::Shutdown);
+    let exited = timeout(Duration::from_secs(3), async {
+        while !exit.exited() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !exited || !abort_joined {
+        eprintln!("route processing test cleanup: actor or test task termination unconfirmed");
+    }
+    let (
+        route_result,
+        endpoint_unchanged,
+        endpoint_is_target,
+        rows_unchanged,
+        rejected,
+        windows,
+        usages,
+        paid_windows,
+        sourced_windows,
+        retired,
+        drained,
+        claims_retired,
+        budget_restored,
+    ) = match outcome {
+        Ok(Ok(observed)) => observed,
+        Ok(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Ok(Err(_)) => panic!("route processing test task ended unexpectedly"),
+        Err(_) => panic!("route processing test deadline exceeded"),
+    };
+    assert!(
+        exited
+            && abort_joined
+            && drained
+            && rejected > 0
+            && claims_retired
+            && paid_windows == windows
+            && retired >= windows,
+        "route processing fixture was inconclusive"
+    );
+    assert!(route_result == 2 && endpoint_unchanged && rows_unchanged && windows == 0 && usages == 0 && budget_restored,
+        "processing rejection did not precede route side effect; route_result={route_result} unchanged={endpoint_unchanged} target={endpoint_is_target} rows_unchanged={rows_unchanged} window_count={windows} usage_count={usages} paid_window_count={paid_windows} sourced_window_count={sourced_windows} retired_token_count={retired} budget_restored={budget_restored}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_switch_with_full_reliable_outbox_reports_fresh_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = timeout(
+        Duration::from_secs(3),
+        ChatStateHandle::spawn_with_writer(
+            cwd.join("session.jsonl"),
+            tokio::io::sink(),
+            "system".into(),
+        ),
+    )
+    .await
+    .expect("chat startup deadline")
+    .unwrap();
+    let (sampler, _) = sampler::scripted_handle_with_limits(Vec::new(), USAGE_STARTUP_WINDOW, 1024);
+    let startup = route_snapshot(
+        "acme",
+        sampler.current_endpoint(),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let mut target = startup.clone();
+    target.model_id = "next-model".into();
+    target.endpoint.model = target.model_id.clone();
+    let watch = sampler.clone();
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        startup.model_id.clone(),
+    ))
+    .with_route_catalog(vec![startup.clone(), target.clone()], ThinkingLevel::Medium)
+    .with_active_route(startup)
+    .with_delivery_policy(super::EventDeliveryPolicy::Reliable(
+        protocol::ContentBudget::new(8, 8192),
+    ))
+    .with_skills(skills::SkillsConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition {
+            agents_md: false,
+            ..AgentDefinition::builtin()
+        },
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let exit = handle.actor_exit_probe();
+    let commands = handle.command_sender();
+    let mut test_task = tokio::spawn(async move {
+        let mut events = handle.subscribe().unwrap();
+        timeout(Duration::from_secs(2), handle.config_snapshot())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut startup_drained = false;
+        for _ in 0..2048 {
+            match events.try_recv() {
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    startup_drained = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("startup receiver closed")
+                }
+            }
+        }
+        assert!(startup_drained, "startup queue did not drain within limit");
+        let sender = handle.frozen_event_sender_for_test().unwrap();
+        let mut count = 0;
+        let mut budget_full = false;
+        for _ in 0..2048 {
+            match sender.send(SessionEvent::Usage { used_tokens: 1 }) {
+                Ok(()) => count += 1,
+                Err(super::SessionSendError::Budget(_)) => {
+                    budget_full = true;
+                    break;
+                }
+                Err(super::SessionSendError::Closed(_)) => panic!("receiver closed during fill"),
+            }
+        }
+        assert!(
+            budget_full && count == 1024,
+            "reliable control outbox did not reach its 1024-item cap"
+        );
+        let old_endpoint = watch.current_endpoint();
+        let result = timeout(
+            Duration::from_secs(2),
+            handle.set_route(target.route_name.clone(), target.model_id.clone()),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Err(_))),
+            "full outbox must reject the route switch"
+        );
+        assert_eq!(
+            watch.current_endpoint(),
+            old_endpoint,
+            "rejected route changed sampler endpoint"
+        );
+        let mut route_window = false;
+        let mut route_usage = false;
+        for _ in 0..count {
+            events.try_recv().expect("injected control event missing");
+            assert_eq!(events.last_usage_origin(), None);
+        }
+        let retry = timeout(
+            Duration::from_secs(2),
+            handle.set_route(target.route_name, target.model_id.clone()),
+        )
+        .await;
+        assert!(
+            matches!(retry, Ok(Ok(()))) && watch.current_endpoint() == target.endpoint,
+            "route retry did not commit"
+        );
+        // Verify that the actor processed a later mailbox command after freeing capacity.
+        timeout(Duration::from_secs(2), handle.config_snapshot())
+            .await
+            .expect("actor barrier timed out")
+            .expect("actor barrier failed");
+        let mut drained = false;
+        for _ in 0..2048 {
+            match events.try_recv() {
+                Ok(_) => match events.last_usage_origin() {
+                    Some(super::RouteUsageOrigin::Window) => route_window = true,
+                    Some(super::RouteUsageOrigin::Usage { .. }) => route_usage = true,
+                    None => {}
+                },
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    drained = true;
+                    break;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("receiver closed after barrier")
+                }
+            }
+        }
+        assert!(drained, "post-barrier queue did not drain within limit");
+        assert!(
+            route_window && route_usage,
+            "committed route did not publish both fresh usage events by the mailbox barrier"
+        );
+    });
+    let outcome = timeout(Duration::from_secs(10), &mut test_task).await;
+    if outcome.is_err() {
+        test_task.abort();
+        let _ = timeout(Duration::from_secs(3), &mut test_task).await;
+    }
+    let _ = commands.send(SessionCommand::Shutdown);
+    let exited = timeout(Duration::from_secs(3), async {
+        while !exit.exited() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    if !exited {
+        eprintln!("route test cleanup: actor mailbox did not close");
+    }
+    match outcome {
+        Ok(Ok(())) => assert!(exited, "session actor did not exit"),
+        Ok(Err(error)) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Ok(Err(_)) => panic!("route test task ended unexpectedly"),
+        Err(_) => panic!("route test deadline exceeded"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_switch_emits_usage_with_changed_window() {
+    assert_route_switch_emits_current_usage(200_000, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_switch_emits_usage_with_unchanged_window() {
+    assert_route_switch_emits_current_usage(USAGE_STARTUP_WINDOW, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_switch_without_live_slot_marks_fresh_usage() {
+    assert_route_switch_emits_current_usage(USAGE_STARTUP_WINDOW, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_route_switch_without_live_slot_marks_changed_window() {
+    assert_route_switch_emits_current_usage(200_000, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unaligned_first_window_remains_ordinary() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn_with_writer(
+        cwd.join("session.jsonl"),
+        tokio::io::sink(),
+        "system".into(),
+    )
+    .await
+    .unwrap();
+    let (sampler, _) = sampler::scripted_handle_with_limits(Vec::new(), USAGE_STARTUP_WINDOW, 1024);
+    let startup = route_snapshot(
+        "acme",
+        sampler.current_endpoint(),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let mut other = startup.clone();
+    other.model_id = "uncommitted-model".into();
+    other.endpoint.model = other.model_id.clone();
+    let live = Arc::new(Mutex::new(other.clone()));
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        startup.model_id.clone(),
+    ))
+    .with_route_slots(startup, live.clone())
+    .with_skills(skills::SkillsConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition {
+            agents_md: false,
+            ..AgentDefinition::builtin()
+        },
+        sampler,
+        chat,
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let mut events = handle.subscribe().unwrap();
+    handle.config_snapshot().await.expect("startup completed");
+    let mut windows = 0;
+    while let Ok(event) = events.try_recv() {
+        if matches!(
+            event,
+            SessionEvent::ModelWindows {
+                context_window: USAGE_STARTUP_WINDOW,
+                ..
+            }
+        ) {
+            assert_eq!(events.last_usage_origin(), None);
+            windows += 1;
+        }
+    }
+    assert_eq!(
+        windows, 2,
+        "initial usage and first runtime window must remain visible"
+    );
+    assert_eq!(slot_model(&live), other.model_id);
+    handle.send(SessionCommand::Shutdown);
+}
+
+async fn assert_route_switch_emits_current_usage(target_window: u64, with_live_slot: bool) {
+    const COMPLETION_WINDOW: u32 = 1024;
+    const SYSTEM: &str = "system context";
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_path_buf();
+    let chat = ChatStateHandle::spawn_with_writer(
+        cwd.join("session.jsonl"),
+        tokio::io::sink(),
+        SYSTEM.into(),
+    )
+    .await
+    .unwrap();
+    let (sampler, probe) =
+        sampler::scripted_handle_with_limits(Vec::new(), USAGE_STARTUP_WINDOW, COMPLETION_WINDOW);
+    let startup = route_snapshot(
+        "acme",
+        sampler.current_endpoint(),
+        false,
+        None,
+        BTreeMap::new(),
+    );
+    let mut target = startup.clone();
+    target.model_id = "next-model".into();
+    target.endpoint.model = target.model_id.clone();
+    target.endpoint.context_window = target_window;
+    let live = Arc::new(Mutex::new(startup.clone()));
+    let wiring = SessionWiring::new(ProviderScope::new(
+        ApiBackend::ChatCompletions,
+        "test",
+        startup.model_id.clone(),
+    ))
+    .with_route_catalog(vec![startup.clone(), target.clone()], ThinkingLevel::Medium)
+    .with_active_route(startup.clone())
+    .with_skills(skills::SkillsConfig {
+        enabled: false,
+        ..Default::default()
+    });
+    let wiring = if with_live_slot {
+        wiring.with_route_slots(startup, live.clone())
+    } else {
+        wiring
+    };
+    let watch = sampler.clone();
+    let handle = AgentHost::new_session_with_handles(
+        cwd,
+        AgentDefinition {
+            agents_md: false,
+            ..AgentDefinition::builtin()
+        },
+        sampler,
+        chat.clone(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        wiring,
+    );
+    let mut events = handle.subscribe().unwrap();
+    // The actor publishes its startup events before handling mailbox requests.
+    handle.config_snapshot().await.expect("startup completed");
+    while events.try_recv().is_ok() {}
+
+    let prior_context = ConversationItem::user("existing user message");
+    let expected_used =
+        chat::estimate_items_tokens(&[ConversationItem::system(SYSTEM), prior_context.clone()]);
+    chat.push_item(prior_context).await.unwrap();
+    assert!(chat
+        .usage_snapshot()
+        .await
+        .unwrap()
+        .authoritative_total
+        .is_none());
+
+    handle
+        .set_route(target.route_name, target.model_id.clone())
+        .await
+        .expect("route switch committed");
+    assert_eq!(watch.current_endpoint(), target.endpoint);
+    if with_live_slot {
+        assert_eq!(slot_model(&live), target.model_id);
+    }
+    assert_eq!(probe.submits.load(Ordering::SeqCst), 0);
+
+    let actual = timeout(Duration::from_secs(2), async {
+        let mut windows = None;
+        loop {
+            match events.recv().await {
+                Some(SessionEvent::ModelWindows {
+                    context_window,
+                    max_completion_tokens,
+                }) => {
+                    assert_eq!(
+                        events.last_usage_origin(),
+                        Some(super::RouteUsageOrigin::Window)
+                    );
+                    windows = Some((context_window, max_completion_tokens));
+                }
+                Some(SessionEvent::Usage { used_tokens }) => {
+                    assert_eq!(
+                        events.last_usage_origin(),
+                        Some(super::RouteUsageOrigin::Usage {
+                            context_window: target_window
+                        })
+                    );
+                    return (windows, used_tokens);
+                }
+                Some(_) => {}
+                None => panic!("session events closed"),
+            }
+        }
+    })
+    .await
+    .expect("missing current usage after committed route switch");
+    assert_eq!(
+        actual,
+        (Some((target_window, COMPLETION_WINDOW)), expected_used)
     );
     handle.send(SessionCommand::Shutdown);
 }

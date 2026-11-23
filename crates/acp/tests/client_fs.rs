@@ -345,7 +345,10 @@ async fn unsaved_buffer_and_four_capability_combinations() {
         assert!(
             frame["params"].get("line").is_none() || frame["params"]["line"].as_u64() != Some(0)
         );
-        assert!(frame["params"]["sessionId"].as_str().unwrap_or("").len() > 0);
+        assert!(!frame["params"]["sessionId"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
     }
 
     let frames_before_deny = rig.trace().frames.len();
@@ -357,6 +360,10 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     };
     let denied = backend.read_text(&foreign_id, &op).await.unwrap_err();
     assert_eq!(denied.kind(), BackendErrorKind::Denied);
+    assert_eq!(
+        denied,
+        tools::BackendError::denied("path identity is not from this backend")
+    );
     rig.collect().await;
     assert_eq!(rig.trace().frames.len(), frames_before_deny);
 
@@ -1182,8 +1189,10 @@ async fn wait_pending(rig: &AcpTestRig, target: usize) {
 }
 
 fn context(cwd: &Path, files: Arc<dyn FileBackend>) -> (ToolContext, Arc<ChangesLedger>) {
-    let mut session = SessionPolicy::default();
-    session.enforce_workspace_boundary = true;
+    let session = SessionPolicy {
+        enforce_workspace_boundary: true,
+        ..SessionPolicy::default()
+    };
     let ledger = ChangesLedger::new("sess-editor".into(), cwd.to_path_buf());
     let mut ctx = ToolContext::new(cwd.to_path_buf(), CancellationToken::new())
         .with_files(files)
@@ -3044,4 +3053,115 @@ async fn client_hardlink_unknown_blocks_all_aliases() {
     assert!(matches!(first_result, Err(ref error) if error.kind() == BackendErrorKind::CommitUnknown)
         && blocked && frames.len() == 1,
         "a sent unknown must protect all hardlink aliases: first={first_result:?}, blocked={blocked}, frames={}", frames.len());
+}
+
+/// Client revisions are checked before send, and the v1 API never promises atomic CAS.
+#[tokio::test]
+async fn client_revision_conflict_is_unsent_and_fresh_retry_is_best_effort() {
+    let mut client = RunningClient::start(Duration::from_secs(5)).await;
+    let path = client.touch("revision-content-conflict.txt");
+    let editor = Editor::new().insert(&path, EDITOR_BEFORE);
+    let identity = client
+        .files
+        .resolve(&path, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let read_task = {
+        let files = client.files.clone();
+        let identity = identity.clone();
+        tokio::spawn(async move { files.read_text(&identity, &operation()).await })
+    };
+    let TextSnapshot::Present {
+        revision: stale, ..
+    } = drive(&mut client.rig, &editor, Drive::All, read_task)
+        .await
+        .unwrap()
+    else {
+        panic!("the editor file must exist");
+    };
+    editor.insert(&path, "concurrent editor change");
+    let writes_before = fs_count(&client.rig, "fs/write_text_file");
+    let conflict_task = {
+        let files = client.files.clone();
+        let identity = identity.clone();
+        let stale = stale.clone();
+        tokio::spawn(async move {
+            files
+                .write_text(
+                    &identity,
+                    "must not overwrite",
+                    WritePrecondition::CheckRevision(stale),
+                    &operation(),
+                )
+                .await
+        })
+    };
+    let conflict = drive(&mut client.rig, &editor, Drive::All, conflict_task)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.kind(), BackendErrorKind::Conflict);
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), writes_before);
+    assert_eq!(editor.text(&path), "concurrent editor change");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DISK_ORIGINAL);
+    assert!(!client_quarantined(&path));
+    wait_pending(&client.rig, 0).await;
+
+    let reads_before_atomic = fs_count(&client.rig, "fs/read_text_file");
+    let unsupported = client
+        .files
+        .write_text(
+            &identity,
+            "atomic overwrite",
+            WritePrecondition::AtomicRevision(stale),
+            &operation(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unsupported.kind(), BackendErrorKind::Unsupported);
+    client.rig.collect().await;
+    assert_eq!(
+        fs_count(&client.rig, "fs/read_text_file"),
+        reads_before_atomic
+    );
+    assert_eq!(fs_count(&client.rig, "fs/write_text_file"), writes_before);
+
+    let read_task = {
+        let files = client.files.clone();
+        let identity = identity.clone();
+        tokio::spawn(async move { files.read_text(&identity, &operation()).await })
+    };
+    let TextSnapshot::Present { revision, .. } =
+        drive(&mut client.rig, &editor, Drive::All, read_task)
+            .await
+            .unwrap()
+    else {
+        panic!("the updated editor file must exist");
+    };
+    let write_task = {
+        let files = client.files.clone();
+        tokio::spawn(async move {
+            files
+                .write_text(
+                    &identity,
+                    EDITOR_AFTER,
+                    WritePrecondition::CheckRevision(revision),
+                    &operation(),
+                )
+                .await
+        })
+    };
+    let receipt = drive(&mut client.rig, &editor, Drive::All, write_task)
+        .await
+        .unwrap();
+    assert_eq!(receipt.guarantee, tools::WriteGuarantee::BestEffort);
+    assert_eq!(
+        fs_count(&client.rig, "fs/write_text_file"),
+        writes_before + 1
+    );
+    assert_eq!(editor.text(&path), EDITOR_AFTER);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DISK_ORIGINAL);
+    assert!(!client_quarantined(&path));
+    wait_pending(&client.rig, 0).await;
+    client.rig.close_client().await;
+    client.rig.join_agent().await;
 }

@@ -118,7 +118,7 @@ async fn closed_session_preview_credit_follows_last_actual_reader() {
         drop(closed_preview);
         assert_eq!(
             rig.content_bytes(),
-            expected,
+            expected + rig.writer_idle_bytes(),
             "{flavor:?}: direct close retains the reader's paid snapshot"
         );
 
@@ -145,15 +145,17 @@ async fn closed_session_preview_credit_follows_last_actual_reader() {
         );
         assert_eq!(
             rig.content_bytes(),
-            expected,
+            expected + rig.writer_idle_bytes(),
             "{flavor:?}: reader still owns allocation"
         );
         drop(preview);
         assert_eq!(
             rig.content_bytes(),
-            0,
+            rig.writer_idle_bytes(),
             "{flavor:?}: last actual owner dropped"
         );
         rig.close_client().await;
+        rig.join_agent().await;
+        assert_eq!(rig.content_bytes(), 0);
     }
 }

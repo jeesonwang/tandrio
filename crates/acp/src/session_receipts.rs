@@ -293,6 +293,36 @@ impl SessionLifecycleService {
         }
     }
 
+    // A test may call this only after input admission has stopped.
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    pub(crate) fn receipt_count_for_test(&self) -> usize {
+        self.inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts")
+            .len()
+    }
+
+    #[cfg(all(test, feature = "test-local-accepted"))]
+    pub(crate) fn local_receipt_snapshot(
+        &self,
+        id: RpcToken,
+    ) -> Option<(bool, Option<usize>, bool)> {
+        let entries = self
+            .inner
+            .receipts
+            .entries
+            .lock()
+            .expect("pending receipts");
+        let state = entries.get(&id.raw())?.state.lock().expect("receipt");
+        Some((
+            state.operation_active,
+            state.tickets.as_ref().map(Vec::len),
+            state.owners.iter().any(|owner| owner._turn.is_some()),
+        ))
+    }
+
     fn receipt_progress(&self, id: RpcToken) -> Option<(Option<Vec<WriteTicket>>, bool)> {
         let entries = self
             .inner

@@ -8,17 +8,135 @@ use std::collections::BTreeSet;
 use agent_client_protocol_schema::{v1, v2};
 use serde_json::{json, Value};
 
+mod common;
 #[path = "common/method_executor.rs"]
 pub mod method_executor;
 
 use method_executor::{
-    AutomaticErrorMatch, CoverageError, Dimension, Direction, EnvelopeFault, ExecutionCoverage,
-    FramePosition, LedgerError, LedgerSummary, LockedMethodSet, MethodKey, RegistryError, RpcId,
-    RpcLedger,
+    config_mode_response_matches, latest_appended_route_matches, legacy_extension_negotiated,
+    legacy_models_match_route, negotiated_protocol, AutomaticErrorMatch, CoverageError, Dimension,
+    Direction, EnvelopeFault, ExecutionCoverage, FramePosition, LedgerError, LedgerSummary,
+    LockedMethodSet, MethodKey, RegistryError, RpcId, RpcLedger,
 };
 
 fn manifest() -> Value {
     serde_json::from_str(include_str!("fixtures/method_manifest.json")).expect("manifest")
+}
+
+#[test]
+fn legacy_model_requires_server_extension_advertisement() {
+    let sent = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":1,"clientCapabilities":{"_meta":{"nanobuild":{
+                "version":1,"legacyModelSelection":{}
+            }}}
+        }}),
+    ];
+    let mut response = json!({"jsonrpc":"2.0","id":1,"result":{
+        "protocolVersion":1,"agentCapabilities":{"_meta":{"nanobuild":{
+            "version":1,"legacyModelSelection":{}
+        }}}
+    }});
+    assert!(legacy_extension_negotiated(&sent, &[response.clone()]));
+    response["result"]["agentCapabilities"]["_meta"]["nanobuild"] = json!({"version":1});
+    assert!(!legacy_extension_negotiated(&sent, &[response]));
+}
+
+#[test]
+fn legacy_model_requires_current_advertisement_to_match_actor_route() {
+    let selected = "nb1:WyJmaXh0dXJlIiwibW9kZWwtYiJd";
+    let models = json!({
+        "currentModelId":"nb1:WyJmaXh0dXJlIiwibW9kZWwtYSJd",
+        "availableModels":[
+            {"modelId":"nb1:WyJmaXh0dXJlIiwibW9kZWwtYSJd","name":"fixture / model-a"},
+            {"modelId":selected,"name":"fixture / model-b"}
+        ]
+    });
+    let mut metadata = json!({"version":1, "models":models});
+    assert!(legacy_models_match_route(
+        &metadata, selected, "fixture", "model-a"
+    ));
+    metadata["models"]["currentModelId"] = json!("nb1:WyJmaXh0dXJlIiwib3RoZXIiXQ");
+    assert!(!legacy_models_match_route(
+        &metadata, selected, "fixture", "model-a"
+    ));
+}
+
+#[test]
+fn legacy_model_requires_a_v1_advertisement_version() {
+    let selected = "nb1:WyJmaXh0dXJlIiwibW9kZWwtYiJd";
+    let mut metadata = json!({"version":1,"models":{
+        "currentModelId":"nb1:WyJmaXh0dXJlIiwibW9kZWwtYSJd",
+        "availableModels":[
+            {"modelId":"nb1:WyJmaXh0dXJlIiwibW9kZWwtYSJd","name":"fixture / model-a"},
+            {"modelId":selected,"name":"fixture / model-b"}
+        ]
+    }});
+    assert!(legacy_models_match_route(
+        &metadata, selected, "fixture", "model-a"
+    ));
+    metadata["version"] = json!(2);
+    assert!(!legacy_models_match_route(
+        &metadata, selected, "fixture", "model-a"
+    ));
+    metadata.as_object_mut().unwrap().remove("version");
+    assert!(!legacy_models_match_route(
+        &metadata, selected, "fixture", "model-a"
+    ));
+}
+
+#[test]
+fn legacy_model_requires_last_persisted_route_to_match_actor_state() {
+    let old = vec![
+        json!({"schema_version":3}),
+        json!({"type":"route","provider":"fixture","model":"model-a"}),
+    ];
+    let target = json!({"type":"route","provider":"fixture","model":"model-b"});
+    let mut new = old.clone();
+    new.push(target.clone());
+    assert!(latest_appended_route_matches(
+        &old, &new, "fixture", "model-b", None
+    ));
+    new.push(json!({"type":"route","provider":"fixture","model":"other"}));
+    assert!(!latest_appended_route_matches(
+        &old, &new, "fixture", "model-b", None
+    ));
+}
+
+#[test]
+fn legacy_model_requires_a_typed_persisted_route_and_thinking() {
+    let old = vec![json!({"schema_version":3})];
+    let mut malformed = old.clone();
+    malformed.push(json!({"type":"route","provider":"fixture","model":"model-b","thinking":42}));
+    assert!(!latest_appended_route_matches(
+        &old, &malformed, "fixture", "model-b", None
+    ));
+    let mut wrong_effort = old.clone();
+    wrong_effort
+        .push(json!({"type":"route","provider":"fixture","model":"model-b","thinking":"high"}));
+    assert!(!latest_appended_route_matches(
+        &old,
+        &wrong_effort,
+        "fixture",
+        "model-b",
+        None
+    ));
+}
+
+#[test]
+fn legacy_model_requires_a_supported_persisted_history_header() {
+    let old = vec![json!({"schema_version":999})];
+    let mut new = old.clone();
+    new.push(json!({"type":"route","provider":"fixture","model":"model-b"}));
+    assert!(!latest_appended_route_matches(
+        &old, &new, "fixture", "model-b", None
+    ));
+    let old = vec![json!({"schema_version":3,"extra":true})];
+    let mut new = old.clone();
+    new.push(json!({"type":"route","provider":"fixture","model":"model-b"}));
+    assert!(!latest_appended_route_matches(
+        &old, &new, "fixture", "model-b", None
+    ));
 }
 
 /// The oracle consumes SDK registries directly, not the manifest or executor.
@@ -109,6 +227,141 @@ fn ledger(frames: Vec<(Direction, Value)>) -> RpcLedger {
         ledger.observe(direction, frame);
     }
     ledger
+}
+
+#[test]
+fn state_evidence_rejects_a_prefix_with_an_unanswered_request() {
+    let observed = ledger(vec![
+        (
+            Direction::ClientToAgent,
+            request(json!("a"), "session/list"),
+        ),
+        (
+            Direction::ClientToAgent,
+            request(json!("b"), "session/list"),
+        ),
+        (Direction::AgentToClient, response(json!("a"))),
+        (Direction::AgentToClient, response(json!("b"))),
+    ]);
+    assert!(observed.validate().is_ok());
+    assert!(!observed.prefix_is_settled(1, 0));
+    assert!(!observed.prefix_is_settled(2, 1));
+    assert!(observed.prefix_is_settled(2, 2));
+    assert!(!observed.prefix_is_settled(3, 2));
+
+    let notification = ledger(vec![(
+        Direction::ClientToAgent,
+        json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"x"}}),
+    )]);
+    assert!(notification.validate().is_ok());
+    assert!(
+        !notification.prefix_is_settled(1, 0),
+        "an unacknowledged client notification is not a state barrier"
+    );
+}
+
+#[test]
+fn negotiated_protocol_requires_a_matching_initialize_response() {
+    let sent = vec![json!({"jsonrpc":"2.0","id":"init","method":"initialize",
+        "params":{"protocolVersion":2}})];
+    let received = vec![json!({"jsonrpc":"2.0","id":"init",
+        "result":{"protocolVersion":2}})];
+    assert_eq!(negotiated_protocol(&sent, &received), Some(2));
+    let wrong_version = vec![json!({"jsonrpc":"2.0","id":"init",
+        "result":{"protocolVersion":1}})];
+    assert_eq!(negotiated_protocol(&sent, &wrong_version), None);
+    let wrong_id = vec![json!({"jsonrpc":"2.0","id":"other",
+        "result":{"protocolVersion":2}})];
+    assert_eq!(negotiated_protocol(&sent, &wrong_id), None);
+    assert_eq!(negotiated_protocol(&sent, &[]), None);
+}
+
+#[test]
+fn config_mode_proof_requires_one_unambiguous_result_option() {
+    for (version, key) in [(1, "id"), (2, "configId")] {
+        let option = json!({
+            (key):"mode", "name":"Mode", "type":"select", "currentValue":"accept-edits",
+            "options":[{"name":"Accept edits", "value":"accept-edits"}]
+        });
+        let other = json!({
+            (key):"model", "name":"Model", "type":"select", "currentValue":"model-a",
+            "options":[{"name":"Model A", "value":"model-a"}]
+        });
+        let response = |options: Vec<Value>| json!({"result":{"configOptions":options}});
+        assert!(config_mode_response_matches(
+            &response(vec![other.clone(), option.clone()]),
+            version,
+            "accept-edits"
+        ));
+        assert!(!config_mode_response_matches(
+            &response(vec![option.clone(), option.clone()]),
+            version,
+            "accept-edits"
+        ));
+        assert!(!config_mode_response_matches(
+            &response(vec![
+                option,
+                json!({(key):"mode", "currentValue":"default"})
+            ]),
+            version,
+            "accept-edits"
+        ));
+        assert!(!config_mode_response_matches(
+            &response(vec![other]),
+            version,
+            "accept-edits"
+        ));
+    }
+    assert!(!config_mode_response_matches(
+        &json!({"result":{}}),
+        1,
+        "accept-edits"
+    ));
+    assert!(!config_mode_response_matches(
+        &json!({"result":{}}),
+        3,
+        "accept-edits"
+    ));
+}
+
+#[test]
+fn config_mode_proof_rejects_schema_invalid_options() {
+    for (version, key) in [(1, "id"), (2, "configId")] {
+        let response = json!({"result":{"configOptions":[
+            {(key):"mode", "currentValue":"accept-edits"}
+        ]}});
+        assert!(
+            !config_mode_response_matches(&response, version, "accept-edits"),
+            "a matching value without the required schema fields is not evidence"
+        );
+    }
+}
+
+#[test]
+fn config_mode_proof_rejects_invalid_group_children() {
+    for (version, key, group_key) in [(1, "id", "group"), (2, "configId", "groupId")] {
+        let response = |children: Value| {
+            json!({"result":{"configOptions":[{
+                (key):"mode", "name":"Mode", "type":"select", "currentValue":"accept-edits",
+                "options":[{(group_key):"group-a", "name":"Group A", "options":children}]
+            }]}})
+        };
+        assert!(config_mode_response_matches(
+            &response(json!([{"name":"Accept edits", "value":"accept-edits"}])),
+            version,
+            "accept-edits"
+        ));
+        assert!(!config_mode_response_matches(
+            &response(json!([{}])),
+            version,
+            "accept-edits"
+        ));
+        assert!(!config_mode_response_matches(
+            &response(json!({"not":"an array"})),
+            version,
+            "accept-edits"
+        ));
+    }
 }
 
 #[test]
@@ -975,4 +1228,202 @@ fn coverage_rejects_registration_of_undeclared_method() {
         coverage.validate(),
         Err(CoverageError::UndeclaredRegisteredMethod(key()))
     );
+}
+
+#[test]
+fn coverage_rejects_na_without_versioned_contract() {
+    use method_executor::{LockedNaContract, NotApplicable};
+
+    assert!(NotApplicable::from_locked_contract(key(), Dimension::UnknownResource, None).is_err());
+    for invalid in [
+        MethodKey::new(0, "agent", "initialize", "request"),
+        MethodKey::new(1, "client", "initialize", "request"),
+        MethodKey::new(1, "agent", "session/new", "request"),
+        MethodKey::new(1, "agent", "initialize", "notification"),
+    ] {
+        assert!(NotApplicable::from_locked_contract(
+            invalid,
+            Dimension::UnknownResource,
+            Some(LockedNaContract::V1InitializeNoSession)
+        )
+        .is_err());
+    }
+    for dimension in unresolved_dimensions()
+        .into_iter()
+        .filter(|d| *d != Dimension::UnknownResource)
+    {
+        assert!(NotApplicable::from_locked_contract(
+            key(),
+            dimension,
+            Some(LockedNaContract::V1InitializeNoSession)
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn coverage_rejects_cross_protocol_evidence() {
+    use method_executor::{LockedNaContract, NotApplicable};
+
+    for (version, contract) in [
+        (2, LockedNaContract::V1InitializeNoSession),
+        (1, LockedNaContract::V2InitializeNoSession),
+    ] {
+        assert!(NotApplicable::from_locked_contract(
+            MethodKey::new(version, "agent", "initialize", "request"),
+            Dimension::UnknownResource,
+            Some(contract),
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn coverage_accepts_initialize_unknown_session_na_from_schema() {
+    use method_executor::{LockedNaContract, NotApplicable};
+
+    for (version, contract) in [
+        (1, LockedNaContract::V1InitializeNoSession),
+        (2, LockedNaContract::V2InitializeNoSession),
+    ] {
+        let method = MethodKey::new(version, "agent", "initialize", "request");
+        let manifest = json!({"methods":[{
+            "version":version, "side":"agent", "method":"initialize", "message":"request"
+        }]});
+        let mut coverage = ExecutionCoverage::from_manifest(&manifest);
+        coverage.register(method.clone());
+        coverage
+            .record_not_applicable(
+                NotApplicable::from_locked_contract(
+                    method.clone(),
+                    Dimension::UnknownResource,
+                    Some(contract),
+                )
+                .expect("locked InitializeRequest has no session target"),
+            )
+            .unwrap();
+        assert_eq!(
+            coverage.validate(),
+            Err(CoverageError::MissingDimensions {
+                method: method.clone(),
+                dimensions: unresolved_dimensions()
+                    .into_iter()
+                    .filter(|d| *d != Dimension::UnknownResource)
+                    .collect(),
+            })
+        );
+        assert!(
+            coverage.observed_methods().is_empty(),
+            "schema is not runtime observation"
+        );
+        let report = coverage.report().unwrap();
+        let row = &report["methods"][0]["dimensions"][3];
+        assert_eq!(row["evidence"][0]["status"], "N/A");
+        assert!(row["evidence"][0]["contract"]
+            .as_str()
+            .unwrap()
+            .contains("InitializeRequest"));
+        assert!(row["evidence"][0]["probe"].is_null());
+    }
+}
+
+#[test]
+fn providers_list_unknown_resource_na_is_versioned_and_not_observed() {
+    use method_executor::{LockedNaContract, NotApplicable};
+
+    for (version, contract) in [
+        (1, LockedNaContract::V1ListProvidersNoResource),
+        (2, LockedNaContract::V2ListProvidersNoResource),
+    ] {
+        let method = MethodKey::new(version, "agent", "providers/list", "request");
+        let manifest = json!({"methods":[{
+            "version":version, "side":"agent", "method":"providers/list", "message":"request"
+        }]});
+        let mut coverage = ExecutionCoverage::from_manifest(&manifest);
+        coverage.register(method.clone());
+        coverage
+            .record_not_applicable(
+                NotApplicable::from_locked_contract(
+                    method.clone(),
+                    Dimension::UnknownResource,
+                    Some(contract),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            coverage.validate(),
+            Err(CoverageError::MissingDimensions {
+                method: method.clone(),
+                dimensions: unresolved_dimensions()
+                    .into_iter()
+                    .filter(|d| *d != Dimension::UnknownResource)
+                    .collect(),
+            })
+        );
+        assert!(coverage.observed_methods().is_empty());
+        let report = coverage.report().unwrap();
+        let row = &report["methods"][0];
+        let unknown = row["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["dimension"] == "UnknownResource")
+            .unwrap();
+        assert_eq!(unknown["status"], "RECORDED");
+        let evidence = unknown["evidence"].as_array().unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["status"], "N/A");
+        assert!(evidence[0]["probe"].is_null());
+        assert!(evidence[0]["contract"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("src/v{version}/agent.rs::ListProvidersRequest")));
+        assert!(evidence[0]["contract"]
+            .as_str()
+            .unwrap()
+            .contains("schema defines no resource selector"));
+    }
+}
+
+#[test]
+fn providers_list_locked_na_rejects_other_contract_coordinates() {
+    use method_executor::{LockedNaContract, NotApplicable};
+
+    for (version, contract) in [
+        (1, LockedNaContract::V1ListProvidersNoResource),
+        (2, LockedNaContract::V2ListProvidersNoResource),
+    ] {
+        let key = MethodKey::new(version, "agent", "providers/list", "request");
+        assert!(
+            NotApplicable::from_locked_contract(key.clone(), Dimension::UnknownResource, None)
+                .is_err()
+        );
+        for invalid in [
+            MethodKey::new(3 - version, "agent", "providers/list", "request"),
+            MethodKey::new(version, "client", "providers/list", "request"),
+            MethodKey::new(version, "agent", "providers/set", "request"),
+            MethodKey::new(version, "agent", "providers/disable", "request"),
+            MethodKey::new(version, "agent", "initialize", "request"),
+            MethodKey::new(version, "agent", "providers/list", "notification"),
+        ] {
+            assert!(NotApplicable::from_locked_contract(
+                invalid,
+                Dimension::UnknownResource,
+                Some(contract.clone()),
+            )
+            .is_err());
+        }
+        for dimension in unresolved_dimensions()
+            .into_iter()
+            .filter(|d| *d != Dimension::UnknownResource)
+        {
+            assert!(NotApplicable::from_locked_contract(
+                key.clone(),
+                dimension,
+                Some(contract.clone())
+            )
+            .is_err());
+        }
+    }
 }

@@ -6,6 +6,11 @@ pub mod method_executor;
 mod method_file_reverse_support;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_fixture_uses_original_writer_by_default() {
+    method_file_reverse_support::default_scene_uses_original_writer().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v1_both_file_capabilities_use_the_unsaved_buffer_through_real_tools() {
     method_file_reverse_support::both_capabilities().await;
 }
@@ -63,4 +68,19 @@ async fn v1_editor_error_never_falls_back_to_local_text() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v1_child_editor_callbacks_use_the_announced_child_session() {
     method_file_reverse_support::child_editor_session().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_file_paths_map_to_the_authorized_root_before_preview_and_commit() {
+    method_file_reverse_support::rooted_path_mapping().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_outside_root_read_is_denied_before_editor_callback() {
+    method_file_reverse_support::outside_root_is_denied(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_outside_root_write_is_denied_before_editor_callback() {
+    method_file_reverse_support::outside_root_is_denied(true).await;
 }

@@ -46,16 +46,28 @@ fn pattern_executor_failure_is_not_an_answer_mismatch() {
     install_worker();
 }
 
-fn install_worker() {
-    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    path.pop();
-    path.pop();
-    path.push("target/debug/pattern-worker");
+fn worker_path() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_BIN_EXE_pattern-worker"));
     assert!(
         path.is_file(),
         "build pattern-worker before this test: {path:?}"
     );
-    set_pattern_worker(path);
+    path
+}
+
+fn install_worker() {
+    set_pattern_worker(worker_path());
+}
+
+#[test]
+fn worker_fixture_is_the_current_cargo_binary() {
+    assert_eq!(
+        worker_path().canonicalize().expect("fixture path"),
+        PathBuf::from(env!("CARGO_BIN_EXE_pattern-worker"))
+            .canonicalize()
+            .expect("current Cargo binary"),
+        "fixture must use the binary from this Cargo build"
+    );
 }
 
 #[test]

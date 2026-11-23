@@ -1,8 +1,8 @@
 //! Prepaid stdio pipes with non-cancelling, fair retirement.
 //!
-//! Unblock moves its synchronous IO into a blocking task. Dropping its async
-//! caller does not establish that the task's pipe is gone. Keep the actual
-//! Unblock until poll_flush has closed its endpoint and joined that task.
+//! The blocking job carries the original IO and its reservation. The retirement
+//! observer normally joins its result. If the observer exits abnormally, closing
+//! the async endpoint lets the original job finish and destroy its paid IO.
 
 use std::io::{self, Read, Write};
 use std::pin::Pin;
@@ -12,14 +12,15 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use blocking::Unblock;
 use futures::io::{AsyncRead, AsyncWrite};
 use protocol::{ContentBudget, ContentReservation};
 
 use crate::{AcpResult, ProtocolError, ServerLimits};
 use tokio_util::sync::CancellationToken;
 
+mod pipe;
 mod receipt;
+use pipe::Pipe;
 pub use receipt::StdioCleanupStatus;
 pub(crate) use receipt::{OutputTimerPermit, Receipt};
 
@@ -119,25 +120,41 @@ impl Write for ProgressIo {
     }
 }
 
-// This is the intrusive queue node: queueing never allocates another node or
-// grows a container. Each stdio invocation admits two actual IO owners.
+// Each stdio invocation admits two nodes. The intrusive queue never allocates
+// another node or grows a container.
 struct Node {
-    io: Unblock<ProgressIo>,
+    io: Pipe,
+    receipt: Receipt,
+    direction: usize,
+    reaper: &'static Reaper,
     #[cfg(test)]
     panic_after_pending: bool,
     next: Option<Retirement>,
 }
 
-// The credit is deliberately outside the Box. Its fields drop in this order:
-// actual IO/node allocation, its credit, then its completion publication.
-struct Retirement {
-    node: Box<Node>,
-    _credit: ContentReservation,
-    completion: DirectionCompletion,
+struct Retirement(Option<Box<Node>>);
+
+impl Retirement {
+    fn node(&self) -> &Node {
+        self.0.as_deref().expect("owned stdio node")
+    }
+
+    fn node_mut(&mut self) -> &mut Node {
+        self.0.as_deref_mut().expect("owned stdio node")
+    }
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        // Moving from the temporary Box frees the node before the pipe's
+        // destructor can release the physical owner's entire reservation.
+        let io = self.0.take().expect("owned stdio node").io;
+        drop(io);
+    }
 }
 
 struct DirectionCompletion {
-    receipt: Receipt,
+    receipt: Option<Receipt>,
     reaper: &'static Reaper,
     io_failed: bool,
     direction: usize,
@@ -145,9 +162,10 @@ struct DirectionCompletion {
 
 impl Drop for DirectionCompletion {
     fn drop(&mut self) {
-        // Retirement's preceding fields have destroyed the actual Unblock,
-        // freed its Node and refunded its allocation credit before publication.
-        self.receipt.complete(self.direction, self.io_failed);
+        // PaidIo drops its actual IO and refunds its reservation first.
+        let receipt = self.receipt.take().expect("owned stdio receipt");
+        receipt.complete(self.direction, self.io_failed);
+        drop(receipt);
         self.reaper.complete();
     }
 }
@@ -159,7 +177,7 @@ pub(crate) struct BudgetedStdio {
 }
 
 fn owner_bytes() -> usize {
-    PIPE_BYTES + size_of::<Node>() + size_of::<ProgressIo>()
+    PIPE_BYTES + size_of::<Node>() + size_of::<ProgressIo>() + pipe::worker_bytes()
 }
 
 fn open_stdout() -> io::Result<StdioIo> {
@@ -210,8 +228,8 @@ fn open_with(
     start_reaper: impl FnOnce() -> io::Result<()>,
 ) -> AcpResult<(BudgetedStdio, BudgetedStdio, Receipt)> {
     let each = owner_bytes();
-    // Admit the two real capacities, exact nodes/IO Boxes and exact shared
-    // receipt allocation atomically before constructing any IO or heap owner.
+    // Admit both ring capacities, node/IO allocations, active worker storage,
+    // and the shared receipt before constructing any IO or heap owner.
     let mut credit = budget
         .try_reserve(0, each * 2 + Receipt::bytes())
         .map_err(|_| ProtocolError::internal("content budget exceeded for stdio"))?;
@@ -265,46 +283,35 @@ impl BudgetedStdio {
     ) -> Self {
         let output_receipt = (direction == 2).then(|| receipt.clone());
         let node = Box::new(Node {
-            io: Unblock::with_capacity(
-                PIPE_BYTES,
+            io: Pipe::new(
                 ProgressIo {
                     inner: io,
                     output_receipt,
                 },
+                credit,
+                DirectionCompletion {
+                    receipt: Some(receipt.clone()),
+                    reaper,
+                    io_failed: false,
+                    direction,
+                },
             ),
+            receipt,
+            direction,
+            reaper,
             #[cfg(test)]
             panic_after_pending: false,
             next: None,
         });
         Self {
-            owner: Some(Retirement {
-                node,
-                _credit: credit,
-                completion: DirectionCompletion {
-                    receipt,
-                    reaper,
-                    io_failed: false,
-                    direction,
-                },
-            }),
+            owner: Some(Retirement(Some(node))),
             shutdown,
             closed: false,
         }
     }
 
-    fn io(&mut self) -> &mut Unblock<ProgressIo> {
-        &mut self.owner.as_mut().expect("owned stdio").node.io
-    }
-
-    fn record<T>(&mut self, result: Poll<io::Result<T>>) -> Poll<io::Result<T>> {
-        if matches!(result, Poll::Ready(Err(_))) {
-            self.owner
-                .as_mut()
-                .expect("owned stdio")
-                .completion
-                .io_failed = true;
-        }
-        result
+    fn io(&mut self) -> &mut Pipe {
+        &mut self.owner.as_mut().expect("owned stdio").node_mut().io
     }
 }
 
@@ -314,9 +321,7 @@ impl AsyncRead for BudgetedStdio {
         cx: &mut Context<'_>,
         bytes: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let result = Pin::new(this.io()).poll_read(cx, bytes);
-        this.record(result)
+        self.get_mut().io().poll_read(cx, bytes)
     }
 }
 
@@ -333,25 +338,20 @@ impl AsyncWrite for BudgetedStdio {
                 "stdio is closed",
             )));
         }
-        let result = Pin::new(this.io()).poll_write(cx, bytes);
-        this.record(result)
+        this.io().poll_write(cx, bytes)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let result = Pin::new(this.io()).poll_flush(cx);
-        this.record(result)
+        self.get_mut().io().poll_stop(cx)
     }
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Keep the IO in Idle(Some(_)): Unblock::poll_close would take it, and
-        // into_inner is only valid while its actual IO is still present.
         let this = self.get_mut();
-        let result = Pin::new(this.io()).poll_flush(cx);
+        let result = this.io().poll_stop(cx);
         if matches!(result, Poll::Ready(Ok(()))) {
             this.closed = true;
         }
-        this.record(result)
+        result
     }
 }
 
@@ -359,8 +359,8 @@ impl Drop for BudgetedStdio {
     fn drop(&mut self) {
         self.shutdown.cancel();
         if let Some(owner) = self.owner.take() {
-            owner.completion.receipt.deadline();
-            owner.completion.reaper.push(owner);
+            owner.node().receipt.deadline();
+            owner.node().reaper.push(owner);
         }
     }
 }
@@ -383,18 +383,50 @@ struct Reaper {
     ready: Condvar,
     panics: AtomicUsize,
     stop: StopToken,
-    // These are the actual prepaid Retirement owners, not status records.
-    // A thread owns only their MutexGuards; unwinding a guard leaves its
-    // contained Unblock/node/credit in the process supervisor for recovery.
-    pending_work: Mutex<Option<Retirement>>,
-    next_work: Mutex<Option<Retirement>>,
-    polling_work: Mutex<Option<Retirement>>,
     #[cfg(test)]
     join_gate: Mutex<Option<&'static JoinGate>>,
     #[cfg(test)]
     panic_on_exit: AtomicBool,
     #[cfg(test)]
     panic_outer_after_pending: AtomicBool,
+}
+
+// Stack-owned observation work. Unwinding stops observation, while dropping
+// these adapters still closes the normal input/output pipe endpoints.
+struct RetirementWork {
+    reaper: &'static Reaper,
+    pending: Option<Retirement>,
+    next: Option<Retirement>,
+    polling: Option<Retirement>,
+}
+
+impl Drop for RetirementWork {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let (head, failed) = {
+            let mut queue = self.reaper.queue.lock().unwrap_or_else(|p| p.into_inner());
+            queue.fatal = true;
+            (queue.head.take(), queue.failed.take())
+        };
+        // A paid owner's physical completion can lock Queue. All queue
+        // claims are moved out before any endpoint may be destroyed here.
+        for mut list in [
+            self.pending.take(),
+            self.next.take(),
+            self.polling.take(),
+            head,
+            failed,
+        ] {
+            while let Some(mut owner) = list {
+                let node = owner.node_mut();
+                list = node.next.take();
+                node.receipt.thread_failed();
+                drop(owner);
+            }
+        }
+    }
 }
 
 // Specialized process-service cancellation token. A request never drops IO:
@@ -421,9 +453,6 @@ impl Reaper {
             ready: Condvar::new(),
             panics: AtomicUsize::new(0),
             stop: StopToken(AtomicBool::new(false)),
-            pending_work: Mutex::new(None),
-            next_work: Mutex::new(None),
-            polling_work: Mutex::new(None),
             #[cfg(test)]
             join_gate: Mutex::new(None),
             #[cfg(test)]
@@ -502,15 +531,19 @@ impl Reaper {
 
     fn retry(&self, receipt: &Receipt) {
         let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+        if queue.fatal {
+            return;
+        }
         let mut failed = queue.failed.take();
         while let Some(mut owner) = failed.take() {
-            failed = owner.node.next.take();
-            if owner.completion.receipt.same(receipt) {
-                owner.completion.receipt.retry(owner.completion.direction);
-                owner.node.next = queue.head.take();
+            let node = owner.node_mut();
+            failed = node.next.take();
+            if node.receipt.same(receipt) {
+                node.receipt.retry(node.direction);
+                node.next = queue.head.take();
                 queue.head = Some(owner);
             } else {
-                owner.node.next = queue.failed.take();
+                node.next = queue.failed.take();
                 queue.failed = Some(owner);
             }
         }
@@ -524,9 +557,6 @@ impl Reaper {
         loop {
             let handle = {
                 let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
-                if queue.fatal {
-                    return false;
-                }
                 if queue.joined_generation >= generation {
                     return true;
                 }
@@ -534,6 +564,9 @@ impl Reaper {
                     queue.joining = true;
                     queue.handle.take()
                 } else {
+                    if queue.fatal && !queue.joining && queue.owners == 0 {
+                        return false;
+                    }
                     None
                 }
             };
@@ -548,10 +581,11 @@ impl Reaper {
                 queue.exiting = false;
                 if joined {
                     queue.joined_generation = generation;
-                } else {
-                    queue.fatal = true;
+                    return true;
                 }
-                return joined;
+                // A real failed join and physical IO completion are separate.
+                // Keep observing already-running workers within the deadline.
+                queue.fatal = true;
             }
             if Instant::now() >= deadline {
                 return false;
@@ -570,7 +604,12 @@ impl Reaper {
             .queue
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        owner.node.next = queue.head.take();
+        if queue.fatal {
+            drop(queue);
+            owner.node().receipt.thread_failed();
+            return;
+        }
+        owner.node_mut().next = queue.head.take();
         queue.head = Some(owner);
         queue.notified = true;
         self.ready.notify_one();
@@ -589,7 +628,12 @@ impl Reaper {
         // A static RawWaker requires no Arc, allocation, or parallel registry.
         let waker = unsafe { Waker::from_raw(raw_waker(self)) };
         let mut context = Context::from_waker(&waker);
-        let mut pending = self.pending_work.lock().unwrap_or_else(|p| p.into_inner());
+        let mut work = RetirementWork {
+            reaper: self,
+            pending: None,
+            next: None,
+            polling: None,
+        };
         loop {
             let mut queue = self
                 .queue
@@ -611,32 +655,23 @@ impl Reaper {
             }
             queue.notified = false;
             while let Some(mut owner) = queue.head.take() {
-                queue.head = owner.node.next.take();
-                owner.node.next = pending.take();
-                *pending = Some(owner);
+                let node = owner.node_mut();
+                queue.head = node.next.take();
+                node.next = work.pending.take();
+                work.pending = Some(owner);
             }
             drop(queue);
-            let mut next = self.next_work.lock().unwrap_or_else(|p| p.into_inner());
-            let mut polling = self.polling_work.lock().unwrap_or_else(|p| p.into_inner());
             // Poll every actual owner once before sleeping. A blocked stdin
-            // cannot prevent another connection/direction from completing.
-            while pending.is_some() {
-                *polling = pending.take();
-                *pending = polling
-                    .as_mut()
-                    .expect("retained poll owner")
-                    .node
-                    .next
-                    .take();
-                let owner = polling.as_mut().expect("retained actual IO owner");
+            // cannot prevent another direction from completing.
+            while let Some(mut owner) = work.pending.take() {
+                work.pending = owner.node_mut().next.take();
+                work.polling = Some(owner);
+                let node = work.polling.as_mut().expect("current retiree").node_mut();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    // blocking 1.7 poll_flush calls poll_stop for Reading and
-                    // Writing alike. The actual Unblock stays in this Node;
-                    // an unwind cannot move/drop its still-running join owner.
-                    let result = Pin::new(&mut owner.node.io).poll_flush(&mut context);
+                    let result = node.io.poll_stop(&mut context);
                     #[cfg(test)]
-                    if result.is_pending() && owner.node.panic_after_pending {
-                        owner.node.panic_after_pending = false;
+                    if result.is_pending() && node.panic_after_pending {
+                        node.panic_after_pending = false;
                         panic!("injected retirement panic after actual pending poll");
                     }
                     result
@@ -649,50 +684,23 @@ impl Reaper {
                 }
                 match result {
                     Ok(Poll::Pending) => {
-                        owner.node.next = next.take();
-                        *next = polling.take();
+                        node.next = work.next.take();
+                        work.next = work.polling.take();
                     }
-                    Ok(Poll::Ready(result)) => {
-                        // poll_stop is Idle even on IO error, so retirement is
-                        // confirmed. Preserve the operation failure separately.
-                        owner.completion.io_failed |= result.is_err();
-                        // Only stopped IO leaves supervisor storage. Its
-                        // DirectionCompletion can safely re-lock Queue here.
-                        drop(polling.take());
+                    Ok(Poll::Ready(_)) => {
+                        // The task returned its real IO, including on IO error.
+                        drop(work.polling.take());
                     }
                     Err(_) => {
-                        // A panic is not a join receipt. Keep the entire real
-                        // node, future, IO and credit; never poll a panicked
-                        // future again. Other nodes still make progress. This
-                        // bounded-by-admitted-owners failure chain allocates
-                        // nothing. Recovery/diagnostics beyond this static
-                        // count remain a separate transport supervision task.
-                        let mut queue = self
-                            .queue
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
-                        owner.node.next = queue.failed.take();
-                        queue.failed = polling.take();
-                        queue
-                            .failed
-                            .as_ref()
-                            .expect("failed owner")
-                            .completion
-                            .receipt
-                            .failed(
-                                queue
-                                    .failed
-                                    .as_ref()
-                                    .expect("failed owner")
-                                    .completion
-                                    .direction,
-                            );
+                        let mut queue = self.queue.lock().unwrap_or_else(|p| p.into_inner());
+                        node.receipt.failed(node.direction);
+                        node.next = queue.failed.take();
+                        queue.failed = work.polling.take();
                         self.panics.fetch_add(1, Ordering::Release);
                     }
                 }
-                // Ready drops its real future and node before refunding credit.
             }
-            *pending = next.take();
+            work.pending = work.next.take();
         }
     }
 }
@@ -700,10 +708,12 @@ impl Reaper {
 pub(crate) async fn shutdown(receipt: &Receipt) -> StdioCleanupStatus {
     REAPER.retry(receipt);
     let deadline = receipt.deadline();
-    if receipt.wait().await && REAPER.shutdown_until(receipt.generation(), deadline).await {
+    let retired = receipt.wait().await;
+    let thread_failed = || REAPER.queue.lock().unwrap_or_else(|p| p.into_inner()).fatal;
+    if (retired || thread_failed()) && REAPER.shutdown_until(receipt.generation(), deadline).await {
         receipt.joined();
     }
-    if REAPER.queue.lock().unwrap_or_else(|p| p.into_inner()).fatal {
+    if thread_failed() {
         receipt.thread_failed();
     }
     receipt.status()
@@ -795,6 +805,58 @@ mod tests {
             .expect("write through original stdout");
         std::io::Write::flush(&mut original).expect("flush original stdout");
         std::process::exit(0);
+    }
+
+    #[test]
+    #[ignore = "subprocess helper with an otherwise unused one-slot blocking pool"]
+    fn stdio_cooperative_pump_child() {
+        if std::env::var_os("ACP_COOPERATIVE_PUMP_CHILD").is_none() {
+            return;
+        }
+        static REAPER: Reaper = Reaper::new();
+        let budget = ContentBudget::new(4, owner_bytes() * 2 + Receipt::bytes());
+        let (input, _input_peer) = pair(3, false);
+        let (output, mut peer) = pair(3, false);
+        let (input, mut output, receipt) = open_probe(&budget, &REAPER, input, output);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        futures::executor::block_on(output.write_all(b"pipe open")).unwrap();
+        let mut bytes = [0; 9];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"pipe open");
+
+        // No flush or close has happened. A pump waiting for more buffered
+        // bytes must leave the only shared slot available for unrelated work.
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        blocking::unblock(move || send.send(()).unwrap()).detach();
+        let result = receive.recv_timeout(Duration::from_secs(1));
+        drop((input, output));
+        settled(&budget, &REAPER, receipt);
+        assert_eq!(result, Ok(()), "the idle pump occupied the blocking slot");
+    }
+
+    #[tokio::test]
+    async fn stdio_idle_pump_releases_the_only_blocking_slot() {
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "stdio::tests::stdio_cooperative_pump_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("ACP_COOPERATIVE_PUMP_CHILD", "1")
+            .env("BLOCKING_MAX_THREADS", "1")
+            .kill_on_drop(true);
+        let result = tokio::time::timeout(Duration::from_secs(8), child.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "child failure: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 
     #[tokio::test]
@@ -1255,7 +1317,7 @@ mod tests {
         let mut failed = input.owner.take().unwrap();
         // Panic AFTER the real poll_stop has closed its outer endpoint and
         // observed Pending on the real, physically blocked IO worker.
-        failed.node.panic_after_pending = true;
+        failed.node_mut().panic_after_pending = true;
         PANIC_REAPER.push(failed);
         PANIC_REAPER.push(output.owner.take().unwrap());
         until(|| {
@@ -1269,8 +1331,8 @@ mod tests {
         );
         assert_eq!(receipt.status().failed_directions, 1);
         assert_eq!(receipt.status().pending_directions, 1);
-        // The production recovery path requeues the SAME Unblock after its
-        // pending poll panicked; no reconstruction/new join owner is needed.
+        // The production recovery path requeues the same pipe after its
+        // pending poll panicked; no reconstruction/new worker is needed.
         PANIC_REAPER.retry(&receipt);
         until(|| receipt.status().failed_directions == 0);
         assert_eq!(receipt.status().pending_directions, 1);
@@ -1347,6 +1409,8 @@ mod tests {
         let pending = receipt.status().pending_directions;
         // Always physically release only our own real blocked UnixStream and
         // wait for its actual fd EOF before reporting the ownership failure.
+        // Darwin rejects timeout setup on a socket whose peer has closed.
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         peer.write_all(b"x").unwrap();
         peer.shutdown(std::net::Shutdown::Write).unwrap();
         if pending != 0 {
@@ -1358,9 +1422,10 @@ mod tests {
             .build()
             .unwrap();
         let _ = runtime.block_on(OUTER.shutdown_until(receipt.generation(), receipt.deadline()));
-        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let eof = peer.read(&mut byte);
-        eprintln!("outer_panic_partial retained_bytes={retained} pending_directions={pending} actual_fd_read={eof:?}");
+        eprintln!(
+            "outer_panic_partial retained_bytes={retained} pending_directions={pending} actual_fd_read={eof:?}"
+        );
         assert_eq!(
             eof.unwrap(),
             0,
@@ -1375,6 +1440,96 @@ mod tests {
         assert_eq!(pending, 1, "thread panic is not actual input completion");
         assert_eq!(budget.snapshot().bytes, 0);
     }
+    #[test]
+    fn stdio_outer_panic_late_output_drains_accepted_bytes_while_input_stays_paid() {
+        static OUTER: Reaper = Reaper::new();
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        let budget = ContentBudget::new(4, owner_bytes() * 2 + Receipt::bytes());
+        let (mut input, mut input_peer) = pair(3, false);
+        if let StdioIo::Probe(probe) = &mut input {
+            probe.entered = Some(&ENTERED);
+        }
+        let (mut output, mut output_peer) = pair(3, false);
+        let StdioIo::Probe(probe) = &mut output else {
+            unreachable!();
+        };
+        // Fill the actual socket so accepted output cannot physically finish
+        // until the peer reads. No timer or fabricated writer completion.
+        let filler = [0xee; 4096];
+        probe.stream.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        loop {
+            match probe.stream.write(&filler) {
+                Ok(count) => filled += count,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) => panic!("failed to fill real output socket: {err}"),
+            }
+        }
+        assert!(filled > 0);
+        probe.stream.set_nonblocking(false).unwrap();
+
+        let (mut input, mut output, receipt) = open_probe(&budget, &OUTER, input, output);
+        let mut byte = [0; 1];
+        let mut context = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(Pin::new(&mut input)
+            .poll_read(&mut context, &mut byte)
+            .is_pending());
+        until(|| ENTERED.load(Ordering::Acquire));
+        let payload = b"accepted before actual observer failure";
+        futures::executor::block_on(output.write_all(payload)).unwrap();
+        OUTER
+            .panic_outer_after_pending
+            .store(true, Ordering::Release);
+        drop(input);
+        until(|| {
+            OUTER
+                .queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .handle
+                .as_ref()
+                .unwrap()
+                .is_finished()
+        });
+        output_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        drop(output);
+        assert_eq!(
+            budget.snapshot().bytes,
+            owner_bytes() * 2 + Receipt::bytes()
+        );
+        assert_eq!(receipt.status().pending_directions, 2);
+        let mut observed = Vec::new();
+        output_peer.read_to_end(&mut observed).unwrap();
+        assert!(observed[..filled].iter().all(|byte| *byte == 0xee));
+        assert_eq!(&observed[filled..], payload);
+        until(|| receipt.status().pending_directions == 1);
+        assert!(receipt.status().pending_input);
+        assert_eq!(budget.snapshot().bytes, owner_bytes() + Receipt::bytes());
+
+        input_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        input_peer.write_all(b"x").unwrap();
+        input_peer.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(input_peer.read(&mut byte).unwrap(), 0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(!runtime.block_on(OUTER.shutdown_until(receipt.generation(), receipt.deadline())));
+        let status = receipt.status();
+        assert_eq!(status.pending_directions, 0);
+        assert_eq!(status.failed_directions, 0);
+        assert!(status.retirement_thread_failed);
+        assert!(!status.retirement_thread_joined);
+        assert!(!status.confirmed());
+        assert_eq!(budget.snapshot().bytes, Receipt::bytes());
+        drop(receipt);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stdio_concurrent_shutdown_waits_for_the_actual_join_window() {
         static SERVICE: Reaper = Reaper::new();

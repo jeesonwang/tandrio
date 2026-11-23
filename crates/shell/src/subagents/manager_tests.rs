@@ -1805,7 +1805,7 @@ async fn fork_deep_tree_rekeys_native_manager_and_submission_domains_per_path() 
             .iter()
             .enumerate()
         {
-            let (records, _) = read_fork_records(parent_path, &None).unwrap();
+            let (records, _) = read_fork_records(parent_path, &None, None).unwrap();
             let record = records.values().next().unwrap();
             assert!(valid_agent_id(&record.snapshot.agent_id));
             assert_ne!(record.snapshot.agent_id, agent_id);
@@ -1923,7 +1923,7 @@ async fn fork_keeps_interrupted_child_metadata_without_inventing_native_history(
         )
         .await
         .unwrap();
-    let (records, _) = read_fork_records(&branch.path, &None).unwrap();
+    let (records, _) = read_fork_records(&branch.path, &None, None).unwrap();
     assert_eq!(records.len(), 1);
     let copied = records.values().next().unwrap();
     assert_eq!(copied.snapshot.status, SubagentStatus::Interrupted);
@@ -2263,6 +2263,13 @@ async fn associations_include_complete_tree_with_duplicate_native_and_manager_id
             },
         };
         store.write_record(&record).unwrap();
+        if depth == 1 {
+            let mut sibling = record.clone();
+            sibling.snapshot.agent_id = "cccc".into();
+            sibling.snapshot.session_path = None;
+            sibling.snapshot.task_line = Some("s".repeat(128 * 1024));
+            store.write_record(&sibling).unwrap();
+        }
         parent = path;
     }
     let tree = fixture
@@ -2272,13 +2279,66 @@ async fn associations_include_complete_tree_with_duplicate_native_and_manager_id
         .unwrap();
     assert_eq!(
         tree.entries.len(),
-        2,
-        "child and grandchild must both be exported"
+        3,
+        "child, sibling and grandchild must all be exported"
     );
     assert!(tree
         .entries
         .iter()
         .all(|e| !e.cancellable && e.history_only));
+    // Discovery pays for the whole tree. Each legacy transcript then has
+    // room for its own checked sidecar and history, including their guards.
+    let replay_budget = protocol::ContentBudget::new(1000, 1024 * 1024);
+    for child in tree.entries.iter().filter(|a| a.agent_id == agent_id) {
+        let (items, hold) = fixture
+            .manager
+            .replay_association_transcript(child, &replay_budget)
+            .expect("one legacy transcript fits without rereading sibling metadata");
+        let expected = child.snapshot.task_line.as_deref().unwrap();
+        assert!(items.iter().any(|item| matches!(
+            item, ConversationItem::User(user) if user.content == format!("history {expected}")
+        )));
+        assert!(hold.belongs_to(&replay_budget));
+        drop(hold);
+        assert_eq!(replay_budget.snapshot().bytes, 0);
+    }
+    let parent = fixture.handle.session_path();
+    let child = tree
+        .entries
+        .iter()
+        .find(|a| a.agent_id == agent_id && a.parent_history_path == parent)
+        .unwrap();
+    assert!(
+        matches!(
+            fixture
+                .manager
+                .association_transcript(child, &replay_budget),
+            Err(SubagentError::Persistence(_))
+        ),
+        "standalone validation still covers all siblings"
+    );
+    let mut alias = child.clone();
+    alias.agent_id.make_ascii_uppercase();
+    assert!(matches!(
+        fixture
+            .manager
+            .replay_association_transcript(&alias, &replay_budget),
+        Err(SubagentError::NotFound)
+    ));
+    let store = &fixture.manager.shared.store;
+    let mut record = store.read_record(agent_id).unwrap();
+    record.parent_session_id = "changed-parent".into();
+    store.write_record(&record).unwrap();
+    assert!(
+        matches!(
+            fixture
+                .manager
+                .replay_association_transcript(child, &replay_budget),
+            Err(SubagentError::Persistence(_))
+        ),
+        "replay rechecks current selected sidecar ownership"
+    );
+    assert_eq!(replay_budget.snapshot().bytes, 0);
     fixture.stop().await;
 }
 
@@ -2942,12 +3002,19 @@ async fn accepted_source_keeps_paid_presentation_after_live_metadata_grows() {
     let source = workspace
         .take(1, crate::session::event_payload_bytes(&terminal))
         .unwrap();
+    let mut failure = None;
     fixture
         .manager
         .shared
         .parent
         .events
-        .send_prepaid(terminal, workspace.clone(), source, accepted_source)
+        .send_prepaid(
+            terminal,
+            workspace.clone(),
+            source,
+            accepted_source,
+            &mut failure,
+        )
         .unwrap();
     assert!(matches!(
         events.recv().await,

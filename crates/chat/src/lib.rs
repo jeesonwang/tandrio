@@ -42,7 +42,7 @@ pub use compact::{
     prepare_compact_history_excluding, prepare_lossy_history, select_working_tail,
     CompactAssembleError, CompactAssembleOptions, CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
-pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
+pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle, RouteUsageAdmission};
 pub use images::{image_dir_for, SessionImageStore, StagedImages};
 pub use lease::{
     arm_writer_pause_for_test, session_write_lock_path, SessionWriteLease, WriterPause,
@@ -53,7 +53,10 @@ pub use persist::{
     append_route_item, ensure_private_session_dir, history_writer_scratch_bytes,
     remove_session_artifacts, rewind_history_path, session_artifact_paths, validate_jsonl_items,
 };
-pub use projection::{projection_path, projection_replay_bound, ProjectionJournal};
+pub use projection::{
+    projection_path, projection_replay_bound, ProjectionAssociationLookup,
+    ProjectionAssociationSnapshot, ProjectionJournal, PACKED_TERMINAL_CODEC,
+};
 pub use protocol::UsageCompleteness;
 pub use session_id::{
     create_session, create_session_file, cwd_hash, format_time_ago, latest_session_path,

@@ -897,8 +897,10 @@ pub async fn completed_process(failed: bool) {
 pub async fn long_waiting_process_outlives_control_rpc_timeout() {
     use tokio::io::AsyncWriteExt;
 
-    let mut limits = ServerLimits::default();
-    limits.short_rpc = Duration::from_millis(250);
+    let limits = ServerLimits {
+        short_rpc: Duration::from_millis(250),
+        ..ServerLimits::default()
+    };
     let mut scene = Scene::start_with_limits(
         true,
         vec![

@@ -245,6 +245,14 @@ impl std::fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
+// Synchronous boundaries box this error to keep their Result small. Moving the
+// original value back preserves the complete owner and all write/privacy flags.
+impl From<Box<BackendError>> for BackendError {
+    fn from(error: Box<BackendError>) -> Self {
+        *error
+    }
+}
+
 #[async_trait]
 pub trait FileBackend: Send + Sync {
     /// File authority that shares one in-process path lock. Native disk is `"native"`.
@@ -325,4 +333,54 @@ pub fn is_image_signature(input: &[u8]) -> bool {
         || input.starts_with(b"GIF87a")
         || input.starts_with(b"GIF89a")
         || (input.len() >= 12 && input.starts_with(b"RIFF") && &input[8..12] == b"WEBP")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackendError, BackendErrorKind, BackendResult, ExecutionOwner};
+
+    async fn caller(result: Result<(), Box<BackendError>>) -> BackendResult<()> {
+        result?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn boxed_error_preserves_public_fields_and_write_state() {
+        let owner = ExecutionOwner {
+            session_id: "session".into(),
+            executor_id: Some("executor".into()),
+            turn_id: Some("turn".into()),
+        };
+        let mut error = BackendError::commit_unknown("operation", owner.clone(), "private detail")
+            .with_untrusted_detail()
+            .with_quarantine_recorded();
+        // Downstream callers can still assign the original public field types.
+        error.kind = BackendErrorKind::CommitUnknown;
+        error.message = String::from("private detail");
+        error.operation_id = Some(String::from("operation"));
+        error.owner = Some(owner.clone());
+        let expected = error.clone();
+        let error = caller(Err(Box::new(error))).await.unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(error.owner, Some(owner));
+        assert_eq!(error.operation_id.as_deref(), Some("operation"));
+        assert!(error.quarantine_recorded());
+        assert!(!error.proved_unstarted());
+        assert!(!error.user_message().contains("private detail"));
+        assert!(error.to_string().contains("private detail"));
+    }
+
+    #[tokio::test]
+    async fn boxed_cancel_preserves_proved_unstarted() {
+        for error in [
+            BackendError::cancelled_before_start(),
+            BackendError::cancelled(),
+        ] {
+            let expected = error.clone();
+            let error = caller(Err(Box::new(error))).await.unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(error.proved_unstarted(), expected.proved_unstarted());
+            assert!(!error.quarantine_recorded());
+        }
+    }
 }

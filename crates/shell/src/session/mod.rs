@@ -31,6 +31,8 @@ pub mod turn;
 
 pub use changes::{ChangesError, ChangesLedger};
 pub use client_prompt::ClientSubmission;
+#[cfg(feature = "test-local-accepted")]
+pub use commands::LocalAcceptedSnapshot;
 pub use commands::{
     merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
     NoticeCallback, PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
@@ -49,9 +51,9 @@ pub use compact_policy::CompactPolicy;
 pub(crate) use events::WeakSessionEventSender;
 pub use events::{
     session_event_channel, CompactionSummaryOp, CompactionTerminal, EventDeliveryPolicy,
-    EventWriteToken, OutputBarrierReceipt, QueuedKind, QueuedPromptView, SessionEvent,
-    SessionEventReceiver, SessionEventSender, SessionOperation, SessionSendError, StopCause,
-    SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
+    EventWriteToken, OutputBarrierReceipt, QueuedKind, QueuedPromptView, RouteUsageOrigin,
+    SessionEvent, SessionEventReceiver, SessionEventSender, SessionOperation, SessionSendError,
+    StopCause, SubagentWriteReceipt, SubagentWriteStatus, SubscribeError,
 };
 pub use handle::{
     ActorExitProbe, ClientPromptReceipts, SessionHandle, SubmittedOperation, SubmittedPrompt,
@@ -637,10 +639,15 @@ impl TurnCtx {
     }
 
     pub(crate) async fn emit_usage(&self) {
-        let Ok(items) = self.chat.model_context_items().await else {
-            return;
-        };
-        let Ok(ledger) = self.chat.usage_snapshot().await else {
+        self.emit_usage_with_route_origin(false, &mut None).await;
+    }
+
+    pub(crate) async fn emit_usage_with_route_origin(
+        &self,
+        route_committed: bool,
+        reservation: &mut Option<events::RouteOutboxReservation>,
+    ) {
+        let Ok((items, ledger)) = self.chat.model_context_usage_snapshot().await else {
             return;
         };
         let context = crate::skill_extension_context(&self.extensions.skills());
@@ -649,11 +656,36 @@ impl TurnCtx {
         // The window is the sampler the session is executing on. Sending it
         // with used lets a subscriber that missed the startup announce pair them,
         // and a changed window stays unpublished until this fresh used value.
-        let _ = self.events.send(SessionEvent::ModelWindows {
-            context_window: self.sampler.context_window(),
+        let context_window = self.sampler.context_window();
+        let route_committed = route_committed && {
+            let sampler_model = self.sampler.model();
+            // A live presentation slot is optional. A successful sampler
+            // route commit remains authoritative when no slot is installed.
+            self.live_route.as_ref().is_none_or(|slot| {
+                let live = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                live.model_id == sampler_model && live.endpoint.model == sampler_model
+            })
+        };
+        let window = SessionEvent::ModelWindows {
+            context_window,
             max_completion_tokens: self.sampler.max_completion_tokens(),
-        });
-        let _ = self.events.send(SessionEvent::Usage { used_tokens: used });
+        };
+        let usage = SessionEvent::Usage { used_tokens: used };
+        if route_committed {
+            let _ = self.events.send_route_reserved(
+                window,
+                Some(RouteUsageOrigin::Window),
+                reservation,
+            );
+            let _ = self.events.send_route_reserved(
+                usage,
+                Some(RouteUsageOrigin::Usage { context_window }),
+                reservation,
+            );
+        } else {
+            let _ = self.events.send_route_reserved(window, None, reservation);
+            let _ = self.events.send_route_reserved(usage, None, reservation);
+        }
     }
 }
 
@@ -812,10 +844,20 @@ impl ExtensionOps {
     }
 
     pub fn release_skills_reload(&self) {
+        let _guard = self.inner.skills_reload_lock.lock().expect("skills reload");
         self.inner
             .skills_reload_released
             .store(true, Ordering::SeqCst);
         self.inner.skills_reload_cv.notify_all();
+    }
+
+    #[cfg(feature = "test-local-accepted")]
+    #[doc(hidden)]
+    pub fn pause_skills_reload_for_test(&self) {
+        self.inner
+            .skills_reload_released
+            .store(false, Ordering::SeqCst);
+        self.inner.hang_skills_reload.store(true, Ordering::SeqCst);
     }
 
     pub fn skills_reload_started(&self) -> u64 {

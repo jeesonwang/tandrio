@@ -178,6 +178,15 @@ impl SubagentControl for SubagentControlSlot {
         self.bound()?.association_transcript(association, budget)
     }
 
+    fn replay_association_transcript(
+        &self,
+        association: &tools::SubagentAssociation,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> Result<(Vec<ConversationItem>, protocol::ContentReservation), SubagentError> {
+        self.bound()?
+            .replay_association_transcript(association, budget)
+    }
+
     fn read_transcript(&self, id: &str) -> Result<Vec<ConversationItem>, SubagentError> {
         self.bound()?.read_transcript(id)
     }

@@ -243,9 +243,8 @@ async fn form_url_and_followup_lifecycle() {
     assert_eq!(empty_caps.elicitation_requests, 0);
     assert_eq!(empty_caps.pending_prompt_leases, 0);
     assert!(!empty_caps.side_effect);
-    assert_eq!(
+    assert!(
         empty_caps.next_text.contains("continued"),
-        true,
         "{}",
         empty_caps.next_text
     );

@@ -244,7 +244,7 @@ async fn exercise(version: ProtocolFlavor) {
 
     assert_eq!(
         gateway.content_bytes(),
-        0,
+        gateway.writer_idle_bytes(),
         "initial RPCs leave no content owner"
     );
     let session = gateway.open_session().await;
@@ -252,7 +252,7 @@ async fn exercise(version: ProtocolFlavor) {
     assert_eq!(gateway.session_count(), 1);
     assert_eq!(gateway.pending_reverse_requests(), 0);
     assert!(
-        gateway.content_bytes() >= 32768 + 2048,
+        gateway.content_bytes() >= gateway.writer_idle_bytes() + 32768 + 2048,
         "the live root owns its prepaid journal scanner independently of the outbox"
     );
 
@@ -366,7 +366,7 @@ async fn exercise(version: ProtocolFlavor) {
     gateway.collect().await;
     assert_eq!(
         gateway.content_bytes(),
-        0,
+        gateway.writer_idle_bytes(),
         "actual closed root releases its scanner"
     );
 }
@@ -805,9 +805,11 @@ async fn permission_lease_cancels_inflight_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inbound_admission_counts_serialized_bytes() {
-    let mut limits = ServerLimits::default();
-    limits.outbound_bytes = 6 * 1024;
-    limits.outbound_reserved_bytes = 512;
+    let limits = ServerLimits {
+        outbound_bytes: 6 * 1024,
+        outbound_reserved_bytes: 512,
+        ..ServerLimits::default()
+    };
     let mut gateway = AcpTestRig::start_with(ProtocolFlavor::V2, limits).await;
     let init = gateway.initialize().await;
     assert!(init.get("result").is_some(), "{init}");
@@ -1276,8 +1278,10 @@ fn count_method(value: &Value, method: &str) -> usize {
 }
 
 async fn assert_frame_limit_and_utf8() {
-    let mut limits = ServerLimits::default();
-    limits.frame_bytes = 48;
+    let limits = ServerLimits {
+        frame_bytes: 48,
+        ..ServerLimits::default()
+    };
     let mut gateway = AcpTestRig::start_with(ProtocolFlavor::V2, limits).await;
     let oversized = gateway
         .call(

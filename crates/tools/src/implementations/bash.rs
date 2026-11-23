@@ -329,7 +329,7 @@ fn spawn_waiter(
 fn announce_terminal(
     ctx: &ToolContext,
     handle: &Arc<dyn CommandHandle>,
-) -> crate::BackendResult<()> {
+) -> Result<(), Box<crate::BackendError>> {
     if let (Some(observer), Some(id)) = (&ctx.terminal_observer, handle.terminal_label()) {
         handle.attach_presentation(observer.created(&id)?);
     }
@@ -568,7 +568,7 @@ impl Tool for BashTool {
                 spawned.request_kill();
                 let _ = spawned.kill().await;
                 let _ = spawned.release().await;
-                return spawn_failed(summary, err);
+                return spawn_failed(summary, *err);
             }
             if let Some(block_ms) = block_ms {
                 // Grace keeps wait() pending after cancel or timeout; those arms
@@ -644,7 +644,7 @@ impl Tool for BashTool {
             handle.request_kill();
             let _ = handle.kill().await;
             let _ = handle.release().await;
-            return spawn_failed(summary, err);
+            return spawn_failed(summary, *err);
         }
         let output = live.unwrap_or_else(|| Arc::new(Mutex::new(String::new())));
         self.register_background(&args.command, summary, handle, output)

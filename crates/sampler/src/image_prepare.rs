@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use protocol::{
@@ -73,11 +73,31 @@ pub(crate) fn request_has_images(request: &ConversationRequest) -> bool {
 }
 
 pub(crate) fn reject_encoded_body(body: &serde_json::Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec(body).map_err(|err| err.to_string())?;
-    if bytes.len() > MAX_IMAGE_REQUEST_JSON_BYTES {
+    let mut counter = JsonByteCount::default();
+    serde_json::to_writer(&mut counter, body).map_err(|err| err.to_string())?;
+    if counter.bytes > MAX_IMAGE_REQUEST_JSON_BYTES {
         return Err(IMAGE_REQUEST_TOO_LARGE.to_string());
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct JsonByteCount {
+    bytes: usize,
+}
+
+impl Write for JsonByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::other("serialized JSON length exceeds usize"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 enum LoadedImage {
@@ -605,6 +625,60 @@ mod tests {
         assert!(url.starts_with("data:image/png;base64,"));
         let decoded = protocol::decode_data_url(url).unwrap();
         assert_eq!(decoded, tiny_png());
+    }
+
+    #[test]
+    fn encoded_json_count_matches_serde_output() {
+        let mut nested = serde_json::json!({"leaf": [null, true, -42, 1.5]});
+        for _ in 0..64 {
+            nested = serde_json::json!([nested]);
+        }
+        let values = [
+            serde_json::json!("plain ASCII"),
+            serde_json::json!("中文 🦀 café"),
+            serde_json::json!("quote: \" slash: \\ newline:\n tab:\t control:\u{0001}"),
+            serde_json::json!({"array": [null, true, false, 123, -5, 2.5], "empty": {}}),
+            nested,
+        ];
+        for value in values {
+            let mut counter = super::JsonByteCount::default();
+            serde_json::to_writer(&mut counter, &value).unwrap();
+            assert_eq!(counter.bytes, serde_json::to_vec(&value).unwrap().len());
+            assert_eq!(super::reject_encoded_body(&value), Ok(()));
+        }
+    }
+
+    #[test]
+    fn encoded_json_limit_accepts_exactly_the_limit_and_rejects_one_byte_more() {
+        let value = serde_json::Value::String("a".repeat(super::MAX_IMAGE_REQUEST_JSON_BYTES - 2));
+        assert_eq!(
+            serde_json::to_vec(&value).unwrap().len(),
+            super::MAX_IMAGE_REQUEST_JSON_BYTES
+        );
+        assert_eq!(super::reject_encoded_body(&value), Ok(()));
+
+        let value = serde_json::Value::String("a".repeat(super::MAX_IMAGE_REQUEST_JSON_BYTES - 1));
+        assert_eq!(
+            serde_json::to_vec(&value).unwrap().len(),
+            super::MAX_IMAGE_REQUEST_JSON_BYTES + 1
+        );
+        assert_eq!(
+            super::reject_encoded_body(&value).unwrap_err(),
+            super::IMAGE_REQUEST_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn encoded_json_counter_rejects_usize_overflow() {
+        use std::io::Write;
+
+        let mut counter = super::JsonByteCount {
+            bytes: usize::MAX - 1,
+        };
+        assert_eq!(counter.write(b"a").unwrap(), 1);
+        assert_eq!(counter.bytes, usize::MAX);
+        assert!(counter.write(b"b").is_err());
+        assert_eq!(counter.bytes, usize::MAX);
     }
 
     #[test]

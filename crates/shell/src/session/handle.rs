@@ -532,6 +532,56 @@ impl SessionHandle {
             .collect()
     }
 
+    #[cfg(feature = "test-local-accepted")]
+    pub async fn inspect_local_accepted(&self) -> Result<super::LocalAcceptedSnapshot, String> {
+        self.inspect_local_accepted_with_exit(None).await
+    }
+
+    #[cfg(feature = "test-local-accepted")]
+    pub async fn inspect_local_accepted_with_exit(
+        &self,
+        exit_probe: Option<oneshot::Sender<()>>,
+    ) -> Result<super::LocalAcceptedSnapshot, String> {
+        let (respond_to, response) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::InspectLocalAccepted {
+                respond_to,
+                exit_probe,
+                finish_pause: None,
+            })
+            .map_err(|_| "session actor closed".to_owned())?;
+        response
+            .await
+            .map_err(|_| "session actor dropped probe".to_owned())
+    }
+
+    #[cfg(feature = "test-local-accepted")]
+    pub async fn pause_local_finish_for_test(
+        &self,
+        prompt_id: String,
+        before_text: bool,
+    ) -> Result<(oneshot::Receiver<bool>, std::sync::mpsc::Sender<()>), String> {
+        let (reached, signal) = oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let (respond_to, response) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::InspectLocalAccepted {
+                respond_to,
+                exit_probe: None,
+                finish_pause: Some(super::commands::LocalFinishPause {
+                    prompt_id,
+                    before_text,
+                    reached,
+                    resume: std::sync::Mutex::new(wait),
+                }),
+            })
+            .map_err(|_| "session actor closed".to_owned())?;
+        response
+            .await
+            .map_err(|_| "session actor dropped probe".to_owned())?;
+        Ok((signal, resume))
+    }
+
     pub fn actor_exit_probe(&self) -> ActorExitProbe {
         ActorExitProbe {
             cmd_tx: self.cmd_tx.clone(),
@@ -619,7 +669,10 @@ impl SessionHandle {
                 ..
             } = error.0
             {
-                submission.reclaim();
+                let rejection = submission.reject();
+                if rejection == chat::PromptInsertError::NotInsertedCleanupUnconfirmed {
+                    return Err(rejection.to_string());
+                }
             }
             return Err("session actor closed".to_string());
         }
@@ -647,7 +700,10 @@ impl SessionHandle {
                 ..
             } = error.0
             {
-                submission.reclaim();
+                let rejection = submission.reject();
+                if rejection == chat::PromptInsertError::NotInsertedCleanupUnconfirmed {
+                    return Err(rejection.to_string());
+                }
             }
             return Err("session actor closed".to_string());
         }
@@ -1320,7 +1376,10 @@ impl SessionHandle {
                 client_submission, ..
             } = error.0
             {
-                client_submission.reclaim();
+                let rejection = client_submission.reject();
+                if rejection == chat::PromptInsertError::NotInsertedCleanupUnconfirmed {
+                    return Err(rejection.to_string());
+                }
             }
             return Err("session actor closed".to_string());
         }

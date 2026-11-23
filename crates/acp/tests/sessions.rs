@@ -48,7 +48,7 @@ async fn remote_workspace_new_list_resume_never_canonicalizes_local_cwd_or_cross
         .await;
     let id = created["result"]["sessionId"]
         .as_str()
-        .expect(&created.to_string())
+        .unwrap_or_else(|| panic!("{created}"))
         .to_string();
     let listed = rig.call("session/list", json!({"cwd":cwd})).await;
     assert_eq!(listed["result"]["sessions"][0]["sessionId"], id, "{listed}");
@@ -278,7 +278,7 @@ async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
     .unwrap();
     assert!(rig.outbox_queued_bytes() > 0);
     assert!(
-        rig.content_bytes() > 0,
+        rig.content_bytes() > rig.writer_idle_bytes(),
         "barrier timeout does not prove the source content was flushed or discarded"
     );
     let failed = tokio::time::timeout(std::time::Duration::from_secs(2), cell.close())
@@ -286,7 +286,7 @@ async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
         .expect("close must return a bounded diagnostic")
         .expect_err("unconfirmed writer must keep its source guards");
     assert!(failed.message.contains("not confirmed"));
-    assert!(rig.content_bytes() > 0);
+    assert!(rig.content_bytes() > rig.writer_idle_bytes());
     assert!(
         rig.session_count() > 0,
         "unknown shutdown retains the resident slot"
@@ -296,7 +296,7 @@ async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
         .await;
     let first_ticket = rig.response_ticket(&first_close).await;
     assert!(rig.gateway_ticket_flush(first_ticket).is_none());
-    assert!(rig.content_bytes() > 0);
+    assert!(rig.content_bytes() > rig.writer_idle_bytes());
     rig.gate().resume();
     let first = rig.wait_id(&first_close).await;
     assert!(
@@ -313,6 +313,7 @@ async fn idle_v1_barrier_timeout_retains_source_until_actual_writer_receipt() {
     );
     let closed_connection = rig.wait_id("post-close-connection-shutdown").await;
     assert_eq!(closed_connection["error"]["message"], "connection closed");
+    rig.join_agent().await;
     assert_eq!(rig.content_bytes(), 0);
 }
 
@@ -498,14 +499,14 @@ async fn new_load_resume_already_own_the_only_event_receiver_and_close_drops_que
             client_submission: None,
         });
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            while rig.queued_bytes() == 0 || rig.content_bytes() == 0 {
+            while rig.queued_bytes() == 0 || rig.content_bytes() <= rig.writer_idle_bytes() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
         assert!(
-            rig.content_bytes() > 0,
+            rig.content_bytes() > rig.writer_idle_bytes(),
             "queued idle event must retain its content until writer receipt"
         );
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), receipt)
@@ -573,7 +574,7 @@ async fn new_load_resume_already_own_the_only_event_receiver_and_close_drops_que
         assert!(closed.get("result").is_some(), "{closed}");
         assert_eq!(
             rig.content_bytes(),
-            0,
+            rig.writer_idle_bytes(),
             "retained handle clone must not retain receiver content after close"
         );
     }

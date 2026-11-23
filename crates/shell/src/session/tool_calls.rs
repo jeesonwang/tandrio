@@ -91,7 +91,10 @@ struct TerminalEventObserver {
 }
 
 impl tools::TerminalObserver for TerminalEventObserver {
-    fn created(&self, terminal_id: &str) -> tools::BackendResult<tools::TerminalPresentation> {
+    fn created(
+        &self,
+        terminal_id: &str,
+    ) -> Result<tools::TerminalPresentation, Box<tools::BackendError>> {
         // The receipt and watch state outlive both the tool future and a
         // temporarily blocked consumer, so reserve their metadata up front.
         let bytes = tools::diagnostic_raw_watch_metadata_bytes::<
@@ -1509,6 +1512,212 @@ async fn push_tool_result(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_retries_the_exact_block_and_holds_credit_until_written() {
+        use std::task::Poll;
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 32768);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            events: sender.clone(),
+            call_id: "retry-call".into(),
+            name: "bash".into(),
+            cancel: CancellationToken::new(),
+            _hold: Some(budget.try_reserve(0, 128).unwrap()),
+            stop_on_unfit: false,
+        };
+        let text = String::from("retry block");
+        let bytes = b"retry block".to_vec();
+        let text_identity = text.as_ptr();
+        let bytes_identity = bytes.as_ptr();
+        let current = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, current.max_bytes - current.bytes)
+            .unwrap();
+        let full = budget.snapshot();
+        let mut send = observer.send(tools::ToolOutputDelta {
+            text,
+            bytes: Some(bytes),
+        });
+        let started = tokio::time::Instant::now();
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(budget.snapshot(), full);
+        assert!(!observer.cancel.is_cancelled());
+        assert!(!sender.budget_failed());
+        assert!(receiver.try_recv().is_err());
+        drop(pressure);
+        // The current implementation sleeps for five milliseconds even when
+        // capacity is returned immediately after the failed attempt.  Poll
+        // explicitly so the runtime cannot auto-advance to the timer.
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_millis(4)).await;
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(receiver.try_recv().is_err());
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(5));
+        // Poll exactly once at the fifth millisecond. Awaiting `send` here
+        // would allow a paused runtime to auto-advance to a later deadline.
+        std::future::poll_fn(|cx| {
+            assert!(matches!(send.as_mut().poll(cx), Poll::Ready(true)));
+            Poll::Ready(())
+        })
+        .await;
+        drop(send);
+        let held = budget.snapshot();
+        let crate::SessionEvent::ToolOutputBytes {
+            call_id,
+            name,
+            text,
+            bytes,
+        } = receiver.recv().await.unwrap()
+        else {
+            panic!("exact retry block");
+        };
+        assert_eq!(call_id, "retry-call");
+        assert_eq!(name, "bash");
+        assert_eq!(text.as_ptr(), text_identity);
+        assert_eq!(bytes.as_ptr(), bytes_identity);
+        assert_eq!(text, "retry block");
+        assert_eq!(bytes, b"retry block");
+        assert_eq!(budget.snapshot(), held, "dequeue is not Written");
+        drop((call_id, name, text, bytes));
+        assert_eq!(budget.snapshot(), held, "payload Drop is not Written");
+        let token = receiver.last_write_token().unwrap();
+        receiver.finish_write_token(token);
+        let released = budget.snapshot();
+        assert!(released.bytes < held.bytes);
+        receiver.finish_write_token(token);
+        assert_eq!(budget.snapshot(), released, "refund exactly once");
+        drop((receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_retry_can_be_cancelled_by_its_caller() {
+        use std::task::Poll;
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 32768);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let cancel = CancellationToken::new();
+        let observer = super::ReliableToolOutput {
+            events: sender.clone(),
+            call_id: "retry-cancel".into(),
+            name: "bash".into(),
+            cancel: cancel.clone(),
+            _hold: Some(budget.try_reserve(0, 128).unwrap()),
+            stop_on_unfit: false,
+        };
+        let current = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, current.max_bytes - current.bytes)
+            .unwrap();
+        let mut send = observer.send(tools::ToolOutputDelta {
+            text: "pending".into(),
+            bytes: Some(b"pending".to_vec()),
+        });
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        // The backend, not ReliableToolOutput itself, selects cancellation
+        // against this future and drops it on cancellation.
+        cancel.cancel();
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = &mut send => panic!("pending output completed before cancellation"),
+        }
+        drop(send);
+        drop(pressure);
+        tokio::time::advance(std::time::Duration::from_millis(5)).await;
+        assert!(receiver.try_recv().is_err());
+        assert!(!sender.budget_failed());
+        drop((receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_unfit_block_fails_without_retry() {
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 32768);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 32768,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            events: sender.clone(),
+            call_id: "unfit".into(),
+            name: "bash".into(),
+            cancel: CancellationToken::new(),
+            _hold: Some(budget.try_reserve(0, 128).unwrap()),
+            stop_on_unfit: true,
+        };
+        let started = tokio::time::Instant::now();
+        assert!(
+            !observer
+                .send(tools::ToolOutputDelta {
+                    text: "unfit".into(),
+                    bytes: None,
+                })
+                .await
+        );
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(observer.cancel.is_cancelled());
+        assert!(sender.budget_failed());
+        assert!(receiver.try_recv().is_err());
+        drop((receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};

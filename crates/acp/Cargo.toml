@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-local-accepted = ["agent-client-protocol/test-task-drop", "shell/test-local-accepted"]
+
 [dependencies]
 agent = { path = "../agent" }
 agent-client-protocol = { version = "=3.3.0", features = [
@@ -22,12 +25,15 @@ agent-client-protocol-schema = { version = "=1.11.0", default-features = false, 
     "unstable_session_fork",
     "unstable_subagents",
 ] }
+async-task = "4"
 async-trait = { workspace = true }
 base64 = { workspace = true }
+miniz_oxide = { version = "=0.8.9", default-features = false }
 blocking = "1"
 chat = { path = "../chat" }
 futures = { workspace = true }
 mcp = { path = "../mcp" }
+piper = "0.2"
 protocol = { path = "../protocol" }
 sampler = { path = "../sampler" }
 serde = { workspace = true }

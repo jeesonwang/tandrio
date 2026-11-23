@@ -159,7 +159,12 @@ enum PresentationProviderState {
     Unavailable,
     Ready(Arc<PresentationProvider>, ContentReservation),
 }
-type Estimate = dyn Fn(&SessionEvent, usize, Option<&EventPresentation>) -> EventProcessingEstimate
+type Estimate = dyn Fn(
+        &SessionEvent,
+        usize,
+        Option<&EventPresentation>,
+        Option<&PresentationSource>,
+    ) -> EventProcessingEstimate
     + Send
     + Sync;
 #[derive(Default)]
@@ -202,6 +207,15 @@ impl std::fmt::Debug for EventProcessingAdmission {
     }
 }
 impl EventProcessingAdmission {
+    /// Number of source claims still owned by a queue or consumer.
+    #[doc(hidden)]
+    pub fn pending_claims_for_test(&self) -> usize {
+        self.retained
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_claims
+    }
+
     pub fn new<F>(budget: Arc<ContentBudget>, estimate: F) -> Result<Arc<Self>, BudgetExceeded>
     where
         F: Fn(&SessionEvent, usize) -> EventProcessingEstimate + Send + Sync + 'static,
@@ -214,6 +228,26 @@ impl EventProcessingAdmission {
     ) -> Result<Arc<Self>, BudgetExceeded>
     where
         F: Fn(&SessionEvent, usize, Option<&EventPresentation>) -> EventProcessingEstimate
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self::new_with_presentation_source(budget, move |event, retained, presentation, _| {
+            estimate(event, retained, presentation)
+        })
+    }
+    /// Construct an estimator that can account for the frozen source before admission.
+    pub fn new_with_presentation_source<F>(
+        budget: Arc<ContentBudget>,
+        estimate: F,
+    ) -> Result<Arc<Self>, BudgetExceeded>
+    where
+        F: Fn(
+                &SessionEvent,
+                usize,
+                Option<&EventPresentation>,
+                Option<&PresentationSource>,
+            ) -> EventProcessingEstimate
             + Send
             + Sync
             + 'static,
@@ -387,7 +421,12 @@ impl EventProcessingAdmission {
     }
     pub(crate) fn queue_allocation_bytes(&self, event: &SessionEvent) -> usize {
         let retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
-        let estimate = (self.estimate)(event, retained.live.saturating_add(retained.pending), None);
+        let estimate = (self.estimate)(
+            event,
+            retained.live.saturating_add(retained.pending),
+            None,
+            None,
+        );
         if estimate.workspace_bytes == 0 && estimate.retained_growth == 0 {
             return 0;
         }
@@ -399,7 +438,7 @@ impl EventProcessingAdmission {
             )
     }
     pub(crate) fn terminal_bytes(&self, event: &SessionEvent) -> usize {
-        (self.estimate)(event, 0, None).workspace_bytes
+        (self.estimate)(event, 0, None, None).workspace_bytes
     }
     pub(crate) fn prepare_completion(
         &self,
@@ -412,7 +451,7 @@ impl EventProcessingAdmission {
             .saturating_add(COMPLETION_QUESTION_ID_BYTES);
         let sample = self.budget.try_reserve(0, source_bytes)?;
         let processing = completion_peak(prompt_id, |event| {
-            (self.estimate)(&event, 0, None).workspace_bytes
+            (self.estimate)(&event, 0, None, None).workspace_bytes
         });
         drop(sample);
         ContentWorkspace::reserve_with_items(
@@ -470,7 +509,7 @@ impl EventProcessingAdmission {
         } else {
             0
         };
-        self.prepare_fanout_with_failure(event, presentation, extra, 0)
+        self.prepare_fanout_with_failure(event, presentation, extra, 0, source)
     }
     fn prepare_fanout(
         self: &Arc<Self>,
@@ -479,7 +518,7 @@ impl EventProcessingAdmission {
         fanout_bytes: usize,
         storage_growth: usize,
     ) -> Result<Option<ProcessingClaim>, BudgetExceeded> {
-        self.prepare_fanout_with_failure(event, presentation, fanout_bytes, storage_growth)
+        self.prepare_fanout_with_failure(event, presentation, fanout_bytes, storage_growth, None)
             .map_err(|failure| failure.error)
     }
     fn prepare_fanout_with_failure(
@@ -488,12 +527,14 @@ impl EventProcessingAdmission {
         presentation: Option<Arc<EventPresentation>>,
         fanout_bytes: usize,
         storage_growth: usize,
+        source: Option<&PresentationSource>,
     ) -> Result<Option<ProcessingClaim>, SourceAdmissionFailure> {
         let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
         let mut estimate = (self.estimate)(
             event,
             retained.live.saturating_add(retained.pending),
             presentation.as_deref(),
+            source,
         );
         estimate.workspace_bytes = estimate.workspace_bytes.saturating_add(fanout_bytes);
         estimate.retained_growth = estimate.retained_growth.saturating_add(storage_growth);
@@ -828,6 +869,7 @@ impl ChildCompletionAdmission {
                 &self.wrap_chain(event, &presentation),
                 0,
                 Some(&presentation),
+                None,
             )
             .workspace_bytes
         });
@@ -859,7 +901,8 @@ impl ChildCompletionAdmission {
         workspace.ensure_available(sample_bytes)?;
         let sample_guard = workspace.take(0, sample_bytes)?;
         let sample = self.wrap_chain(event.clone(), presentation);
-        let processing = (self.processing.estimate)(&sample, 0, Some(presentation)).workspace_bytes;
+        let processing =
+            (self.processing.estimate)(&sample, 0, Some(presentation), None).workspace_bytes;
         drop((sample, sample_guard));
         Ok(processing
             .saturating_add(self.fanout_bytes(source_bytes, presentation))
@@ -1248,10 +1291,14 @@ mod tests {
             admission.clone(),
         ));
         let baseline = budget.snapshot().bytes;
+        let mut failure = None;
         let abandoned = tx
-            .prepare_event(SessionEvent::TextDelta {
-                text: "not committed".into(),
-            })
+            .prepare_event(
+                SessionEvent::TextDelta {
+                    text: "not committed".into(),
+                },
+                &mut failure,
+            )
             .unwrap();
         assert!(rx.try_recv().is_err());
         assert_eq!(admission.retained.lock().unwrap().pending, 32);
@@ -1259,15 +1306,19 @@ mod tests {
         assert_eq!(budget.snapshot().bytes, baseline);
         assert_eq!(admission.retained.lock().unwrap().pending, 0);
         let prepared = tx
-            .prepare_event(SessionEvent::TextDelta {
-                text: "committed".into(),
-            })
+            .prepare_event(
+                SessionEvent::TextDelta {
+                    text: "committed".into(),
+                },
+                &mut failure,
+            )
             .unwrap();
         let state = budget.snapshot();
         let pressure = budget
             .try_reserve(0, state.max_bytes - state.bytes)
             .unwrap();
-        prepared.send().unwrap();
+        prepared.send(&mut failure).unwrap();
+        assert!(failure.is_none());
         assert!(
             matches!(rx.recv().await, Some(SessionEvent::TextDelta { text }) if text == "committed")
         );
@@ -1561,8 +1612,9 @@ mod completion_tests {
             } else {
                 SessionEvent::DisplayStarted { id, kind, source }
             };
+            let mut failure = None;
             sender
-                .send_with_reservations(event, reservation.into_iter().collect())
+                .send_with_reservations(event, reservation.into_iter().collect(), &mut failure)
                 .unwrap();
             let event = rx.recv().await.unwrap();
             let source = match event {
@@ -1734,6 +1786,7 @@ mod completion_tests {
             });
             tx.prepare_completion("answer").unwrap().commit();
             assert!(tx.can_set_turn_generation("answer"));
+            let mut failure = None;
             let mut start = tx
                 .prepare_turn_start(
                     "answer",
@@ -1743,6 +1796,7 @@ mod completion_tests {
                         text: "answer".into(),
                         skill_name: None,
                     },
+                    &mut failure,
                 )
                 .unwrap();
             assert!(start.can_bind_start("answer", 21));
@@ -1754,7 +1808,7 @@ mod completion_tests {
             assert!(tx.set_turn_generation("answer", 21));
             assert!(start.bind_committed_start("answer", 21));
             start
-                .send()
+                .send(&mut failure)
                 .expect("the exact pre-reserved start remains publishable at full quota");
             assert!(matches!(
                 rx.recv().await,
@@ -1818,12 +1872,16 @@ mod completion_tests {
             (before.items, before.bytes),
             (before.max_items, before.max_bytes)
         );
+        let mut failure = None;
         let prepared = tx
-            .prepare_event(SessionEvent::PromptCompletedBeforeStart {
-                prompt_id: "queued".into(),
-                outcome: TurnOutcome::Cancelled,
-                report_idle: false,
-            })
+            .prepare_event(
+                SessionEvent::PromptCompletedBeforeStart {
+                    prompt_id: "queued".into(),
+                    outcome: TurnOutcome::Cancelled,
+                    report_idle: false,
+                },
+                &mut failure,
+            )
             .unwrap();
         assert!(
             !tx.set_turn_generation("queued", 12),

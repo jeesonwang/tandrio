@@ -139,7 +139,7 @@ fn scripted_handle_inner(
         sink: sink.clone(),
         subscriptions,
         runtime: runtime.clone(),
-        endpoint: Arc::new(Mutex::new(EndpointUpdate {
+        endpoint: Arc::new(Mutex::new(Arc::new(EndpointUpdate {
             base_url: "https://example.invalid/v1".into(),
             api_key: None,
             api_backend: protocol::ApiBackend::ChatCompletions,
@@ -156,9 +156,10 @@ fn scripted_handle_inner(
             models_inherit_request_config: false,
             include_stream_options: true,
             accepts_images: true,
-        })),
+        }))),
         windows_tx: windows_tx.clone(),
         external: crate::handle::SamplerExternal::one(),
+        submit_observer: Arc::new(Mutex::new(None)),
     };
     tokio::spawn(scripted_actor(
         cmd_rx,
@@ -194,7 +195,10 @@ async fn scripted_actor(
     let mut pending_cancels: HashSet<String> = HashSet::new();
 
     while let Some(cmd) = cmd_rx.recv().await {
-        match cmd {
+        match cmd.resolve_model_update() {
+            SamplerCommand::UpdateModel { .. } => {
+                unreachable!("model update is resolved before dispatch")
+            }
             SamplerCommand::Submit {
                 request_id,
                 request,
@@ -239,7 +243,12 @@ async fn scripted_actor(
                 pending_cancels.remove(&request_id);
             }
             SamplerCommand::DiscoveryFinished { .. } | SamplerCommand::GuardedReady { .. } => {}
-            SamplerCommand::UpdateEndpoint { update, ack, .. } => {
+            SamplerCommand::UpdateEndpoint {
+                update,
+                endpoint,
+                ack,
+                ..
+            } => {
                 if reject_endpoint_updates.load(Ordering::SeqCst) {
                     let _ = ack.send(Err("sampler channel closed".to_string()));
                     continue;
@@ -254,6 +263,7 @@ async fn scripted_actor(
                     update.context_window,
                     update.max_completion_tokens,
                 );
+                *crate::handle::lock_endpoint(&endpoint) = Arc::new(update);
                 let _ = ack.send(Ok(()));
             }
             SamplerCommand::Stop => {

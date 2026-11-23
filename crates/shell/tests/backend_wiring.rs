@@ -2955,13 +2955,15 @@ async fn workspace_scope_remote_policy_checks_logical_path_before_backend_read()
         discovery_files: files.clone(),
         commands: Arc::new(NativeCommandBackend::new()),
     };
-    let mut policy = SessionPolicy::default();
-    policy.policy = PermissionPolicy::compile(&[PermissionRule {
-        action: RuleAction::Deny,
-        tool: RuleTool::Read,
-        pattern: Some(secret.to_string_lossy().into_owned()),
-    }])
-    .unwrap();
+    let policy = SessionPolicy {
+        policy: PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Read,
+            pattern: Some(secret.to_string_lossy().into_owned()),
+        }])
+        .unwrap(),
+        ..SessionPolicy::default()
+    };
     let script = vec![
         sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
             request_id: String::new(),

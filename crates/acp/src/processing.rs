@@ -8,6 +8,12 @@ pub(crate) fn retained_json_bound(bytes: usize) -> usize {
     bytes.saturating_mul(6)
 }
 
+pub(crate) struct EstimateDependencies<'a> {
+    pub presentation: Option<&'a EventPresentation>,
+    pub source: Option<&'a shell::PresentationSource>,
+}
+
+#[cfg(test)]
 pub(crate) fn estimate(
     event: &SessionEvent,
     retained: usize,
@@ -17,6 +23,33 @@ pub(crate) fn estimate(
     cwd_bytes: usize,
     limit: usize,
 ) -> EventProcessingEstimate {
+    estimate_with_source(
+        event,
+        retained,
+        EstimateDependencies {
+            presentation,
+            source: None,
+        },
+        flavor,
+        native,
+        cwd_bytes,
+        limit,
+    )
+}
+
+pub(crate) fn estimate_with_source(
+    event: &SessionEvent,
+    retained: usize,
+    dependencies: EstimateDependencies<'_>,
+    flavor: ProtocolFlavor,
+    native: bool,
+    cwd_bytes: usize,
+    limit: usize,
+) -> EventProcessingEstimate {
+    let EstimateDependencies {
+        presentation,
+        source,
+    } = dependencies;
     let mut leaf = event;
     let mut depth = 0usize;
     while let SessionEvent::SubagentTranscript { event, .. } = leaf {
@@ -68,6 +101,21 @@ pub(crate) fn estimate(
             leaf,
             SessionEvent::ToolOutputDelta { .. } | SessionEvent::ToolOutputBytes { .. }
         );
+    // Only these root events are known at admission to copy an existing log
+    // as base64. Unidentified names, children and absent sources stay on the
+    // prior conservative estimate.
+    let known_root_terminal = terminal_snapshot
+        && !child
+        && source.is_some()
+        && match leaf {
+            SessionEvent::ToolOutputDelta { name, text, .. } => {
+                !text.is_empty() && crate::events::is_terminal_tool(name)
+            }
+            SessionEvent::ToolOutputBytes { name, bytes, .. } => {
+                !bytes.is_empty() && crate::events::is_terminal_tool(name)
+            }
+            _ => false,
+        };
     let direct = child
         && native
         && matches!(
@@ -96,6 +144,58 @@ pub(crate) fn estimate(
     };
     let mut field = event_allocation_bound(event, limit);
     let mut wire_field = crate::subagents::event_wire_bound(event, limit);
+    if known_root_terminal {
+        // The event carries one call ID, while two terminal updates also use
+        // the derived terminal ID. Each of three updates carries a session ID.
+        if let SessionEvent::ToolOutputDelta { call_id, .. }
+        | SessionEvent::ToolOutputBytes { call_id, .. } = leaf
+        {
+            let prefix = "agent-owned:".len();
+            field = field.saturating_add(
+                chat::projection_value_bound(call_id, limit)
+                    .saturating_add(prefix)
+                    .saturating_mul(2),
+            );
+            wire_field = wire_field.saturating_add(
+                chat::projection_wire_bound(call_id, limit)
+                    .saturating_add(prefix)
+                    .saturating_mul(2),
+            );
+        }
+        if let Some(source) = source {
+            let id = &source.display_source().owner.session_id;
+            field = field.saturating_add(chat::projection_value_bound(id, limit).saturating_mul(3));
+            wire_field =
+                wire_field.saturating_add(chat::projection_wire_bound(id, limit).saturating_mul(3));
+        }
+    }
+    if flavor == ProtocolFlavor::V2
+        && !child
+        && (known_root_terminal
+            || matches!(leaf, SessionEvent::PromptStarted { .. })
+            || matches!(
+                leaf,
+                SessionEvent::ToolFinished {
+                    display: Some(tools::ToolDisplayData::Execute(display)),
+                    ..
+                } if display.task_id.is_some()
+            ))
+    {
+        if let Some(source) = source {
+            // Journal rows retain both the frozen source and the turn ID.
+            // A queued event or a background task may outlive history_turn,
+            // so the current retained state alone cannot pay these copies.
+            let frozen = source.display_source();
+            let turn = frozen.owner.turn_id.as_deref().unwrap_or_default();
+            let rows = if known_root_terminal { 3 } else { 1 };
+            field = field.saturating_add(
+                chat::projection_value_bound(&(frozen, turn), limit).saturating_mul(rows),
+            );
+            wire_field = wire_field.saturating_add(
+                chat::projection_wire_bound(&(frozen, turn), limit).saturating_mul(rows),
+            );
+        }
+    }
     // Root completions do not repeat the business answer/question on wire.
     // A child completion additionally funds its existing bounded status/notice
     // fanout; the complete answer remains owned by the business reply/history.
@@ -127,7 +227,11 @@ pub(crate) fn estimate(
 
     // Open IDs, old generic text and the terminal snapshot may all come from
     // earlier sources. `retained` includes already accepted, unconsumed growth.
-    let existing_output = if generic_text
+    let existing_output = if known_root_terminal {
+        // Retained bytes include the old log and pending growth. Base64 has
+        // an upper bound of two bytes per input byte, plus final padding.
+        retained.saturating_mul(2).saturating_add(4)
+    } else if generic_text
         || terminal_snapshot
         || (!child
             && matches!(

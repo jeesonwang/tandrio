@@ -581,6 +581,6 @@ mod tests {
         let early = rx.recv_timeout(std::time::Duration::from_millis(750));
         drop(lock);
         worker.join().unwrap();
-        assert_eq!(early.expect("handoff lock must have a bounded wait"), true);
+        assert!(early.expect("handoff lock must have a bounded wait"));
     }
 }

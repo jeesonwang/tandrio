@@ -144,15 +144,79 @@ struct App {
     last_beat: Mutex<Instant>,
 }
 
+// Locally generated failures carry only fixed text and no operation state.
+// External failures retain their already-owned allocation and every internal flag.
+#[cfg(unix)]
+#[derive(Debug)]
+enum HelperBackendError {
+    Plain {
+        kind: BackendErrorKind,
+        message: &'static str,
+    },
+    Existing(Box<BackendError>),
+}
+
+#[cfg(unix)]
+impl HelperBackendError {
+    fn denied(message: &'static str) -> Self {
+        Self::Plain {
+            kind: BackendErrorKind::Denied,
+            message,
+        }
+    }
+
+    fn not_found(message: &'static str) -> Self {
+        Self::Plain {
+            kind: BackendErrorKind::NotFound,
+            message,
+        }
+    }
+
+    fn io(message: &'static str) -> Self {
+        Self::Plain {
+            kind: BackendErrorKind::Io,
+            message,
+        }
+    }
+
+    fn unsupported(message: &'static str) -> Self {
+        Self::Plain {
+            kind: BackendErrorKind::Unsupported,
+            message,
+        }
+    }
+
+    fn kind(&self) -> BackendErrorKind {
+        match self {
+            Self::Plain { kind, .. } => *kind,
+            Self::Existing(error) => error.kind(),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Plain { message, .. } => message.into(),
+            Self::Existing(error) => error.message,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<Box<BackendError>> for HelperBackendError {
+    fn from(error: Box<BackendError>) -> Self {
+        Self::Existing(error)
+    }
+}
+
 #[cfg(unix)]
 #[derive(Debug)]
 enum HelperFailure {
-    Backend(BackendError),
+    Backend(HelperBackendError),
     CleanupUnconfirmed,
 }
 #[cfg(unix)]
-impl From<BackendError> for HelperFailure {
-    fn from(error: BackendError) -> Self {
+impl From<HelperBackendError> for HelperFailure {
+    fn from(error: HelperBackendError) -> Self {
         Self::Backend(error)
     }
 }
@@ -245,7 +309,7 @@ impl App {
         });
     }
 
-    fn prepare(&self, params: PrepareParams) -> Result<PreparedShellJob, BackendError> {
+    fn prepare(&self, params: PrepareParams) -> Result<PreparedShellJob, HelperBackendError> {
         self.prepare_with(params, |_| {})
     }
 
@@ -254,7 +318,7 @@ impl App {
         &self,
         params: PrepareParams,
         after_manifest: impl FnOnce(&Path),
-    ) -> Result<PreparedShellJob, BackendError> {
+    ) -> Result<PreparedShellJob, HelperBackendError> {
         let mut spec = CommandSpec::new(
             params.command.clone(),
             params.cwd.clone(),
@@ -273,19 +337,20 @@ impl App {
         if !cwd_in_roots(&params.cwd, &self.trusted_roots)
             || !cwd_in_roots(&params.shell_cwd, &self.trusted_roots)
         {
-            return Err(BackendError::denied(
+            return Err(HelperBackendError::denied(
                 "helper execution cwd is outside trusted roots",
             ));
         }
 
         let token =
-            random_hex(32).map_err(|_| BackendError::io("helper could not prepare a job"))?;
+            random_hex(32).map_err(|_| HelperBackendError::io("helper could not prepare a job"))?;
         let dir = self.root.join("jobs").join(&token);
         let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         if jobs.len() >= MAX_HELPER_JOBS {
-            return Err(BackendError::io("helper job limit reached"));
+            return Err(HelperBackendError::io("helper job limit reached"));
         }
-        fs::create_dir(&dir).map_err(|_| BackendError::io("helper could not prepare a job"))?;
+        fs::create_dir(&dir)
+            .map_err(|_| HelperBackendError::io("helper could not prepare a job"))?;
         // Reserve before writing secrets. The RAII guard removes this record only
         // after actual filesystem cleanup; failures stay owned for lease/EOF retry.
         jobs.insert(
@@ -309,7 +374,8 @@ impl App {
             app: self,
             token: Some(token.clone()),
         };
-        set_mode(&dir, 0o700).map_err(|_| BackendError::io("helper could not prepare a job"))?;
+        set_mode(&dir, 0o700)
+            .map_err(|_| HelperBackendError::io("helper could not prepare a job"))?;
         let manifest = Manifest {
             lease_id: self.lease_id.clone(),
             owner: params.owner.clone(),
@@ -326,12 +392,12 @@ impl App {
             execution_attempt: String::new(),
         };
         write_json_0600(&dir.join("manifest.json"), &manifest)
-            .map_err(|_| BackendError::io("helper could not prepare a job"))?;
+            .map_err(|_| HelperBackendError::io("helper could not prepare a job"))?;
         after_manifest(&dir);
         write_0600(&dir.join("stdout.log"), b"")
-            .map_err(|_| BackendError::io("helper could not prepare a job"))?;
+            .map_err(|_| HelperBackendError::io("helper could not prepare a job"))?;
         write_0600(&dir.join("stderr.log"), b"")
-            .map_err(|_| BackendError::io("helper could not prepare a job"))?;
+            .map_err(|_| HelperBackendError::io("helper could not prepare a job"))?;
         write_json_0600(
             &dir.join("state.json"),
             &StateWire {
@@ -339,9 +405,9 @@ impl App {
                 exports: params.exports,
             },
         )
-        .map_err(|_| BackendError::io("helper could not prepare a job"))?;
+        .map_err(|_| HelperBackendError::io("helper could not prepare a job"))?;
         let program = std::env::current_exe()
-            .map_err(|_| BackendError::io("helper could not prepare a job"))?
+            .map_err(|_| HelperBackendError::io("helper could not prepare a job"))?
             .display()
             .to_string();
         private_dir.token = None;
@@ -364,7 +430,7 @@ impl App {
         id: &HelperJobId,
         stdout: u64,
         stderr: u64,
-    ) -> Result<tools::OutputWire, BackendError> {
+    ) -> Result<tools::OutputWire, HelperBackendError> {
         let dir = self.bound_dir(id)?;
         // Observe completion before capturing high-water marks, so a concurrent
         // final append cannot turn a stale length into a false drained EOF.
@@ -385,13 +451,13 @@ impl App {
         })
     }
 
-    fn state(&self, id: &HelperJobId) -> Result<StateWire, BackendError> {
+    fn state(&self, id: &HelperJobId) -> Result<StateWire, HelperBackendError> {
         let dir = self.bound_dir(id)?;
         read_json(&dir.join("state.json"))
-            .ok_or_else(|| BackendError::io("helper state unavailable"))
+            .ok_or_else(|| HelperBackendError::io("helper state unavailable"))
     }
 
-    fn kill(&self, id: &HelperJobId) -> Result<(), BackendError> {
+    fn kill(&self, id: &HelperJobId) -> Result<(), HelperBackendError> {
         self.kill_with(id, signal_recorded)
     }
 
@@ -399,11 +465,11 @@ impl App {
         &self,
         id: &HelperJobId,
         signal: impl FnOnce(Option<i32>),
-    ) -> Result<(), BackendError> {
+    ) -> Result<(), HelperBackendError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         let job = jobs
             .get_mut(&id.token)
-            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
+            .ok_or_else(|| HelperBackendError::not_found("helper job not found"))?;
         binding_ok(job, id, &self.lease_id)?;
         job.kill_requested = true;
         // Group retirement also takes this lock. Do not deliver a copied group
@@ -412,17 +478,17 @@ impl App {
         Ok(())
     }
 
-    fn start(self: &Arc<Self>, id: &HelperJobId) -> Result<(), BackendError> {
+    fn start(self: &Arc<Self>, id: &HelperJobId) -> Result<(), HelperBackendError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         let job = jobs
             .get_mut(&id.token)
-            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
+            .ok_or_else(|| HelperBackendError::not_found("helper job not found"))?;
         binding_ok(job, id, &self.lease_id)?;
         if job.owned_runner {
             return Ok(());
         }
         if job.execution != ExecutionState::Prepared || job.kill_requested {
-            return Err(BackendError::denied("helper job cannot be started"));
+            return Err(HelperBackendError::denied("helper job cannot be started"));
         }
         job.execution = ExecutionState::Starting;
         job.owned_runner = true;
@@ -431,7 +497,7 @@ impl App {
             Err(_) => {
                 job.execution = ExecutionState::Prepared;
                 job.owned_runner = false;
-                return Err(BackendError::io("helper executable unavailable"));
+                return Err(HelperBackendError::io("helper executable unavailable"));
             }
         };
         let mut command = tokio::process::Command::new(exe);
@@ -447,7 +513,7 @@ impl App {
             Err(_) => {
                 job.execution = ExecutionState::Prepared;
                 job.owned_runner = false;
-                return Err(BackendError::io("helper could not start a job"));
+                return Err(HelperBackendError::io("helper could not start a job"));
             }
         };
         let app = Arc::clone(self);
@@ -472,20 +538,20 @@ impl App {
         Ok(())
     }
 
-    fn status(&self, id: &HelperJobId) -> Result<HelperJobStatus, BackendError> {
+    fn status(&self, id: &HelperJobId) -> Result<HelperJobStatus, HelperBackendError> {
         let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         let job = jobs
             .get(&id.token)
-            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
+            .ok_or_else(|| HelperBackendError::not_found("helper job not found"))?;
         binding_ok(job, id, &self.lease_id)?;
         if !job.owned_runner {
-            return Err(BackendError::denied("helper job has no owned runner"));
+            return Err(HelperBackendError::denied("helper job has no owned runner"));
         }
         if !job.runner_exited || job.execution != ExecutionState::Settled {
             return Ok(HelperJobStatus::Running);
         }
         let exit = read_json::<HelperExit>(&job.dir.join("exit.json"))
-            .ok_or_else(|| BackendError::io("helper exit status unavailable"))?;
+            .ok_or_else(|| HelperBackendError::io("helper exit status unavailable"))?;
         Ok(HelperJobStatus::Exited { exit })
     }
 
@@ -570,7 +636,7 @@ impl App {
                 };
                 let manifest = dir.join("manifest.json");
                 if manifest.is_file() && !manifest_matches(&manifest, id, &self.lease_id) {
-                    return Err(BackendError::denied("helper job binding mismatch").into());
+                    return Err(HelperBackendError::denied("helper job binding mismatch").into());
                 }
             }
         }
@@ -587,11 +653,11 @@ impl App {
         }
     }
 
-    fn bound_dir(&self, id: &HelperJobId) -> Result<PathBuf, BackendError> {
+    fn bound_dir(&self, id: &HelperJobId) -> Result<PathBuf, HelperBackendError> {
         let jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         let job = jobs
             .get(&id.token)
-            .ok_or_else(|| BackendError::not_found("helper job not found"))?;
+            .ok_or_else(|| HelperBackendError::not_found("helper job not found"))?;
         binding_ok(job, id, &self.lease_id)?;
         Ok(job.dir.clone())
     }
@@ -674,7 +740,7 @@ fn remove_job_dir_confirmed(path: &Path) -> Result<(), HelperFailure> {
 }
 
 #[cfg(unix)]
-fn binding_ok(job: &JobRecord, id: &HelperJobId, lease_id: &str) -> Result<(), BackendError> {
+fn binding_ok(job: &JobRecord, id: &HelperJobId, lease_id: &str) -> Result<(), HelperBackendError> {
     if job.lease_id == id.lease_id
         && job.lease_id == lease_id
         && job.namespace == id.namespace
@@ -683,7 +749,7 @@ fn binding_ok(job: &JobRecord, id: &HelperJobId, lease_id: &str) -> Result<(), B
     {
         Ok(())
     } else {
-        Err(BackendError::denied("helper job binding mismatch"))
+        Err(HelperBackendError::denied("helper job binding mismatch"))
     }
 }
 
@@ -815,7 +881,7 @@ impl rmcp::handler::server::ServerHandler for HelperServer {
                     .start(&params.job)
                     .map(|_| serde_json::json!({"ok":true}))
                     .map_err(HelperFailure::Backend),
-                Err(_) => Err(HelperFailure::Backend(BackendError::denied(
+                Err(_) => Err(HelperFailure::Backend(HelperBackendError::denied(
                     "invalid helper arguments",
                 ))),
             }
@@ -845,7 +911,7 @@ fn dispatch(
 ) -> Result<serde_json::Value, HelperFailure> {
     if name == TOOL_RELEASE {
         let params: tools::JobParams = serde_json::from_value(args)
-            .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+            .map_err(|_| HelperBackendError::denied("invalid helper arguments"))?;
         app.release(&params.job)?;
         return Ok(serde_json::json!({"ok":true}));
     }
@@ -857,42 +923,44 @@ fn dispatch_backend(
     app: &App,
     name: &str,
     args: serde_json::Value,
-) -> Result<serde_json::Value, BackendError> {
+) -> Result<serde_json::Value, HelperBackendError> {
     match name {
         TOOL_PREPARE => {
             let params: PrepareParams = serde_json::from_value(args)
-                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+                .map_err(|_| HelperBackendError::denied("invalid helper arguments"))?;
             let prepared = app.prepare(params)?;
             serde_json::to_value(prepared)
-                .map_err(|_| BackendError::io("helper could not prepare a job"))
+                .map_err(|_| HelperBackendError::io("helper could not prepare a job"))
         }
         TOOL_STATUS => {
             let params: tools::JobParams = serde_json::from_value(args)
-                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+                .map_err(|_| HelperBackendError::denied("invalid helper arguments"))?;
             serde_json::to_value(app.status(&params.job)?)
-                .map_err(|_| BackendError::io("helper status unavailable"))
+                .map_err(|_| HelperBackendError::io("helper status unavailable"))
         }
         TOOL_OUTPUT => {
             let params: tools::OutputParams = serde_json::from_value(args)
-                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+                .map_err(|_| HelperBackendError::denied("invalid helper arguments"))?;
             let wire = app.output(&params.job, params.stdout, params.stderr)?;
-            serde_json::to_value(wire).map_err(|_| BackendError::io("helper output unavailable"))
+            serde_json::to_value(wire)
+                .map_err(|_| HelperBackendError::io("helper output unavailable"))
         }
         TOOL_STATE => {
             let params: tools::JobParams = serde_json::from_value(args)
-                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+                .map_err(|_| HelperBackendError::denied("invalid helper arguments"))?;
             let state = app.state(&params.job)?;
-            serde_json::to_value(state).map_err(|_| BackendError::io("helper state unavailable"))
+            serde_json::to_value(state)
+                .map_err(|_| HelperBackendError::io("helper state unavailable"))
         }
         TOOL_KILL => {
             let params: tools::JobParams = serde_json::from_value(args)
-                .map_err(|_| BackendError::denied("invalid helper arguments"))?;
+                .map_err(|_| HelperBackendError::denied("invalid helper arguments"))?;
             app.kill(&params.job)?;
             Ok(serde_json::json!({"ok": true}))
         }
         TOOL_HEARTBEAT => Ok(serde_json::to_value(app.heartbeat())
-            .map_err(|_| BackendError::io("helper heartbeat failed"))?),
-        _ => Err(BackendError::unsupported("unknown helper tool")),
+            .map_err(|_| HelperBackendError::io("helper heartbeat failed"))?),
+        _ => Err(HelperBackendError::unsupported("unknown helper tool")),
     }
 }
 
@@ -905,6 +973,10 @@ fn helper_error_wire(failure: &HelperFailure) -> serde_json::Value {
         }
         HelperFailure::Backend(err) => err,
     };
+    let (operation_id, owner) = match err {
+        HelperBackendError::Plain { .. } => (None, None),
+        HelperBackendError::Existing(error) => (error.operation_id.as_ref(), error.owner.as_ref()),
+    };
     let kind = match err.kind() {
         BackendErrorKind::NotFound => "not_found",
         BackendErrorKind::Denied => "denied",
@@ -915,7 +987,7 @@ fn helper_error_wire(failure: &HelperFailure) -> serde_json::Value {
         BackendErrorKind::Io => "io",
     };
     serde_json::json!({"helper_error_v1": {"kind":kind,
-        "operation_id":err.operation_id,"owner":err.owner}})
+        "operation_id":operation_id,"owner":owner}})
 }
 
 #[cfg(unix)]
@@ -1470,7 +1542,7 @@ pub fn helper_release_token(root: &Path, token: &str) -> Result<(), String> {
         token: token.to_string(),
     })
     .map_err(|err| match err {
-        HelperFailure::Backend(err) => err.message,
+        HelperFailure::Backend(err) => err.into_message(),
         HelperFailure::CleanupUnconfirmed => "helper cleanup unconfirmed".into(),
     })
 }
@@ -1610,7 +1682,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 }
 
 #[cfg(all(test, unix))]
-fn slice_log(path: &Path, cursor: u64) -> Result<(Vec<u8>, u64), BackendError> {
+fn slice_log(path: &Path, cursor: u64) -> Result<(Vec<u8>, u64), HelperBackendError> {
     let log = read_log(path, cursor, false)?;
     Ok((log.bytes, log.next))
 }
@@ -1624,18 +1696,18 @@ struct LogRead {
 }
 
 #[cfg(unix)]
-fn read_log(path: &Path, cursor: u64, snapshot: bool) -> Result<LogRead, BackendError> {
+fn read_log(path: &Path, cursor: u64, snapshot: bool) -> Result<LogRead, HelperBackendError> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|_| BackendError::io("helper log unavailable"))?;
+        .map_err(|_| HelperBackendError::io("helper log unavailable"))?;
     let metadata = file
         .metadata()
-        .map_err(|_| BackendError::io("helper log unavailable"))?;
+        .map_err(|_| HelperBackendError::io("helper log unavailable"))?;
     if !metadata.is_file() {
-        return Err(BackendError::io("helper log is not a regular file"));
+        return Err(HelperBackendError::io("helper log is not a regular file"));
     }
     let length = metadata.len();
     read_log_at(&mut file, length, cursor, snapshot)
@@ -1647,9 +1719,9 @@ fn read_log_at(
     length: u64,
     cursor: u64,
     snapshot: bool,
-) -> Result<LogRead, BackendError> {
+) -> Result<LogRead, HelperBackendError> {
     const CHUNK: u64 = 64 * 1024;
-    let io = |_| BackendError::io("helper log unavailable");
+    let io = |_| HelperBackendError::io("helper log unavailable");
     let start = cursor.min(length);
     let count = (length - start).min(CHUNK) as usize;
     file.seek(SeekFrom::Start(start)).map_err(io)?;
@@ -1657,7 +1729,7 @@ fn read_log_at(
     file.read_exact(&mut bytes).map_err(io)?;
     let next = start
         .checked_add(bytes.len() as u64)
-        .ok_or_else(|| BackendError::io("helper log cursor overflow"))?;
+        .ok_or_else(|| HelperBackendError::io("helper log cursor overflow"))?;
     let snapshot = if snapshot {
         let budget = tools::HELPER_SNAPSHOT_BUDGET as u64;
         let head_len = if length <= budget { length } else { budget / 2 };
@@ -2225,7 +2297,7 @@ mod helper_fix_tests {
         assert_eq!(count, MAX_HELPER_JOBS);
         assert!(path.join("manifest.json").is_file());
         assert_eq!(
-            app.prepare(params(root.path())).unwrap_err().message,
+            app.prepare(params(root.path())).unwrap_err().into_message(),
             "helper job limit reached"
         );
         app.release(job).unwrap();
@@ -2293,7 +2365,7 @@ mod helper_fix_tests {
         let path = failed_path.unwrap();
         assert!(path.join("manifest.json").is_file());
         assert_eq!(
-            app.prepare(params(root.path())).unwrap_err().message,
+            app.prepare(params(root.path())).unwrap_err().into_message(),
             "helper job limit reached"
         );
         assert!(app.reap());
@@ -2443,6 +2515,75 @@ mod helper_fix_tests {
         let wire = helper_error_wire(&result);
         assert_eq!(wire["helper_error_v1"]["kind"], "denied");
         assert!(!wire.to_string().contains("SECRET_CANARY"));
+    }
+
+    #[test]
+    fn existing_backend_error_keeps_all_state_and_allocation() {
+        let owner = ExecutionOwner {
+            session_id: "session".into(),
+            executor_id: Some("executor".into()),
+            turn_id: Some("turn".into()),
+        };
+        for (backend, expected_wire, proved_unstarted, expected_message) in [
+            (
+                BackendError::commit_unknown("operation", owner.clone(), "private detail")
+                    .with_untrusted_detail()
+                    .with_quarantine_recorded(),
+                serde_json::json!({"helper_error_v1": {
+                    "kind": "commit_unknown", "operation_id": "operation", "owner": owner
+                }}),
+                false,
+                "private detail",
+            ),
+            (
+                BackendError::cancelled_before_start()
+                    .with_untrusted_detail()
+                    .with_quarantine_recorded(),
+                serde_json::json!({"helper_error_v1": {
+                    "kind": "cancelled", "operation_id": null, "owner": null
+                }}),
+                true,
+                "cancelled",
+            ),
+        ] {
+            let backend = Box::new(backend);
+            let original = std::ptr::from_ref(backend.as_ref());
+            let failure = HelperFailure::from(HelperBackendError::from(backend));
+            assert_eq!(helper_error_wire(&failure), expected_wire);
+            let HelperFailure::Backend(HelperBackendError::Existing(preserved)) = failure else {
+                panic!("external operation state was flattened");
+            };
+            assert!(std::ptr::eq(original, preserved.as_ref()));
+            assert_eq!(preserved.message, expected_message);
+            assert_eq!(preserved.proved_unstarted(), proved_unstarted);
+            assert!(preserved.quarantine_recorded());
+            assert_eq!(
+                preserved.user_message(),
+                if proved_unstarted {
+                    "cancelled"
+                } else {
+                    "commit unknown for operation operation owned by session: write outcome is unconfirmed"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_sandbox_denial_preserves_wire_and_reserves_no_job() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app(root.path());
+        let mut request = params(root.path());
+        request.sandbox = tools::SandboxWire::Required;
+        let error = app.prepare(request).unwrap_err();
+        assert_eq!(error.kind(), BackendErrorKind::Denied);
+        assert_eq!(
+            helper_error_wire(&error.into()),
+            serde_json::json!({"helper_error_v1": {
+                "kind": "denied", "operation_id": null, "owner": null
+            }})
+        );
+        assert!(app.jobs.lock().unwrap().is_empty());
+        assert_eq!(fs::read_dir(root.path().join("jobs")).unwrap().count(), 0);
     }
 
     #[tokio::test]

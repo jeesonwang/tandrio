@@ -188,7 +188,14 @@ async fn paused_writer_releases_shared_content_after_flush() {
     let opened = rig.wait_id(&id).await;
     assert!(opened.get("result").is_some(), "{opened}");
     rig.written(ticket).await.expect("init flushed");
-    assert_eq!(rig.content_bytes(), 0);
+    assert_eq!(
+        rig.content_bytes(),
+        rig.writer_idle_bytes(),
+        "only the live writer's timer credit remains"
+    );
     assert_eq!(rig.queued_bytes(), 0);
+    rig.close_client().await;
+    rig.join_agent().await;
+    assert_eq!(rig.content_bytes(), 0);
     let _ = ProtocolError::INTERNAL_ERROR;
 }

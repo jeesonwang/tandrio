@@ -812,7 +812,7 @@ async fn background_output_releases_content(start_next_turn: bool) {
         .expect("close background session");
     drop(cell);
     assert!(
-        gateway.content_bytes() > 0,
+        gateway.content_bytes() > gateway.writer_idle_bytes(),
         "the test sampler still owns its recorded requests"
     );
     assert_eq!(
@@ -820,7 +820,7 @@ async fn background_output_releases_content(start_next_turn: bool) {
         if start_next_turn { 3 } else { 2 }
     );
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
-        while gateway.content_bytes() != 0 {
+        while gateway.content_bytes() != gateway.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -853,12 +853,12 @@ async fn v2_completed_prompt_releases_session_content_on_close() {
         .await
         .expect("close session");
     assert!(
-        gateway.content_bytes() > 0,
+        gateway.content_bytes() > gateway.writer_idle_bytes(),
         "the test sampler still owns its recorded request"
     );
     assert_eq!(scripts.release_recorded_requests().await, 1);
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
-        while gateway.content_bytes() != 0 {
+        while gateway.content_bytes() != gateway.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -965,7 +965,7 @@ async fn v2_bash_burst_preserves_every_terminal_byte() {
         .expect("close burst session");
     assert_eq!(scripts.release_recorded_requests().await, 2);
     timeout(Duration::from_secs(3), async {
-        while gateway.content_bytes() != 0 {
+        while gateway.content_bytes() != gateway.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -979,6 +979,107 @@ async fn v2_bash_burst_preserves_every_terminal_byte() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
+    use tokio::io::AsyncReadExt;
+
+    const CHILD: &str = "ACP_V2_RETAINED_OUTPUT_TEST_CHILD";
+    const STDERR_LIMIT: usize = 16 * 1024;
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        retained_bash_output_in_this_process().await;
+        return;
+    }
+
+    // Native Bash holds the process-wide mutation grant for the full command.
+    // Isolate this long fixture so parallel background tests can start Bash.
+    let mut child =
+        tokio::process::Command::new(std::env::current_exe().expect("locate v2 test executable"))
+            .args([
+                "--exact",
+                stringify!(v2_retained_bash_output_finishes_or_reports_budget_error),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start isolated v2 retained-output fixture");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("capture isolated fixture diagnostics");
+    let capture = async move {
+        let mut bytes = Vec::new();
+        stderr
+            .take((STDERR_LIMIT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        Ok::<_, std::io::Error>(bytes)
+    };
+    // Allow time for test setup and close in addition to the original 60s gate.
+    let (status, captured) = match timeout(Duration::from_secs(90), async {
+        tokio::join!(child.wait(), capture)
+    })
+    .await
+    {
+        Ok(results) => results,
+        Err(_) => {
+            // Tokio's async kill waits for this owned direct child to exit.
+            assert!(
+                child.kill().await.is_ok(),
+                "isolated fixture termination was not confirmed"
+            );
+            panic!("isolated v2 retained-output fixture exceeded its outer deadline");
+        }
+    };
+    assert!(
+        status.is_ok_and(|status| status.success()),
+        "isolated v2 retained-output fixture failed"
+    );
+    let captured = captured.unwrap_or_else(|_| panic!("read isolated fixture diagnostics failed"));
+    assert!(
+        captured.len() <= STDERR_LIMIT,
+        "isolated fixture diagnostics exceeded their size limit"
+    );
+
+    let stderr = String::from_utf8_lossy(&captured);
+    let (completed, chunks, bytes, elapsed_ms) = stderr
+        .lines()
+        .find_map(|line| {
+            let mut fields = line
+                .strip_prefix("v2 retained output: ")?
+                .split_whitespace();
+            let completed = fields
+                .next()?
+                .strip_prefix("completed=")?
+                .parse::<bool>()
+                .ok()?;
+            let chunks = fields
+                .next()?
+                .strip_prefix("chunks=")?
+                .parse::<usize>()
+                .ok()?;
+            let bytes = fields
+                .next()?
+                .strip_prefix("bytes=")?
+                .parse::<usize>()
+                .ok()?;
+            let elapsed_ms = fields
+                .next()?
+                .strip_prefix("elapsed_ms=")?
+                .parse::<u128>()
+                .ok()?;
+            fields
+                .next()
+                .is_none()
+                .then_some((completed, chunks, bytes, elapsed_ms))
+        })
+        .expect("isolated v2 retained-output fixture must report its result");
+    eprintln!("v2 retained output: completed={completed} chunks={chunks} bytes={bytes} elapsed_ms={elapsed_ms}");
+}
+
+#[cfg(unix)]
+async fn retained_bash_output_in_this_process() {
     let lines = 1_500usize;
     let args = json!({
         "command": "python3 -c 'import sys; sys.stdout.write(\"\".join(\"%04d\\n\" % i for i in range(1500)))'",
@@ -994,8 +1095,10 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
     ]]);
     let home = tempfile::tempdir().unwrap();
     let factory = scripts.factory(home.path());
-    let mut limits = acp::ServerLimits::default();
-    limits.content_resource_bytes = 4 * 1024 * 1024;
+    let limits = acp::ServerLimits {
+        content_resource_bytes: 4 * 1024 * 1024,
+        ..acp::ServerLimits::default()
+    };
     let mut gateway =
         AcpTestRig::start_with_factory(acp::ProtocolFlavor::V2, limits, factory, home).await;
     assert!(gateway.initialize().await.get("result").is_some());
@@ -1012,12 +1115,6 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
     let idle = loop {
         answer_permissions(&mut gateway, &mut answered).await;
         let updates = session_updates(gateway.trace());
-        if let Some(idle) = updates
-            .iter()
-            .find(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
-        {
-            break Some(idle.clone());
-        }
         let chunks = updates
             .iter()
             .filter(|update| update["sessionUpdate"] == "terminal_output_chunk")
@@ -1025,6 +1122,12 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
         if chunks > seen {
             seen = chunks;
             last_progress = Instant::now();
+        }
+        if let Some(idle) = updates
+            .iter()
+            .find(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
+        {
+            break Some(idle.clone());
         }
         if Instant::now() >= deadline
             || (seen > 0 && last_progress.elapsed() >= Duration::from_secs(35))
@@ -1091,7 +1194,8 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
         "v2 output neither finished nor reported an explicit error before the deadline or progress limit; chunks={seen}, bytes={}, queued={queued}, content={content}, elapsed={elapsed:?}, since_progress={since_progress:?}, transport={transport:?}, consumer_failure={consumer_failure:?}, session_state={session_state:?}, close={closed:?}",
         actual.len(),
     ));
-    if idle["stopReason"] == "end_turn" {
+    let ended_normally = idle["stopReason"] == "end_turn";
+    if ended_normally {
         assert_eq!(seen, lines);
         assert_eq!(actual, expected.as_bytes());
     } else {
@@ -1103,6 +1207,11 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
     closed
         .expect("session close must not hang")
         .expect("session close must succeed");
+    eprintln!(
+        "v2 retained output: completed={ended_normally} chunks={seen} bytes={} elapsed_ms={}",
+        actual.len(),
+        elapsed.as_millis()
+    );
 }
 
 #[cfg(unix)]
@@ -1173,7 +1282,7 @@ async fn v2_output_barrier_waits_for_writer(cancel: bool, fail: bool) {
             .expect("barrier session");
         assert!(cell.is_busy());
         assert!(
-            gateway.content_bytes() > 0,
+            gateway.content_bytes() > gateway.writer_idle_bytes(),
             "unwritten output must remain charged"
         );
         writer.failed.store(true, Ordering::SeqCst);
@@ -1265,7 +1374,7 @@ async fn v2_output_barrier_waits_for_writer(cancel: bool, fail: bool) {
         if cancel { 1 } else { 2 }
     );
     timeout(Duration::from_secs(3), async {
-        while gateway.content_bytes() != 0 {
+        while gateway.content_bytes() != gateway.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })
@@ -1446,7 +1555,7 @@ async fn v2_get_task_output_waits_for_background_output_to_be_written() {
     drop((tasks, cell));
     assert_eq!(scripts.release_recorded_requests().await, 3);
     timeout(Duration::from_secs(3), async {
-        while gateway.content_bytes() != 0 {
+        while gateway.content_bytes() != gateway.writer_idle_bytes() {
             tokio::task::yield_now().await;
         }
     })

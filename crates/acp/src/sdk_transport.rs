@@ -45,7 +45,17 @@ pub struct TransportBudgetSnapshot {
     pub wrapper_accepted_bytes: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiptKind {
+    Legacy,
+    SdkResponse,
+    Exact,
+}
+
 struct Pending {
+    receipt: ReceiptKind,
+    raw_conflict: bool,
+    outbox: u64,
     token: u64,
     bytes: usize,
     ticket: WriteTicket,
@@ -65,6 +75,7 @@ struct State {
     queued_bytes: usize,
     active_dispatches: usize,
     next_token: u64,
+    next_outbox: u64,
     next_ticket: u64,
     next_flush: u64,
     notifications: VecDeque<Pending>,
@@ -81,9 +92,6 @@ struct State {
     // Survives flush so a caller can still name a response ticket after the
     // queue entry has been popped.
     last_response: HashMap<String, WriteTicket>,
-    // The outbox records which tickets a flush confirmed so it can release slots.
-    track_flushed_tokens: bool,
-    flushed_tokens: Vec<u64>,
     content: Option<Arc<ContentBudget>>,
     next_raw: u64,
     raw_holds: HashMap<u64, ContentReservation>,
@@ -102,6 +110,9 @@ struct ControlInner {
 }
 
 /// Pause gate, ticket map, and budget hook shared with the locked SDK.
+///
+/// A physical transport termination is final for this control. Create a new
+/// control for another connection rather than reusing a terminated one.
 #[derive(Clone)]
 pub struct SdkTransportControl {
     inner: Arc<ControlInner>,
@@ -121,6 +132,158 @@ impl PhysicalProgress {
 }
 
 impl ControlInner {
+    fn settle_notification(&self, outbox: u64, token: u64) -> bool {
+        let mut state = self.state.lock().expect("transport budget");
+        let Some(index) = state.notifications.iter().position(|p| {
+            p.receipt == ReceiptKind::Exact && p.outbox == outbox && p.token == token
+        }) else {
+            return false;
+        };
+        let pending = state
+            .notifications
+            .remove(index)
+            .expect("located notification");
+        let flush = state.next_flush;
+        state.next_flush += 1;
+        finish_pending(&mut state, pending, flush);
+        drop(state);
+        self.flushed.notify_waiters();
+        true
+    }
+
+    fn settle_response_frame(
+        &self,
+        outbox: u64,
+        tokens: &[u64],
+    ) -> Result<(), agent_client_protocol::Error> {
+        let mut state = self.state.lock().expect("transport budget");
+        let invalid = || {
+            agent_client_protocol::Error::internal_error()
+                .data("response frame does not own its exact admissions")
+        };
+        if tokens.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(invalid());
+        }
+        for token in tokens {
+            let Some(kind) = state.tokens.get(token) else {
+                // A sender can cancel its admission while the sink is pending.
+                continue;
+            };
+            let AdmitKind::Response(id) = kind else {
+                return Err(invalid());
+            };
+            if !state.responses.get(id).is_some_and(|queue| {
+                queue.iter().any(|p| {
+                    p.receipt == ReceiptKind::Exact && p.outbox == outbox && p.token == *token
+                })
+            }) {
+                return Err(invalid());
+            }
+        }
+        let flush = state.next_flush;
+        state.next_flush += 1;
+        for token in tokens {
+            let Some(AdmitKind::Response(id)) = state.tokens.remove(token) else {
+                continue;
+            };
+            let pending =
+                take_response(&mut state.responses, &id, *token).expect("validated response owner");
+            state.response_flush.insert(id, flush);
+            finish_pending(&mut state, pending, flush);
+        }
+        drop(state);
+        self.flushed.notify_waiters();
+        Ok(())
+    }
+
+    fn claim_raw_responses(&self, outbox: u64, keys: &mut [String]) -> Vec<u64> {
+        keys.sort_unstable();
+        let mut state = self.state.lock().expect("transport budget");
+        let mut tokens = Vec::new();
+        for (index, id) in keys.iter().enumerate() {
+            let repeated_before = index > 0 && keys[index - 1] == *id;
+            if repeated_before || keys.get(index + 1) == Some(id) {
+                continue;
+            }
+            if let Some(queue) = state.responses.get_mut(id) {
+                let mut candidates = queue.iter_mut().filter(|pending| {
+                    pending.outbox == outbox && pending.receipt == ReceiptKind::Legacy
+                });
+                let Some(pending) = candidates.next() else {
+                    continue;
+                };
+                if !pending.raw_conflict && candidates.next().is_none() {
+                    // Neither a second raw writer nor the existing SDK
+                    // fallback may consume this slot during physical flush.
+                    pending.receipt = ReceiptKind::Exact;
+                    tokens.push(pending.token);
+                }
+            }
+        }
+        tokens
+    }
+
+    fn settle_account(
+        &self,
+        outbox: u64,
+        account: &FlushAccount,
+        written: bool,
+        response: ReceiptKind,
+    ) -> Vec<u64> {
+        let mut state = self.state.lock().expect("transport budget");
+        let flush = written.then(|| {
+            let flush = state.next_flush;
+            state.next_flush += 1;
+            flush
+        });
+        let mut settled = Vec::new();
+        let mut settle = |state: &mut State, pending: Option<Pending>| {
+            if let Some(pending) = pending {
+                if outbox != 0 {
+                    settled.push(pending.token);
+                }
+                if let Some(flush) = flush {
+                    finish_pending(state, pending, flush);
+                } else {
+                    release_pending(state, &pending);
+                }
+            }
+        };
+        for _ in 0..account.notifications {
+            let pending = take_legacy(&mut state.notifications, outbox);
+            settle(&mut state, pending);
+        }
+        for _ in 0..account.requests {
+            let pending = take_legacy(&mut state.requests, outbox);
+            settle(&mut state, pending);
+        }
+        for id in &account.responses {
+            let token = state.responses.get(id).and_then(|queue| {
+                queue
+                    .iter()
+                    .find(|pending| pending.outbox == outbox && pending.receipt == response)
+                    .map(|pending| pending.token)
+            });
+            if let Some(pending) =
+                token.and_then(|token| take_response(&mut state.responses, id, token))
+            {
+                if let Some(flush) = flush {
+                    state.response_flush.insert(id.clone(), flush);
+                }
+                settle(&mut state, Some(pending));
+            }
+        }
+        for _ in 0..account.others {
+            let pending = take_legacy(&mut state.others, outbox);
+            settle(&mut state, pending);
+        }
+        drop(state);
+        if written {
+            self.flushed.notify_waiters();
+        }
+        settled
+    }
+
     fn note_physical_progress(&self) {
         self.progress_epoch.fetch_add(1, Ordering::AcqRel);
         // A custom waker must not unwind through the blocking IO worker.
@@ -143,6 +306,7 @@ impl SdkTransportControl {
                     queued_bytes: 0,
                     active_dispatches: 0,
                     next_token: 1,
+                    next_outbox: 1,
                     next_ticket: 1,
                     next_flush: 1,
                     notifications: VecDeque::new(),
@@ -155,8 +319,6 @@ impl SdkTransportControl {
                     response_flush: HashMap::new(),
                     last_notification: None,
                     last_response: HashMap::new(),
-                    track_flushed_tokens: false,
-                    flushed_tokens: Vec::new(),
                     content: None,
                     next_raw: 1,
                     raw_holds: HashMap::new(),
@@ -294,21 +456,25 @@ impl SdkTransportControl {
     }
 
     /// Reserve an id from the same counter the SDK uses when it mints one.
-    pub(crate) fn reserve_ticket(&self) -> WriteTicket {
+    pub(crate) fn reserve_ticket(&self) -> AcpResult<WriteTicket> {
         let mut state = self.inner.state.lock().expect("transport budget");
+        if state.termination.is_some() {
+            return Err(ProtocolError::internal(
+                "transport ended before reservation",
+            ));
+        }
         let ticket = WriteTicket {
             id: state.next_ticket,
         };
         state.next_ticket = state.next_ticket.saturating_add(1);
-        ticket
+        Ok(ticket)
     }
 
-    pub(crate) fn enable_flush_tracking(&self) {
-        self.inner
-            .state
-            .lock()
-            .expect("transport budget")
-            .track_flushed_tokens = true;
+    pub(crate) fn register_outbox(&self) -> u64 {
+        let mut state = self.inner.state.lock().expect("transport budget");
+        let outbox = state.next_outbox;
+        state.next_outbox = outbox.checked_add(1).expect("outbox identity exhausted");
+        outbox
     }
 
     /// Admit with a pre-reserved ticket. `None` mints the next id.
@@ -317,26 +483,44 @@ impl SdkTransportControl {
         kind: AdmitKind,
         bytes: usize,
         reserved: Option<WriteTicket>,
-    ) -> Result<u64, agent_client_protocol::Error> {
+        receipt: ReceiptKind,
+        outbox: u64,
+    ) -> Result<(u64, WriteTicket), agent_client_protocol::Error> {
         let mut state = self.inner.state.lock().expect("transport budget");
-        admit_state(&mut state, kind, bytes, reserved)
+        admit_state(&mut state, kind, bytes, reserved, receipt, outbox)
     }
 
-    /// Roll back one admission. False means the token was already flushed or unknown.
-    pub(crate) fn rollback_token(&self, token: u64) -> bool {
+    /// Roll back one admission belonging to this outbox.
+    pub(crate) fn rollback_token(&self, outbox: u64, token: u64) -> bool {
         let mut state = self.inner.state.lock().expect("transport budget");
-        rollback_state(&mut state, token)
+        rollback_scoped(&mut state, outbox, token)
     }
 
-    pub(crate) fn take_flushed_tokens(&self) -> Vec<u64> {
-        std::mem::take(
-            &mut self
-                .inner
-                .state
-                .lock()
-                .expect("transport budget")
-                .flushed_tokens,
-        )
+    pub(crate) fn notification_written(&self, outbox: u64, token: u64) -> bool {
+        self.inner.settle_notification(outbox, token)
+    }
+
+    pub(crate) fn responses_written(
+        &self,
+        outbox: u64,
+        tokens: &[u64],
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.inner.settle_response_frame(outbox, tokens)
+    }
+
+    pub(crate) fn settle_frame(
+        &self,
+        outbox: u64,
+        account: &FlushAccount,
+        written: bool,
+        response: ReceiptKind,
+    ) -> Vec<u64> {
+        self.inner
+            .settle_account(outbox, account, written, response)
+    }
+
+    pub(crate) fn claim_raw_responses(&self, outbox: u64, keys: &mut [String]) -> Vec<u64> {
+        self.inner.claim_raw_responses(outbox, keys)
     }
 
     pub fn notification_ticket(&self) -> Option<WriteTicket> {
@@ -358,7 +542,7 @@ impl SdkTransportControl {
             .copied()
     }
 
-    /// Latest response ticket admitted for `id`, including ones already flushed.
+    /// Latest regular SDK or legacy response ticket for `id`, even after flush.
     pub fn admitted_response(&self, id: &str) -> Option<WriteTicket> {
         self.inner
             .state
@@ -435,7 +619,12 @@ fn admit_state(
     kind: AdmitKind,
     bytes: usize,
     reserved: Option<WriteTicket>,
-) -> Result<u64, agent_client_protocol::Error> {
+    receipt: ReceiptKind,
+    outbox: u64,
+) -> Result<(u64, WriteTicket), agent_client_protocol::Error> {
+    if state.termination.is_some() {
+        return Err(agent_client_protocol::Error::internal_error().data("transport already ended"));
+    }
     if state.queued_bytes.saturating_add(bytes) > state.limit_bytes {
         return Err(agent_client_protocol::Error::internal_error().data("outbound budget exceeded"));
     }
@@ -452,7 +641,10 @@ fn admit_state(
     });
     state.queued_items += 1;
     state.queued_bytes += bytes;
-    let pending = Pending {
+    let mut pending = Pending {
+        receipt,
+        raw_conflict: false,
+        outbox,
         token,
         bytes,
         ticket,
@@ -464,17 +656,22 @@ fn admit_state(
         }
         AdmitKind::Request => state.requests.push_back(pending),
         AdmitKind::Response(id) => {
-            state.last_response.insert(id.clone(), ticket);
-            state
-                .responses
-                .entry(id.clone())
-                .or_default()
-                .push_back(pending);
+            if receipt != ReceiptKind::Exact {
+                state.last_response.insert(id.clone(), ticket);
+            }
+            let queue = state.responses.entry(id.clone()).or_default();
+            // An overlap remains ambiguous to a legacy raw writer even if
+            // one side rolls back before the frame reaches the actual sink.
+            for previous in queue.iter_mut().filter(|p| p.outbox == outbox) {
+                previous.raw_conflict = true;
+                pending.raw_conflict = true;
+            }
+            queue.push_back(pending);
         }
         AdmitKind::Other => state.others.push_back(pending),
     }
     state.tokens.insert(token, kind);
-    Ok(token)
+    Ok((token, ticket))
 }
 
 fn rollback_state(state: &mut State, token: u64) -> bool {
@@ -497,15 +694,88 @@ fn rollback_state(state: &mut State, token: u64) -> bool {
     true
 }
 
+fn rollback_scoped(state: &mut State, outbox: u64, token: u64) -> bool {
+    let queue = match state.tokens.get(&token) {
+        Some(AdmitKind::Notification) => Some(&state.notifications),
+        Some(AdmitKind::Request) => Some(&state.requests),
+        Some(AdmitKind::Response(id)) => state.responses.get(id),
+        Some(AdmitKind::Other) => Some(&state.others),
+        None => None,
+    };
+    if !queue.is_some_and(|queue| queue.iter().any(|p| p.token == token && p.outbox == outbox)) {
+        return false;
+    }
+    rollback_state(state, token)
+}
+
 impl TransportBudgetHook for ControlInner {
     fn admit(&self, kind: AdmitKind, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
         let mut state = self.state.lock().expect("transport budget");
-        admit_state(&mut state, kind, bytes, None)
+        admit_state(&mut state, kind, bytes, None, ReceiptKind::Legacy, 0).map(|(token, _)| token)
+    }
+
+    fn admit_notification(
+        &self,
+        bytes: usize,
+        _context: Option<&(dyn std::any::Any + Send + Sync)>,
+    ) -> Result<u64, agent_client_protocol::Error> {
+        let mut state = self.state.lock().expect("transport budget");
+        admit_state(
+            &mut state,
+            AdmitKind::Notification,
+            bytes,
+            None,
+            ReceiptKind::Exact,
+            0,
+        )
+        .map(|(token, _)| token)
+    }
+
+    fn admit_sdk_response(
+        &self,
+        key: String,
+        bytes: usize,
+    ) -> Result<u64, agent_client_protocol::Error> {
+        let mut state = self.state.lock().expect("transport budget");
+        admit_state(
+            &mut state,
+            AdmitKind::Response(key),
+            bytes,
+            None,
+            ReceiptKind::SdkResponse,
+            0,
+        )
+        .map(|(token, _)| token)
+    }
+
+    fn flushed_sdk_response(&self, account: &FlushAccount) {
+        let _ = self.settle_account(0, account, true, ReceiptKind::SdkResponse);
+    }
+
+    fn discarded_sdk_response(&self, account: &FlushAccount) {
+        let _ = self.settle_account(0, account, false, ReceiptKind::SdkResponse);
+    }
+
+    fn admit_exact_response(
+        &self,
+        key: String,
+        bytes: usize,
+    ) -> Result<u64, agent_client_protocol::Error> {
+        let mut state = self.state.lock().expect("transport budget");
+        admit_state(
+            &mut state,
+            AdmitKind::Response(key),
+            bytes,
+            None,
+            ReceiptKind::Exact,
+            0,
+        )
+        .map(|(token, _)| token)
     }
 
     fn rollback(&self, token: u64) {
         let mut state = self.state.lock().expect("transport budget");
-        let _ = rollback_state(&mut state, token);
+        let _ = rollback_scoped(&mut state, 0, token);
     }
 
     fn begin_dispatch(&self) {
@@ -520,38 +790,27 @@ impl TransportBudgetHook for ControlInner {
         state.active_dispatches = state.active_dispatches.saturating_sub(1);
     }
 
+    fn exact_notifications(&self) -> bool {
+        true
+    }
+    fn notification_written(&self, token: u64) {
+        self.settle_notification(0, token);
+    }
+
+    fn responses_written(&self, tokens: &[u64]) -> Result<(), agent_client_protocol::Error> {
+        self.settle_response_frame(0, tokens)
+    }
+
     fn flushed(&self, account: &FlushAccount) {
-        let mut state = self.state.lock().expect("transport budget");
-        let flush = state.next_flush;
-        state.next_flush += 1;
-        for _ in 0..account.notifications {
-            if let Some(pending) = state.notifications.pop_front() {
-                finish_pending(&mut state, pending, flush);
-            }
-        }
-        for _ in 0..account.requests {
-            if let Some(pending) = state.requests.pop_front() {
-                finish_pending(&mut state, pending, flush);
-            }
-        }
-        for id in &account.responses {
-            if let Some(pending) = pop_response(&mut state.responses, id) {
-                state.response_flush.insert(id.clone(), flush);
-                finish_pending(&mut state, pending, flush);
-            }
-        }
-        for _ in 0..account.others {
-            if let Some(pending) = state.others.pop_front() {
-                finish_pending(&mut state, pending, flush);
-            }
-        }
-        drop(state);
-        self.flushed.notify_waiters();
+        let _ = self.settle_account(0, account, true, ReceiptKind::Legacy);
     }
 
     fn discarded(&self, account: &FlushAccount) {
-        let mut state = self.state.lock().expect("transport budget");
-        discard_account(&mut state, account);
+        let _ = self.settle_account(0, account, false, ReceiptKind::Legacy);
+    }
+
+    fn claim_raw_responses(&self, keys: &mut [String]) -> Option<Vec<u64>> {
+        Some(self.claim_raw_responses(0, keys))
     }
 
     fn transport_terminated(&self, reason: TransportTermination) {
@@ -579,14 +838,6 @@ impl TransportBudgetHook for ControlInner {
     }
 }
 
-fn pop_response(responses: &mut HashMap<String, VecDeque<Pending>>, id: &str) -> Option<Pending> {
-    let pending = responses.get_mut(id)?.pop_front()?;
-    if responses.get(id).is_some_and(|queue| queue.is_empty()) {
-        responses.remove(id);
-    }
-    Some(pending)
-}
-
 fn take_response(
     responses: &mut HashMap<String, VecDeque<Pending>>,
     id: &str,
@@ -603,6 +854,13 @@ fn take_response(
     Some(pending)
 }
 
+fn take_legacy(queue: &mut VecDeque<Pending>, outbox: u64) -> Option<Pending> {
+    let index = queue
+        .iter()
+        .position(|pending| pending.receipt == ReceiptKind::Legacy && pending.outbox == outbox)?;
+    queue.remove(index)
+}
+
 fn take_token(queue: &mut VecDeque<Pending>, token: u64) -> Option<Pending> {
     let index = queue.iter().position(|pending| pending.token == token)?;
     queue.remove(index)
@@ -614,44 +872,14 @@ fn release_queued(state: &mut State, bytes: usize) {
 }
 
 fn finish_pending(state: &mut State, pending: Pending, flush: u64) {
-    state.tokens.remove(&pending.token);
-    if state.track_flushed_tokens {
-        state.flushed_tokens.push(pending.token);
-    }
-    release_queued(state, pending.bytes);
+    release_pending(state, &pending);
     state.flush_of.insert(pending.ticket.id, flush);
     state.written.push(pending.ticket);
 }
 
-fn discard_pending(state: &mut State, pending: Pending) {
+fn release_pending(state: &mut State, pending: &Pending) {
     state.tokens.remove(&pending.token);
-    if state.track_flushed_tokens {
-        state.flushed_tokens.push(pending.token);
-    }
     release_queued(state, pending.bytes);
-}
-
-fn discard_account(state: &mut State, account: &FlushAccount) {
-    for _ in 0..account.notifications {
-        if let Some(pending) = state.notifications.pop_front() {
-            discard_pending(state, pending);
-        }
-    }
-    for _ in 0..account.requests {
-        if let Some(pending) = state.requests.pop_front() {
-            discard_pending(state, pending);
-        }
-    }
-    for id in &account.responses {
-        if let Some(pending) = pop_response(&mut state.responses, id) {
-            discard_pending(state, pending);
-        }
-    }
-    for _ in 0..account.others {
-        if let Some(pending) = state.others.pop_front() {
-            discard_pending(state, pending);
-        }
-    }
 }
 
 fn charge_raw_state(state: &mut State, bytes: usize) -> Result<u64, agent_client_protocol::Error> {
@@ -680,6 +908,9 @@ pub struct GatedWrite<W> {
     control: SdkTransportControl,
     output_idle: Option<Duration>,
     idle_timer: Option<OutputIdleTimer>,
+    // A Gateway prepays before sources are admitted. When the writer drops,
+    // the timer allocation drops before this reservation.
+    idle_credit: Option<ContentReservation>,
     stdio_progress: Option<crate::stdio::Receipt>,
 }
 
@@ -699,6 +930,7 @@ impl<W> GatedWrite<W> {
             control,
             output_idle: None,
             idle_timer: None,
+            idle_credit: None,
             stdio_progress: None,
         }
     }
@@ -710,6 +942,11 @@ impl<W> GatedWrite<W> {
 
     pub(crate) fn with_stdio_progress(mut self, receipt: crate::stdio::Receipt) -> Self {
         self.stdio_progress = Some(receipt);
+        self
+    }
+
+    pub(crate) fn with_prepaid_output_idle(mut self, credit: Option<ContentReservation>) -> Self {
+        self.idle_credit = credit;
         self
     }
 
@@ -761,7 +998,7 @@ impl<W> GatedWrite<W> {
                 ),
                 None => None,
             };
-            let credit = if stdio_credit.is_some() {
+            let credit = if stdio_credit.is_some() || self.idle_credit.is_some() {
                 None
             } else {
                 // Take the budget handle out of the transport lock before

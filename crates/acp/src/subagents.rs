@@ -8,6 +8,16 @@ use shell::{EventWriteToken, SessionEvent, SessionHandle};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PARENT_WIRE_RESERVE:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_SHARED_WIRE_RESERVE:
+        std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Deterministic admission fault seam, scoped to a real root journal.
 #[doc(hidden)]
 pub fn script_child_notify_faults(
@@ -122,8 +132,40 @@ impl SourceCursor {
 }
 
 enum ChildAssociation {
-    Owned(tools::SubagentAssociation),
+    Owned(Box<tools::SubagentAssociation>),
     Shared(Arc<shell::PresentationAssociation>),
+}
+
+// Keep an owned tree entry inline until its independent child storage is paid.
+// Shared presentations already own their allocation and retain that same Arc.
+trait ChildAssociationInput {
+    fn association(&self) -> &tools::SubagentAssociation;
+    fn storage_bytes(&self, limit: usize) -> usize;
+    fn into_stored(self) -> ChildAssociation;
+}
+impl ChildAssociationInput for tools::SubagentAssociation {
+    fn association(&self) -> &tools::SubagentAssociation {
+        self
+    }
+    fn storage_bytes(&self, limit: usize) -> usize {
+        chat::projection_allocation_bound(self, limit)
+            .saturating_add(self.snapshot.projection_bytes(false))
+            .saturating_add(std::mem::size_of::<tools::SubagentAssociation>())
+    }
+    fn into_stored(self) -> ChildAssociation {
+        ChildAssociation::Owned(Box::new(self))
+    }
+}
+impl ChildAssociationInput for Arc<shell::PresentationAssociation> {
+    fn association(&self) -> &tools::SubagentAssociation {
+        &self.association
+    }
+    fn storage_bytes(&self, _limit: usize) -> usize {
+        0
+    }
+    fn into_stored(self) -> ChildAssociation {
+        ChildAssociation::Shared(self)
+    }
 }
 impl std::ops::Deref for ChildAssociation {
     type Target = tools::SubagentAssociation;
@@ -163,6 +205,8 @@ struct Child {
     association: ChildAssociation,
     wire: String,
     parent_wire: String,
+    _wire_extra: Option<protocol::ContentReservation>,
+    _parent_wire_extra: Option<protocol::ContentReservation>,
     _reservation: protocol::ContentReservation,
     text_reservations: Vec<protocol::ContentReservation>,
     turn: Option<String>,
@@ -353,10 +397,89 @@ impl SubagentProjection {
         &self,
         root: &SessionHandle,
         a: &tools::SubagentAssociation,
-    ) -> AcpResult<String> {
-        let journal = chat::ProjectionJournal::open(&root.session_path()).map_err(|_| failure())?;
+        cache: &mut Option<chat::ProjectionAssociationSnapshot>,
+        prepaid_wire: usize,
+    ) -> AcpResult<(String, Option<protocol::ContentReservation>)> {
+        let session = root.session_path();
+        let journal = chat::ProjectionJournal::open(&session).map_err(|_| failure())?;
+        // Retry a stale witness once. If the path keeps changing, use the
+        // original fully funded read/append route.
+        for _ in 0..2 {
+            if cache.is_none() {
+                *cache = chat::ProjectionJournal::association_snapshot(&session, &self.budget)
+                    .map_err(|_| failure())?;
+            }
+            let Some(snapshot) = cache.as_mut() else {
+                break;
+            };
+            match snapshot.lookup_for_append(&a.parent_history_path, &a.agent_id, &self.budget) {
+                Ok(chat::ProjectionAssociationLookup::Stale) => {
+                    *cache = None;
+                    continue;
+                }
+                Ok(chat::ProjectionAssociationLookup::Absent)
+                | Ok(chat::ProjectionAssociationLookup::AppendCandidate) => {}
+                Ok(chat::ProjectionAssociationLookup::Found(id)) => {
+                    let extra = id.len().saturating_sub(prepaid_wire);
+                    match self.budget.try_reserve_shared_bytes(extra) {
+                        Ok(hold) => return Ok((id.to_owned(), Some(hold))),
+                        Err(_) => {
+                            *cache = None;
+                            break;
+                        }
+                    }
+                }
+                Err(_) => return Err(failure()),
+            }
+            let queue = self
+                .journal
+                .lock()
+                .expect("child journal")
+                .clone()
+                .ok_or_else(failure)?;
+            let _identity = match queue.reserve(&(
+                &a.parent_history_path,
+                &a.parent_native_id,
+                &a.agent_id,
+                &a.history_path,
+                &a.native_id,
+            )) {
+                Ok(hold) => hold,
+                Err(_) => {
+                    // reserve only fails on budget exhaustion, before a write.
+                    *cache = None;
+                    break;
+                }
+            };
+            let source = protocol::DisplaySource {
+                owner: crate::factory::execution_owner(root.session_id()),
+                history_epoch: 0,
+            };
+            let key = serde_json::to_string(&(&a.parent_history_path, a.agent_id.as_str()))
+                .map_err(|_| failure())?;
+            let wire = format!(
+                "child-{}-{}",
+                root.session_id(),
+                chat::ProjectionJournal::public_association_id(&key)
+            );
+            let payload = json!({"acpChildAssociation":1,"parentPath":a.parent_history_path,"parentNative":a.parent_native_id,"agentId":a.agent_id,"historyPath":a.history_path,"nativeId":a.native_id,"wireId":wire});
+            if journal
+                .append_public_once_if_snapshot(
+                    &format!("association-{wire}"),
+                    protocol::DisplayKind::ChildSession,
+                    &source,
+                    &payload,
+                    &self.budget,
+                    snapshot,
+                )
+                .map_err(|_| failure())?
+            {
+                return Ok((wire, None));
+            }
+            *cache = None;
+        }
         let (rows, _reservation) =
-            chat::ProjectionJournal::snapshot_reserved(&root.session_path(), &self.budget)
+            chat::ProjectionJournal::snapshot_reserved(&session, &self.budget)
                 .map_err(|_| failure())?;
         for row in rows {
             let p = &row.payload;
@@ -365,7 +488,11 @@ impl SubagentProjection {
                 && p["agentId"] == a.agent_id
             {
                 if let Some(id) = p["wireId"].as_str() {
-                    return Ok(id.into());
+                    let copy = self
+                        .budget
+                        .try_reserve_shared_bytes(id.len().saturating_sub(prepaid_wire))
+                        .map_err(|_| failure())?;
+                    return Ok((id.into(), Some(copy)));
                 }
             }
         }
@@ -403,7 +530,7 @@ impl SubagentProjection {
                 &self.budget,
             )
             .map_err(|_| failure())?;
-        Ok(wire)
+        Ok((wire, None))
     }
     async fn refresh(
         &self,
@@ -502,7 +629,7 @@ impl SubagentProjection {
         presentation: &shell::EventPresentation,
     ) -> AcpResult<()> {
         for entry in &presentation.associations {
-            self.merge_association(root, children, ChildAssociation::Shared(entry.clone()))
+            self.merge_association(root, children, entry.clone())
                 .await?;
         }
         Ok(())
@@ -513,23 +640,44 @@ impl SubagentProjection {
         children: &mut HashMap<String, Child>,
         tree: tools::SubagentAssociations,
     ) -> AcpResult<()> {
+        let mut cache = None;
         for a in tree.entries {
-            self.merge_association(root, children, ChildAssociation::Owned(a))
+            self.merge_association_cached(root, children, a, &mut cache)
                 .await?;
         }
         Ok(())
     }
-    async fn merge_association(
+    async fn merge_association<A: ChildAssociationInput>(
         &self,
         root: &SessionHandle,
         children: &mut HashMap<String, Child>,
-        a: ChildAssociation,
+        input: A,
     ) -> AcpResult<()> {
+        self.merge_association_cached(root, children, input, &mut None)
+            .await
+    }
+    async fn merge_association_cached<A: ChildAssociationInput>(
+        &self,
+        root: &SessionHandle,
+        children: &mut HashMap<String, Child>,
+        input: A,
+        cache: &mut Option<chat::ProjectionAssociationSnapshot>,
+    ) -> AcpResult<()> {
+        let a = input.association();
         let fork = if a.history_only {
-            chat::SessionTransactions::read_fork_identities(
+            let result = chat::SessionTransactions::read_fork_identities(
                 &root.session_path(),
                 Some(self.budget.clone()),
-            )
+            );
+            match result {
+                Err(chat::ChatError::ContentBudgetExceeded) if cache.take().is_some() => {
+                    chat::SessionTransactions::read_fork_identities(
+                        &root.session_path(),
+                        Some(self.budget.clone()),
+                    )
+                }
+                other => other,
+            }
             .map_err(|_| failure())?
         } else {
             None
@@ -548,32 +696,27 @@ impl SubagentProjection {
 
         // Association/map-key/wire/cwd allocations are independent of the
         // manager's tree snapshot. Reserve their owner before constructing.
-        let reservation = self
-            .budget
-            .try_reserve(
-                1,
-                chat::projection_allocation_bound(
-                    &(
-                        &a.parent_history_path,
-                        &a.parent_native_id,
-                        &a.agent_id,
-                        &a.native_id,
-                        &a.history_path,
-                    ),
-                    self.budget.snapshot().max_bytes,
-                )
-                .saturating_add(2 * std::mem::size_of::<Child>())
-                .saturating_add(match &a {
-                    ChildAssociation::Owned(a) => {
-                        chat::projection_allocation_bound(a, self.budget.snapshot().max_bytes)
-                            .saturating_add(a.snapshot.projection_bytes(false))
-                    }
-                    ChildAssociation::Shared(_) => 0,
-                })
-                .saturating_add(root.cwd().as_os_str().len())
-                .saturating_add(2 * ("child-".len() + root.session_id().len() + 1 + 64)),
-            )
-            .map_err(|_| failure())?;
+        let reservation_bytes = chat::projection_allocation_bound(
+            &(
+                &a.parent_history_path,
+                &a.parent_native_id,
+                &a.agent_id,
+                &a.native_id,
+                &a.history_path,
+            ),
+            self.budget.snapshot().max_bytes,
+        )
+        .saturating_add(child_storage_bytes())
+        .saturating_add(input.storage_bytes(self.budget.snapshot().max_bytes))
+        .saturating_add(root.cwd().as_os_str().len())
+        .saturating_add(2 * ("child-".len() + root.session_id().len() + 1 + 64));
+        let reservation = match self.budget.try_reserve(1, reservation_bytes) {
+            Err(_) if cache.take().is_some() => self.budget.try_reserve(1, reservation_bytes),
+            other => other,
+        }
+        .map_err(|_| failure())?;
+        // Declared after its reservation so error/cancellation drops storage first.
+        let a = input.into_stored();
         let key = association_key(&a.parent_history_path, &a.agent_id);
         if let Some(child) = children.get_mut(&key) {
             child.association = a;
@@ -582,18 +725,49 @@ impl SubagentProjection {
             child.status_hold = None;
             return Ok(());
         }
-        let wire = match &a {
-            ChildAssociation::Shared(entry) => entry.projection_id.clone(),
-            ChildAssociation::Owned(a) => self.wire(root, a).await?,
+        let (wire, wire_extra) = match &a {
+            ChildAssociation::Shared(entry) => {
+                let allowance = "child-".len() + root.session_id().len() + 1 + 64;
+                let extra = entry.projection_id.len().saturating_sub(allowance);
+                #[cfg(test)]
+                BEFORE_SHARED_WIRE_RESERVE.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook();
+                    }
+                });
+                let hold = match self.budget.try_reserve_shared_bytes(extra) {
+                    Err(_) if cache.take().is_some() => self.budget.try_reserve_shared_bytes(extra),
+                    result => result,
+                }
+                .map_err(|_| failure())?;
+                (entry.projection_id.clone(), Some(hold))
+            }
+            ChildAssociation::Owned(a) => {
+                let allowance = "child-".len() + root.session_id().len() + 1 + 64;
+                self.wire(root, a, cache, allowance).await?
+            }
         };
-        let parent_wire = if a.parent_history_path == root.session_path() {
-            root.session_id()
+        let (parent_wire, parent_wire_extra) = if a.parent_history_path == root.session_path() {
+            (root.session_id(), None)
         } else {
-            children
+            let parent = children
                 .values()
                 .find(|c| c.association.history_path.as_ref() == Some(&a.parent_history_path))
-                .map(|c| c.wire.clone())
-                .ok_or_else(failure)?
+                .ok_or_else(failure)?;
+            let allowance = "child-".len() + root.session_id().len() + 1 + 64;
+            let extra = parent.wire.len().saturating_sub(allowance);
+            #[cfg(test)]
+            BEFORE_PARENT_WIRE_RESERVE.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            let hold = match self.budget.try_reserve_shared_bytes(extra) {
+                Err(_) if cache.take().is_some() => self.budget.try_reserve_shared_bytes(extra),
+                result => result,
+            }
+            .map_err(|_| failure())?;
+            (parent.wire.clone(), Some(hold))
         };
         let mut v2 = V2Events::default();
         v2.set_cwd(root.cwd());
@@ -607,6 +781,8 @@ impl SubagentProjection {
                 association: a,
                 wire,
                 parent_wire,
+                _wire_extra: wire_extra,
+                _parent_wire_extra: parent_wire_extra,
                 _reservation: reservation,
                 text_reservations: vec![],
                 turn: None,
@@ -1607,7 +1783,7 @@ impl SubagentProjection {
             }
             let control = root.subagent_control().ok_or_else(failure)?;
             let (items, hold) = control
-                .association_transcript(&child.association, &self.budget)
+                .replay_association_transcript(&child.association, &self.budget)
                 .map_err(|_| failure())?;
             self.replay_pending
                 .lock()
@@ -2178,6 +2354,1180 @@ fn message_text(update: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn association_fixture(
+        budget: Arc<protocol::ContentBudget>,
+    ) -> (tempfile::TempDir, SessionHandle, SubagentProjection) {
+        association_fixture_with_home(budget, tempfile::tempdir().unwrap())
+    }
+
+    fn association_fixture_with_home(
+        budget: Arc<protocol::ContentBudget>,
+        home: tempfile::TempDir,
+    ) -> (tempfile::TempDir, SessionHandle, SubagentProjection) {
+        let storage = chat::SessionStorageLayout {
+            root: home.path().into(),
+        };
+        let gateway = crate::Gateway::new(
+            Arc::new(crate::ShellSessionFactory::new(storage.clone())),
+            crate::AcpServerOptions {
+                limits: crate::ServerLimits::default(),
+                storage,
+                workspace: crate::WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: tokio_util::sync::CancellationToken::new(),
+            },
+        );
+        let (native, path) = chat::create_session_file(home.path()).unwrap();
+        let (commands, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_sender, events) = shell::session_event_channel();
+        let root = SessionHandle::from_parts(
+            commands,
+            events,
+            native,
+            home.path().into(),
+            path,
+            Arc::new(tools::AtomicPermission::deny_by_default()),
+        );
+        let projection =
+            SubagentProjection::new(ProtocolFlavor::V1, true, gateway.peer(), budget.clone());
+        projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(budget)));
+        (home, root, projection)
+    }
+
+    fn owned_association(root: &SessionHandle) -> tools::SubagentAssociation {
+        serde_json::from_value(json!({
+            "parent_history_path": root.session_path(),
+            "parent_native_id": root.session_id(),
+            "agent_id": "child",
+            "native_id": "child-native",
+            "history_path": null,
+            "history_only": false,
+            "cancellable": false,
+            "active_turn_id": null,
+            "snapshot": {
+                "agent_id": "child", "submission_id": null, "status": "completed",
+                "resident": false, "reloadable": false, "message": null,
+                "result_truncated": false, "session_path": null, "reload_failure": null,
+                "task_line": "association storage", "segment_started_at": null
+            }
+        }))
+        .unwrap()
+    }
+
+    fn expected_association_bytes(root: &SessionHandle, a: &tools::SubagentAssociation) -> usize {
+        let limit = 8 * 1024 * 1024;
+        // Independent owners: identity copies, map storage, cwd and wire copies,
+        // the owned dynamic projection, and the new Box's inline payload.
+        chat::projection_allocation_bound(
+            &(
+                &a.parent_history_path,
+                &a.parent_native_id,
+                &a.agent_id,
+                &a.native_id,
+                &a.history_path,
+            ),
+            limit,
+        ) + 2 * std::mem::size_of::<Child>()
+            + root.cwd().as_os_str().len()
+            + 2 * ("child-".len() + root.session_id().len() + 1 + 64)
+            + chat::projection_allocation_bound(a, limit)
+            + a.snapshot.projection_bytes(false)
+            + std::mem::size_of::<tools::SubagentAssociation>()
+    }
+
+    struct ObservedOwned {
+        value: tools::SubagentAssociation,
+        budget: Arc<protocol::ContentBudget>,
+        conversions: Arc<AtomicUsize>,
+        charged: Arc<AtomicUsize>,
+    }
+    impl ChildAssociationInput for ObservedOwned {
+        fn association(&self) -> &tools::SubagentAssociation {
+            &self.value
+        }
+        fn storage_bytes(&self, limit: usize) -> usize {
+            self.value.storage_bytes(limit)
+        }
+        fn into_stored(self) -> ChildAssociation {
+            self.charged
+                .store(self.budget.snapshot().bytes, Ordering::SeqCst);
+            self.conversions.fetch_add(1, Ordering::SeqCst);
+            // Exercise the production owned conversion, including its real Box.
+            self.value.into_stored()
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_history_wire_holds_credit_and_keeps_first_match() {
+        let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+        let (_home, root, projection) = association_fixture(budget.clone());
+        let association = owned_association(&root);
+        let journal = chat::ProjectionJournal::open(&root.session_path()).unwrap();
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(root.session_id()),
+            history_epoch: 0,
+        };
+        let long = "a".repeat(4096);
+        let payload = |wire: &str| {
+            json!({
+                "acpChildAssociation": 1,
+                "parentPath": association.parent_history_path,
+                "agentId": association.agent_id,
+                "wireId": wire,
+            })
+        };
+        journal
+            .append_public_once(
+                "one",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &payload(&long),
+                &budget,
+            )
+            .unwrap();
+        journal
+            .append_public_once(
+                "two",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &payload("second"),
+                &budget,
+            )
+            .unwrap();
+        let before = budget.snapshot();
+        let prepaid = budget.try_reserve_shared_bytes(3000).unwrap();
+        let mut cache = None;
+        let (actual, hold) = projection
+            .wire(&root, &association, &mut cache, prepaid.bytes())
+            .await
+            .unwrap();
+        assert_eq!(actual, long);
+        assert!(hold.as_ref().is_some_and(|hold| {
+            hold.bytes() + prepaid.bytes() >= actual.capacity()
+                && hold.bytes() == actual.len() - prepaid.bytes()
+        }));
+        drop((actual, hold, cache, prepaid));
+        assert_eq!(budget.snapshot(), before);
+    }
+
+    #[tokio::test]
+    async fn cached_history_yields_credit_before_admitting_child() {
+        let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+        let (_home, root, projection) = association_fixture(budget.clone());
+        let journal = chat::ProjectionJournal::open(&root.session_path()).unwrap();
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(root.session_id()),
+            history_epoch: 0,
+        };
+        journal
+            .append_public_once(
+                "history",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &json!({"unrelated":"payload".repeat(500)}),
+                &budget,
+            )
+            .unwrap();
+        let mut cache =
+            chat::ProjectionJournal::association_snapshot(&root.session_path(), &budget).unwrap();
+        assert!(cache.is_some());
+        let required = expected_association_bytes(&root, &owned_association(&root));
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, state.max_bytes - state.bytes - required + 1)
+            .unwrap();
+        let conversions = Arc::new(AtomicUsize::new(0));
+        let charged = Arc::new(AtomicUsize::new(0));
+        let input = ObservedOwned {
+            value: owned_association(&root),
+            budget: budget.clone(),
+            conversions: conversions.clone(),
+            charged,
+        };
+        let mut children = projection.children.lock().await;
+        let _ = projection
+            .merge_association_cached(&root, &mut children, input, &mut cache)
+            .await;
+        assert!(cache.is_none());
+        assert_eq!(conversions.load(Ordering::SeqCst), 1);
+        drop((children, pressure, cache));
+    }
+
+    #[tokio::test]
+    async fn cached_wire_releases_snapshot_before_retrying_full_budget() {
+        let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+        let (_home, root, projection) = association_fixture(budget.clone());
+        let journal = chat::ProjectionJournal::open(&root.session_path()).unwrap();
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(root.session_id()),
+            history_epoch: 0,
+        };
+        journal
+            .append_public_once(
+                "history",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &json!({"unrelated":"payload".repeat(200)}),
+                &budget,
+            )
+            .unwrap();
+        let mut cache =
+            chat::ProjectionJournal::association_snapshot(&root.session_path(), &budget).unwrap();
+        assert!(cache.is_some());
+        let before = std::fs::read(chat::projection_path(&root.session_path())).unwrap();
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve_shared_bytes(state.max_bytes - state.bytes)
+            .unwrap();
+        let association = owned_association(&root);
+        assert!(projection
+            .wire(&root, &association, &mut cache, 0)
+            .await
+            .is_err());
+        assert!(cache.is_none(), "queue admission must release the snapshot");
+        assert_eq!(
+            std::fs::read(chat::projection_path(&root.session_path())).unwrap(),
+            before
+        );
+        drop(pressure);
+        let (wire, hold) = projection
+            .wire(&root, &association, &mut cache, 0)
+            .await
+            .unwrap();
+        let (rows, rows_hold) =
+            chat::ProjectionJournal::snapshot_reserved(&root.session_path(), &budget).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.payload["wireId"] == wire)
+                .count(),
+            1
+        );
+        drop((wire, hold, rows, rows_hold, cache));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_stale_association_snapshots_return_one_durable_wire() {
+        const MODE: &str = "TANDRIO_ACP_ASSOCIATION_CHILD_MODE";
+        const DIRECTORY: &str = "TANDRIO_ACP_ASSOCIATION_CHILD_DIR";
+        if let Some(mode) = std::env::var_os(MODE) {
+            let task_dir = std::path::PathBuf::from(std::env::var_os(DIRECTORY).unwrap());
+            if mode == "timeout-probe" {
+                std::fs::write(task_dir.join("probe-started"), b"started").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                return;
+            }
+            assert_eq!(mode, "run");
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(concurrent_stale_association_child(&task_dir));
+            std::fs::write(task_dir.join("child-complete"), b"ok").unwrap();
+            return;
+        }
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(child) = self.0.as_mut() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        fn run_child(
+            dir: &std::path::Path,
+            mode: &str,
+            limit: std::time::Duration,
+        ) -> std::io::Result<Option<std::process::ExitStatus>> {
+            let child = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "subagents::tests::concurrent_stale_association_snapshots_return_one_durable_wire",
+                ])
+                .env(MODE, mode)
+                .env(DIRECTORY, dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            let mut guard = ChildGuard(Some(child));
+            let start = std::time::Instant::now();
+            loop {
+                let child = guard.0.as_mut().unwrap();
+                if let Some(status) = child.try_wait()? {
+                    guard.0.take();
+                    return Ok(Some(status));
+                }
+                if start.elapsed() >= limit {
+                    let _ = child.kill();
+                    child.wait()?;
+                    guard.0.take();
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        let task_dir = tempfile::tempdir().unwrap();
+        let timed_out = run_child(
+            task_dir.path(),
+            "timeout-probe",
+            std::time::Duration::from_secs(2),
+        );
+        let probe_started = task_dir.path().join("probe-started").is_file();
+        let result = run_child(task_dir.path(), "run", std::time::Duration::from_secs(20));
+        let child_complete = task_dir.path().join("child-complete").is_file();
+        let cleanup = task_dir.close();
+        assert!(cleanup.is_ok(), "fixture directory cleanup failed");
+        assert!(
+            matches!(timed_out, Ok(None)) && probe_started,
+            "child timeout was not reaped"
+        );
+        assert!(
+            matches!(result, Ok(Some(status)) if status.success()) && child_complete,
+            "concurrent child failed or timed out"
+        );
+    }
+
+    async fn concurrent_stale_association_child(task_dir: &std::path::Path) {
+        let budget = protocol::ContentBudget::new(128, 8 * 1024 * 1024);
+        let home = tempfile::tempdir_in(task_dir).unwrap();
+        let (_home, root, projection) = association_fixture_with_home(budget.clone(), home);
+        let root = Arc::new(root);
+        let projection = Arc::new(projection);
+        let journal = chat::ProjectionJournal::open(&root.session_path()).unwrap();
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(root.session_id()),
+            history_epoch: 0,
+        };
+        let workspace = journal.prepare_append_workspace(&budget).unwrap();
+        let payload = json!({"unrelated": "history"});
+        let prepared = journal
+            .prepare_public_append(
+                "seed",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &payload,
+                &budget,
+                Some(workspace.clone()),
+            )
+            .unwrap();
+        journal
+            .append_public_once_prepared(
+                "seed",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &payload,
+                &prepared,
+            )
+            .unwrap();
+        let association = owned_association(&root);
+        let first = chat::ProjectionJournal::association_snapshot(&root.session_path(), &budget)
+            .unwrap()
+            .unwrap();
+        let second = chat::ProjectionJournal::association_snapshot(&root.session_path(), &budget)
+            .unwrap()
+            .unwrap();
+        for snapshot in [&first, &second] {
+            assert!(matches!(
+                snapshot.lookup_for_append(
+                    &association.parent_history_path,
+                    &association.agent_id,
+                    &budget,
+                ),
+                Ok(chat::ProjectionAssociationLookup::AppendCandidate)
+            ));
+        }
+        let gate = Arc::new(tokio::sync::Barrier::new(3));
+        let mut tasks = tokio::task::JoinSet::new();
+        for snapshot in [first, second] {
+            let root = root.clone();
+            let projection = projection.clone();
+            let association = association.clone();
+            let gate = gate.clone();
+            tasks.spawn(async move {
+                gate.wait().await;
+                let mut snapshot = Some(snapshot);
+                projection.wire(&root, &association, &mut snapshot, 0).await
+            });
+        }
+        // The barrier synchronizes the start; it does not prove overlap inside wire.
+        gate.wait().await;
+        let mut results = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            results.push(result.unwrap().unwrap());
+        }
+        assert_eq!(results.len(), 2);
+        assert!(results[0].0 == results[1].0, "wire identities differ");
+        let (rows, rows_hold) =
+            chat::ProjectionJournal::snapshot_reserved(&root.session_path(), &budget).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.payload["acpChildAssociation"] == 1
+                    && row.payload["agentId"] == association.agent_id)
+                .count(),
+            1
+        );
+        assert!(rows.iter().any(|row| row.payload["wireId"] == results[0].0));
+        drop((rows, rows_hold, results, prepared, workspace));
+        projection.retire().await;
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn cached_parent_wire_releases_credit_after_durable_append() {
+        let budget = protocol::ContentBudget::new(128, 16 * 1024 * 1024);
+        let (_home, root, projection) = association_fixture(budget.clone());
+        let journal = chat::ProjectionJournal::open(&root.session_path()).unwrap();
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(root.session_id()),
+            history_epoch: 0,
+        };
+        let long_wire = "p".repeat(4096);
+        let mut parent = owned_association(&root);
+        let parent_path = root.cwd().join("parent.jsonl");
+        parent.history_path = Some(parent_path.clone());
+        let workspace = journal.prepare_append_workspace(&budget).unwrap();
+        let payload = json!({
+            "acpChildAssociation": 1,
+            "parentPath": parent.parent_history_path,
+            "agentId": parent.agent_id,
+            "wireId": long_wire,
+        });
+        let prepared = journal
+            .prepare_public_append(
+                "parent",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &payload,
+                &budget,
+                Some(workspace.clone()),
+            )
+            .unwrap();
+        journal
+            .append_public_once_prepared(
+                "parent",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &payload,
+                &prepared,
+            )
+            .unwrap();
+        let mut children = projection.children.lock().await;
+        projection
+            .merge_association(&root, &mut children, parent)
+            .await
+            .unwrap();
+        let mut cache =
+            chat::ProjectionJournal::association_snapshot(&root.session_path(), &budget).unwrap();
+        assert!(cache.is_some());
+
+        let pressure = Arc::new(Mutex::new(None));
+        let slot = pressure.clone();
+        let ledger = budget.clone();
+        BEFORE_PARENT_WIRE_RESERVE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let state = ledger.snapshot();
+                *slot.lock().unwrap() = Some(
+                    ledger
+                        .try_reserve_shared_bytes(state.max_bytes - state.bytes)
+                        .unwrap(),
+                );
+            }));
+        });
+        let mut grandchild = owned_association(&root);
+        grandchild.parent_history_path = parent_path;
+        grandchild.agent_id = "grandchild".into();
+        grandchild.snapshot.agent_id = "grandchild".into();
+        projection
+            .merge_association_cached(&root, &mut children, grandchild, &mut cache)
+            .await
+            .unwrap();
+        assert!(
+            cache.is_none(),
+            "parent copy must reclaim optional cache credit"
+        );
+        let child = children
+            .values()
+            .find(|child| child.association.agent_id == "grandchild")
+            .unwrap();
+        assert_eq!(child.parent_wire, long_wire);
+        assert!(child
+            ._parent_wire_extra
+            .as_ref()
+            .is_some_and(|hold| hold.bytes() > 0));
+        drop(pressure.lock().unwrap().take());
+        let (rows, rows_hold) =
+            chat::ProjectionJournal::snapshot_reserved(&root.session_path(), &budget).unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.payload["agentId"] == "grandchild")
+                .count(),
+            1
+        );
+        drop((rows, rows_hold, children, cache, prepared, workspace));
+        projection.retire().await;
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn child_association_storage_is_indirect() {
+        assert!(
+            std::mem::size_of::<ChildAssociation>() <= 2 * std::mem::size_of::<usize>(),
+            "each child slot must retain only an association pointer and discriminant"
+        );
+    }
+
+    #[tokio::test]
+    async fn owned_association_converts_only_after_bytes_and_items_admit() {
+        for items_full in [false, true] {
+            let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+            let (_home, root, projection) = association_fixture(budget.clone());
+            let conversions = Arc::new(AtomicUsize::new(0));
+            let charged = Arc::new(AtomicUsize::new(0));
+            let input = || ObservedOwned {
+                value: owned_association(&root),
+                budget: budget.clone(),
+                conversions: conversions.clone(),
+                charged: charged.clone(),
+            };
+            let pressure = budget
+                .try_reserve(
+                    if items_full { 100 } else { 0 },
+                    if items_full { 0 } else { 8 * 1024 * 1024 },
+                )
+                .unwrap();
+            let before = budget.snapshot();
+            let mut children = projection.children.lock().await;
+            assert!(projection
+                .merge_association(&root, &mut children, input())
+                .await
+                .is_err());
+            assert_eq!(conversions.load(Ordering::SeqCst), 0);
+            assert_eq!(budget.snapshot(), before);
+            assert!(children.is_empty());
+            drop(pressure);
+            let expected = expected_association_bytes(&root, &owned_association(&root));
+            projection
+                .merge_association(&root, &mut children, input())
+                .await
+                .unwrap();
+            assert_eq!(conversions.load(Ordering::SeqCst), 1);
+            assert_eq!(charged.load(Ordering::SeqCst), expected);
+            assert_eq!(
+                children.values().next().unwrap()._reservation.bytes(),
+                expected
+            );
+            drop(children);
+            projection.retire().await;
+            assert_eq!(budget.snapshot().bytes, 0);
+            assert_eq!(budget.snapshot().items, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_replacement_requires_box_payload_and_retires_previous_storage() {
+        let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+        let (_home, root, projection) = association_fixture(budget.clone());
+        let mut children = projection.children.lock().await;
+        projection
+            .merge_association(&root, &mut children, owned_association(&root))
+            .await
+            .unwrap();
+        let original = budget.snapshot();
+        let mut replacement = owned_association(&root);
+        replacement.snapshot.task_line = Some("replacement storage".into());
+        replacement.snapshot.activity_summary = Some("live nonserialized activity".into());
+        let expected = expected_association_bytes(&root, &replacement);
+        let pressure = budget
+            .try_reserve(0, original.max_bytes - original.bytes - expected + 1)
+            .unwrap();
+        let full = budget.snapshot();
+        assert!(projection
+            .merge_association(&root, &mut children, replacement.clone())
+            .await
+            .is_err());
+        assert_eq!(budget.snapshot(), full);
+        assert_eq!(
+            children
+                .values()
+                .next()
+                .unwrap()
+                .association
+                .snapshot
+                .task_line
+                .as_deref(),
+            Some("association storage")
+        );
+        drop(pressure);
+        projection
+            .merge_association(&root, &mut children, replacement)
+            .await
+            .unwrap();
+        assert_eq!(budget.snapshot().bytes, expected);
+        assert_eq!(budget.snapshot().items, 1);
+        assert_eq!(
+            children
+                .values()
+                .next()
+                .unwrap()
+                .association
+                .snapshot
+                .activity_summary
+                .as_deref(),
+            Some("live nonserialized activity")
+        );
+        drop(children);
+        projection.retire().await;
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+
+    #[tokio::test]
+    async fn owned_association_failed_parent_resolution_releases_admitted_storage() {
+        let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+        let (_home, root, projection) = association_fixture(budget.clone());
+        let mut value = owned_association(&root);
+        value.parent_history_path = root.cwd().join("unregistered-parent.jsonl");
+        let expected = expected_association_bytes(&root, &value);
+        let conversions = Arc::new(AtomicUsize::new(0));
+        let charged = Arc::new(AtomicUsize::new(0));
+        let mut children = projection.children.lock().await;
+        assert!(projection
+            .merge_association(
+                &root,
+                &mut children,
+                ObservedOwned {
+                    value,
+                    budget: budget.clone(),
+                    conversions: conversions.clone(),
+                    charged: charged.clone(),
+                }
+            )
+            .await
+            .is_err());
+        assert_eq!(conversions.load(Ordering::SeqCst), 1);
+        assert_eq!(charged.load(Ordering::SeqCst), expected);
+        assert!(children.is_empty());
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+
+    #[tokio::test]
+    async fn owned_association_storage_bound_preserves_saturation() {
+        let budget = protocol::ContentBudget::new(100, 8 * 1024 * 1024);
+        let (_home, root, _projection) = association_fixture(budget);
+        assert_eq!(owned_association(&root).storage_bytes(0), usize::MAX);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_long_historical_wire_releases_cache_at_full_budget() {
+        use crate::SessionFactory;
+        let home = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let root_started = started.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let sampler_release = release.clone();
+        let storage = chat::SessionStorageLayout {
+            root: home.path().into(),
+        };
+        let factory = Arc::new(
+            crate::ShellSessionFactory::new(storage.clone())
+                .with_subagents()
+                .with_route(shell::RouteSnapshot {
+                    route_name: "local".into(),
+                    model_id: "fixture".into(),
+                    endpoint: sampler::EndpointUpdate {
+                        base_url: "http://unused.invalid/v1".into(),
+                        api_key: None,
+                        api_backend: protocol::ApiBackend::ChatCompletions,
+                        auth_scheme: protocol::AuthScheme::None,
+                        headers: vec![],
+                        query_params: vec![],
+                        model: "fixture".into(),
+                        context_window: 8192,
+                        max_completion_tokens: 1024,
+                        context_window_overridden: true,
+                        max_completion_tokens_overridden: true,
+                        model_discovery: false,
+                        models_url: None,
+                        models_inherit_request_config: false,
+                        include_stream_options: false,
+                        accepts_images: false,
+                    },
+                    reasoning: false,
+                    startup_thinking: None,
+                    thinking_map: Default::default(),
+                })
+                .with_sampler_factory(move || {
+                    sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                        started: started.clone(),
+                        release: sampler_release.clone(),
+                        events: vec![],
+                    }])
+                    .0
+                }),
+        );
+        let gateway = crate::Gateway::new(
+            factory.clone(),
+            crate::AcpServerOptions {
+                limits: crate::ServerLimits::default(),
+                storage,
+                workspace: crate::WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: tokio_util::sync::CancellationToken::new(),
+            },
+        );
+        *gateway.inner.capabilities.lock().unwrap() = json!({"subagents": {}});
+        let bindings = gateway
+            .inner
+            .bindings_with_roots(home.path().into(), vec![])
+            .unwrap();
+        let start = gateway.inner.start_for(bindings.workspace.clone());
+        let runtime = factory.create(start, bindings).await.unwrap();
+        let root = runtime.handle;
+        let mut receiver = root.subscribe().unwrap();
+        let prompt = root.submit_prompt("parent checkpoint".into()).unwrap();
+        prompt.accepted.await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), root_started.notified())
+            .await
+            .unwrap();
+        let control = root.subagent_control().unwrap();
+        let child = control
+            .spawn(
+                "prepaid association".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let releaser = tokio::spawn(async move {
+            loop {
+                release.notify_waiters();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let close = control.close_all();
+        tokio::pin!(close);
+        let close = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        loop {
+            tokio::select! {
+                result = &mut close => break result.map_err(|_| "child fixture close failed"),
+                event = receiver.recv() => {
+                    let Some(event) = event else { break Err("receiver closed during fixture teardown") };
+                    let mut event = &event;
+                    loop {
+                        match event {
+                            SessionEvent::SubagentTranscript { written, event: inner, .. } => {
+                                if let Some(receipt) = written {
+                                    receipt.confirm(shell::SubagentWriteStatus::Discarded);
+                                }
+                                event = inner;
+                            }
+                            SessionEvent::OutputBarrier { receipt } => {
+                                receipt.confirm();
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if let Some(token) = receiver.last_write_token() {
+                        receiver.finish_write_token(token);
+                    }
+                }
+            }
+        }
+        }).await;
+        releaser.abort();
+        assert!(releaser.await.unwrap_err().is_cancelled());
+        close
+            .expect("fixture close timed out")
+            .expect("fixture close failed");
+        let mut snapshot = control
+            .snapshots()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|snapshot| snapshot.agent_id == child.agent_id)
+            .unwrap();
+        snapshot.task_line = Some("shared-long-wire-marker".into());
+        let budget = gateway.inner.content.clone();
+        let long_wire = "w".repeat(4096);
+        let journal = chat::ProjectionJournal::open(&root.session_path()).unwrap();
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner(root.session_id()),
+            history_epoch: 0,
+        };
+        journal
+            .append_public_once(
+                "shared-historical-wire",
+                protocol::DisplayKind::ChildSession,
+                &source,
+                &json!({
+                    "acpChildAssociation": 1,
+                    "parentPath": root.session_path(),
+                    "agentId": child.agent_id,
+                    "wireId": long_wire,
+                    "padding": "p".repeat(8192),
+                }),
+                &budget,
+            )
+            .unwrap();
+        root.frozen_event_sender_for_test()
+            .unwrap()
+            .send(SessionEvent::SubagentUpdated { snapshot })
+            .unwrap();
+        let (presentation, workspace) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let event = receiver.recv().await.unwrap();
+                    if matches!(&event, SessionEvent::SubagentUpdated { snapshot }
+                        if snapshot.task_line.as_deref() == Some("shared-long-wire-marker"))
+                    {
+                        let token = receiver.last_write_token();
+                        break (
+                            receiver.processing_presentation(token).unwrap(),
+                            receiver.processing_workspace(token).unwrap(),
+                        );
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        let entry = presentation.associations[0].clone();
+        assert_eq!(entry.projection_id, long_wire);
+        let projection =
+            SubagentProjection::new(ProtocolFlavor::V1, true, gateway.peer(), budget.clone());
+        projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(
+            budget.clone(),
+        )));
+        let mut cache =
+            chat::ProjectionJournal::association_snapshot(&root.session_path(), &budget).unwrap();
+        assert!(cache.is_some());
+        let pressure = Arc::new(Mutex::new(None));
+        let slot = pressure.clone();
+        let ledger = budget.clone();
+        let mut children = projection.children.lock().await;
+        BEFORE_SHARED_WIRE_RESERVE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let state = ledger.snapshot();
+                *slot.lock().unwrap() = Some(
+                    ledger
+                        .try_reserve_shared_bytes(state.max_bytes - state.bytes)
+                        .unwrap(),
+                );
+            }));
+        });
+        protocol::with_content_workspace(Some(workspace.clone()), async {
+            projection
+                .merge_association_cached(&root, &mut children, entry.clone(), &mut cache)
+                .await
+        })
+        .await
+        .unwrap();
+        assert!(
+            cache.is_none(),
+            "Shared wire must reclaim optional cache credit"
+        );
+        let stored = children.values().next().unwrap();
+        assert!(
+            matches!(&stored.association, ChildAssociation::Shared(a) if Arc::ptr_eq(a, &entry))
+        );
+        assert_eq!(stored.wire, long_wire);
+        assert!(stored
+            ._wire_extra
+            .as_ref()
+            .is_some_and(|hold| hold.bytes() > 0));
+        drop(pressure.lock().unwrap().take());
+        drop(children);
+        projection.retire().await;
+        drop((entry, presentation, workspace, receiver));
+        root.shutdown_subagents_owned().await.unwrap();
+        root.shutdown().await.unwrap();
+        root.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_association_uses_prepaid_event_at_full_content_budget() {
+        use crate::SessionFactory;
+        let home = tempfile::tempdir().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let root_started = started.clone();
+        let storage = chat::SessionStorageLayout {
+            root: home.path().into(),
+        };
+        let factory = Arc::new(
+            crate::ShellSessionFactory::new(storage.clone())
+                .with_subagents()
+                .with_route(shell::RouteSnapshot {
+                    route_name: "local".into(),
+                    model_id: "fixture".into(),
+                    endpoint: sampler::EndpointUpdate {
+                        base_url: "http://unused.invalid/v1".into(),
+                        api_key: None,
+                        api_backend: protocol::ApiBackend::ChatCompletions,
+                        auth_scheme: protocol::AuthScheme::None,
+                        headers: vec![],
+                        query_params: vec![],
+                        model: "fixture".into(),
+                        context_window: 8192,
+                        max_completion_tokens: 1024,
+                        context_window_overridden: true,
+                        max_completion_tokens_overridden: true,
+                        model_discovery: false,
+                        models_url: None,
+                        models_inherit_request_config: false,
+                        include_stream_options: false,
+                        accepts_images: false,
+                    },
+                    reasoning: false,
+                    startup_thinking: None,
+                    thinking_map: Default::default(),
+                })
+                .with_sampler_factory(move || {
+                    sampler::scripted_handle(vec![sampler::ScriptedResponse::Gated {
+                        started: started.clone(),
+                        release: Arc::new(tokio::sync::Notify::new()),
+                        events: vec![],
+                    }])
+                    .0
+                }),
+        );
+        let gateway = crate::Gateway::new(
+            factory.clone(),
+            crate::AcpServerOptions {
+                limits: crate::ServerLimits::default(),
+                storage,
+                workspace: crate::WorkspaceProfile {
+                    namespace: "native".into(),
+                    writable_roots: vec![],
+                },
+                shutdown: tokio_util::sync::CancellationToken::new(),
+            },
+        );
+        *gateway.inner.capabilities.lock().unwrap() = json!({"subagents": {}});
+        let bindings = gateway
+            .inner
+            .bindings_with_roots(home.path().into(), vec![])
+            .unwrap();
+        let start = gateway.inner.start_for(bindings.workspace.clone());
+        let runtime = factory.create(start, bindings).await.unwrap();
+        let root = runtime.handle;
+        let mut receiver = root.subscribe().unwrap();
+        let prompt = root.submit_prompt("parent checkpoint".into()).unwrap();
+        prompt.accepted.await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), root_started.notified())
+            .await
+            .unwrap();
+        let control = root.subagent_control().unwrap();
+        let child = control
+            .spawn(
+                "prepaid association".into(),
+                &tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        // Use a real manager-prepared source, retaining its actual receipt. No
+        // receipt is confirmed by this association-only consumer.
+        let (start_event, presentation, workspace) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                loop {
+                    let event = receiver.recv().await.unwrap();
+                    if matches!(&event, SessionEvent::SubagentTranscript { agent_id, event, .. }
+                        if agent_id == &child.agent_id && matches!(event.as_ref(), SessionEvent::PromptStarted { .. }))
+                    {
+                        let token = receiver.last_write_token();
+                        break (
+                            event,
+                            receiver.processing_presentation(token).unwrap(),
+                            receiver.processing_workspace(token).unwrap(),
+                        );
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let snapshot = control
+            .snapshots()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|snapshot| snapshot.agent_id == child.agent_id)
+            .unwrap();
+        root.frozen_event_sender_for_test()
+            .unwrap()
+            .send(SessionEvent::SubagentUpdated { snapshot })
+            .unwrap();
+        let (replacement_presentation, replacement_workspace) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                loop {
+                    let event = receiver.recv().await.unwrap();
+                    if matches!(&event, SessionEvent::SubagentUpdated { snapshot } if snapshot.agent_id == child.agent_id) {
+                        let token = receiver.last_write_token();
+                        break (
+                            receiver.processing_presentation(token).unwrap(),
+                            receiver.processing_workspace(token).unwrap(),
+                        );
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        let budget = gateway.inner.content.clone();
+        let projection =
+            SubagentProjection::new(ProtocolFlavor::V1, true, gateway.peer(), budget.clone());
+        projection.bind_journal(Arc::new(crate::projection::JournalQueue::new(
+            budget.clone(),
+        )));
+        let entry = presentation.associations[0].clone();
+        let replacement = replacement_presentation.associations[0].clone();
+        assert!(!Arc::ptr_eq(&entry, &replacement));
+        assert_eq!(entry.storage_bytes(budget.snapshot().max_bytes), 0);
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(state.max_items - state.items, state.max_bytes - state.bytes)
+            .unwrap();
+        let full = budget.snapshot();
+        assert_eq!(full.bytes, full.max_bytes);
+        assert_eq!(full.items, full.max_items);
+        let mut children = projection.children.lock().await;
+        assert!(
+            protocol::with_content_workspace(Some(workspace.clone()), async {
+                projection
+                    .merge_presentation(&root, &mut children, &presentation)
+                    .await
+            })
+            .await
+            .is_err(),
+            "ordinary child sources prepay bytes but still acquire the existing child item"
+        );
+        assert!(children.is_empty());
+        assert_eq!(budget.snapshot(), full);
+        drop(pressure);
+        let state = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, state.max_bytes - state.bytes)
+            .unwrap();
+        let full = budget.snapshot();
+        assert_eq!(full.bytes, full.max_bytes);
+        protocol::with_content_workspace(Some(workspace.clone()), async {
+            projection
+                .merge_presentation(&root, &mut children, &presentation)
+                .await
+        })
+        .await
+        .expect("the actual source already paid its Shared association storage");
+        let key = association_key(&entry.association.parent_history_path, &child.agent_id);
+        let stored = &children[&key];
+        assert!(
+            matches!(&stored.association, ChildAssociation::Shared(a) if Arc::ptr_eq(a, &entry))
+        );
+        let shared_bytes = stored._reservation.bytes();
+        let owned_bytes = expected_association_bytes(&root, &entry.association);
+        assert_eq!(
+            owned_bytes - shared_bytes,
+            chat::projection_allocation_bound(&entry.association, 8 * 1024 * 1024)
+                + entry.association.snapshot.projection_bytes(false)
+                + std::mem::size_of::<tools::SubagentAssociation>(),
+            "Shared must not acquire an owned projection or Box payload charge"
+        );
+        assert_eq!(budget.snapshot().bytes, full.bytes);
+        assert_eq!(budget.snapshot().items, full.items + 1);
+        let full = budget.snapshot();
+        let item_pressure = budget.try_reserve(full.max_items - full.items, 0).unwrap();
+        let items_full = budget.snapshot();
+        assert!(
+            protocol::with_content_workspace(Some(replacement_workspace.clone()), async {
+                projection
+                    .merge_association(&root, &mut children, replacement.clone())
+                    .await
+            })
+            .await
+            .is_err()
+        );
+        assert!(
+            matches!(&children[&key].association, ChildAssociation::Shared(a) if Arc::ptr_eq(a, &entry))
+        );
+        assert_eq!(children[&key]._reservation.bytes(), shared_bytes);
+        assert_eq!(budget.snapshot(), items_full);
+        drop(item_pressure);
+        // Replacing the same identity at full quota needs the new source's
+        // workspace, not the old child's still-live reservation.
+        assert!(projection
+            .merge_association(&root, &mut children, entry.clone())
+            .await
+            .is_err());
+        assert!(
+            matches!(&children[&key].association, ChildAssociation::Shared(a) if Arc::ptr_eq(a, &entry))
+        );
+        assert_eq!(budget.snapshot(), full);
+        drop(pressure);
+        let owned = entry.association.clone();
+        projection
+            .merge_association(&root, &mut children, owned)
+            .await
+            .unwrap();
+        assert!(matches!(
+            children[&key].association,
+            ChildAssociation::Owned(_)
+        ));
+        projection
+            .merge_association(&root, &mut children, replacement.clone())
+            .await
+            .unwrap();
+        assert!(
+            matches!(&children[&key].association, ChildAssociation::Shared(a) if Arc::ptr_eq(a, &replacement))
+        );
+        drop(children);
+        let original_witness = Arc::downgrade(&entry);
+        let witness = Arc::downgrade(&replacement);
+        drop((
+            entry,
+            presentation,
+            workspace,
+            replacement,
+            replacement_presentation,
+            replacement_workspace,
+            start_event,
+            receiver,
+        ));
+        root.shutdown_subagents_owned().await.unwrap();
+        root.shutdown().await.unwrap();
+        root.shutdown_history().await.unwrap();
+        drop((control, root, runtime.journal, factory));
+        assert!(
+            original_witness.upgrade().is_none(),
+            "successful replacement releases the previous shared owner after its sources retire"
+        );
+        assert!(
+            witness.upgrade().is_some(),
+            "the stored child retains the prepaid association after source retirement"
+        );
+        let held = budget.snapshot().bytes;
+        assert!(held >= shared_bytes);
+        projection.retire().await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while witness.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("child and actual manager owners must finish retirement");
+        assert!(budget.snapshot().bytes < held);
+    }
+
     #[test]
     fn fixed_dto_shapes_cover_real_translator_output_and_terminal_encoding() {
         let mut v1 = V1Events::default();
