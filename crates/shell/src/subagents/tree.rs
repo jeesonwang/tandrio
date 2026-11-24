@@ -61,6 +61,7 @@ pub struct TreeNode {
     pub inbox: NodeInbox,
     pub activity_log: NodeActivityLog,
     pub in_flight_delivery_count: usize,
+    pub sampled_before_push: HashSet<String>,
     pub reload_lock: Arc<tokio::sync::Mutex<()>>,
     pub undelivered_result_reason: Option<String>,
 }
@@ -91,6 +92,7 @@ impl TreeNode {
             inbox: NodeInbox::new(),
             activity_log: NodeActivityLog::new(),
             in_flight_delivery_count: 0,
+            sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
         }
@@ -130,6 +132,7 @@ impl TreeNode {
             inbox: NodeInbox::new(),
             activity_log: NodeActivityLog::new(),
             in_flight_delivery_count: 0,
+            sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
         }
@@ -159,6 +162,7 @@ impl TreeNode {
             inbox: NodeInbox::new(),
             activity_log: NodeActivityLog::new(),
             in_flight_delivery_count: 0,
+            sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
         }
@@ -1111,13 +1115,16 @@ impl TreeState {
         let is_active_on_current_runtime = self.runtimes_by_session.get(session_id).is_some_and(
             |rt| rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id),
         );
+        let same_runtime_idle_latest = self.runtimes_by_session.get(session_id).is_some_and(|rt| {
+            rt.runtime_gen == runtime_gen && rt.active_turn_id.is_none()
+        });
+        let unloaded_latest = !self.runtimes_by_session.contains_key(session_id);
         let is_finished_latest_on_same_runtime =
-            self.runtimes_by_session.get(session_id).is_some_and(|rt| {
-                rt.runtime_gen == runtime_gen && !rt.stopping && rt.active_turn_id.is_none()
-            }) && self.nodes_by_session.get(session_id).is_some_and(|node| {
-                node.last_turn_id.as_deref() == Some(turn_id)
-                    && node.status != AgentStatus::Shutdown
-            });
+            (same_runtime_idle_latest || unloaded_latest)
+                && self.nodes_by_session.get(session_id).is_some_and(|node| {
+                    node.last_turn_id.as_deref() == Some(turn_id)
+                        && node.status != AgentStatus::Shutdown
+                });
 
         let superseded_or_retired =
             !(is_active_on_current_runtime || is_finished_latest_on_same_runtime);
@@ -1260,7 +1267,32 @@ impl TreeState {
         None
     }
 
+    pub fn rollback_unstarted_turn(
+        &mut self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: &str,
+        prev_status: AgentStatus,
+    ) {
+        if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+            if rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id) {
+                rt.active_turn_id = None;
+            }
+        }
+        self.admitted_turns
+            .remove(&(session_id.to_string(), turn_id.to_string()));
+        self.execution_pool.release_turn(session_id, turn_id);
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            if node.status == AgentStatus::Running {
+                node.status = prev_status;
+            }
+        }
+    }
+
     pub fn unload_runtime(&mut self, session_id: &str) -> Option<ResidentRuntime> {
+        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+            node.sampled_before_push.clear();
+        }
         self.runtimes_by_session.remove(session_id)
     }
 

@@ -280,6 +280,12 @@ impl NodeActivityLog {
             .is_some_and(|ev| ev.activity_seq > self.cursor)
     }
 
+    pub fn has_message_id(&self, message_id: &str) -> bool {
+        self.events
+            .iter()
+            .any(|ev| ev.message_id.as_deref() == Some(message_id))
+    }
+
     pub fn notify(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }

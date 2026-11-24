@@ -1619,6 +1619,19 @@ mod v2_tests {
             root_scripts: Vec<ScriptedResponse>,
             child_scripts: Vec<(&str, Vec<ScriptedResponse>)>,
         ) -> Self {
+            let batches = child_scripts
+                .into_iter()
+                .map(|(role, items)| (role, items.into_iter().map(|r| vec![r]).collect()))
+                .collect();
+            Self::new_with_actor_batches(max_resident, wait_bounds, root_scripts, batches).await
+        }
+
+        async fn new_with_actor_batches(
+            max_resident: usize,
+            wait_bounds: WaitBounds,
+            root_scripts: Vec<ScriptedResponse>,
+            child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
+        ) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root_path = dir.path().join("root-1.jsonl");
             let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
@@ -1652,9 +1665,9 @@ mod v2_tests {
                 .await
                 .unwrap();
 
-            let script_queues: Arc<Mutex<HashMap<String, VecDeque<ScriptedResponse>>>> =
+            let script_queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
                 Arc::new(Mutex::new(
-                    child_scripts
+                    child_batches
                         .into_iter()
                         .map(|(k, v)| (k.to_string(), VecDeque::from(v)))
                         .collect(),
@@ -1677,15 +1690,15 @@ mod v2_tests {
             .with_sampler_factory(move |cfg| {
                 let key = cfg.role.name.clone();
                 let mut map = queues_for_factory.lock().unwrap();
-                let next = map
+                let next_batch = map
                     .get_mut(&key)
                     .and_then(VecDeque::pop_front)
                     .or_else(|| {
                         map.get_mut("default")
                             .and_then(VecDeque::pop_front)
                     })
-                    .unwrap_or_else(|| completed_text_response("child-ok"));
-                let (sampler, probe) = scripted_handle(vec![next]);
+                    .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
+                let (sampler, probe) = scripted_handle(next_batch);
                 probes_for_factory
                     .lock()
                     .unwrap()
@@ -2997,6 +3010,564 @@ mod v2_tests {
         );
 
         h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn send_note_sampled_before_activity_push_avoids_phantom_wait_and_bounds_sampled_set() {
+        let h = V2Harness::new_with_actor_batches(
+            2,
+            WaitBounds {
+                min_ms: 20,
+                default_ms: 100,
+                max_ms: 1_000,
+            },
+            vec![],
+            vec![(
+                "default",
+                vec![vec![
+                    completed_text_response("build-init"),
+                    completed_text_response("build-wake"),
+                    completed_text_response("build-sample-early"),
+                ]],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "build",
+                "initial work".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                "n-spawn-1",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+
+        // 1. Historical / already-recorded AgentMessage IDs must NOT accumulate in sampled_before_push.
+        h.manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Note,
+                "settled historical note".to_string(),
+                Some("t1"),
+                "n-hist-1",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.manager.sampled_before_push_len(&build_sid), 0);
+
+        h.manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Steer,
+                "wake sampling historical ids".to_string(),
+                Some("t1"),
+                "n-wake-1",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        assert_eq!(
+            h.manager.sampled_before_push_len(&build_sid),
+            0,
+            "on_sampling_submitted must not insert historical/already-recorded message IDs"
+        );
+        // Verify Step 1's wake sampling already marked settled historical items as seen (no unobserved cursor).
+        let pre_wait = h
+            .manager
+            .wait_agent(&build_sid, Some(20), &cancel)
+            .await
+            .unwrap();
+        assert!(
+            pre_wait.timed_out,
+            "Steer turn already marked settled historical note and followup seen: {pre_wait:?}"
+        );
+
+        // 2. Pause send_note_inner after DrainAgentInbox(false) is sent and before accept/activity_log.push.
+        let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+        h.manager.set_test_gate(Some(gate.clone()));
+
+        let m_note = h.manager.clone();
+        let r_note = h.root_id.clone();
+        let c_note = cancel.clone();
+        let note_task = tokio::spawn(async move {
+            m_note
+                .send_agent_message(
+                    &r_note,
+                    "/root/build",
+                    AgentMessageMode::Note,
+                    "early-sampled-note-body".to_string(),
+                    Some("t1"),
+                    "n-race-1",
+                    &c_note,
+                )
+                .await
+        });
+
+        gate.entered.notified().await;
+        h.manager.set_test_gate(None);
+        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 1);
+
+        // Wait until DrainAgentInbox(false) flushes the note from NodeInbox into ChatStateHandle JSONL.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while h.manager.pending_inbox_len(&build_sid) > 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Trigger sampling on /root/build while send_note_inner is still paused BEFORE activity_log.push.
+        let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
+        let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        build_ref
+            .command_sender()
+            .send(SessionCommand::SubmitSubagentPrompt {
+                prompt_id: "prompt-sample-note".to_string(),
+                text: "sample early note".to_string(),
+                image_spans: Vec::new(),
+                route: crate::session::FollowUpRoute::Queue,
+                accept: acc_tx,
+                respond_to: done_tx,
+            })
+            .unwrap();
+        acc_rx.await.unwrap().unwrap();
+        let _ = done_rx.await.unwrap();
+
+        // Only the 1 in-flight unrecorded note ID should have entered sampled_before_push.
+        assert_eq!(
+            h.manager.sampled_before_push_len(&build_sid),
+            1,
+            "only the unrecorded in-flight note ID should be tracked in sampled_before_push"
+        );
+
+        // Release send_note_inner -> pushes activity_log, removes sampled_before_push entry, and advances cursor.
+        gate.release.notify_waiters();
+        let note_res = note_task.await.unwrap().unwrap();
+        assert!(note_res.accepted);
+        assert_eq!(h.manager.sampled_before_push_len(&build_sid), 0);
+        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+
+        // No phantom wait_agent wakeup on /root/build!
+        let wait_after = h
+            .manager
+            .wait_agent(&build_sid, Some(40), &cancel)
+            .await
+            .unwrap();
+        assert!(
+            wait_after.timed_out,
+            "wait_agent must NOT emit a phantom wakeup for an already-sampled idle note: {wait_after:?}"
+        );
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accept() {
+        let h = V2Harness::new_with_actor_batches(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "default",
+                vec![
+                    vec![
+                        completed_text_response("build-init"),
+                        completed_text_response("build-retried-steer"),
+                        completed_text_response("build-after-accept-queue"),
+                    ],
+                    vec![completed_text_response("helper-init")],
+                    vec![completed_text_response("third-evicts")],
+                ],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        for (name, cid) in [("build", "d-spawn-build"), ("helper", "d-spawn-helper")] {
+            h.manager
+                .spawn_agent(
+                    &h.root_id,
+                    name,
+                    format!("init {name}"),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("t1"),
+                    cid,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+            wait_for_status(
+                &h.manager,
+                &h.root_id,
+                &format!("/root/{name}"),
+                AgentStatus::Completed,
+            )
+            .await;
+        }
+        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+        assert_eq!(h.manager.resident_subagent_count(), 2);
+
+        // 1. Pre-accept drop of WakeIdle (Steer) mid-DrainAgentInbox while actor is blocked on drain_gate.
+        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+        h.manager.set_drain_gate(Some(drain_gate.clone()));
+
+        let m_blk = h.manager.clone();
+        let r_blk = h.root_id.clone();
+        let c_blk = cancel.clone();
+        let blocker_note = tokio::spawn(async move {
+            m_blk
+                .send_agent_message(
+                    &r_blk,
+                    "/root/build",
+                    AgentMessageMode::Note,
+                    "blocker idle note".to_string(),
+                    Some("t1"),
+                    "d-blocker-note",
+                    &c_blk,
+                )
+                .await
+        });
+        drain_gate.entered.notified().await;
+
+        let m_wake_pre = h.manager.clone();
+        let r_wake_pre = h.root_id.clone();
+        let c_wake_pre = cancel.clone();
+        let steer_pre_drop = tokio::spawn(async move {
+            m_wake_pre
+                .send_agent_message(
+                    &r_wake_pre,
+                    "/root/build",
+                    AgentMessageMode::Steer,
+                    "steer-pre-accept-drop".to_string(),
+                    Some("t1"),
+                    "d-wake-pre",
+                    &c_wake_pre,
+                )
+                .await
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while h.manager.in_flight_delivery_count(&build_sid) < 2 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Abort/drop the Steer Future before the actor reads DrainAgentInbox(true).
+        steer_pre_drop.abort();
+        let _ = steer_pre_drop.await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while h.manager.in_flight_delivery_count(&build_sid) > 1
+            || h.manager.pending_inbox_len(&build_sid) > 1
+            || h.manager.snapshot(&build_sid).unwrap().status == AgentStatus::Running
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "PendingSendGuard did not roll back pre-accept Steer in time"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        drain_gate.release.notify_waiters();
+        h.manager.set_drain_gate(None);
+        blocker_note.await.unwrap().unwrap();
+        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+        let snap = h.manager.snapshot(&build_sid).unwrap();
+        assert_eq!(snap.status, AgentStatus::Completed, "unexpected snap: {snap:?}");
+
+        // Retrying with the same call_id succeeds freshly (ops_table rolled back cleanly).
+        h.manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Steer,
+                "steer-pre-accept-drop".to_string(),
+                Some("t1"),
+                "d-wake-pre",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+
+        // 2. Post-accept / before-commit drop of WakeIdle (Queue) at AfterAcceptBeforeCommit.
+        let gate_post_wake = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+        h.manager.set_test_gate(Some(gate_post_wake.clone()));
+
+        let m_wake_post = h.manager.clone();
+        let r_wake_post = h.root_id.clone();
+        let c_wake_post = cancel.clone();
+        let queue_post_drop = tokio::spawn(async move {
+            m_wake_post
+                .send_agent_message(
+                    &r_wake_post,
+                    "/root/build",
+                    AgentMessageMode::Queue,
+                    "queue-post-accept-drop".to_string(),
+                    Some("t1"),
+                    "d-wake-post",
+                    &c_wake_post,
+                )
+                .await
+        });
+        gate_post_wake.entered.notified().await;
+        queue_post_drop.abort();
+        let _ = queue_post_drop.await;
+        gate_post_wake.release.notify_waiters();
+        h.manager.set_test_gate(None);
+
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while h.manager.in_flight_delivery_count(&build_sid) != 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Retry must return cached receipt without starting another turn.
+        let reqs_before_retry = h.child_probes.lock().unwrap()["default"].len();
+        let cached_wake = h
+            .manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Queue,
+                "queue-post-accept-drop".to_string(),
+                Some("t1"),
+                "d-wake-post",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(cached_wake.accepted);
+        assert_eq!(h.child_probes.lock().unwrap()["default"].len(), reqs_before_retry);
+
+        // 3. Idle Note dropped before accept (BeforeInitialSubmit) AND after accept (AfterAcceptBeforeCommit).
+        let gate_pre_note = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+        h.manager.set_test_gate(Some(gate_pre_note.clone()));
+        let m_np = h.manager.clone();
+        let r_np = h.root_id.clone();
+        let c_np = cancel.clone();
+        let note_pre_drop = tokio::spawn(async move {
+            m_np.send_agent_message(
+                &r_np,
+                "/root/build",
+                AgentMessageMode::Note,
+                "note-pre-drop-body".to_string(),
+                Some("t1"),
+                "d-note-pre",
+                &c_np,
+            )
+            .await
+        });
+        gate_pre_note.entered.notified().await;
+        note_pre_drop.abort();
+        let _ = note_pre_drop.await;
+        gate_pre_note.release.notify_waiters();
+        h.manager.set_test_gate(None);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while h.manager.in_flight_delivery_count(&build_sid) != 0
+            || h.manager.pending_inbox_len(&build_sid) != 0
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        h.manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Note,
+                "note-pre-drop-body".to_string(),
+                Some("t1"),
+                "d-note-pre",
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        let gate_post_note = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+        h.manager.set_test_gate(Some(gate_post_note.clone()));
+        let m_na = h.manager.clone();
+        let r_na = h.root_id.clone();
+        let c_na = cancel.clone();
+        let note_post_drop = tokio::spawn(async move {
+            m_na.send_agent_message(
+                &r_na,
+                "/root/build",
+                AgentMessageMode::Note,
+                "note-post-drop-body".to_string(),
+                Some("t1"),
+                "d-note-post",
+                &c_na,
+            )
+            .await
+        });
+        gate_post_note.entered.notified().await;
+        note_post_drop.abort();
+        let _ = note_post_drop.await;
+        gate_post_note.release.notify_waiters();
+        h.manager.set_test_gate(None);
+
+        // Retry hits OpAdmission::Waiter or Accepted cache and returns original receipt.
+        let cached_note_retry = h
+            .manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Note,
+                "note-post-drop-body".to_string(),
+                Some("t1"),
+                "d-note-post",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+        let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
+        let loaded_build = ChatStateHandle::load(build_jsonl, "sys".into())
+            .await
+            .unwrap();
+        let build_items = loaded_build.items().await.unwrap();
+        drop(loaded_build);
+        let post_note_count = build_items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    ConversationItem::AgentMessage(m)
+                        if m.message_id == cached_note_retry.message_id
+                            && m.body == "note-post-drop-body"
+                )
+            })
+            .count();
+        assert_eq!(
+            post_note_count, 1,
+            "post-accept dropped Note must appear exactly once in child transcript"
+        );
+
+        // 4. LRU eviction under cap=2 still succeeds cleanly because in_flight_delivery_count == 0.
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "third",
+                "evicts idle lru".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                "d-spawn-third",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/third", AgentStatus::Completed).await;
+        assert_eq!(h.manager.resident_subagent_count(), 2);
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finalize_spawn_commit_holds_fence_across_record_write_and_early_terminal_dispatch() {
+        let h = V2Harness::new(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![("default", vec![completed_text_response("fast-child-ok")])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+        h.manager.set_test_gate(Some(gate.clone()));
+
+        let m_spawn = h.manager.clone();
+        let r_spawn = h.root_id.clone();
+        let c_spawn = cancel.clone();
+        let spawn_task = tokio::spawn(async move {
+            m_spawn
+                .spawn_agent(
+                    &r_spawn,
+                    "fast",
+                    "quick work".to_string(),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("t1"),
+                    "f-spawn-1",
+                    &c_spawn,
+                )
+                .await
+        });
+
+        gate.entered.notified().await;
+        h.manager.set_test_gate(None);
+        let fast_sid = h
+            .child_handles
+            .lock()
+            .unwrap()
+            .keys()
+            .next()
+            .cloned()
+            .expect("fast child session created");
+
+        // Wait until the fast child completes its initial turn while finalize_spawn_commit is paused!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !h.manager.has_pending_early_terminal(&fast_sid) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Trigger concurrent host shutdown flush -> must block on fence until finalize_spawn_commit finishes!
+        let m_shut = h.manager.clone();
+        let shutdown_task =
+            tokio::spawn(async move { m_shut.on_host_shutdown_flush().await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !shutdown_task.is_finished(),
+            "on_host_shutdown_flush must wait on fence until finalize_spawn_commit disarms"
+        );
+
+        gate.release.notify_waiters();
+        let spawn_res = spawn_task.await.unwrap().unwrap();
+        assert_eq!(spawn_res.task_name, "/root/fast");
+        shutdown_task.await.unwrap().unwrap();
+
+        let rec = h.manager.store().read_record_v2(&fast_sid).unwrap();
+        assert_eq!(rec.status, AgentStatus::Completed);
+        assert!(!rec.snapshot.resident);
+        assert!(
+            rec.last_turn_id.is_some(),
+            "record must reflect early terminal turn completion"
+        );
+        assert_eq!(
+            rec.snapshot.message.as_deref(),
+            Some("fast-child-ok"),
+            "early_terminal_dispatch must have been spawned and awaited before shutdown flush returned"
+        );
+
         h.root_handle.shutdown().await.unwrap();
     }
 }

@@ -1692,6 +1692,9 @@ impl SessionActor {
                 let _ = accept.send(Ok(String::new()));
                 return;
             }
+            if accept.is_closed() {
+                return;
+            }
             let drain_tid = turn_id.unwrap_or_default();
             if let Some(drainer) = &self.turn_ctx.inbox_drainer {
                 match drainer.drain_ready(false, false, &drain_tid).await {
@@ -1723,6 +1726,9 @@ impl SessionActor {
             let _ = accept.send(Err("agent wake requires turn_id".into()));
             return;
         };
+        if accept.is_closed() {
+            return;
+        }
         if !nested_busy
             && self.running.is_none()
             && self.queued.is_empty()

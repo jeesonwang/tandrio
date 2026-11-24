@@ -4225,7 +4225,6 @@ mod v2 {
         handle: Option<SessionHandle>,
         drain_lock: Arc<tokio::sync::Mutex<()>>,
         caller_taint: Option<Arc<CallerTaintSession>>,
-        sampled_before_push: Mutex<HashSet<String>>,
         partial_text: Arc<Mutex<String>>,
         event_stop: CancellationToken,
         event_done: Arc<Notify>,
@@ -4258,6 +4257,7 @@ mod v2 {
         live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
         child_control_factory: Mutex<Option<ChildControlFactory>>,
         test_gate: Mutex<Option<SpawnTestGate>>,
+        drain_gate: Mutex<Option<SpawnTestGate>>,
         wait_hooks: Mutex<WaitTestHooks>,
     }
 
@@ -4443,6 +4443,602 @@ mod v2 {
         }
     }
 
+    #[derive(Clone)]
+    enum DropAcceptProbe {
+        Accepted,
+        Rejected { err: SubagentError, purge_dead: bool },
+        Unanswered,
+    }
+
+    fn probe_closed_accept_rx(
+        mut rx: oneshot::Receiver<Result<String, String>>,
+        close_means_dead: bool,
+    ) -> DropAcceptProbe {
+        // Probe BEFORE rx.close() to distinguish an already-dropped sender (dead actor)
+        // from a live sender that simply hasn't answered yet (close() forces Empty -> Closed).
+        let before_close = rx.try_recv();
+        let was_closed_before_close =
+            matches!(before_close, Err(oneshot::error::TryRecvError::Closed));
+        rx.close();
+        let after_close = match before_close {
+            Ok(val) => Ok(val),
+            Err(_) => rx.try_recv(),
+        };
+        match after_close {
+            Ok(Ok(_)) => DropAcceptProbe::Accepted,
+            Ok(Err(msg)) => {
+                let purge_dead = close_means_dead
+                    && (msg.contains("session actor closed") || msg.contains("shut down"));
+                DropAcceptProbe::Rejected {
+                    err: SubagentError::Runtime(msg),
+                    purge_dead,
+                }
+            }
+            Err(_) if was_closed_before_close => DropAcceptProbe::Rejected {
+                err: SubagentError::Runtime("session actor closed".into()),
+                purge_dead: close_means_dead,
+            },
+            Err(_) => DropAcceptProbe::Unanswered,
+        }
+    }
+
+    enum SendPhase {
+        PreAcceptWakeIdle {
+            target_sid: String,
+            runtime_gen: u64,
+            turn_id: String,
+            prev_status: AgentStatus,
+            inbox_seq: u64,
+            message_id: String,
+            sender_path: String,
+            mode: AgentMessageMode,
+            accept_rx: Option<oneshot::Receiver<Result<String, String>>>,
+            drop_probe: Option<DropAcceptProbe>,
+        },
+        PreAcceptIdleNote {
+            target_sid: String,
+            resident_gen: Option<u64>,
+            is_target_root: bool,
+            inbox_seq: u64,
+            message_id: String,
+            sender_path: String,
+            accept_rx: Option<oneshot::Receiver<Result<String, String>>>,
+            drop_probe: Option<DropAcceptProbe>,
+        },
+        AcceptedBeforeCommit {
+            target_sid: String,
+            message_id: String,
+            sender_path: String,
+            inbox_seq: u64,
+            kind: AgentMessageKind,
+            turn_id: Option<String>,
+            summary: &'static str,
+            activity_recorded: bool,
+            result: AgentSendResult,
+        },
+    }
+
+    /// RAII guard for send operations past reservation/mutation; dropping without `disarm()` or
+    /// `commit_now()`/`rollback_now()` detaches a `TaskTrackerToken`-held task to settle
+    /// `in_flight_delivery_count`, `NodeInbox`, `NodeActivityLog`, taint, and `ops_table`.
+    struct PendingSendGuard {
+        fence_token: Option<TaskTrackerToken>,
+        shared: Weak<SharedTree>,
+        op_guard: Option<OpGuard>,
+        pin: Option<OwnedRwLockReadGuard<()>>,
+        exec_permit: Option<Arc<ExecutionPermit>>,
+        taint_guard: Option<ProvisionalTaintGuard>,
+        phase: Option<SendPhase>,
+        disarmed: bool,
+    }
+
+    impl PendingSendGuard {
+        fn new(
+            fence_token: TaskTrackerToken,
+            shared: &Arc<SharedTree>,
+            op_guard: OpGuard,
+            pin: Option<OwnedRwLockReadGuard<()>>,
+            exec_permit: Option<Arc<ExecutionPermit>>,
+            taint_guard: ProvisionalTaintGuard,
+            phase: SendPhase,
+        ) -> Self {
+            Self {
+                fence_token: Some(fence_token),
+                shared: Arc::downgrade(shared),
+                op_guard: Some(op_guard),
+                pin,
+                exec_permit,
+                taint_guard: Some(taint_guard),
+                phase: Some(phase),
+                disarmed: false,
+            }
+        }
+
+        fn set_accept_rx(&mut self, rx: oneshot::Receiver<Result<String, String>>) {
+            match self.phase.as_mut() {
+                Some(SendPhase::PreAcceptWakeIdle { accept_rx, .. })
+                | Some(SendPhase::PreAcceptIdleNote { accept_rx, .. }) => {
+                    *accept_rx = Some(rx);
+                }
+                _ => {}
+            }
+        }
+
+        fn accept_rx_mut(&mut self) -> Option<&mut oneshot::Receiver<Result<String, String>>> {
+            match self.phase.as_mut() {
+                Some(SendPhase::PreAcceptWakeIdle { accept_rx, .. })
+                | Some(SendPhase::PreAcceptIdleNote { accept_rx, .. }) => accept_rx.as_mut(),
+                _ => None,
+            }
+        }
+
+        fn take_accept_rx(&mut self) -> Option<oneshot::Receiver<Result<String, String>>> {
+            match self.phase.as_mut() {
+                Some(SendPhase::PreAcceptWakeIdle { accept_rx, .. })
+                | Some(SendPhase::PreAcceptIdleNote { accept_rx, .. }) => accept_rx.take(),
+                _ => None,
+            }
+        }
+
+        fn set_accepted_before_commit(
+            &mut self,
+            activity_recorded: bool,
+            result: AgentSendResult,
+        ) {
+            let phase = self.phase.take();
+            match phase {
+                Some(SendPhase::PreAcceptWakeIdle {
+                    target_sid,
+                    turn_id,
+                    inbox_seq,
+                    message_id,
+                    sender_path,
+                    mode,
+                    ..
+                }) => {
+                    self.phase = Some(SendPhase::AcceptedBeforeCommit {
+                        target_sid,
+                        message_id,
+                        sender_path,
+                        inbox_seq,
+                        kind: AgentMessageKind::Followup,
+                        turn_id: Some(turn_id),
+                        summary: if mode == AgentMessageMode::Steer {
+                            "steer followup"
+                        } else {
+                            "queued followup"
+                        },
+                        activity_recorded,
+                        result,
+                    });
+                }
+                Some(SendPhase::PreAcceptIdleNote {
+                    target_sid,
+                    inbox_seq,
+                    message_id,
+                    sender_path,
+                    ..
+                }) => {
+                    self.phase = Some(SendPhase::AcceptedBeforeCommit {
+                        target_sid,
+                        message_id,
+                        sender_path,
+                        inbox_seq,
+                        kind: AgentMessageKind::Message,
+                        turn_id: None,
+                        summary: "note received",
+                        activity_recorded,
+                        result,
+                    });
+                }
+                other => {
+                    self.phase = other;
+                }
+            }
+        }
+
+        fn take_parts(&mut self) -> PendingSendCleanup {
+            PendingSendCleanup {
+                fence_token: self.fence_token.take(),
+                shared: self.shared.upgrade(),
+                op_guard: self.op_guard.take(),
+                pin: self.pin.take(),
+                exec_permit: self.exec_permit.take(),
+                taint_guard: self.taint_guard.take(),
+                phase: self.phase.take(),
+            }
+        }
+
+        async fn commit_now(mut self) -> AgentSendResult {
+            if let Some(taint) = self.taint_guard.take() {
+                let _ = taint.finalize().await;
+            }
+            let result = match self.phase.take() {
+                Some(SendPhase::AcceptedBeforeCommit {
+                    target_sid,
+                    message_id,
+                    sender_path,
+                    inbox_seq,
+                    kind,
+                    turn_id,
+                    summary,
+                    activity_recorded,
+                    result,
+                }) => {
+                    if !activity_recorded {
+                        if let Some(shared) = self.shared.upgrade() {
+                            record_accepted_send_activity(
+                                &shared,
+                                &target_sid,
+                                inbox_seq,
+                                &message_id,
+                                &sender_path,
+                                kind,
+                                turn_id,
+                                summary,
+                            );
+                        }
+                    }
+                    result
+                }
+                _ => unreachable!("commit_now requires AcceptedBeforeCommit phase"),
+            };
+            if let Some(op_guard) = self.op_guard.take() {
+                op_guard.commit(CachedOpResult::Send(result.clone()));
+            }
+            self.disarm();
+            result
+        }
+
+        async fn rollback_now(mut self, err: SubagentError, purge_dead: bool) {
+            self.disarmed = true;
+            self.take_parts().finish_rejected(err, purge_dead).await;
+        }
+
+        fn disarm(&mut self) {
+            self.disarmed = true;
+            self.fence_token = None;
+            self.exec_permit = None;
+            self.pin = None;
+        }
+    }
+
+    impl Drop for PendingSendGuard {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            self.disarmed = true;
+            match self.phase.as_mut() {
+                Some(SendPhase::PreAcceptWakeIdle {
+                    accept_rx,
+                    drop_probe,
+                    ..
+                }) => {
+                    if let Some(rx) = accept_rx.take() {
+                        *drop_probe = Some(probe_closed_accept_rx(rx, true));
+                    }
+                }
+                Some(SendPhase::PreAcceptIdleNote {
+                    is_target_root,
+                    accept_rx,
+                    drop_probe,
+                    ..
+                }) => {
+                    if let Some(rx) = accept_rx.take() {
+                        *drop_probe = Some(probe_closed_accept_rx(rx, !*is_target_root));
+                    }
+                }
+                _ => {}
+            }
+            let parts = self.take_parts();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    parts.finish_on_drop().await;
+                });
+            }
+        }
+    }
+
+    struct PendingSendCleanup {
+        fence_token: Option<TaskTrackerToken>,
+        shared: Option<Arc<SharedTree>>,
+        op_guard: Option<OpGuard>,
+        pin: Option<OwnedRwLockReadGuard<()>>,
+        exec_permit: Option<Arc<ExecutionPermit>>,
+        taint_guard: Option<ProvisionalTaintGuard>,
+        phase: Option<SendPhase>,
+    }
+
+    impl PendingSendCleanup {
+        async fn finish_rejected(mut self, err: SubagentError, purge_dead: bool) {
+            let _token = self.fence_token.take();
+            if let Some(ref shared) = self.shared {
+                match self.phase.take() {
+                    Some(SendPhase::PreAcceptWakeIdle {
+                        target_sid,
+                        runtime_gen,
+                        turn_id,
+                        prev_status,
+                        inbox_seq,
+                        message_id,
+                        ..
+                    }) => {
+                        rollback_uncommitted_idle_send(
+                            shared,
+                            &target_sid,
+                            runtime_gen,
+                            &turn_id,
+                            prev_status,
+                            inbox_seq,
+                            &message_id,
+                        );
+                        drop(self.pin.take());
+                        drop(self.exec_permit.take());
+                        if purge_dead {
+                            purge_dead_child_runtime(shared, &target_sid, runtime_gen);
+                        }
+                    }
+                    Some(SendPhase::PreAcceptIdleNote {
+                        target_sid,
+                        resident_gen,
+                        is_target_root,
+                        inbox_seq,
+                        message_id,
+                        ..
+                    }) => {
+                        rollback_uncommitted_idle_note(shared, &target_sid, inbox_seq, &message_id);
+                        drop(self.pin.take());
+                        if purge_dead && !is_target_root {
+                            if let Some(gen) = resident_gen {
+                                purge_dead_child_runtime(shared, &target_sid, gen);
+                            }
+                        }
+                    }
+                    _ => {
+                        drop(self.pin.take());
+                        drop(self.exec_permit.take());
+                    }
+                }
+            } else {
+                drop(self.pin.take());
+                drop(self.exec_permit.take());
+            }
+            if let Some(taint) = self.taint_guard.take() {
+                let _ = taint.rollback_pre_accept().await;
+            }
+            if let Some(op_guard) = self.op_guard.take() {
+                op_guard.rollback(err);
+            }
+        }
+
+        async fn finish_accepted(
+            mut self,
+            target_sid: &str,
+            inbox_seq: u64,
+            message_id: &str,
+            sender_path: &str,
+            kind: AgentMessageKind,
+            turn_id: Option<String>,
+            summary: &'static str,
+            activity_recorded: bool,
+        ) {
+            let _token = self.fence_token.take();
+            if !activity_recorded {
+                if let Some(ref shared) = self.shared {
+                    record_accepted_send_activity(
+                        shared,
+                        target_sid,
+                        inbox_seq,
+                        message_id,
+                        sender_path,
+                        kind,
+                        turn_id,
+                        summary,
+                    );
+                }
+            }
+            if let Some(taint) = self.taint_guard.take() {
+                let _ = taint.finalize().await;
+            }
+            if let Some(op_guard) = self.op_guard.take() {
+                op_guard.commit(CachedOpResult::Send(AgentSendResult {
+                    accepted: true,
+                    message_id: message_id.to_string(),
+                }));
+            }
+            drop(self.pin.take());
+            drop(self.exec_permit.take());
+        }
+
+        async fn finish_on_drop(mut self) {
+            match self.phase.take() {
+                Some(SendPhase::AcceptedBeforeCommit {
+                    target_sid,
+                    message_id,
+                    sender_path,
+                    inbox_seq,
+                    kind,
+                    turn_id,
+                    summary,
+                    activity_recorded,
+                    ..
+                }) => {
+                    self.finish_accepted(
+                        &target_sid,
+                        inbox_seq,
+                        &message_id,
+                        &sender_path,
+                        kind,
+                        turn_id,
+                        summary,
+                        activity_recorded,
+                    )
+                    .await;
+                }
+                Some(SendPhase::PreAcceptWakeIdle {
+                    target_sid,
+                    runtime_gen,
+                    turn_id,
+                    prev_status,
+                    inbox_seq,
+                    message_id,
+                    sender_path,
+                    mode,
+                    drop_probe,
+                    ..
+                }) => match drop_probe {
+                    Some(DropAcceptProbe::Accepted) => {
+                        let summary = if mode == AgentMessageMode::Steer {
+                            "steer followup"
+                        } else {
+                            "queued followup"
+                        };
+                        self.finish_accepted(
+                            &target_sid,
+                            inbox_seq,
+                            &message_id,
+                            &sender_path,
+                            AgentMessageKind::Followup,
+                            Some(turn_id),
+                            summary,
+                            false,
+                        )
+                        .await;
+                    }
+                    Some(DropAcceptProbe::Rejected { err, purge_dead }) => {
+                        self.phase = Some(SendPhase::PreAcceptWakeIdle {
+                            target_sid,
+                            runtime_gen,
+                            turn_id,
+                            prev_status,
+                            inbox_seq,
+                            message_id,
+                            sender_path,
+                            mode,
+                            accept_rx: None,
+                            drop_probe: None,
+                        });
+                        self.finish_rejected(err, purge_dead).await;
+                    }
+                    Some(DropAcceptProbe::Unanswered) | None => {
+                        self.phase = Some(SendPhase::PreAcceptWakeIdle {
+                            target_sid,
+                            runtime_gen,
+                            turn_id,
+                            prev_status,
+                            inbox_seq,
+                            message_id,
+                            sender_path,
+                            mode,
+                            accept_rx: None,
+                            drop_probe: None,
+                        });
+                        self.finish_rejected(SubagentError::Cancelled, false).await;
+                    }
+                },
+                Some(SendPhase::PreAcceptIdleNote {
+                    target_sid,
+                    resident_gen,
+                    is_target_root,
+                    inbox_seq,
+                    message_id,
+                    sender_path,
+                    drop_probe,
+                    ..
+                }) => match drop_probe {
+                    Some(DropAcceptProbe::Accepted) => {
+                        self.finish_accepted(
+                            &target_sid,
+                            inbox_seq,
+                            &message_id,
+                            &sender_path,
+                            AgentMessageKind::Message,
+                            None,
+                            "note received",
+                            false,
+                        )
+                        .await;
+                    }
+                    Some(DropAcceptProbe::Rejected { err, purge_dead }) => {
+                        self.phase = Some(SendPhase::PreAcceptIdleNote {
+                            target_sid,
+                            resident_gen,
+                            is_target_root,
+                            inbox_seq,
+                            message_id,
+                            sender_path,
+                            accept_rx: None,
+                            drop_probe: None,
+                        });
+                        self.finish_rejected(err, purge_dead).await;
+                    }
+                    Some(DropAcceptProbe::Unanswered) => {
+                        let delivered = if let Some(ref shared) = self.shared {
+                            !is_inbox_seq_still_pending(
+                                shared,
+                                &target_sid,
+                                resident_gen,
+                                inbox_seq,
+                            )
+                            .await
+                        } else {
+                            false
+                        };
+                        if delivered {
+                            self.finish_accepted(
+                                &target_sid,
+                                inbox_seq,
+                                &message_id,
+                                &sender_path,
+                                AgentMessageKind::Message,
+                                None,
+                                "note received",
+                                false,
+                            )
+                            .await;
+                        } else {
+                            self.phase = Some(SendPhase::PreAcceptIdleNote {
+                                target_sid,
+                                resident_gen,
+                                is_target_root,
+                                inbox_seq,
+                                message_id,
+                                sender_path,
+                                accept_rx: None,
+                                drop_probe: None,
+                            });
+                            self.finish_rejected(SubagentError::Cancelled, false).await;
+                        }
+                    }
+                    None => {
+                        self.phase = Some(SendPhase::PreAcceptIdleNote {
+                            target_sid,
+                            resident_gen,
+                            is_target_root,
+                            inbox_seq,
+                            message_id,
+                            sender_path,
+                            accept_rx: None,
+                            drop_probe: None,
+                        });
+                        self.finish_rejected(SubagentError::Cancelled, false).await;
+                    }
+                },
+                None => {
+                    drop(self.pin.take());
+                    drop(self.exec_permit.take());
+                    if let Some(taint) = self.taint_guard.take() {
+                        let _ = taint.rollback_pre_accept().await;
+                    }
+                    if let Some(op_guard) = self.op_guard.take() {
+                        op_guard.rollback(SubagentError::Cancelled);
+                    }
+                }
+            }
+        }
+    }
+
     struct NodeInboxDrainer {
         shared: Weak<SharedTree>,
         session_id: Option<String>,
@@ -4512,6 +5108,7 @@ mod v2 {
                 (live.session_ref.clone(), Arc::clone(&live.drain_lock))
             };
             let _drain_guard = drain_lock.lock().await;
+            park_optional_gate(&shared.drain_gate).await;
 
             let envelopes = {
                 let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -4564,23 +5161,15 @@ mod v2 {
             let Some(session_id) = self.resolve_session_id() else {
                 return;
             };
-            {
-                let handles = shared
-                    .live_handles
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                if let Some(live) = handles.get(&session_id) {
-                    let mut early = live
-                        .sampled_before_push
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
-                    for id in message_ids {
-                        early.insert(id.clone());
-                    }
-                }
-            }
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
+                if node.in_flight_delivery_count > 0 {
+                    for id in message_ids {
+                        if !node.activity_log.has_message_id(id) {
+                            node.sampled_before_push.insert(id.clone());
+                        }
+                    }
+                }
                 node.activity_log.mark_delivered_seen_for_messages(message_ids);
             }
         }
@@ -4759,7 +5348,6 @@ mod v2 {
                     handle: None,
                     drain_lock: Arc::new(tokio::sync::Mutex::new(())),
                     caller_taint: Some(root_taint),
-                    sampled_before_push: Mutex::new(HashSet::new()),
                     partial_text: Arc::new(Mutex::new(String::new())),
                     event_stop: CancellationToken::new(),
                     event_done: Arc::new(Notify::new()),
@@ -4794,6 +5382,7 @@ mod v2 {
                     live_root_policy,
                     child_control_factory: Mutex::new(None),
                     test_gate: Mutex::new(None),
+                    drain_gate: Mutex::new(None),
                     wait_hooks: Mutex::new(WaitTestHooks::default()),
                 }),
             }
@@ -4838,6 +5427,48 @@ mod v2 {
                 .test_gate
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = gate;
+        }
+
+        pub fn set_drain_gate(&self, gate: Option<SpawnTestGate>) {
+            *self
+                .shared
+                .drain_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = gate;
+        }
+
+        #[cfg(test)]
+        pub fn sampled_before_push_len(&self, session_id: &str) -> usize {
+            self.shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .nodes_by_session
+                .get(session_id)
+                .map(|node| node.sampled_before_push.len())
+                .unwrap_or(0)
+        }
+
+        #[cfg(test)]
+        pub fn in_flight_delivery_count(&self, session_id: &str) -> usize {
+            self.shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .nodes_by_session
+                .get(session_id)
+                .map(|node| node.in_flight_delivery_count)
+                .unwrap_or(0)
+        }
+
+        #[cfg(test)]
+        pub fn has_pending_early_terminal(&self, session_id: &str) -> bool {
+            self.shared
+                .pending_initial_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_id)
+                .is_some_and(|entry| entry.early_terminal.is_some())
         }
 
         pub fn set_wait_hooks(&self, hooks: WaitTestHooks) {
@@ -5310,7 +5941,6 @@ mod v2 {
                         handle: Some(child_handle),
                         drain_lock: Arc::new(tokio::sync::Mutex::new(())),
                         caller_taint: child_taint,
-                        sampled_before_push: Mutex::new(HashSet::new()),
                         partial_text,
                         event_stop,
                         event_done,
@@ -5468,52 +6098,65 @@ mod v2 {
                 drop(pending_init);
 
                 let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let mut path_guard = pending.path_guard.take().expect("path guard");
-                let slot_guard = pending.slot_guard.take().expect("slot guard");
-                let mut op_guard = pending.op_guard.take().expect("op guard");
+                let rec_res: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), SubagentError> = (|| {
+                    let mut path_guard = pending.path_guard.take().expect("path guard");
+                    let slot_guard = pending.slot_guard.take().expect("slot guard");
 
-                if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
-                    node.status = AgentStatus::Running;
-                    node.resumable = true;
-                    node.updated_at = utc_now();
-                }
-                path_guard.commit_in_lock(&mut state, child_session_id.to_string())?;
-                slot_guard.commit(&mut state, child_session_id.to_string(), runtime)?;
-                state.record_turn_started(
-                    child_session_id,
-                    runtime_gen,
-                    turn_id,
-                    Some(caller_session_id.to_string()),
-                    Some(exec_permit.as_ref()),
-                )?;
-                let mut early_dispatch = None;
-                if let Some((outcome, allow_chain)) = early {
-                    let _ = state.finish_turn_and_claim_next(
-                        child_session_id,
-                        turn_id,
-                        &outcome,
-                        allow_chain,
-                    );
                     if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
-                        node.resumable = node.session_path.is_some()
-                            && node.status != AgentStatus::Shutdown
-                            && node.reload_failure.is_none();
+                        node.status = AgentStatus::Running;
+                        node.resumable = true;
+                        node.updated_at = utc_now();
                     }
-                    let stopping_or_closed =
-                        state.admission_mode() != AdmissionMode::Open || self.shared.fence.is_closed();
-                    early_dispatch = Some((outcome, stopping_or_closed));
-                }
-                state.touch_lru(caller_session_id);
-                op_guard.commit_in_lock(&mut state, CachedOpResult::Spawn(result.clone()));
+                    path_guard.commit_in_lock(&mut state, child_session_id.to_string())?;
+                    slot_guard.commit(&mut state, child_session_id.to_string(), runtime)?;
+                    state.record_turn_started(
+                        child_session_id,
+                        runtime_gen,
+                        turn_id,
+                        Some(caller_session_id.to_string()),
+                        Some(exec_permit.as_ref()),
+                    )?;
+                    let mut early_dispatch = None;
+                    if let Some((outcome, allow_chain)) = early {
+                        let _ = state.finish_turn_and_claim_next(
+                            child_session_id,
+                            turn_id,
+                            &outcome,
+                            allow_chain,
+                        );
+                        if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
+                            node.resumable = node.session_path.is_some()
+                                && node.status != AgentStatus::Shutdown
+                                && node.reload_failure.is_none();
+                        }
+                        let stopping_or_closed =
+                            state.admission_mode() != AdmissionMode::Open
+                                || self.shared.fence.is_closed();
+                        early_dispatch = Some((outcome, stopping_or_closed));
+                    }
+                    state.touch_lru(caller_session_id);
+                    let mut op_guard = pending.op_guard.take().expect("op guard");
+                    op_guard.commit_in_lock(&mut state, CachedOpResult::Spawn(result.clone()));
 
-                let rec = state
-                    .nodes_by_session
-                    .get(child_session_id)
-                    .and_then(|node| node_to_record_v2(node, true).ok());
-                (rec, early_dispatch)
+                    let rec = state
+                        .nodes_by_session
+                        .get(child_session_id)
+                        .and_then(|node| node_to_record_v2(node, true).ok());
+                    Ok((rec, early_dispatch))
+                })();
+                match rec_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(mut op_guard) = pending.op_guard.take() {
+                            op_guard.rollback_in_lock(&mut state, err.clone());
+                        }
+                        drop(state);
+                        pending.disarm();
+                        return Err(err);
+                    }
+                }
             };
 
-            pending.disarm();
             if let Some(rec) = record_to_write {
                 let _ = self.shared.store.write_record_v2(&rec);
             }
@@ -5528,6 +6171,7 @@ mod v2 {
                         .await;
                 });
             }
+            pending.disarm();
 
             if cancelled_after_accept {
                 Err(SubagentError::Cancelled)
@@ -5560,7 +6204,7 @@ mod v2 {
                 return Err(SubagentError::Cancelled);
             }
 
-            let _fence_token = self.shared.fence.admit_start()?;
+            let fence_token = self.shared.fence.admit_start()?;
             let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
             let op_fp = OpFingerprint::send(caller_session_id, target, mode, &message);
             let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
@@ -5655,6 +6299,7 @@ mod v2 {
             if mode == AgentMessageMode::Note {
                 return self
                     .send_note_inner(
+                        fence_token,
                         op_guard,
                         &origin,
                         &target_sid,
@@ -5721,9 +6366,12 @@ mod v2 {
             };
 
             enum SendPlan {
-                Running,
+                Running {
+                    inbox_seq: u64,
+                },
                 WakeIdle {
                     turn_id: String,
+                    prev_status: AgentStatus,
                     inbox_seq: u64,
                     exec_permit: Arc<ExecutionPermit>,
                 },
@@ -5769,18 +6417,19 @@ mod v2 {
                         },
                     );
                     state.touch_lru(&target_sid);
-                    Ok(SendPlan::Running)
+                    Ok(SendPlan::Running { inbox_seq: seq })
                 } else {
                     let exec_permit = Arc::new(state.acquire_execution_permit()?);
                     let turn_id = uuid::Uuid::now_v7().to_string();
-                    let seq = {
+                    let (seq, prev_status) = {
                         let node = state
                             .nodes_by_session
                             .get_mut(&target_sid)
                             .ok_or(SubagentError::NotFound)?;
+                        let prev_status = node.status;
                         let seq = node.inbox.enqueue(draft, DeliveryTiming::from(mode));
                         node.in_flight_delivery_count += 1;
-                        seq
+                        (seq, prev_status)
                     };
                     if let Err(err) = state.record_turn_started(
                         &target_sid,
@@ -5798,6 +6447,7 @@ mod v2 {
                     }
                     Ok(SendPlan::WakeIdle {
                         turn_id,
+                        prev_status,
                         inbox_seq: seq,
                         exec_permit,
                     })
@@ -5820,26 +6470,76 @@ mod v2 {
             };
 
             match plan {
-                SendPlan::Running => {
+                SendPlan::Running { inbox_seq } => {
+                    let pending = PendingSendGuard::new(
+                        fence_token,
+                        &self.shared,
+                        op_guard,
+                        Some(pin),
+                        None,
+                        taint_guard,
+                        SendPhase::AcceptedBeforeCommit {
+                            target_sid,
+                            message_id,
+                            sender_path,
+                            inbox_seq,
+                            kind: AgentMessageKind::Followup,
+                            turn_id: None,
+                            summary: if mode == AgentMessageMode::Steer {
+                                "steer followup"
+                            } else {
+                                "queued followup"
+                            },
+                            activity_recorded: true,
+                            result: send_result.clone(),
+                        },
+                    );
                     self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
                         .await;
-                    let _ = taint_guard.finalize().await;
-                    op_guard.commit(CachedOpResult::Send(send_result.clone()));
-                    drop(pin);
-                    Ok(send_result)
+                    Ok(pending.commit_now().await)
                 }
                 SendPlan::WakeIdle {
                     turn_id,
+                    prev_status,
                     inbox_seq,
                     exec_permit,
                 } => {
-                    enum WakeAcceptOutcome {
-                        Accepted { cancelled_after_accept: bool },
-                        Rejected { err: SubagentError, purge_dead: bool },
+                    let summary = if mode == AgentMessageMode::Steer {
+                        "steer followup"
+                    } else {
+                        "queued followup"
+                    };
+                    let mut pending = PendingSendGuard::new(
+                        fence_token,
+                        &self.shared,
+                        op_guard,
+                        Some(pin),
+                        Some(Arc::clone(&exec_permit)),
+                        taint_guard,
+                        SendPhase::PreAcceptWakeIdle {
+                            target_sid: target_sid.clone(),
+                            runtime_gen,
+                            turn_id: turn_id.clone(),
+                            prev_status,
+                            inbox_seq,
+                            message_id: message_id.clone(),
+                            sender_path: sender_path.clone(),
+                            mode,
+                            accept_rx: None,
+                            drop_probe: None,
+                        },
+                    );
+
+                    if let Err(err) = self
+                        .pause_gate(SpawnPause::BeforeInitialSubmit, cancel)
+                        .await
+                    {
+                        pending.rollback_now(err.clone(), false).await;
+                        return Err(err);
                     }
 
-                    let (accept_tx, mut accept_rx) = oneshot::channel();
-                    let wake_outcome = if target_ref
+                    let (accept_tx, accept_rx) = oneshot::channel();
+                    if target_ref
                         .command_sender()
                         .send(SessionCommand::DrainAgentInbox {
                             wake_if_idle: true,
@@ -5852,15 +6552,47 @@ mod v2 {
                         })
                         .is_err()
                     {
-                        WakeAcceptOutcome::Rejected {
-                            err: SubagentError::Runtime("session actor closed".into()),
-                            purge_dead: true,
+                        let err = SubagentError::Runtime("session actor closed".into());
+                        pending.rollback_now(err.clone(), true).await;
+                        return Err(err);
+                    }
+                    pending.set_accept_rx(accept_rx);
+
+                    if let Err(err) = self
+                        .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
+                        .await
+                    {
+                        let mut rx = pending.take_accept_rx().expect("rx set");
+                        if check_cancelled_accept(&mut rx).is_some() {
+                            record_accepted_send_activity(
+                                &self.shared,
+                                &target_sid,
+                                inbox_seq,
+                                &message_id,
+                                &sender_path,
+                                AgentMessageKind::Followup,
+                                Some(turn_id),
+                                summary,
+                            );
+                            pending.set_accepted_before_commit(true, send_result);
+                            let _ = pending.commit_now().await;
+                            return Err(err);
                         }
-                    } else {
+                        pending.rollback_now(err.clone(), false).await;
+                        return Err(err);
+                    }
+
+                    enum WakeAcceptOutcome {
+                        Accepted { cancelled_after_accept: bool },
+                        Rejected { err: SubagentError, purge_dead: bool },
+                    }
+
+                    let wake_outcome = {
+                        let rx = pending.accept_rx_mut().expect("rx set");
                         let accept_res = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Err(SubagentError::Cancelled),
-                            res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx) => Ok(res),
+                            res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
                         };
                         match accept_res {
                             Ok(Ok(Ok(Ok(_)))) => WakeAcceptOutcome::Accepted {
@@ -5881,7 +6613,8 @@ mod v2 {
                                 purge_dead: false,
                             },
                             Err(cancel_err) => {
-                                if check_cancelled_accept(&mut accept_rx).is_some() {
+                                let mut rx = pending.take_accept_rx().expect("rx set");
+                                if check_cancelled_accept(&mut rx).is_some() {
                                     WakeAcceptOutcome::Accepted {
                                         cancelled_after_accept: true,
                                     }
@@ -5894,80 +6627,37 @@ mod v2 {
                             }
                         }
                     };
+                    let _ = pending.take_accept_rx();
 
                     let cancelled_after_accept = match wake_outcome {
                         WakeAcceptOutcome::Accepted {
                             cancelled_after_accept,
                         } => cancelled_after_accept,
                         WakeAcceptOutcome::Rejected { err, purge_dead } => {
-                            rollback_uncommitted_idle_send(
-                                &self.shared,
-                                &target_sid,
-                                runtime_gen,
-                                &turn_id,
-                                inbox_seq,
-                            );
-                            drop(pin);
-                            if purge_dead {
-                                purge_dead_child_runtime(&self.shared, &target_sid, runtime_gen);
-                            }
-                            let _ = taint_guard.rollback_pre_accept().await;
-                            op_guard.rollback(err.clone());
+                            pending.rollback_now(err.clone(), purge_dead).await;
                             return Err(err);
                         }
                     };
 
-                    // Accepted! Record ActivityEvent (syncing any early on_sampling_submitted) and clear in_flight_delivery_count.
-                    let early_sampled = {
-                        let handles = self
-                            .shared
-                            .live_handles
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        handles
-                            .get(&target_sid)
-                            .map(|live| {
-                                live.sampled_before_push
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .remove(&message_id)
-                            })
-                            .unwrap_or(false)
-                    };
-                    {
-                        let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(node) = state.nodes_by_session.get_mut(&target_sid) {
-                            node.in_flight_delivery_count =
-                                node.in_flight_delivery_count.saturating_sub(1);
-                            node.activity_log.push(
-                                Some(inbox_seq),
-                                Some(message_id.clone()),
-                                sender_path,
-                                AgentMessageKind::Followup,
-                                Some(turn_id),
-                                if mode == AgentMessageMode::Steer {
-                                    "steer followup"
-                                } else {
-                                    "queued followup"
-                                },
-                            );
-                            if early_sampled {
-                                node.activity_log
-                                    .mark_delivered_seen_for_messages(&[message_id.clone()]);
-                            }
-                        }
-                    }
+                    record_accepted_send_activity(
+                        &self.shared,
+                        &target_sid,
+                        inbox_seq,
+                        &message_id,
+                        &sender_path,
+                        AgentMessageKind::Followup,
+                        Some(turn_id),
+                        summary,
+                    );
+                    pending.set_accepted_before_commit(true, send_result.clone());
 
                     self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
                         .await;
-                    let _ = taint_guard.finalize().await;
-                    op_guard.commit(CachedOpResult::Send(send_result.clone()));
-                    drop(pin);
-                    drop(exec_permit);
+                    let committed = pending.commit_now().await;
                     if cancelled_after_accept {
                         Err(SubagentError::Cancelled)
                     } else {
-                        Ok(send_result)
+                        Ok(committed)
                     }
                 }
             }
@@ -5976,6 +6666,7 @@ mod v2 {
         #[allow(clippy::too_many_arguments)]
         async fn send_note_inner(
             &self,
+            fence_token: TaskTrackerToken,
             op_guard: OpGuard,
             origin: &CallerTurnOrigin,
             target_sid: &str,
@@ -6086,6 +6777,17 @@ mod v2 {
                 let seq = node.inbox.enqueue(draft, DeliveryTiming::Note);
                 if is_idle_resident {
                     node.in_flight_delivery_count += 1;
+                } else {
+                    // For running/unloaded targets, record activity atomically with inbox enqueue
+                    // so mid-turn drain_ready/on_sampling_submitted never precedes activity_log.
+                    node.activity_log.push(
+                        Some(seq),
+                        Some(message_id.clone()),
+                        sender_path,
+                        AgentMessageKind::Message,
+                        None,
+                        "note received",
+                    );
                 }
                 state.touch_lru(target_sid);
                 Ok((
@@ -6108,96 +6810,234 @@ mod v2 {
                 }
             };
 
-            // If resident and idle, flush directly to transcript via DrainAgentInbox { wake_if_idle: false }.
-            if let Some(tref) = idle_flush_ref {
-                let flush_res = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err("cancelled".to_string()),
-                    res = tref.drain_agent_inbox(false, None, None, None) => res,
-                };
-                {
-                    let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
-                        node.in_flight_delivery_count =
-                            node.in_flight_delivery_count.saturating_sub(1);
-                    }
-                }
-                if let Err(msg) = flush_res {
-                    let is_closed = msg.contains("session actor closed") || msg.contains("shut down");
-                    if is_closed {
-                        {
-                            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                            if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
-                                node.inbox.commit_delivered(&[inbox_seq]);
-                            }
-                        }
-                        drop(pin);
-                        if !is_target_root {
-                            if let Some(gen) = resident_gen {
-                                purge_dead_child_runtime(&self.shared, target_sid, gen);
-                            }
-                        }
-                        let _ = taint_guard.rollback_pre_accept().await;
-                        let err = SubagentError::Runtime(msg);
-                        op_guard.rollback(err.clone());
-                        return Err(err);
-                    }
-                    // Other transient error (e.g. cancelled while waiting on receipt):
-                    // Note was already accepted? Wait: if cancel fired before DrainAgentInbox receipt, roll back if still in inbox.
-                    let removed = {
-                        let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
-                            let still_pending = node
-                                .inbox
-                                .pending_envelopes()
-                                .iter()
-                                .any(|e| e.seq == inbox_seq);
-                            if still_pending {
-                                node.inbox.commit_delivered(&[inbox_seq]);
-                            }
-                            still_pending
-                        } else {
-                            false
-                        }
-                    };
-                    if removed {
-                        drop(pin);
-                        let _ = taint_guard.rollback_pre_accept().await;
-                        let err = if msg == "cancelled" {
-                            SubagentError::Cancelled
-                        } else {
-                            SubagentError::Runtime(msg)
-                        };
-                        op_guard.rollback(err.clone());
-                        return Err(err);
-                    }
-                }
-            }
+            let send_result = AgentSendResult {
+                accepted: true,
+                message_id: message_id.clone(),
+            };
 
-            {
-                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
-                    node.activity_log.push(
-                        Some(inbox_seq),
-                        Some(message_id.clone()),
-                        sender_path,
-                        AgentMessageKind::Message,
-                        None,
-                        "note received",
-                    );
+            let pending = if let Some(tref) = idle_flush_ref {
+                let mut pending = PendingSendGuard::new(
+                    fence_token,
+                    &self.shared,
+                    op_guard,
+                    pin,
+                    None,
+                    taint_guard,
+                    SendPhase::PreAcceptIdleNote {
+                        target_sid: target_sid.to_string(),
+                        resident_gen,
+                        is_target_root,
+                        inbox_seq,
+                        message_id: message_id.clone(),
+                        sender_path: sender_path.to_string(),
+                        accept_rx: None,
+                        drop_probe: None,
+                    },
+                );
+
+                if let Err(err) = self
+                    .pause_gate(SpawnPause::BeforeInitialSubmit, cancel)
+                    .await
+                {
+                    pending.rollback_now(err.clone(), false).await;
+                    return Err(err);
                 }
-            }
+
+                let (accept_tx, accept_rx) = oneshot::channel();
+                if tref
+                    .command_sender()
+                    .send(SessionCommand::DrainAgentInbox {
+                        wake_if_idle: false,
+                        turn_id: None,
+                        origin_message_id: None,
+                        execution_permit: None,
+                        accept: accept_tx,
+                    })
+                    .is_err()
+                {
+                    let err = SubagentError::Runtime("session actor closed".into());
+                    pending.rollback_now(err.clone(), !is_target_root).await;
+                    return Err(err);
+                }
+                pending.set_accept_rx(accept_rx);
+
+                if let Err(err) = self
+                    .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
+                    .await
+                {
+                    let mut rx = pending.take_accept_rx().expect("rx set");
+                    let accepted = check_cancelled_accept(&mut rx).is_some()
+                        || !is_inbox_seq_still_pending(
+                            &self.shared,
+                            target_sid,
+                            resident_gen,
+                            inbox_seq,
+                        )
+                        .await;
+                    if accepted {
+                        record_accepted_send_activity(
+                            &self.shared,
+                            target_sid,
+                            inbox_seq,
+                            &message_id,
+                            sender_path,
+                            AgentMessageKind::Message,
+                            None,
+                            "note received",
+                        );
+                        pending.set_accepted_before_commit(true, send_result);
+                        let _ = pending.commit_now().await;
+                        return Err(err);
+                    }
+                    pending.rollback_now(err.clone(), false).await;
+                    return Err(err);
+                }
+
+                enum NoteOutcome {
+                    Accepted { cancelled_after_accept: bool },
+                    Rejected { err: SubagentError, purge_dead: bool },
+                }
+
+                let outcome = {
+                    let rx = pending.accept_rx_mut().expect("rx set");
+                    let res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                        res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
+                    };
+                    match res {
+                        Ok(Ok(Ok(Ok(_)))) => NoteOutcome::Accepted {
+                            cancelled_after_accept: false,
+                        },
+                        Ok(Ok(Ok(Err(msg)))) => {
+                            let is_closed =
+                                msg.contains("session actor closed") || msg.contains("shut down");
+                            if is_closed {
+                                NoteOutcome::Rejected {
+                                    err: SubagentError::Runtime(msg),
+                                    purge_dead: !is_target_root,
+                                }
+                            } else {
+                                let delivered = !is_inbox_seq_still_pending(
+                                    &self.shared,
+                                    target_sid,
+                                    resident_gen,
+                                    inbox_seq,
+                                )
+                                .await;
+                                if delivered {
+                                    NoteOutcome::Accepted {
+                                        cancelled_after_accept: false,
+                                    }
+                                } else {
+                                    NoteOutcome::Rejected {
+                                        err: SubagentError::Runtime(msg),
+                                        purge_dead: false,
+                                    }
+                                }
+                            }
+                        }
+                        Ok(Ok(Err(_))) => NoteOutcome::Rejected {
+                            err: SubagentError::Runtime("session actor closed".into()),
+                            purge_dead: !is_target_root,
+                        },
+                        Ok(Err(_)) => {
+                            let delivered = !is_inbox_seq_still_pending(
+                                &self.shared,
+                                target_sid,
+                                resident_gen,
+                                inbox_seq,
+                            )
+                            .await;
+                            if delivered {
+                                NoteOutcome::Accepted {
+                                    cancelled_after_accept: false,
+                                }
+                            } else {
+                                NoteOutcome::Rejected {
+                                    err: SubagentError::Runtime(
+                                        "timed out waiting for idle note flush".into(),
+                                    ),
+                                    purge_dead: false,
+                                }
+                            }
+                        }
+                        Err(cancel_err) => {
+                            let mut rx = pending.take_accept_rx().expect("rx set");
+                            let delivered = check_cancelled_accept(&mut rx).is_some()
+                                || !is_inbox_seq_still_pending(
+                                    &self.shared,
+                                    target_sid,
+                                    resident_gen,
+                                    inbox_seq,
+                                )
+                                .await;
+                            if delivered {
+                                NoteOutcome::Accepted {
+                                    cancelled_after_accept: true,
+                                }
+                            } else {
+                                NoteOutcome::Rejected {
+                                    err: cancel_err,
+                                    purge_dead: false,
+                                }
+                            }
+                        }
+                    }
+                };
+                let _ = pending.take_accept_rx();
+
+                match outcome {
+                    NoteOutcome::Accepted {
+                        cancelled_after_accept,
+                    } => {
+                        record_accepted_send_activity(
+                            &self.shared,
+                            target_sid,
+                            inbox_seq,
+                            &message_id,
+                            sender_path,
+                            AgentMessageKind::Message,
+                            None,
+                            "note received",
+                        );
+                        pending.set_accepted_before_commit(true, send_result.clone());
+                        if cancelled_after_accept {
+                            let _ = pending.commit_now().await;
+                            return Err(SubagentError::Cancelled);
+                        }
+                        pending
+                    }
+                    NoteOutcome::Rejected { err, purge_dead } => {
+                        pending.rollback_now(err.clone(), purge_dead).await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                PendingSendGuard::new(
+                    fence_token,
+                    &self.shared,
+                    op_guard,
+                    pin,
+                    None,
+                    taint_guard,
+                    SendPhase::AcceptedBeforeCommit {
+                        target_sid: target_sid.to_string(),
+                        message_id: message_id.clone(),
+                        sender_path: sender_path.to_string(),
+                        inbox_seq,
+                        kind: AgentMessageKind::Message,
+                        turn_id: None,
+                        summary: "note received",
+                        activity_recorded: true,
+                        result: send_result.clone(),
+                    },
+                )
+            };
 
             self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
                 .await;
-            let _ = taint_guard.finalize().await;
-            let result = AgentSendResult {
-                accepted: true,
-                message_id,
-            };
-            op_guard.commit(CachedOpResult::Send(result.clone()));
-            drop(pin);
-            Ok(result)
+            Ok(pending.commit_now().await)
         }
 
         async fn ensure_resident_and_pinned(
@@ -6394,7 +7234,6 @@ mod v2 {
                             handle: Some(handle),
                             drain_lock: Arc::new(tokio::sync::Mutex::new(())),
                             caller_taint: Some(caller_taint),
-                            sampled_before_push: Mutex::new(HashSet::new()),
                             partial_text,
                             event_stop,
                             event_done,
@@ -6842,6 +7681,19 @@ mod v2 {
             gate.entered.notify_one();
             release.await;
         }
+    }
+
+    async fn park_optional_gate(slot: &Mutex<Option<SpawnTestGate>>) {
+        let gate = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let Some(gate) = gate else {
+            return;
+        };
+        let release = gate.release.notified();
+        tokio::pin!(release);
+        release.as_mut().enable();
+        gate.entered_count.fetch_add(1, Ordering::SeqCst);
+        gate.entered.notify_waiters();
+        release.await;
     }
 
     async fn reserve_residency_slot_with_eviction(
@@ -7433,25 +8285,97 @@ mod v2 {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_accepted_send_activity(
+        shared: &Arc<SharedTree>,
+        target_sid: &str,
+        inbox_seq: u64,
+        message_id: &str,
+        sender_path: &str,
+        kind: AgentMessageKind,
+        turn_id: Option<String>,
+        summary: &'static str,
+    ) {
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
+            node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
+            let early_sampled = node.sampled_before_push.remove(message_id);
+            node.activity_log.push(
+                Some(inbox_seq),
+                Some(message_id.to_string()),
+                sender_path,
+                kind,
+                turn_id,
+                summary,
+            );
+            if early_sampled {
+                node.activity_log
+                    .mark_delivered_seen_for_messages(&[message_id.to_string()]);
+            }
+        }
+    }
+
+    async fn is_inbox_seq_still_pending(
+        shared: &Arc<SharedTree>,
+        target_sid: &str,
+        expected_gen: Option<u64>,
+        inbox_seq: u64,
+    ) -> bool {
+        let drain_lock = {
+            let handles = shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            handles
+                .get(target_sid)
+                .filter(|live| expected_gen.is_none_or(|g| live.runtime_gen == g))
+                .map(|live| Arc::clone(&live.drain_lock))
+        };
+        let _guard = match drain_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .nodes_by_session
+            .get(target_sid)
+            .is_some_and(|node| {
+                node.inbox
+                    .pending_envelopes()
+                    .iter()
+                    .any(|e| e.seq == inbox_seq)
+            })
+    }
+
     fn rollback_uncommitted_idle_send(
         shared: &Arc<SharedTree>,
         target_sid: &str,
         runtime_gen: u64,
         turn_id: &str,
+        prev_status: AgentStatus,
         inbox_seq: u64,
+        message_id: &str,
     ) {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(rt) = state.runtimes_by_session.get_mut(target_sid) {
-            if rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id) {
-                rt.active_turn_id = None;
-            }
-        }
+        state.rollback_unstarted_turn(target_sid, runtime_gen, turn_id, prev_status);
         if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
             node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
+            node.sampled_before_push.remove(message_id);
             node.inbox.commit_delivered(&[inbox_seq]);
-            if node.status == AgentStatus::Running {
-                node.status = AgentStatus::Completed;
-            }
+        }
+    }
+
+    fn rollback_uncommitted_idle_note(
+        shared: &Arc<SharedTree>,
+        target_sid: &str,
+        inbox_seq: u64,
+        message_id: &str,
+    ) {
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
+            node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
+            node.sampled_before_push.remove(message_id);
+            node.inbox.commit_delivered(&[inbox_seq]);
         }
     }
 
