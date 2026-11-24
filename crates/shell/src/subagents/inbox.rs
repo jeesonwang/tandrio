@@ -143,6 +143,7 @@ pub struct NodeActivityLog {
     next_activity_seq: u64,
     cursor: u64,
     events: Vec<ActivityEvent>,
+    seen_message_ids: HashSet<String>,
     notify: Arc<Notify>,
 }
 
@@ -152,6 +153,7 @@ impl Default for NodeActivityLog {
             next_activity_seq: 1,
             cursor: 0,
             events: Vec::new(),
+            seen_message_ids: HashSet::new(),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -195,31 +197,47 @@ impl NodeActivityLog {
             .collect();
         if let Some(last) = claimed.last() {
             self.cursor = last.activity_seq;
+            self.prune_seen_message_ids();
         }
         claimed
     }
 
     /// Resolves `delivered_message_ids` via recorded `message_id -> inbox_seq` (strictly
-    /// independent of `ChatActor` `notice_seq`) and advances `cursor` only through the
-    /// contiguous unobserved prefix whose `inbox_seq` is present and `<= max_seen_inbox_seq`
-    /// AND whose `message_id` was actually in `delivered_message_ids`.
+    /// independent of `ChatActor` `notice_seq`), remembers out-of-order delivered IDs across
+    /// turns while an earlier item is held, and advances `cursor` only through the contiguous
+    /// unobserved prefix whose `inbox_seq` is present and `<= max_seen_inbox_seq` AND whose
+    /// `message_id` was recorded as delivered.
     /// Never skips held `Queue` items, `inbox_seq == None` (sibling summaries), or newer undelivered mail.
     pub fn mark_delivered_seen_for_messages(&mut self, delivered_message_ids: &[String]) {
-        if delivered_message_ids.is_empty() {
+        if !delivered_message_ids.is_empty() {
+            let incoming: HashSet<&str> = delivered_message_ids.iter().map(String::as_str).collect();
+            for ev in &self.events {
+                if ev.activity_seq <= self.cursor {
+                    continue;
+                }
+                if let Some(id) = ev.message_id.as_deref() {
+                    if incoming.contains(id) {
+                        self.seen_message_ids.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        if self.seen_message_ids.is_empty() {
             return;
         }
-        let seen_ids: HashSet<&str> = delivered_message_ids.iter().map(String::as_str).collect();
         let Some(max_seen_inbox_seq) = self
             .events
             .iter()
+            .filter(|ev| ev.activity_seq > self.cursor)
             .filter(|ev| {
                 ev.message_id
                     .as_deref()
-                    .is_some_and(|id| seen_ids.contains(id))
+                    .is_some_and(|id| self.seen_message_ids.contains(id))
             })
             .filter_map(|ev| ev.inbox_seq)
             .max()
         else {
+            self.prune_seen_message_ids();
             return;
         };
 
@@ -231,13 +249,29 @@ impl NodeActivityLog {
                 && ev
                     .message_id
                     .as_deref()
-                    .is_some_and(|id| seen_ids.contains(id));
+                    .is_some_and(|id| self.seen_message_ids.contains(id));
             if sampled_inbox_event {
                 self.cursor = ev.activity_seq;
             } else {
                 break;
             }
         }
+        self.prune_seen_message_ids();
+    }
+
+    fn prune_seen_message_ids(&mut self) {
+        if self.seen_message_ids.is_empty() {
+            return;
+        }
+        let cursor = self.cursor;
+        let unobserved_ids: HashSet<&str> = self
+            .events
+            .iter()
+            .filter(|ev| ev.activity_seq > cursor)
+            .filter_map(|ev| ev.message_id.as_deref())
+            .collect();
+        self.seen_message_ids
+            .retain(|id| unobserved_ids.contains(id.as_str()));
     }
 
     pub fn has_unobserved(&self) -> bool {
@@ -539,11 +573,18 @@ mod tests {
         inbox.commit_delivered(&mid_turn);
 
         // Sampling submits m1 and m3. Cursor advances past a1, but MUST stop before held Queue(m2)!
-        log.mark_delivered_seen_for_messages(&["m1".to_string(), "m3".to_string()]);
+        log.mark_delivered_seen_for_messages(&[
+            "unrelated-inherited-id".to_string(),
+            "m1".to_string(),
+            "m3".to_string(),
+        ]);
         assert_eq!(log.cursor(), a1);
         assert!(log.has_unobserved());
+        assert_eq!(log.seen_message_ids.len(), 1);
+        assert!(log.seen_message_ids.contains("m3"));
 
-        // Subsequent idle turn drains m2 and submits m2 (+ m3); cursor now reaches a3.
+        // Subsequent idle turn drains ONLY m2 (m1 and m3 were already committed) and passes ONLY &["m2"].
+        // NodeActivityLog must remember m3 was already sampled and advance cursor past BOTH m2 and m3!
         let next_turn: Vec<u64> = inbox
             .pending_for_drain(false, false)
             .into_iter()
@@ -551,8 +592,10 @@ mod tests {
             .collect();
         assert_eq!(next_turn, vec![s2]);
         inbox.commit_delivered(&next_turn);
-        log.mark_delivered_seen_for_messages(&["m2".to_string(), "m3".to_string()]);
+        log.mark_delivered_seen_for_messages(&["m2".to_string()]);
         assert_eq!(log.cursor(), a3);
         assert!(!log.has_unobserved());
+        assert!(log.claim_new().is_empty());
+        assert!(log.seen_message_ids.is_empty());
     }
 }
