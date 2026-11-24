@@ -269,10 +269,16 @@ impl CallerTaintSession {
 }
 
 #[derive(Default)]
-struct UserCheckpointLedger {
-    checkpoint_id: Option<u64>,
-    kept: usize,
+struct CheckpointCounters {
     pending: usize,
+    kept: usize,
+}
+
+#[derive(Default)]
+struct UserCheckpointLedger {
+    checkpoints: BTreeMap<u64, CheckpointCounters>,
+    inflight_unassigned: usize,
+    deferred_clears: Vec<u64>,
 }
 
 enum CheckpointRollback {
@@ -281,37 +287,58 @@ enum CheckpointRollback {
 }
 
 impl UserCheckpointLedger {
-    fn charge_pending(&mut self) {
-        self.pending += 1;
+    fn begin_unassigned(&mut self) {
+        self.inflight_unassigned += 1;
+    }
+
+    fn bind_pending(&mut self, id: u64) {
+        self.inflight_unassigned = self.inflight_unassigned.saturating_sub(1);
+        self.deferred_clears.retain(|&c| c != id);
+        self.checkpoints.entry(id).or_default().pending += 1;
+    }
+
+    fn cancel_unassigned(&mut self) -> CheckpointRollback {
+        self.inflight_unassigned = self.inflight_unassigned.saturating_sub(1);
+        if self.inflight_unassigned > 0 || self.deferred_clears.is_empty() {
+            return CheckpointRollback::No;
+        }
+        let pending_clears: Vec<u64> = self.deferred_clears.drain(..).collect();
+        if pending_clears
+            .iter()
+            .any(|id| !self.checkpoints.contains_key(id))
+        {
+            return CheckpointRollback::Clear {
+                preserve: self.checkpoints.keys().next_back().copied(),
+            };
+        }
+        CheckpointRollback::No
     }
 
     fn keep(&mut self, id: u64) {
-        self.pending = self.pending.saturating_sub(1);
-        if self.checkpoint_id != Some(id) {
-            self.checkpoint_id = Some(id);
-            self.kept = 0;
-        }
-        self.kept += 1;
+        let entry = self.checkpoints.entry(id).or_default();
+        entry.pending = entry.pending.saturating_sub(1);
+        entry.kept += 1;
     }
 
-    fn discard_pending(&mut self, landed: Option<u64>) -> CheckpointRollback {
-        self.pending = self.pending.saturating_sub(1);
-        if let Some(id) = landed {
-            if self.checkpoint_id != Some(id) {
-                return CheckpointRollback::Clear {
-                    preserve: self.checkpoint_id,
-                };
+    fn discard_pending(&mut self, id: u64) -> CheckpointRollback {
+        if let Some(entry) = self.checkpoints.get_mut(&id) {
+            entry.pending = entry.pending.saturating_sub(1);
+            if entry.pending == 0 && entry.kept == 0 {
+                self.checkpoints.remove(&id);
+            } else {
+                return CheckpointRollback::No;
             }
         }
-        if self.pending > 0 || self.kept > 0 {
-            if landed.is_none() && self.kept > 0 {
-                return CheckpointRollback::Clear {
-                    preserve: self.checkpoint_id,
-                };
+        if self.inflight_unassigned > 0 {
+            if !self.deferred_clears.contains(&id) {
+                self.deferred_clears.push(id);
             }
             return CheckpointRollback::No;
         }
-        CheckpointRollback::Clear { preserve: None }
+        self.deferred_clears.retain(|&c| c != id);
+        CheckpointRollback::Clear {
+            preserve: self.checkpoints.keys().next_back().copied(),
+        }
     }
 }
 
@@ -374,7 +401,7 @@ impl ProvisionalTaintGuard {
                 let rollback = ledger
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .discard_pending(Some(checkpoint_id));
+                    .discard_pending(checkpoint_id);
                 if let CheckpointRollback::Clear { preserve } = rollback {
                     checkpoint.clear_unless(preserve).await?;
                 }
@@ -443,20 +470,30 @@ impl CallerTaintCoordinator {
                 self.user_ledger
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .charge_pending();
+                    .begin_unassigned();
                 match checkpoint.mark_provisional(V2_SUBAGENT_TAINT_REASON).await {
-                    Ok(checkpoint_id) => Ok(ProvisionalTaintGuard {
-                        target: Some(GuardTarget::UserCheckpoint {
-                            checkpoint_id,
-                            checkpoint,
-                            ledger: Arc::clone(&self.user_ledger),
-                        }),
-                    }),
-                    Err(err) => {
+                    Ok(checkpoint_id) => {
                         self.user_ledger
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .discard_pending(None);
+                            .bind_pending(checkpoint_id);
+                        Ok(ProvisionalTaintGuard {
+                            target: Some(GuardTarget::UserCheckpoint {
+                                checkpoint_id,
+                                checkpoint,
+                                ledger: Arc::clone(&self.user_ledger),
+                            }),
+                        })
+                    }
+                    Err(err) => {
+                        let rollback = self
+                            .user_ledger
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .cancel_unassigned();
+                        if let CheckpointRollback::Clear { preserve } = rollback {
+                            let _ = checkpoint.clear_unless(preserve).await;
+                        }
                         Err(err)
                     }
                 }
@@ -802,5 +839,140 @@ mod tests {
         let resolved_later = child_session.origin_for_call(Some("wake-1"), "c-child-1", true);
         assert_eq!(resolved_later, c1_origin);
         assert_eq!(recorder.records_for_session("sess-child").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn user_checkpoint_concurrent_calls_pre_accept_rollback_preserves_sibling_taint() {
+        use tokio::sync::Notify;
+
+        struct GatedUserCheckpoint {
+            open_id: Mutex<Option<u64>>,
+            tainted_points: Mutex<Vec<u64>>,
+            gate_second: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+            calls: AtomicU64,
+        }
+
+        impl GatedUserCheckpoint {
+            fn new(open_id: u64) -> Self {
+                Self {
+                    open_id: Mutex::new(Some(open_id)),
+                    tainted_points: Mutex::new(Vec::new()),
+                    gate_second: Mutex::new(None),
+                    calls: AtomicU64::new(0),
+                }
+            }
+
+            fn is_tainted(&self, id: u64) -> bool {
+                self.tainted_points.lock().unwrap().contains(&id)
+            }
+        }
+
+        #[async_trait]
+        impl UserCheckpointTaint for GatedUserCheckpoint {
+            async fn mark_provisional(&self, _reason: &str) -> Result<u64, String> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let id = {
+                    let guard = self.open_id.lock().unwrap();
+                    guard.ok_or_else(|| "no open parent checkpoint".to_string())?
+                };
+                if n > 0 {
+                    let gate = self.gate_second.lock().unwrap().take();
+                    if let Some((started, release)) = gate {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                }
+                let mut tainted = self.tainted_points.lock().unwrap();
+                if !tainted.contains(&id) {
+                    tainted.push(id);
+                }
+                Ok(id)
+            }
+
+            async fn clear_unless(&self, preserve: Option<u64>) -> Result<(), String> {
+                let Some(id) = *self.open_id.lock().unwrap() else {
+                    return Ok(());
+                };
+                if preserve == Some(id) {
+                    return Ok(());
+                }
+                self.tainted_points.lock().unwrap().retain(|&p| p != id);
+                Ok(())
+            }
+        }
+
+        let recorder = Arc::new(InMemoryTurnEffectRecorder::new());
+        let user_cp = Arc::new(GatedUserCheckpoint::new(10));
+        let coord = Arc::new(CallerTaintCoordinator::new(
+            Some(user_cp.clone()),
+            recorder.clone(),
+        ));
+        let session = CallerTaintSession::new("sess-root".into());
+        session.note_turn_started("u-10", true);
+
+        // Case A: Concurrent calls on checkpoint 10 when an earlier checkpoint (e.g. none/different) existed
+        // and both are pending: rolling back c1 must NOT clear c2's taint.
+        let o1 = session.bind_dispatch_origin(Some("u-10"), "c1", false);
+        let o2 = session.bind_dispatch_origin(Some("u-10"), "c2", false);
+        let g1 = coord.begin_effect(&o1, TurnEffectKind::SpawnAgent).await.unwrap();
+        let g2 = coord.begin_effect(&o2, TurnEffectKind::SendAgentMessage).await.unwrap();
+        assert!(user_cp.is_tainted(10));
+
+        g1.rollback_pre_accept().await.unwrap();
+        assert!(
+            user_cp.is_tainted(10),
+            "rolling back c1 while sibling c2 is still pending must keep checkpoint 10 tainted"
+        );
+        g2.finalize().await.unwrap();
+        assert!(user_cp.is_tainted(10));
+
+        // Case B: Sibling conservatively dropped (unresolved mark kept) -> rollback of another call still preserves taint.
+        *user_cp.open_id.lock().unwrap() = Some(11);
+        session.note_turn_started("u-11", true);
+        let o3 = session.bind_dispatch_origin(Some("u-11"), "c3", false);
+        let o4 = session.bind_dispatch_origin(Some("u-11"), "c4", false);
+        let g3 = coord.begin_effect(&o3, TurnEffectKind::SpawnAgent).await.unwrap();
+        let g4 = coord.begin_effect(&o4, TurnEffectKind::InterruptAgent).await.unwrap();
+        drop(g4); // conservative Drop moves pending -> kept
+        g3.rollback_pre_accept().await.unwrap();
+        assert!(
+            user_cp.is_tainted(11),
+            "conservative drop of sibling must preserve checkpoint 11 across pre-accept rollback"
+        );
+
+        // Case C: Concurrent mark_provisional in flight on checkpoint 12 while sibling rolls back ->
+        // checkpoint 12 stays tainted once in-flight call resolves, and clears only when both roll back.
+        *user_cp.open_id.lock().unwrap() = Some(12);
+        session.note_turn_started("u-12", true);
+        let o5 = session.bind_dispatch_origin(Some("u-12"), "c5", false);
+        let o6 = session.bind_dispatch_origin(Some("u-12"), "c6", false);
+        let g5 = coord.begin_effect(&o5, TurnEffectKind::SpawnAgent).await.unwrap();
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *user_cp.gate_second.lock().unwrap() = Some((started.clone(), release.clone()));
+        let coord_bg = Arc::clone(&coord);
+        let o6_bg = o6.clone();
+        let g6_task = tokio::spawn(async move {
+            coord_bg
+                .begin_effect(&o6_bg, TurnEffectKind::SendAgentMessage)
+                .await
+        });
+        started.notified().await;
+
+        // c5 rolls back while c6 is still awaiting mark_provisional!
+        g5.rollback_pre_accept().await.unwrap();
+        release.notify_one();
+        let g6 = g6_task.await.unwrap().unwrap();
+        assert!(
+            user_cp.is_tainted(12),
+            "in-flight sibling on checkpoint 12 must keep checkpoint 12 tainted"
+        );
+
+        // Once c6 also rolls back pre-accept, checkpoint 12 clears cleanly while 10 & 11 stay intact.
+        g6.rollback_pre_accept().await.unwrap();
+        assert!(!user_cp.is_tainted(12));
+        assert!(user_cp.is_tainted(10));
+        assert!(user_cp.is_tainted(11));
     }
 }

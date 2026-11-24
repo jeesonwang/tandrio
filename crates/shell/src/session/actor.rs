@@ -214,7 +214,8 @@ impl SessionActor {
                     .current_turn_id
                     .lock()
                     .ok()
-                    .and_then(|guard| guard.clone());
+                    .and_then(|guard| guard.clone())
+                    .or_else(|| self.running.as_ref().map(|run| run.prompt_id.clone()));
                 self.task_turn_ids.insert(start.id.clone(), turn_id.clone());
                 let correlation =
                     self.build_task_correlation(&session_id, turn_id, start.tool_call_id.clone());
@@ -244,7 +245,8 @@ impl SessionActor {
                             .lock()
                             .ok()
                             .and_then(|guard| guard.clone())
-                    });
+                    })
+                    .or_else(|| self.running.as_ref().map(|run| run.prompt_id.clone()));
                 let correlation = self.build_task_correlation(
                     &session_id,
                     turn_id,
@@ -4419,5 +4421,223 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delayed_task_events_drained_on_turn_end_retain_correlation_turn_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("corr.jsonl");
+        let chat = chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(vec![]);
+        let (event_tx, mut event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(super::super::RewindState::new(jsonl)),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "sess-1".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: Some(super::super::AgentEventCorrelation {
+                root_session_id: "root-1".into(),
+                parent_session_id: Some("root-1".into()),
+                session_id: "sess-1".into(),
+                agent_path: "/root/worker".into(),
+                turn_id: None,
+                tool_call_id: None,
+            }),
+        };
+        let agent = agent::AgentBuilder::new(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+        )
+        .tools(bridge)
+        .build();
+        let mut actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx,
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+
+        let (prompt_tx, _prompt_rx) = oneshot::channel();
+        assert!(actor.start_turn_input(
+            "wake-turn-7".into(),
+            TurnStart {
+                request: TurnRequest::AgentWake {
+                    turn_id: "wake-turn-7".into(),
+                    origin_message_id: None,
+                    execution_permit: None,
+                },
+                persisted_prompt_index: None,
+            },
+            prompt_tx,
+        ));
+        // Abort worker cleanly so it exits quickly without mutating chat; simulate
+        // CurrentTurnIdGuard::drop having already cleared current_turn_id before
+        // complete_running_turn drains task_event_rx.
+        if let Some(run) = actor.running.as_ref() {
+            run.worker_abort.abort();
+        }
+        *actor.turn_ctx.current_turn_id.lock().unwrap() = None;
+
+        task_sink.emit_started(tools::TaskStartEvent {
+            id: "bg-delayed-1".into(),
+            command: "sleep 1".into(),
+            description: Some("bg delayed".into()),
+            cwd: None,
+            started_at_ms: 100,
+            tool_call_id: Some("call-bg-9".into()),
+            owner_session_id: Some("sess-1".into()),
+        });
+        task_sink.emit_completed(tools::TaskCompleteEvent {
+            id: "bg-delayed-1".into(),
+            snapshot: tools::TaskRecordSnapshot {
+                id: "bg-delayed-1".into(),
+                tool_call_id: Some("call-bg-9".into()),
+                owner_session_id: Some("sess-1".into()),
+                owner_agent_path: Some("/root/worker".into()),
+                command: "sleep 1".into(),
+                description: Some("bg delayed".into()),
+                cwd: None,
+                started_at_ms: 100,
+                finished_at_ms: Some(150),
+                phase: tools::TaskPhase::Terminal,
+                termination: Some(tools::TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: tools::LogAvailability::Available,
+                output_bytes: 0,
+                tail_preview: String::new(),
+                needs_model_delivery: false,
+                origin_branch_active: true,
+            },
+        });
+
+        // Also start a second task whose TaskStarted arrives during wake-turn-7, then completes after turn ends.
+        task_sink.emit_started(tools::TaskStartEvent {
+            id: "bg-late-complete".into(),
+            command: "sleep 2".into(),
+            description: None,
+            cwd: None,
+            started_at_ms: 110,
+            tool_call_id: Some("call-bg-10".into()),
+            owner_session_id: None,
+        });
+
+        let _ = actor
+            .handle_turn_finished(
+                "wake-turn-7".into(),
+                TurnOutcome::Completed {
+                    final_text: "done".into(),
+                },
+            )
+            .await;
+
+        task_sink.emit_completed(tools::TaskCompleteEvent {
+            id: "bg-late-complete".into(),
+            snapshot: tools::TaskRecordSnapshot {
+                id: "bg-late-complete".into(),
+                tool_call_id: Some("call-bg-10".into()),
+                owner_session_id: None,
+                owner_agent_path: None,
+                command: "sleep 2".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 110,
+                finished_at_ms: Some(200),
+                phase: tools::TaskPhase::Terminal,
+                termination: Some(tools::TerminationReason::Exited(0)),
+                cleanup_unconfirmed: false,
+                output_drain_incomplete: false,
+                log_availability: tools::LogAvailability::Available,
+                output_bytes: 0,
+                tail_preview: String::new(),
+                needs_model_delivery: false,
+                origin_branch_active: true,
+            },
+        });
+        actor.drain_task_events();
+
+        let mut started_corrs = Vec::new();
+        let mut completed_corrs = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                SessionEvent::TaskStarted {
+                    task_id,
+                    correlation,
+                    ..
+                } => started_corrs.push((task_id, correlation)),
+                SessionEvent::TaskCompleted {
+                    task_id,
+                    correlation,
+                    ..
+                } => completed_corrs.push((task_id, correlation)),
+                _ => {}
+            }
+        }
+        assert_eq!(started_corrs.len(), 2);
+        assert_eq!(completed_corrs.len(), 2);
+        for (task_id, corr) in started_corrs.into_iter().chain(completed_corrs) {
+            let corr = corr.unwrap_or_else(|| panic!("missing correlation for {task_id}"));
+            assert_eq!(
+                corr.turn_id.as_deref(),
+                Some("wake-turn-7"),
+                "delayed task event for {task_id} must preserve turn_id"
+            );
+            assert_eq!(corr.root_session_id, "root-1");
+            assert_eq!(corr.agent_path, "/root/worker");
+        }
     }
 }

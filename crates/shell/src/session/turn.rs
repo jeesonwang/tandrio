@@ -689,7 +689,7 @@ pub(crate) async fn process_conversation_turn(
     };
 
     let mut identical_tool_calls = IdenticalToolCallRun::default();
-    let mut tool_turn_count = 1u32;
+    let mut loop_turn_count = 1u32;
     let mut turn = CompactTurnState {
         successful: 0,
         last_before: 0,
@@ -913,10 +913,16 @@ pub(crate) async fn process_conversation_turn(
             if let Some(d) = stream_dispatcher.take() {
                 d.abort_discard().await;
             }
+            if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                return TurnOutcome::Empty;
+            }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
-                Ok(true) => continue,
+                Ok(true) => {
+                    loop_turn_count += 1;
+                    continue;
+                }
                 Ok(false) => return TurnOutcome::Empty,
                 Err(outcome) => return outcome,
             }
@@ -975,15 +981,27 @@ pub(crate) async fn process_conversation_turn(
                 )
                 .await
                 {
-                    HardCompactAction::Continue => continue,
+                    HardCompactAction::Continue => {
+                        if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                            return TurnOutcome::Completed { final_text };
+                        }
+                        loop_turn_count += 1;
+                        continue;
+                    }
                     HardCompactAction::Return(outcome) => return outcome,
                     HardCompactAction::FallThrough => {}
                 }
             }
+            if ctx.max_turns.is_some_and(|limit| loop_turn_count >= limit) {
+                return TurnOutcome::Completed { final_text };
+            }
             match inject_at_safe_point(&ctx, &target, &cancel, &mut identical_tool_calls, true)
                 .await
             {
-                Ok(true) => continue,
+                Ok(true) => {
+                    loop_turn_count += 1;
+                    continue;
+                }
                 Ok(false) => return TurnOutcome::Completed { final_text },
                 Err(outcome) => return outcome,
             }
@@ -1015,13 +1033,13 @@ pub(crate) async fn process_conversation_turn(
         };
         match batch {
             ToolBatch::Continue => {
-                let next_turn = tool_turn_count + 1;
+                let next_turn = loop_turn_count + 1;
                 if let Some(limit) = ctx.max_turns {
                     if next_turn > limit {
                         return TurnOutcome::MaxTurnsReached { limit };
                     }
                 }
-                tool_turn_count = next_turn;
+                loop_turn_count = next_turn;
             }
             ToolBatch::Stop(outcome) => return outcome,
         }
@@ -2311,6 +2329,9 @@ mod tests {
             pub submitted_message_ids: Mutex<Vec<Vec<String>>>,
             pub finished_calls: Mutex<Vec<(String, TurnOutcome, bool)>>,
             pub fail_next_drain: AtomicBool,
+            pub pop_one_per_drain: AtomicBool,
+            pub auto_steer_on_submit: AtomicBool,
+            pub auto_steer_seq: AtomicUsize,
             pub active_permits: Arc<AtomicUsize>,
             pub chained_next: Mutex<Option<NextAgentTurn>>,
         }
@@ -2324,6 +2345,9 @@ mod tests {
                     submitted_message_ids: Mutex::new(Vec::new()),
                     finished_calls: Mutex::new(Vec::new()),
                     fail_next_drain: AtomicBool::new(false),
+                    pop_one_per_drain: AtomicBool::new(false),
+                    auto_steer_on_submit: AtomicBool::new(false),
+                    auto_steer_seq: AtomicUsize::new(0),
                     active_permits,
                     chained_next: Mutex::new(None),
                 }
@@ -2381,6 +2405,7 @@ mod tests {
                 if self.fail_next_drain.swap(false, Ordering::SeqCst) {
                     return Err("injected drain failure".into());
                 }
+                let one_only = self.pop_one_per_drain.load(Ordering::SeqCst);
                 let to_drain: Vec<AgentMessageDraft> = {
                     let mut inbox = self.inbox.lock().unwrap();
                     if for_running_turn {
@@ -2391,7 +2416,9 @@ mod tests {
                         let mut drained = Vec::new();
                         let mut kept = Vec::new();
                         for env in inbox.drain(..) {
-                            if env.timing == MockTiming::Queue {
+                            if env.timing == MockTiming::Queue
+                                || (one_only && !drained.is_empty())
+                            {
                                 kept.push(env);
                             } else {
                                 drained.push(env.draft);
@@ -2399,6 +2426,8 @@ mod tests {
                         }
                         *inbox = kept;
                         drained
+                    } else if one_only && !inbox.is_empty() {
+                        vec![inbox.remove(0).draft]
                     } else {
                         inbox.drain(..).map(|e| e.draft).collect()
                     }
@@ -2418,6 +2447,14 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(message_ids.to_vec());
+                if self.auto_steer_on_submit.load(Ordering::SeqCst) {
+                    let seq = self.auto_steer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.push(
+                        MockTiming::Steer,
+                        &format!("auto-steer-{seq}"),
+                        &format!("steer-{seq}"),
+                    );
+                }
             }
 
             fn on_turn_finished_and_claim_next(
@@ -2805,6 +2842,9 @@ mod tests {
                 final_text: "after-chained-queue".into()
             }
         );
+        // Round-trip through the actor after `TurnEnded` so post-event `drop(old_permit)`
+        // in `complete_running_turn` has completed before asserting `actor_permits == 0`.
+        let _ = handle2.snapshot_for_fork().await.unwrap();
         assert_eq!(actor_permits.load(Ordering::SeqCst), 0);
         assert!(actor_drainer.remaining_ids().is_empty());
 
@@ -3206,5 +3246,178 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn text_and_empty_responses_with_continuous_steers_cannot_exceed_max_turns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+        use protocol::ToolCall;
+
+        async fn run_budgeted_wake(
+            max_turns: u32,
+            scripts: Vec<ScriptedResponse>,
+            initial_id: &str,
+        ) -> (TurnOutcome, u32, Vec<String>) {
+            let dir = tempfile::tempdir().unwrap();
+            let jsonl = dir.path().join("budget_steer.jsonl");
+            let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+                .await
+                .unwrap();
+            let permits = Arc::new(AtomicUsize::new(0));
+            let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+            drainer.push(MockTiming::Steer, initial_id, "initial");
+            drainer.auto_steer_on_submit.store(true, Ordering::SeqCst);
+            let (sampler, probe) = scripted_handle(scripts);
+            let (events, _ev_rx) = crate::session::session_event_channel();
+            let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    if let crate::session::SessionCommand::LeasePendingSteers {
+                        respond_to, ..
+                    } = cmd
+                    {
+                        let _ = respond_to.send(None);
+                    }
+                }
+            });
+            let ctx = crate::session::TurnCtx {
+                sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+                sampler,
+                current_request_id: Arc::new(Mutex::new(None)),
+                chat,
+                bridge: Arc::new(tools::ToolBridge::mvp()),
+                permission: Arc::new(AtomicPermission::allow_all()),
+                cwd: dir.path().to_path_buf(),
+                provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+                policy: tools::SessionPolicy::default(),
+                events,
+                max_turns: Some(max_turns),
+                rewind: Arc::new(crate::session::RewindState::new(jsonl)),
+                compact: crate::session::CompactPolicy::new(),
+                extensions: crate::session::ExtensionOps::disabled(),
+                cmd_tx,
+                inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+                accepts_images: true,
+                routes: Vec::new(),
+                default_thinking_level: protocol::ThinkingLevel::Medium,
+                route_name: String::new(),
+                reasoning: false,
+                thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+                thinking_map: std::collections::BTreeMap::new(),
+                sampling_blocked: false,
+                startup_route: None,
+                live_route: None,
+                rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+                steer_note: crate::session::SUBAGENT_FOLLOWUP_NOTE,
+                resume_queue_after_cancel: true,
+                changes: None,
+                executor_session_id: "sess-steer-budget".into(),
+                change_turn: crate::session::TurnCtx::idle_change_turn(),
+                background_task_auto_wake: false,
+                tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+                inbox_drainer: Some(drainer.clone()),
+                current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+                live_root_policy: None,
+                caller_taint: None,
+                event_correlation: None,
+            };
+            let (fin_tx, mut fin_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (start_tx, start_rx) = oneshot::channel();
+            let permit = drainer.mint_permit();
+            let (sup, _) = super::spawn_turn_supervisor(
+                "wake-steer-budget".into(),
+                super::TurnKey {
+                    prompt_id: "wake-steer-budget".into(),
+                    generation: 1,
+                },
+                super::TurnStart {
+                    request: super::TurnRequest::AgentWake {
+                        turn_id: "wake-steer-budget".into(),
+                        origin_message_id: None,
+                        execution_permit: Some(permit),
+                    },
+                    persisted_prompt_index: None,
+                },
+                tokio_util::sync::CancellationToken::new(),
+                fin_tx,
+                ctx,
+                start_rx,
+            );
+            let _ = start_tx.send(());
+            sup.await.unwrap();
+            let fin = fin_rx.recv().await.unwrap();
+            assert_eq!(permits.load(Ordering::SeqCst), 0);
+            (
+                fin.outcome,
+                probe.submits.load(Ordering::SeqCst),
+                drainer.remaining_ids(),
+            )
+        }
+
+        // 1. Alternating text-only and empty responses + continuous steers cannot exceed max_turns = 3.
+        let empty_response = || {
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::with_items(vec![]),
+            }])
+        };
+        let (out1, submits1, remaining1) = run_budgeted_wake(
+            3,
+            vec![
+                completed_text("step-1-text"),
+                empty_response(),
+                completed_text("step-3-text"),
+                completed_text("should-never-run"),
+            ],
+            "s0",
+        )
+        .await;
+        assert_eq!(
+            out1,
+            TurnOutcome::Completed {
+                final_text: "step-3-text".into()
+            }
+        );
+        assert_eq!(submits1, 3);
+        assert_eq!(remaining1, vec!["auto-steer-3"]);
+
+        // 2. Empty response at limit stops without consuming extra steer.
+        let (out2, submits2, remaining2) = run_budgeted_wake(
+            1,
+            vec![empty_response(), completed_text("should-never-run")],
+            "e0",
+        )
+        .await;
+        assert_eq!(out2, TurnOutcome::Empty);
+        assert_eq!(submits2, 1);
+        assert_eq!(remaining2, vec!["auto-steer-1"]);
+
+        // 3. Text-only + steer followed by tool batch counts toward max_turns = 2.
+        let tool_step = ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c1".into(),
+                    name: "list_dir".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+        }]);
+        let (out3, submits3, remaining3) = run_budgeted_wake(
+            2,
+            vec![
+                completed_text("step-1-text"),
+                tool_step,
+                completed_text("should-never-run"),
+            ],
+            "m0",
+        )
+        .await;
+        assert_eq!(out3, TurnOutcome::MaxTurnsReached { limit: 2 });
+        assert_eq!(submits3, 2);
+        assert_eq!(remaining3, vec!["auto-steer-2"]);
     }
 }
