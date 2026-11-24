@@ -1,0 +1,212 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use protocol::ConversationItem;
+use tokio_util::sync::CancellationToken;
+use tools::{
+    AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
+    AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome,
+    PathError, SubagentError, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
+};
+
+use super::AgentTreeManager;
+
+/// Per-caller `AgentControl` view bound to `(caller_session_id, caller_path)`.
+///
+/// Forwards per-call `(caller_turn_id, caller_call_id)` from `ToolContext` to
+/// [`AgentTreeManager`], which coordinates caller-bound taint and idempotency so
+/// only accepted mutating operations persist side-effect records.
+#[derive(Clone)]
+pub struct AgentControlView {
+    manager: AgentTreeManager,
+    caller_session_id: String,
+    caller_path: AgentPath,
+}
+
+impl AgentControlView {
+    pub fn new(
+        manager: AgentTreeManager,
+        caller_session_id: impl Into<String>,
+        caller_path: AgentPath,
+    ) -> Self {
+        Self {
+            manager,
+            caller_session_id: caller_session_id.into(),
+            caller_path,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn manager(&self) -> &AgentTreeManager {
+        &self.manager
+    }
+
+    #[allow(dead_code)]
+    pub fn caller_session_id(&self) -> &str {
+        &self.caller_session_id
+    }
+
+    #[allow(dead_code)]
+    pub fn caller_path(&self) -> &AgentPath {
+        &self.caller_path
+    }
+
+    fn resolve_view_path(&self, raw: &str) -> Result<AgentPath, SubagentError> {
+        match self.caller_path.resolve(raw) {
+            Ok(path) => Ok(path),
+            Err(PathError::NonPathId) => Err(SubagentError::NotFound),
+            Err(PathError::InvalidPath(detail)) => Err(SubagentError::InvalidArguments(detail)),
+        }
+    }
+}
+
+pub fn root_control(manager: &AgentTreeManager) -> Arc<AgentControlView> {
+    Arc::new(AgentControlView::new(
+        manager.clone(),
+        manager.root_session_id().to_string(),
+        AgentPath::root(),
+    ))
+}
+
+pub fn child_control_for(
+    manager: &AgentTreeManager,
+    caller_session_id: impl Into<String>,
+    caller_path: AgentPath,
+) -> Arc<AgentControlView> {
+    Arc::new(AgentControlView::new(
+        manager.clone(),
+        caller_session_id,
+        caller_path,
+    ))
+}
+
+#[async_trait]
+impl AgentControl for AgentControlView {
+    async fn spawn_agent(
+        &self,
+        task_name: &str,
+        message: String,
+        agent_type: Option<&str>,
+        fork_turns: ForkTurns,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+        caller_turn_id: Option<&str>,
+        caller_call_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<AgentSpawnResult, SubagentError> {
+        self.manager
+            .spawn_agent(
+                &self.caller_session_id,
+                task_name,
+                message,
+                agent_type,
+                fork_turns,
+                model,
+                reasoning_effort,
+                caller_turn_id,
+                caller_call_id,
+                cancel,
+            )
+            .await
+    }
+
+    async fn send_agent_message(
+        &self,
+        target: &str,
+        message: String,
+        mode: AgentMessageMode,
+        caller_turn_id: Option<&str>,
+        caller_call_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<AgentSendResult, SubagentError> {
+        self.manager
+            .send_agent_message(
+                &self.caller_session_id,
+                target,
+                mode,
+                message,
+                caller_turn_id,
+                caller_call_id,
+                cancel,
+            )
+            .await
+    }
+
+    async fn interrupt_agent(
+        &self,
+        target: &str,
+        caller_turn_id: Option<&str>,
+        caller_call_id: &str,
+    ) -> Result<AgentInterruptResult, SubagentError> {
+        self.manager
+            .interrupt_agent(&self.caller_session_id, target, caller_turn_id, caller_call_id)
+            .await
+    }
+
+    async fn list_agents(
+        &self,
+        path_prefix: Option<&str>,
+    ) -> Result<AgentListResult, SubagentError> {
+        self.manager
+            .list_agents(&self.caller_session_id, path_prefix)
+            .await
+    }
+
+    async fn wait_agent(
+        &self,
+        timeout_ms: u64,
+        cancel: &CancellationToken,
+    ) -> Result<AgentWaitResult, SubagentError> {
+        self.manager
+            .wait_agent(&self.caller_session_id, Some(timeout_ms), cancel)
+            .await
+    }
+
+    async fn terminate_agent(&self, target_path: &str) -> Result<TreeCleanupReport, SubagentError> {
+        let resolved = self.resolve_view_path(target_path)?;
+        self.manager.terminate_agent(resolved.as_str()).await
+    }
+
+    async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+        self.manager.shutdown_descendants().await
+    }
+
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+        self.manager.snapshots().await
+    }
+
+    fn has_open_agents(&self) -> bool {
+        self.manager.has_open_agents()
+    }
+
+    fn read_transcript(&self, target_path: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+        let resolved = self.resolve_view_path(target_path)?;
+        self.manager.read_transcript(resolved.as_str())
+    }
+
+    async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+        self.manager.list_tree_tasks().await
+    }
+
+    async fn read_tree_task_log_page(
+        &self,
+        owner_session_id: Option<&str>,
+        task_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<TaskLogPage, SubagentError> {
+        self.manager
+            .read_tree_task_log_page(owner_session_id, task_id, offset, length)
+            .await
+    }
+
+    async fn kill_tree_task(
+        &self,
+        owner_session_id: Option<&str>,
+        task_id: &str,
+    ) -> Result<KillOutcome, SubagentError> {
+        self.manager
+            .kill_tree_task(owner_session_id, task_id)
+            .await
+    }
+}

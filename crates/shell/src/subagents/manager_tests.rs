@@ -4383,4 +4383,953 @@ mod v2_tests {
         h.manager.on_host_shutdown_flush().await.unwrap();
         h.root_handle.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
+        use std::collections::HashSet;
+
+        use protocol::{
+            AgentMessageItem, ToolCall, TurnAbortedItem,
+        };
+        use tools::{AgentControl, AgentPath, TaskPhase};
+
+        use crate::subagents::{child_control_for, root_control, AgentControlSlot};
+
+        let root_started = Arc::new(Notify::new());
+        let root_release = Arc::new(Notify::new());
+        let rec_started = Arc::new(Notify::new());
+        let rec_release = Arc::new(Notify::new());
+
+        let h = V2Harness::new_with_actor_batches(
+            4,
+            WaitBounds::default(),
+            vec![ScriptedResponse::Gated {
+                started: Arc::clone(&root_started),
+                release: Arc::clone(&root_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![
+                        ConversationItem::assistant("root-turn-done", vec![]),
+                    ]),
+                }],
+            }],
+            vec![(
+                "default",
+                vec![
+                    // 0: /root/build
+                    vec![completed_text_response("build-done")],
+                    // 1: /root/build/recovery (starts background bash, completes, then gated Turn 2)
+                    vec![
+                        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant(
+                                    "",
+                                    vec![ToolCall {
+                                        id: "tc-rec-bg".to_string(),
+                                        name: "bash".to_string(),
+                                        arguments: r#"{"command":"echo recovery-bg-ready && sleep 30","block_until_ms":0}"#.to_string(),
+                                    }],
+                                ),
+                            ]),
+                        }]),
+                        completed_text_response("recovery-started-bg"),
+                        ScriptedResponse::Gated {
+                            started: Arc::clone(&rec_started),
+                            release: Arc::clone(&rec_release),
+                            events: vec![SamplingEvent::Completed {
+                                request_id: String::new(),
+                                response: ConversationResponse::with_items(vec![
+                                    ConversationItem::assistant("should-be-interrupted", vec![]),
+                                ]),
+                            }],
+                        },
+                    ],
+                    // 2: /root/builder
+                    vec![completed_text_response("builder-done")],
+                ],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        // Check AgentControlSlot bind-once semantics.
+        let slot = AgentControlSlot::new();
+        assert!(!slot.has_open_agents());
+        assert!(slot.list_agents(None).await.is_err());
+        let root_ctrl = root_control(&h.manager);
+        slot.bind(root_ctrl.clone()).unwrap();
+        assert!(slot.bind(root_ctrl.clone()).is_err());
+
+        // Start a live /root turn so list_agents observes /root as Running, then Completed.
+        let root_prompt = h.root_handle.submit_prompt("root work".to_string()).unwrap();
+        root_started.notified().await;
+
+        // 1. /root/build runs child /root/build/recovery; /root runs sibling /root/builder.
+        slot.spawn_agent(
+            "build",
+            "build task".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "c-spawn-build",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+        let build_ctrl = child_control_for(
+            &h.manager,
+            build_sid.clone(),
+            AgentPath::parse_absolute("/root/build").unwrap(),
+        );
+
+        build_ctrl
+            .spawn_agent(
+                "recovery",
+                "recovery task".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("wake-build"),
+                "c-spawn-rec",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/build/recovery",
+            AgentStatus::Completed,
+        )
+        .await;
+        let rec_sid = h
+            .manager
+            .resolve_target(&h.root_id, "/root/build/recovery")
+            .unwrap();
+
+        slot.spawn_agent(
+            "builder",
+            "builder task".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "c-spawn-builder",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/builder", AgentStatus::Completed).await;
+        let builder_sid = h.manager.resolve_target(&h.root_id, "/root/builder").unwrap();
+
+        let listed_running = slot.list_agents(None).await.unwrap();
+        let names: Vec<&str> = listed_running
+            .agents
+            .iter()
+            .map(|r| r.agent_name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["/root", "/root/build", "/root/build/recovery", "/root/builder"]
+        );
+        assert_eq!(listed_running.agents[0].agent_status, AgentStatus::Running);
+
+        // Complete /root turn -> list_agents observes /root as Completed.
+        root_release.notify_waiters();
+        let _ = root_prompt.completion.await.unwrap();
+        let listed_completed = slot.list_agents(None).await.unwrap();
+        assert_eq!(listed_completed.agents[0].agent_status, AgentStatus::Completed);
+
+        // Calling list_agents(Some("recovery")) from /root/build resolves -> "/root/build/recovery".
+        let rel_list = build_ctrl.list_agents(Some("recovery")).await.unwrap();
+        assert_eq!(
+            rel_list
+                .agents
+                .iter()
+                .map(|r| r.agent_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/root/build/recovery"]
+        );
+
+        // list_agents(Some("build")) from /root matches /root/build and /root/build/recovery, NOT /root/builder.
+        let build_prefix_list = slot.list_agents(Some("build")).await.unwrap();
+        assert_eq!(
+            build_prefix_list
+                .agents
+                .iter()
+                .map(|r| r.agent_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/root/build", "/root/build/recovery"]
+        );
+
+        // 2. Wake /root/build/recovery into gated Turn 2 for interrupt testing.
+        build_ctrl
+            .send_agent_message(
+                "recovery",
+                "run long work".to_string(),
+                AgentMessageMode::Queue,
+                Some("wake-build"),
+                "c-wake-rec",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        rec_started.notified().await;
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/build/recovery",
+            AgentStatus::Running,
+        )
+        .await;
+
+        let rec_ctrl = child_control_for(
+            &h.manager,
+            rec_sid.clone(),
+            AgentPath::parse_absolute("/root/build/recovery").unwrap(),
+        );
+        assert!(matches!(
+            rec_ctrl
+                .interrupt_agent("/root/build/recovery", Some("wake-rec"), "c-int-self")
+                .await,
+            Err(SubagentError::InvalidArguments(_))
+        ));
+        assert!(matches!(
+            rec_ctrl
+                .interrupt_agent("/root", Some("wake-rec"), "c-int-root")
+                .await,
+            Err(SubagentError::InvalidArguments(_))
+        ));
+
+        let builder_ctrl = child_control_for(
+            &h.manager,
+            builder_sid.clone(),
+            AgentPath::parse_absolute("/root/builder").unwrap(),
+        );
+
+        // No-op interrupt on idle /root/build does NOT record TurnEffectRecord or load unloaded node.
+        let noop_res = builder_ctrl
+            .interrupt_agent("/root/build", Some("wake-builder"), "c-int-noop")
+            .await
+            .unwrap();
+        assert_eq!(noop_res.previous_status, AgentStatus::Completed);
+        let builder_rec_before = h.manager.store().read_record_v2(&builder_sid).unwrap();
+        assert!(
+            !builder_rec_before
+                .turn_effects
+                .iter()
+                .any(|e| e.tool_call_id == "c-int-noop"),
+            "no-op interrupt must not persist TurnEffectRecord"
+        );
+
+        // Effective interrupt on sibling /root/build/recovery succeeds & preserves background Bash task!
+        let int_res = builder_ctrl
+            .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff")
+            .await
+            .unwrap();
+        assert_eq!(int_res.previous_status, AgentStatus::Running);
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/build/recovery",
+            AgentStatus::Interrupted,
+        )
+        .await;
+        let builder_rec_after = h.manager.store().read_record_v2(&builder_sid).unwrap();
+        assert!(builder_rec_after.turn_effects.iter().any(|e| {
+            e.tool_call_id == "c-int-eff"
+                && e.kind == TurnEffectKind::InterruptAgent
+                && e.state == TurnEffectState::Accepted
+        }));
+
+        // Idempotent retry with same call_id returns previous_status = Running without re-interrupting.
+        let retry_int = builder_ctrl
+            .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff")
+            .await
+            .unwrap();
+        assert_eq!(retry_int.previous_status, AgentStatus::Running);
+
+        // Background Bash task on /root/build/recovery MUST still be running after interrupt_agent!
+        let tasks_after_interrupt = slot.list_tree_tasks().await.unwrap();
+        let rec_task = tasks_after_interrupt
+            .iter()
+            .find(|t| t.owner_agent_path.as_deref() == Some("/root/build/recovery"))
+            .expect("recovery background task must appear in list_tree_tasks");
+        assert_eq!(rec_task.owner_session_id.as_deref(), Some(rec_sid.as_str()));
+        assert!(
+            matches!(rec_task.phase, TaskPhase::Starting | TaskPhase::Running),
+            "interrupt_agent must preserve background Bash tasks: {rec_task:?}"
+        );
+        let rec_task_id = rec_task.id.clone();
+
+        // Interrupting an evicted/unloaded node returns previous_status without loading actor.
+        let mut excl = HashSet::new();
+        excl.insert(build_sid.clone());
+        excl.insert(rec_sid.clone());
+        assert!(h.manager.evict_lru_victim(&excl, &cancel).await.unwrap());
+        assert!(!h.manager.snapshot(&builder_sid).unwrap().resident);
+        let count_before_unloaded_int = h.created_count.load(Ordering::SeqCst);
+        let unloaded_int = slot
+            .interrupt_agent("/root/builder", Some("t2"), "c-int-unloaded")
+            .await
+            .unwrap();
+        assert_eq!(unloaded_int.previous_status, AgentStatus::Completed);
+        assert!(!h.manager.snapshot(&builder_sid).unwrap().resident);
+        assert_eq!(
+            h.created_count.load(Ordering::SeqCst),
+            count_before_unloaded_int
+        );
+
+        // 3. terminate_agent("/root/build") -> post-order shuts down /root/build/recovery then /root/build.
+        let cleanup = slot.terminate_agent("/root/build").await.unwrap();
+        assert!(cleanup.is_clean(), "cleanup report errors: {cleanup:?}");
+        for sid in [&rec_sid, &build_sid] {
+            let snap = h.manager.snapshot(sid).unwrap();
+            assert_eq!(snap.status, AgentStatus::Shutdown);
+            assert!(!snap.resumable);
+            assert!(!snap.resident);
+            let persisted = h.manager.store().read_record_v2(sid).unwrap();
+            assert_eq!(persisted.status, AgentStatus::Shutdown);
+            assert!(!persisted.resumable);
+        }
+        assert!(matches!(
+            slot.send_agent_message(
+                "/root/build/recovery",
+                "late queue".to_string(),
+                AgentMessageMode::Queue,
+                Some("t3"),
+                "c-send-after-term-q",
+                &cancel,
+            )
+            .await,
+            Err(SubagentError::NotResumable(_))
+        ));
+        assert!(matches!(
+            slot.send_agent_message(
+                "/root/build/recovery",
+                "late note".to_string(),
+                AgentMessageMode::Note,
+                Some("t3"),
+                "c-send-after-term-n",
+                &cancel,
+            )
+            .await,
+            Err(SubagentError::NotResumable(_))
+        ));
+        assert!(matches!(
+            slot.spawn_agent(
+                "build",
+                "reuse attempt".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t3"),
+                "c-respawn-build",
+                &cancel,
+            )
+            .await,
+            Err(SubagentError::NameConflict(_))
+        ));
+
+        // 4. Schema v4 transcript read containing AgentMessage + TurnAborted & tree task log page.
+        let rec_path = h.manager.snapshot(&rec_sid).unwrap().session_path.unwrap();
+        let v4_items = vec![
+            ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 1,
+                message_id: "m-v4-1".to_string(),
+                sender_session_id: build_sid.clone(),
+                sender_path: "/root/build".to_string(),
+                recipient_session_id: rec_sid.clone(),
+                recipient_path: "/root/build/recovery".to_string(),
+                kind: AgentMessageKind::Followup,
+                turn_id: Some("turn-1".to_string()),
+                status: None,
+                body: "schema v4 agent message".to_string(),
+                truncated: false,
+            }),
+            ConversationItem::TurnAborted(TurnAbortedItem {
+                reason: "interrupted".to_string(),
+            }),
+        ];
+        let mut v4_jsonl = format!("{{\"schema_version\":{}}}\n", chat::JSONL_SCHEMA_VERSION);
+        for item in &v4_items {
+            v4_jsonl.push_str(&serde_json::to_string(item).unwrap());
+            v4_jsonl.push('\n');
+        }
+        std::fs::write(&rec_path, v4_jsonl).unwrap();
+
+        let parsed = slot.read_transcript("/root/build/recovery").unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(matches!(&parsed[0], ConversationItem::AgentMessage(m) if m.body == "schema v4 agent message"));
+        assert!(matches!(&parsed[1], ConversationItem::TurnAborted(a) if a.reason == "interrupted"));
+
+        // Persisted task snapshot & log page still accessible after terminate_agent unloaded recovery.
+        let tasks_after_term = slot.list_tree_tasks().await.unwrap();
+        let term_task = tasks_after_term
+            .iter()
+            .find(|t| t.id == rec_task_id)
+            .expect("terminated child task metadata persists");
+        assert_eq!(
+            term_task.owner_agent_path.as_deref(),
+            Some("/root/build/recovery")
+        );
+        assert_eq!(term_task.phase, TaskPhase::Terminal);
+        let page = slot
+            .read_tree_task_log_page(Some(&rec_sid), &rec_task_id, 0, 4096)
+            .await
+            .unwrap();
+        assert_eq!(page.task_id, rec_task_id);
+        assert!(matches!(
+            slot.read_tree_task_log_page(Some(&build_sid), &rec_task_id, 0, 4096)
+                .await,
+            Err(SubagentError::NotFound)
+        ));
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
+        use std::collections::HashSet;
+
+        use tools::AgentControl;
+
+        use crate::subagents::root_control;
+        use crate::session::ShutdownTestHold;
+
+        let h = V2Harness::new_with_actor_batches(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "default",
+                vec![
+                    vec![completed_text_response("pinned-done")],
+                    vec![completed_text_response("build-done")],
+                    vec![completed_text_response("replacement-done")],
+                ],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+        let root_ctrl = root_control(&h.manager);
+
+        // Fill cap=2: /root/pinned (older LRU) and /root/build (newer LRU).
+        root_ctrl
+            .spawn_agent(
+                "pinned",
+                "pinned work".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                "c-spawn-pinned",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/pinned", AgentStatus::Completed).await;
+        let pinned_sid = h.manager.resolve_target(&h.root_id, "/root/pinned").unwrap();
+
+        root_ctrl
+            .spawn_agent(
+                "build",
+                "build work".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                "c-spawn-build",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+        assert_eq!(h.manager.resident_subagent_count(), 2);
+
+        // Hold /root/build's shutdown hook and pin /root/pinned via residency_gate so multi-candidate
+        // eviction skips busy /root/pinned without blocking and picks /root/build.
+        let hold_started = Arc::new(Notify::new());
+        let hold_release = Arc::new(Notify::new());
+        h.manager.set_child_shutdown_test_hold(
+            &build_sid,
+            Some(ShutdownTestHold {
+                started: Arc::clone(&hold_started),
+                release: Arc::clone(&hold_release),
+                fail_with: None,
+            }),
+        );
+        let build_exit_probe = h.child_handles.lock().unwrap()[&build_sid].actor_exit_probe();
+        let pinned_guard = h.manager.pin_residency_for_test(&pinned_sid).unwrap();
+
+        let cancel_spawn = CancellationToken::new();
+        let ctrl_spawn = Arc::clone(&root_ctrl);
+        let cancel_spawn_task = cancel_spawn.clone();
+        let spawn_fut = tokio::spawn(async move {
+            ctrl_spawn
+                .spawn_agent(
+                    "replacement",
+                    "replacement task".to_string(),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("t1"),
+                    "c-spawn-repl-1",
+                    &cancel_spawn_task,
+                )
+                .await
+        });
+
+        // Wait until /root/build is mid-shutdown inside detached tokio::spawn.
+        hold_started.notified().await;
+
+        // Cancel /root's spawn call mid-eviction while concurrently dispatching note to /root/build
+        // and checking that multi-candidate eviction skips stopping /root/build and busy /root/pinned.
+        cancel_spawn.cancel();
+        let cancelled_res = spawn_fut.await.unwrap();
+        assert!(matches!(cancelled_res, Err(SubagentError::Cancelled)));
+
+        let late_mail_res = root_ctrl
+            .send_agent_message(
+                "/root/build",
+                "late note behind shutdown".to_string(),
+                AgentMessageMode::Note,
+                Some("t1"),
+                "c-late-note",
+                &cancel,
+            )
+            .await;
+        assert!(
+            matches!(late_mail_res, Err(SubagentError::ShuttingDown)),
+            "late mail behind shutdown must be rejected: {late_mail_res:?}"
+        );
+        assert!(
+            !h.manager
+                .evict_lru_victim(&HashSet::new(), &cancel)
+                .await
+                .unwrap(),
+            "both candidates must be skipped (pinned busy + build stopping)"
+        );
+
+        // Release shutdown hook -> detached task finishes teardown cleanly.
+        hold_release.notify_waiters();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !build_exit_probe.exited() || h.manager.snapshot(&build_sid).unwrap().resident {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "detached eviction teardown did not finish"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+        assert!(h.manager.snapshot(&build_sid).unwrap().resumable);
+        assert_eq!(h.manager.resident_subagent_count(), 1);
+        assert_eq!(h.manager.reserved_slots(), 0);
+
+        // Release pin and spawn /root/replacement cleanly with no capacity leak.
+        drop(pinned_guard);
+        root_ctrl
+            .spawn_agent(
+                "replacement",
+                "replacement task".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                "c-spawn-repl-2",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/replacement",
+            AgentStatus::Completed,
+        )
+        .await;
+        assert_eq!(h.manager.resident_subagent_count(), 2);
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
+        use std::collections::HashSet;
+
+        use protocol::ToolCall;
+        use tools::{AgentControl, KillOutcome, TaskPhase};
+
+        use crate::session::ShutdownTestHold;
+        use crate::subagents::root_control;
+
+        let alpha_started = Arc::new(Notify::new());
+        let alpha_release = Arc::new(Notify::new());
+        let h = V2Harness::new_with_actor_batches(
+            4,
+            WaitBounds {
+                min_ms: 10,
+                default_ms: 50,
+                max_ms: 5_000,
+            },
+            vec![],
+            vec![(
+                "default",
+                vec![
+                    // 0: /root/build (starts bg task, then Turn 2 runs list_agents via real ToolBridge)
+                    vec![
+                        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant(
+                                    "",
+                                    vec![ToolCall {
+                                        id: "tc-build-bg".to_string(),
+                                        name: "bash".to_string(),
+                                        arguments: r#"{"command":"echo build-bg && sleep 30","block_until_ms":0}"#.to_string(),
+                                    }],
+                                ),
+                            ]),
+                        }]),
+                        completed_text_response("build-bg-started"),
+                        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant(
+                                    "",
+                                    vec![ToolCall {
+                                        id: "tc-child-list".to_string(),
+                                        name: "list_agents".to_string(),
+                                        arguments: r#"{"path_prefix":"recovery"}"#.to_string(),
+                                    }],
+                                ),
+                            ]),
+                        }]),
+                        completed_text_response("build-listed-recovery"),
+                    ],
+                    // 1: /root/build/recovery
+                    vec![completed_text_response("recovery-ok")],
+                    // 2: /root/alpha (Turn 1 ok, Turn 2 gated)
+                    vec![
+                        completed_text_response("alpha-ok"),
+                        ScriptedResponse::Gated {
+                            started: Arc::clone(&alpha_started),
+                            release: Arc::clone(&alpha_release),
+                            events: vec![SamplingEvent::Completed {
+                                request_id: String::new(),
+                                response: ConversationResponse::with_items(vec![
+                                    ConversationItem::assistant("alpha-turn2", vec![]),
+                                ]),
+                            }],
+                        },
+                    ],
+                ],
+            )],
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let root_ctrl = root_control(&h.manager);
+
+        // 1. User prompt 1: rejected spawn, list_agents, wait_agent, and no-op interrupt do NOT add CheckpointTaint.
+        h.begin_root_checkpoint(1);
+        assert!(matches!(
+            root_ctrl
+                .spawn_agent(
+                    "bad",
+                    "nope".to_string(),
+                    Some("nonexistent_role"),
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("user-1"),
+                    "c-bad-role",
+                    &cancel,
+                )
+                .await,
+            Err(SubagentError::InvalidArguments(_))
+        ));
+        let _ = root_ctrl.list_agents(None).await.unwrap();
+        let _ = root_ctrl.wait_agent(10, &cancel).await.unwrap();
+        assert!(
+            h.root_handle
+                .open_checkpoint_taints()
+                .unwrap_or_default()
+                .is_empty(),
+            "read-only & rejected ops must not taint user checkpoint"
+        );
+
+        // Spawn /root/build (accepted) -> checkpoint taint added on prompt 1.
+        root_ctrl
+            .spawn_agent(
+                "build",
+                "build work".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("user-1"),
+                "c-spawn-build",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+        assert!(!root_ctrl.has_open_agents());
+        assert!(!h
+            .root_handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .is_empty());
+
+        // Start user prompt 2: no-op interrupt on idle /root/build must NOT taint prompt 2.
+        h.begin_root_checkpoint(2);
+        let noop = root_ctrl
+            .interrupt_agent("/root/build", Some("user-2"), "c-noop-user2")
+            .await
+            .unwrap();
+        assert_eq!(noop.previous_status, AgentStatus::Completed);
+        assert!(
+            h.root_handle
+                .open_checkpoint_taints()
+                .unwrap_or_default()
+                .is_empty(),
+            "no-op interrupt must not taint user checkpoint"
+        );
+
+        // Spawn /root/build/recovery via /root/build control view and exercise real child `list_agents` tool!
+        let build_ctrl = h.manager.control_for_session(&build_sid).unwrap();
+        build_ctrl
+            .spawn_agent(
+                "recovery",
+                "rec work".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("wake-build-1"),
+                "c-rec-spawn",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/build/recovery",
+            AgentStatus::Completed,
+        )
+        .await;
+        let rec_sid = h
+            .manager
+            .resolve_target(&h.root_id, "/root/build/recovery")
+            .unwrap();
+
+        root_ctrl
+            .send_agent_message(
+                "/root/build",
+                "call list_agents now".to_string(),
+                AgentMessageMode::Queue,
+                Some("user-1"),
+                "c-build-tool",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let build_reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+        let build_tool_outputs: String = build_reqs
+            .iter()
+            .flat_map(|r| r.items.iter())
+            .filter_map(|i| match i {
+                ConversationItem::ToolResult(tr) => Some(tr.content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            build_tool_outputs.contains("/root/build/recovery"),
+            "child tool call list_agents(recovery) via AgentControlSlot must resolve relative prefix: {build_tool_outputs}"
+        );
+
+        // 2. Spawn /root/alpha, verify snapshots(), has_open_agents(), and effective interrupt checkpoint taint.
+        root_ctrl
+            .spawn_agent(
+                "alpha",
+                "alpha init".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("user-1"),
+                "c-spawn-alpha",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Completed).await;
+        let alpha_sid = h.manager.resolve_target(&h.root_id, "/root/alpha").unwrap();
+
+        h.begin_root_checkpoint(3);
+        root_ctrl
+            .send_agent_message(
+                "/root/alpha",
+                "alpha long work".to_string(),
+                AgentMessageMode::Queue,
+                Some("user-3"),
+                "c-alpha-q",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        alpha_started.notified().await;
+        assert!(root_ctrl.has_open_agents());
+
+        h.begin_root_checkpoint(4);
+        let eff_int = root_ctrl
+            .interrupt_agent("/root/alpha", Some("user-4"), "c-eff-user4")
+            .await
+            .unwrap();
+        assert_eq!(eff_int.previous_status, AgentStatus::Running);
+        wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Interrupted).await;
+        assert!(
+            !h.root_handle
+                .open_checkpoint_taints()
+                .unwrap_or_default()
+                .is_empty(),
+            "effective interrupt must taint active user checkpoint"
+        );
+        assert!(!root_ctrl.has_open_agents());
+
+        let snaps = root_ctrl.snapshots().await.unwrap();
+        assert_eq!(
+            snaps
+                .iter()
+                .map(|s| s.canonical_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/root", "/root/alpha", "/root/build", "/root/build/recovery"]
+        );
+
+        // 3. list_agents must NOT bump LRU!
+        let lru_before = (
+            h.manager.last_used_seq_for_test(&build_sid),
+            h.manager.last_used_seq_for_test(&rec_sid),
+            h.manager.last_used_seq_for_test(&alpha_sid),
+        );
+        let _ = root_ctrl.list_agents(None).await.unwrap();
+        let lru_after = (
+            h.manager.last_used_seq_for_test(&build_sid),
+            h.manager.last_used_seq_for_test(&rec_sid),
+            h.manager.last_used_seq_for_test(&alpha_sid),
+        );
+        assert_eq!(lru_before, lru_after);
+
+        // 4. kill_tree_task routes strictly to owner_session_id.
+        let tree_tasks = root_ctrl.list_tree_tasks().await.unwrap();
+        let build_task = tree_tasks
+            .iter()
+            .find(|t| t.owner_agent_path.as_deref() == Some("/root/build"))
+            .expect("build background task");
+        assert!(matches!(build_task.phase, TaskPhase::Starting | TaskPhase::Running));
+        assert_eq!(
+            root_ctrl
+                .kill_tree_task(Some(&alpha_sid), &build_task.id)
+                .await
+                .unwrap(),
+            KillOutcome::NotFound
+        );
+        assert_eq!(
+            root_ctrl
+                .kill_tree_task(Some(&build_sid), &build_task.id)
+                .await
+                .unwrap(),
+            KillOutcome::Killed
+        );
+
+        // 5. read_transcript rejects symlinks and schema_version > chat::JSONL_SCHEMA_VERSION.
+        let rec_path = h.manager.snapshot(&rec_sid).unwrap().session_path.unwrap();
+        std::fs::write(&rec_path, "{\"schema_version\":5}\n").unwrap();
+        assert!(root_ctrl.read_transcript("/root/build/recovery").is_err());
+
+        #[cfg(unix)]
+        {
+            let linked_transcript = h.manager.store_directory().join("sym-transcript.jsonl");
+            std::os::unix::fs::symlink(&rec_path, &linked_transcript).unwrap();
+            h.manager.set_session_path_for_test(
+                &rec_sid,
+                Some(linked_transcript.display().to_string()),
+            );
+            assert!(root_ctrl.read_transcript("/root/build/recovery").is_err());
+            h.manager
+                .set_session_path_for_test(&rec_sid, Some(rec_path));
+        }
+
+        // 6. stop_failed retention on evict_lru_victim failure!
+        let fail_started = Arc::new(Notify::new());
+        let fail_release = Arc::new(Notify::new());
+        h.manager.set_child_shutdown_test_hold(
+            &rec_sid,
+            Some(ShutdownTestHold {
+                started: Arc::clone(&fail_started),
+                release: Arc::clone(&fail_release),
+                fail_with: Some("simulated-evict-stop-failure".to_string()),
+            }),
+        );
+        let mut excl = HashSet::new();
+        excl.insert(build_sid.clone());
+        excl.insert(alpha_sid.clone());
+        let evict_task = {
+            let mgr = h.manager.clone();
+            let excl_clone = excl.clone();
+            let cancel_clone = cancel.clone();
+            tokio::spawn(async move { mgr.evict_lru_victim(&excl_clone, &cancel_clone).await })
+        };
+        fail_started.notified().await;
+        fail_release.notify_waiters();
+        let evict_err = evict_task.await.unwrap();
+        assert!(matches!(evict_err, Err(SubagentError::Runtime(_))));
+        assert!(h.manager.snapshot(&rec_sid).unwrap().resident);
+        // Second evict attempt skips stop_failed node without blocking.
+        assert!(!h.manager.evict_lru_victim(&excl, &cancel).await.unwrap());
+        // Clear shutdown failure hold before final cleanup so teardown succeeds.
+        h.manager.set_child_shutdown_test_hold(&rec_sid, None);
+
+        // 7. list_agents exceeding 16 KiB returns ResultTooLarge.
+        for i in 0..220 {
+            let sid = format!("fake-sid-{i:03}");
+            let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
+            let name = format!("long_segment_for_list_cap_check_{i:03}");
+            h.manager
+                .insert_fake_resident_for_list_test(sid, path, name, 9000 + i as u64);
+        }
+        assert!(matches!(
+            root_ctrl.list_agents(None).await,
+            Err(SubagentError::ResultTooLarge(_))
+        ));
+        for i in 0..220 {
+            let sid = format!("fake-sid-{i:03}");
+            let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
+            h.manager.remove_fake_resident_for_list_test(&sid, &path);
+        }
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
 }

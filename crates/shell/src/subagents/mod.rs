@@ -1,6 +1,7 @@
 mod boot;
 mod config;
 mod control_slot;
+mod control_view;
 mod factory;
 pub mod fork;
 mod inbox;
@@ -19,6 +20,10 @@ pub use config::{
     SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 pub use control_slot::SubagentControlSlot;
+#[allow(unused_imports)]
+pub use control_slot::AgentControlSlot;
+#[allow(unused_imports)]
+pub use control_view::{child_control_for, root_control, AgentControlView};
 pub(crate) use factory::{ChildSamplerFactory, ChildSessionObserver};
 #[allow(unused_imports)]
 pub use factory::{

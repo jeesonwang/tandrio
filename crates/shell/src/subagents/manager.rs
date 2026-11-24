@@ -3165,12 +3165,16 @@ fn transcript_unavailable() -> SubagentError {
     SubagentError::Persistence("transcript unavailable".into())
 }
 
-/// Highest header `chat` currently accepts. A newer header is damaged.
-const TRANSCRIPT_SCHEMA_VERSION: u32 = 3;
 const TRANSCRIPT_LINE_MAX: usize = 16 * 1024 * 1024;
 
 fn read_transcript_file(store: &Path, path: &Path) -> Result<Vec<ConversationItem>, SubagentError> {
     let checked = checked_transcript_path(store, path)?;
+    #[cfg(unix)]
+    let file = match tools::open_snapshot_nofollow(store, &checked) {
+        Ok(tools::SnapshotOpen::File(file)) => file,
+        _ => return Err(transcript_unavailable()),
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(&checked).map_err(|_| transcript_unavailable())?;
     let mut reader = std::io::BufReader::new(file);
     let mut buf = Vec::new();
@@ -3206,7 +3210,7 @@ fn read_transcript_file(store: &Path, path: &Path) -> Result<Vec<ConversationIte
         if header_pending {
             header_pending = false;
             if let Some(version) = schema_header_version(trimmed) {
-                if version > TRANSCRIPT_SCHEMA_VERSION {
+                if version > chat::JSONL_SCHEMA_VERSION {
                     return Err(transcript_unavailable());
                 }
                 continue;
@@ -4088,7 +4092,7 @@ pub use v2::{AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, Pe
 mod v2 {
     use std::any::Any;
     use std::collections::{HashMap, HashSet};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
@@ -4096,7 +4100,7 @@ mod v2 {
     use agent::RoleCatalog;
     use async_trait::async_trait;
     use protocol::{
-        AgentMessageDraft, AgentMessageKind, AgentTurnStatus, ThinkingLevel,
+        AgentMessageDraft, AgentMessageKind, AgentTurnStatus, ConversationItem, ThinkingLevel,
     };
     use tokio::sync::{oneshot, Notify, OwnedRwLockReadGuard};
     use tokio::task::JoinHandle;
@@ -4104,15 +4108,19 @@ mod v2 {
     use tokio_util::task::task_tracker::TaskTrackerToken;
     use tokio_util::task::TaskTracker;
     use tools::{
-        AgentControl, AgentMessageMode, AgentPath, AgentSendResult, AgentSnapshotV2,
-        AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns, PathError, SessionPolicy,
-        SubagentError, TreeCleanupReport, WaitBounds,
+        task_dir_for, AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode,
+        AgentPath, AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentStatus,
+        AgentWaitResult, ForkTurns, KillOutcome, PathError, SessionPolicy, SubagentError,
+        TaskLogConfig, TaskLogPage, TaskLogStore, TaskPhase, TaskRecordSnapshot,
+        TreeCleanupReport, WaitBounds, MAX_DISPLAY_BYTES,
     };
 
     use super::super::boot::SubagentBootV2;
     use super::super::config::{
         ChildConfigResolver, ReloadConfigError, DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
+    use super::super::control_slot::AgentControlSlot;
+    use super::super::control_view::{self, AgentControlView};
     use super::super::factory::{
         remove_staged_artifacts_sync, ChildSessionFactory, SpawnPause, SpawnTestGate,
         StagedChildArtifacts, V2ReloadRequest, V2SpawnRequest,
@@ -4130,7 +4138,7 @@ mod v2 {
         ResidencySlotGuard, ResidentRuntime, TerminalDisposition, TreeAdmissionFence, TreeNode,
         TreeState,
     };
-    use super::{cap_notice, utc_now, WaitTestHooks, MAX_MESSAGE_BYTES};
+    use super::{cap_notice, read_transcript_file, transcript_unavailable, utc_now, WaitTestHooks, MAX_MESSAGE_BYTES};
     use crate::session::{
         AgentInboxDrainer, NextAgentTurn, SessionCommand, SessionEvent, SessionEventReceiver,
         SessionHandle, SessionRef, TurnOutcome, SHUTDOWN_TURN_ERROR,
@@ -4245,6 +4253,7 @@ mod v2 {
         tree: Arc<Mutex<TreeState>>,
         fence: Arc<TreeAdmissionFence>,
         terminal_tasks: TaskTracker,
+        turn_settled: Arc<Notify>,
         store: SubagentStore,
         factory: ChildSessionFactory,
         config_resolver: Arc<dyn ChildConfigResolver>,
@@ -5427,6 +5436,7 @@ mod v2 {
                         .is_some_and(|rt| rt.stopping);
                 (next, stopping_or_closed)
             };
+            shared.turn_settled.notify_waiters();
 
             let shared_term = Arc::clone(&shared);
             let sid = session_id;
@@ -5516,35 +5526,54 @@ mod v2 {
 
             let live_root_policy = root_ref.live_root_policy();
 
-            Self {
-                shared: Arc::new(SharedTree {
-                    root_session_id,
-                    root_ref,
-                    tree: Arc::new(Mutex::new(tree_state)),
-                    fence: Arc::new(TreeAdmissionFence::new()),
-                    terminal_tasks: TaskTracker::new(),
-                    store: boot.store,
-                    factory,
-                    config_resolver,
-                    role_catalog: config.role_catalog,
-                    default_thinking_level: config.default_thinking_level,
-                    wait_bounds: config.wait_bounds,
-                    taint_coordinator,
-                    live_handles: Mutex::new(live_handles),
-                    pending_initial_turns: Mutex::new(HashMap::new()),
-                    live_root_policy,
-                    child_control_factory: Mutex::new(None),
-                    test_gate: Mutex::new(None),
-                    drain_gate: Mutex::new(None),
-                    #[cfg(test)]
-                    pending_check_gate: Mutex::new(None),
-                    #[cfg(test)]
-                    rollback_taint_gate: Mutex::new(None),
-                    #[cfg(test)]
-                    inject_note_drain_error: Mutex::new(None),
-                    wait_hooks: Mutex::new(WaitTestHooks::default()),
-                }),
-            }
+            let shared = Arc::new(SharedTree {
+                root_session_id,
+                root_ref,
+                tree: Arc::new(Mutex::new(tree_state)),
+                fence: Arc::new(TreeAdmissionFence::new()),
+                terminal_tasks: TaskTracker::new(),
+                turn_settled: Arc::new(Notify::new()),
+                store: boot.store,
+                factory,
+                config_resolver,
+                role_catalog: config.role_catalog,
+                default_thinking_level: config.default_thinking_level,
+                wait_bounds: config.wait_bounds,
+                taint_coordinator,
+                live_handles: Mutex::new(live_handles),
+                pending_initial_turns: Mutex::new(HashMap::new()),
+                live_root_policy,
+                child_control_factory: Mutex::new(None),
+                test_gate: Mutex::new(None),
+                drain_gate: Mutex::new(None),
+                #[cfg(test)]
+                pending_check_gate: Mutex::new(None),
+                #[cfg(test)]
+                rollback_taint_gate: Mutex::new(None),
+                #[cfg(test)]
+                inject_note_drain_error: Mutex::new(None),
+                wait_hooks: Mutex::new(WaitTestHooks::default()),
+            });
+
+            let weak_shared = Arc::downgrade(&shared);
+            *root
+                .hub()
+                .prompt_started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(move |prompt_id: &str| {
+                if let Some(shared) = weak_shared.upgrade() {
+                    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    let root_id = state.root_session_id().to_string();
+                    if let Some(node) = state.nodes_by_session.get_mut(&root_id) {
+                        node.status = AgentStatus::Running;
+                    }
+                    if let Some(rt) = state.runtimes_by_session.get_mut(&root_id) {
+                        rt.active_turn_id = Some(prompt_id.to_string());
+                    }
+                }
+            }));
+
+            Self { shared }
         }
 
         pub fn with_child_control_factory<F>(self, factory: F) -> Self
@@ -5671,6 +5700,126 @@ mod v2 {
 
         pub fn store_directory(&self) -> &std::path::Path {
             self.shared.store.directory()
+        }
+
+        pub fn root_session_id(&self) -> &str {
+            &self.shared.root_session_id
+        }
+
+        pub fn root_control(&self) -> Arc<AgentControlView> {
+            control_view::root_control(self)
+        }
+
+        pub fn child_control_for(
+            &self,
+            caller_session_id: impl Into<String>,
+            caller_path: AgentPath,
+        ) -> Arc<AgentControlView> {
+            control_view::child_control_for(self, caller_session_id, caller_path)
+        }
+
+        pub fn control_for_session(
+            &self,
+            caller_session_id: &str,
+        ) -> Result<Arc<AgentControlView>, SubagentError> {
+            let path_str = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state
+                    .nodes_by_session
+                    .get(caller_session_id)
+                    .map(|n| n.canonical_path.clone())
+                    .ok_or(SubagentError::NotFound)?
+            };
+            let parsed = AgentPath::parse_absolute(&path_str)
+                .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+            Ok(self.child_control_for(caller_session_id, parsed))
+        }
+
+        pub fn has_open_agents(&self) -> bool {
+            self.shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .has_open_agents()
+        }
+
+        #[cfg(test)]
+        pub fn set_child_shutdown_test_hold(
+            &self,
+            session_id: &str,
+            hold: Option<crate::session::ShutdownTestHold>,
+        ) {
+            let handles = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(live) = handles.get(session_id) {
+                if let Some(ref handle) = live.handle {
+                    handle.set_shutdown_test_hold(hold);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub fn pin_residency_for_test(&self, session_id: &str) -> Option<OwnedRwLockReadGuard<()>> {
+            let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .runtimes_by_session
+                .get(session_id)
+                .and_then(|rt| rt.try_pin_residency())
+        }
+
+        #[cfg(test)]
+        pub fn last_used_seq_for_test(&self, session_id: &str) -> Option<u64> {
+            self.shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .nodes_by_session
+                .get(session_id)
+                .map(|n| n.last_used_seq)
+        }
+
+        #[cfg(test)]
+        pub fn set_session_path_for_test(&self, session_id: &str, path: Option<String>) {
+            if let Some(node) = self
+                .shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .nodes_by_session
+                .get_mut(session_id)
+            {
+                node.session_path = path;
+            }
+        }
+
+        #[cfg(test)]
+        pub fn insert_fake_resident_for_list_test(&self, sid: String, path: String, task_name: String, gen: u64) {
+            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let mut node = TreeNode::new_child(
+                self.shared.root_session_id.clone(),
+                sid.clone(),
+                self.shared.root_session_id.clone(),
+                path.clone(),
+                task_name,
+                "default".to_string(),
+                ForkTurns::None,
+                tools::ToolScope::All,
+            );
+            node.status = AgentStatus::Completed;
+            state.nodes_by_session.insert(sid.clone(), node);
+            state.path_to_session.insert(path, PathEntry::Committed(sid.clone()));
+            state.runtimes_by_session.insert(sid, ResidentRuntime::new(gen));
+        }
+
+        #[cfg(test)]
+        pub fn remove_fake_resident_for_list_test(&self, sid: &str, path: &str) {
+            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state.nodes_by_session.remove(sid);
+            state.path_to_session.remove(path);
+            state.runtimes_by_session.remove(sid);
         }
 
         pub fn resident_subagent_count(&self) -> usize {
@@ -5900,15 +6049,22 @@ mod v2 {
                 return Err(err);
             }
 
-            let slot_guard =
-                match reserve_residency_slot_with_eviction(&self.shared, cancel).await {
-                    Ok(slot) => slot,
-                    Err(err) => {
-                        drop(path_guard);
-                        op_guard.rollback(err.clone());
-                        return Err(err);
-                    }
-                };
+            let mut spawn_excluded = HashSet::new();
+            spawn_excluded.insert(caller_session_id.to_string());
+            let slot_guard = match reserve_residency_slot_with_eviction(
+                &self.shared,
+                &spawn_excluded,
+                cancel,
+            )
+            .await
+            {
+                Ok(slot) => slot,
+                Err(err) => {
+                    drop(path_guard);
+                    op_guard.rollback(err.clone());
+                    return Err(err);
+                }
+            };
 
             let exec_permit = {
                 let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -5976,13 +6132,23 @@ mod v2 {
                 .live_root_policy
                 .clone()
                 .or_else(|| self.shared.root_ref.live_root_policy());
-            let child_control_slot = self
+            let custom_control = self
                 .shared
                 .child_control_factory
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
                 .map(|mk| mk(&canonical_path));
+            let default_control_slot = if custom_control.is_none() {
+                Some(AgentControlSlot::new())
+            } else {
+                None
+            };
+            let child_control_slot = custom_control.or_else(|| {
+                default_control_slot
+                    .as_ref()
+                    .map(|slot| Arc::clone(slot) as Arc<dyn AgentControl>)
+            });
 
             let req = V2SpawnRequest {
                 parent_config: fork_snap.child_config,
@@ -6034,6 +6200,22 @@ mod v2 {
                 return Err(err);
             };
             let child_session_id = spawned.artifacts.session_id.clone();
+            if let Some(ref slot) = default_control_slot {
+                let bind_res: Result<(), SubagentError> = AgentPath::parse_absolute(&canonical_path)
+                    .map_err(|err| SubagentError::InvalidArguments(err.to_string()))
+                    .and_then(|parsed_path| {
+                        slot.bind(control_view::child_control_for(
+                            self,
+                            child_session_id.clone(),
+                            parsed_path,
+                        ))
+                    });
+                if let Err(err) = bind_res {
+                    pending.owned_handle = Some(child_handle);
+                    pending.rollback_now(err.clone()).await;
+                    return Err(err);
+                }
+            }
             let child_ref = child_handle.session_ref();
             let child_cmd_tx = child_handle.command_sender();
             let child_taint = child_handle.caller_taint();
@@ -6149,9 +6331,21 @@ mod v2 {
                     },
                 );
             }
-            {
+            let caller_shutting_down = {
                 let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                state.nodes_by_session.insert(child_session_id.clone(), node);
+                let shutting_down = state.admission_mode() != AdmissionMode::Open
+                    || state
+                        .nodes_by_session
+                        .get(caller_session_id)
+                        .is_some_and(|n| n.status == AgentStatus::Shutdown);
+                if !shutting_down {
+                    state.nodes_by_session.insert(child_session_id.clone(), node);
+                }
+                shutting_down
+            };
+            if caller_shutting_down {
+                pending.rollback_now(SubagentError::ShuttingDown).await;
+                return Err(SubagentError::ShuttingDown);
             }
             pending.inserted_node_sid = Some(child_session_id.clone());
 
@@ -6257,6 +6451,19 @@ mod v2 {
             self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
                 .await;
 
+            let pre_commit_shutting_down = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.admission_mode() == AdmissionMode::Closed
+                    || state
+                        .nodes_by_session
+                        .get(caller_session_id)
+                        .is_some_and(|n| n.status == AgentStatus::Shutdown)
+            };
+            if pre_commit_shutting_down {
+                pending.rollback_now(SubagentError::ShuttingDown).await;
+                return Err(SubagentError::ShuttingDown);
+            }
+
             if let Some(taint) = pending.taint_guard.take() {
                 if let Err(msg) = taint.finalize().await {
                     // Accepted already occurred; log/keep conservative mark or return error?
@@ -6272,7 +6479,7 @@ mod v2 {
                 task_name: canonical_path,
             };
 
-            let (record_to_write, early_terminal_dispatch) = {
+            let commit_outcome: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), (SubagentError, bool)> = {
                 let mut pending_init = self
                     .shared
                     .pending_initial_turns
@@ -6284,62 +6491,80 @@ mod v2 {
                 drop(pending_init);
 
                 let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let rec_res: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), SubagentError> = (|| {
-                    let mut path_guard = pending.path_guard.take().expect("path guard");
-                    let slot_guard = pending.slot_guard.take().expect("slot guard");
-
-                    if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
-                        node.status = AgentStatus::Running;
-                        node.resumable = true;
-                        node.updated_at = utc_now();
-                    }
-                    path_guard.commit_in_lock(&mut state, child_session_id.to_string())?;
-                    slot_guard.commit(&mut state, child_session_id.to_string(), runtime)?;
-                    state.record_turn_started(
-                        child_session_id,
-                        runtime_gen,
-                        turn_id,
-                        Some(caller_session_id.to_string()),
-                        Some(exec_permit.as_ref()),
-                    )?;
-                    let mut early_dispatch = None;
-                    if let Some((outcome, allow_chain)) = early {
-                        let _ = state.finish_turn_and_claim_next(
-                            child_session_id,
-                            turn_id,
-                            &outcome,
-                            allow_chain,
-                        );
-                        if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
-                            node.resumable = node.session_path.is_some()
-                                && node.status != AgentStatus::Shutdown
-                                && node.reload_failure.is_none();
-                        }
-                        let stopping_or_closed =
-                            state.admission_mode() != AdmissionMode::Open
-                                || self.shared.fence.is_closed();
-                        early_dispatch = Some((outcome, stopping_or_closed));
-                    }
-                    state.touch_lru(caller_session_id);
-                    let mut op_guard = pending.op_guard.take().expect("op guard");
-                    op_guard.commit_in_lock(&mut state, CachedOpResult::Spawn(result.clone()));
-
-                    let rec = state
+                let caller_shutting_down = state.admission_mode() == AdmissionMode::Closed
+                    || state
                         .nodes_by_session
-                        .get(child_session_id)
-                        .and_then(|node| node_to_record_v2(node, true).ok());
-                    Ok((rec, early_dispatch))
-                })();
-                match rec_res {
-                    Ok(v) => v,
-                    Err(err) => {
-                        if let Some(mut op_guard) = pending.op_guard.take() {
-                            op_guard.rollback_in_lock(&mut state, err.clone());
+                        .get(caller_session_id)
+                        .is_some_and(|n| n.status == AgentStatus::Shutdown);
+                if caller_shutting_down {
+                    Err((SubagentError::ShuttingDown, true))
+                } else {
+                    let rec_res: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), SubagentError> = (|| {
+                        let mut path_guard = pending.path_guard.take().expect("path guard");
+                        let slot_guard = pending.slot_guard.take().expect("slot guard");
+
+                        if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
+                            node.status = AgentStatus::Running;
+                            node.resumable = true;
+                            node.updated_at = utc_now();
                         }
-                        drop(state);
-                        pending.disarm();
-                        return Err(err);
+                        path_guard.commit_in_lock(&mut state, child_session_id.to_string())?;
+                        slot_guard.commit(&mut state, child_session_id.to_string(), runtime)?;
+                        state.record_turn_started(
+                            child_session_id,
+                            runtime_gen,
+                            turn_id,
+                            Some(caller_session_id.to_string()),
+                            Some(exec_permit.as_ref()),
+                        )?;
+                        let mut early_dispatch = None;
+                        if let Some((outcome, allow_chain)) = early {
+                            let _ = state.finish_turn_and_claim_next(
+                                child_session_id,
+                                turn_id,
+                                &outcome,
+                                allow_chain,
+                            );
+                            if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
+                                node.resumable = node.session_path.is_some()
+                                    && node.status != AgentStatus::Shutdown
+                                    && node.reload_failure.is_none();
+                            }
+                            let stopping_or_closed =
+                                state.admission_mode() != AdmissionMode::Open
+                                    || self.shared.fence.is_closed();
+                            early_dispatch = Some((outcome, stopping_or_closed));
+                        }
+                        state.touch_lru(caller_session_id);
+                        let mut op_guard = pending.op_guard.take().expect("op guard");
+                        op_guard.commit_in_lock(&mut state, CachedOpResult::Spawn(result.clone()));
+
+                        let rec = state
+                            .nodes_by_session
+                            .get(child_session_id)
+                            .and_then(|node| node_to_record_v2(node, true).ok());
+                        Ok((rec, early_dispatch))
+                    })();
+                    match rec_res {
+                        Ok(v) => Ok(v),
+                        Err(err) => {
+                            if let Some(mut op_guard) = pending.op_guard.take() {
+                                op_guard.rollback_in_lock(&mut state, err.clone());
+                            }
+                            Err((err, false))
+                        }
                     }
+                }
+            };
+            let (record_to_write, early_terminal_dispatch) = match commit_outcome {
+                Ok(v) => v,
+                Err((err, true)) => {
+                    pending.rollback_now(err.clone()).await;
+                    return Err(err);
+                }
+                Err((err, false)) => {
+                    pending.disarm();
+                    return Err(err);
                 }
             };
 
@@ -7416,8 +7641,14 @@ mod v2 {
                 }
 
                 // Still unloaded: reserve a residency slot (with LRU eviction loop) and reload!
-                let slot_guard =
-                    reserve_residency_slot_with_eviction(&self.shared, cancel).await?;
+                let mut reload_excluded = HashSet::new();
+                reload_excluded.insert(target_sid.to_string());
+                let slot_guard = reserve_residency_slot_with_eviction(
+                    &self.shared,
+                    &reload_excluded,
+                    cancel,
+                )
+                .await?;
 
                 // Re-read creation config & metadata after eviction wait.
                 let (saved_cfg, session_path, canonical_path, parent_session_id) = {
@@ -7495,7 +7726,13 @@ mod v2 {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .as_ref()
-                    .map(|mk| mk(&canonical_path));
+                    .map(|mk| mk(&canonical_path))
+                    .or_else(|| {
+                        AgentPath::parse_absolute(&canonical_path).ok().map(|path| {
+                            control_view::child_control_for(self, target_sid, path)
+                                as Arc<dyn AgentControl>
+                        })
+                    });
 
                 let reload_req = V2ReloadRequest {
                     config,
@@ -7739,6 +7976,850 @@ mod v2 {
                     }
                 }
             }
+        }
+
+        pub async fn interrupt_agent(
+            &self,
+            caller_session_id: &str,
+            target: &str,
+            caller_turn_id: Option<&str>,
+            caller_call_id: &str,
+        ) -> Result<AgentInterruptResult, SubagentError> {
+            validate_call_id(caller_call_id)?;
+            let _fence_token = self.shared.fence.admit_start()?;
+
+            let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
+            let op_fp = OpFingerprint::interrupt(caller_session_id, target);
+
+            enum InterruptSetup {
+                Accepted(AgentInterruptResult),
+                Waiter(super::super::tree::OpWaiter),
+                NoOp(AgentInterruptResult),
+                Active {
+                    op_guard: OpGuard,
+                    target_sid: String,
+                    runtime_gen: u64,
+                    active_turn_id: Option<String>,
+                    pin: OwnedRwLockReadGuard<()>,
+                },
+            }
+
+            let setup = {
+                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                match state.begin_op_in_lock(op_key.clone(), op_fp)? {
+                    super::super::tree::RawOpAdmission::Accepted(CachedOpResult::Interrupt(res)) => {
+                        InterruptSetup::Accepted(res)
+                    }
+                    super::super::tree::RawOpAdmission::Accepted(_) => {
+                        return Err(SubagentError::InvalidArguments(
+                            "idempotency key reused with mismatched operation kind".into(),
+                        ));
+                    }
+                    super::super::tree::RawOpAdmission::Waiter(waiter) => {
+                        InterruptSetup::Waiter(waiter)
+                    }
+                    super::super::tree::RawOpAdmission::Owner(token) => {
+                        enum ActiveOrNoOp {
+                            NoOp(AgentInterruptResult),
+                            Active {
+                                target_sid: String,
+                                runtime_gen: u64,
+                                active_turn_id: Option<String>,
+                                pin: OwnedRwLockReadGuard<()>,
+                            },
+                        }
+                        let check_res: Result<ActiveOrNoOp, SubagentError> = (|| {
+                            ensure_open(&state)?;
+                            let target_sid = state.resolve_target(caller_session_id, target)?;
+                            if target_sid == self.shared.root_session_id {
+                                return Err(SubagentError::InvalidArguments(
+                                    "cannot interrupt /root".into(),
+                                ));
+                            }
+                            if target_sid == caller_session_id {
+                                return Err(SubagentError::InvalidArguments(
+                                    "agent cannot interrupt itself".into(),
+                                ));
+                            }
+                            let target_node = state
+                                .nodes_by_session
+                                .get(&target_sid)
+                                .ok_or(SubagentError::NotFound)?;
+                            let previous_status = target_node.status;
+                            let Some(rt) = state.runtimes_by_session.get(&target_sid) else {
+                                return Ok(ActiveOrNoOp::NoOp(AgentInterruptResult {
+                                    previous_status,
+                                }));
+                            };
+                            if rt.stopping {
+                                return Err(SubagentError::ShuttingDown);
+                            }
+                            let is_running = rt.active_turn_id.is_some()
+                                || previous_status == AgentStatus::Running;
+                            if !is_running {
+                                return Ok(ActiveOrNoOp::NoOp(AgentInterruptResult {
+                                    previous_status,
+                                }));
+                            }
+                            let runtime_gen = rt.runtime_gen;
+                            let active_turn_id = rt.active_turn_id.clone();
+                            let Some(pin) = rt.try_pin_residency() else {
+                                return Err(SubagentError::ShuttingDown);
+                            };
+                            Ok(ActiveOrNoOp::Active {
+                                target_sid,
+                                runtime_gen,
+                                active_turn_id,
+                                pin,
+                            })
+                        })();
+                        match check_res {
+                            Ok(ActiveOrNoOp::NoOp(res)) => {
+                                state.rollback_op(
+                                    &token.key,
+                                    token.attempt_id,
+                                    SubagentError::Cancelled,
+                                );
+                                InterruptSetup::NoOp(res)
+                            }
+                            Ok(ActiveOrNoOp::Active {
+                                target_sid,
+                                runtime_gen,
+                                active_turn_id,
+                                pin,
+                            }) => InterruptSetup::Active {
+                                op_guard: token.into_guard(&self.shared.tree),
+                                target_sid,
+                                runtime_gen,
+                                active_turn_id,
+                                pin,
+                            },
+                            Err(err) => {
+                                state.rollback_op(&token.key, token.attempt_id, err.clone());
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            };
+
+            let (op_guard, target_sid, runtime_gen, active_turn_id, pin) = match setup {
+                InterruptSetup::Accepted(res) | InterruptSetup::NoOp(res) => return Ok(res),
+                InterruptSetup::Waiter(mut waiter) => {
+                    return match waiter.wait().await? {
+                        CachedOpResult::Interrupt(res) => Ok(res),
+                        _ => Err(SubagentError::InvalidArguments(
+                            "idempotency key reused with mismatched operation kind".into(),
+                        )),
+                    };
+                }
+                InterruptSetup::Active {
+                    op_guard,
+                    target_sid,
+                    runtime_gen,
+                    active_turn_id,
+                    pin,
+                    ..
+                } => (op_guard, target_sid, runtime_gen, active_turn_id, pin),
+            };
+
+            let session_ref = {
+                let handles = self
+                    .shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                handles
+                    .get(&target_sid)
+                    .filter(|live| live.runtime_gen == runtime_gen)
+                    .map(|live| live.session_ref.clone())
+            };
+            let Some(session_ref) = session_ref else {
+                drop(pin);
+                let err = SubagentError::Runtime("session actor closed".into());
+                op_guard.rollback(err.clone());
+                return Err(err);
+            };
+            if session_ref.command_sender().is_closed() {
+                drop(pin);
+                let err = SubagentError::Runtime("session actor closed".into());
+                op_guard.rollback(err.clone());
+                return Err(err);
+            }
+
+            let caller_taint_session = self.caller_taint_for_session(caller_session_id);
+            let origin = resolve_caller_origin(
+                &self.shared,
+                caller_session_id,
+                caller_turn_id,
+                caller_call_id,
+                caller_taint_session.as_ref(),
+            );
+            let taint_guard = match self
+                .shared
+                .taint_coordinator
+                .begin_effect(&origin, TurnEffectKind::InterruptAgent)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(msg) => {
+                    drop(pin);
+                    let err = SubagentError::Runtime(msg);
+                    op_guard.rollback(err.clone());
+                    return Err(err);
+                }
+            };
+
+            // Re-verify target is still running on the same generation after async taint setup.
+            let still_running = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                let rt_ok = state.runtimes_by_session.get(&target_sid).is_some_and(|rt| {
+                    rt.runtime_gen == runtime_gen
+                        && !rt.stopping
+                        && (rt.active_turn_id.is_some()
+                            || state
+                                .nodes_by_session
+                                .get(&target_sid)
+                                .is_some_and(|n| n.status == AgentStatus::Running))
+                });
+                let cur_status = state
+                    .nodes_by_session
+                    .get(&target_sid)
+                    .map(|n| n.status)
+                    .unwrap_or(AgentStatus::Interrupted);
+                (rt_ok, cur_status)
+            };
+            if !still_running.0 {
+                drop(pin);
+                let _ = taint_guard.rollback_pre_accept().await;
+                op_guard.rollback(SubagentError::Cancelled);
+                return Ok(AgentInterruptResult {
+                    previous_status: still_running.1,
+                });
+            }
+
+            let (tx, rx) = oneshot::channel();
+            if session_ref
+                .command_sender()
+                .send(SessionCommand::Cancel {
+                    drop_queue: false,
+                    quiet_drop: false,
+                    respond_to: tx,
+                })
+                .is_err()
+            {
+                drop(pin);
+                let _ = taint_guard.rollback_pre_accept().await;
+                let err = SubagentError::Runtime("session actor closed".into());
+                op_guard.rollback(err.clone());
+                return Err(err);
+            }
+
+            if rx.await.is_err() {
+                // Check if actor closed during cancel before settling turn.
+                let settled = {
+                    let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    state
+                        .runtimes_by_session
+                        .get(&target_sid)
+                        .is_none_or(|rt| {
+                            rt.runtime_gen != runtime_gen
+                                || rt.active_turn_id.as_deref() != active_turn_id.as_deref()
+                        })
+                };
+                if !settled {
+                    drop(pin);
+                    let _ = taint_guard.rollback_pre_accept().await;
+                    let err = SubagentError::Runtime("session actor closed".into());
+                    op_guard.rollback(err.clone());
+                    return Err(err);
+                }
+            }
+
+            // Wait until `on_turn_finished_and_claim_next` settles the interrupted turn.
+            loop {
+                let notified = self.shared.turn_settled.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let settled = {
+                    let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    let rt_settled = match state.runtimes_by_session.get(&target_sid) {
+                        None => true,
+                        Some(rt) => {
+                            rt.runtime_gen != runtime_gen
+                                || rt.active_turn_id.as_deref() != active_turn_id.as_deref()
+                                || (rt.active_turn_id.is_none()
+                                    && state
+                                        .nodes_by_session
+                                        .get(&target_sid)
+                                        .is_some_and(|n| n.status != AgentStatus::Running))
+                        }
+                    };
+                    rt_settled || session_ref.command_sender().is_closed()
+                };
+                if settled {
+                    break;
+                }
+                notified.await;
+            }
+
+            // Distinguish whether Cancel actually interrupted the turn vs raced after normal completion.
+            let (effective, observed_status) = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                let node = state.nodes_by_session.get(&target_sid);
+                let status = node.map(|n| n.status).unwrap_or(AgentStatus::Interrupted);
+                let finished_normally_before_cancel = active_turn_id.as_deref().is_some()
+                    && node.is_some_and(|n| {
+                        n.last_turn_id.as_deref() == active_turn_id.as_deref()
+                            && matches!(status, AgentStatus::Completed | AgentStatus::Errored)
+                    })
+                    && state
+                        .runtimes_by_session
+                        .get(&target_sid)
+                        .is_some_and(|rt| rt.active_turn_id.is_none());
+                (!finished_normally_before_cancel && status != AgentStatus::Shutdown, status)
+            };
+
+            drop(pin);
+            if !effective {
+                let _ = taint_guard.rollback_pre_accept().await;
+                op_guard.rollback(SubagentError::Cancelled);
+                return Ok(AgentInterruptResult {
+                    previous_status: observed_status,
+                });
+            }
+
+            let _ = taint_guard.finalize().await;
+            let result = AgentInterruptResult {
+                previous_status: AgentStatus::Running,
+            };
+            op_guard.commit(CachedOpResult::Interrupt(result.clone()));
+            Ok(result)
+        }
+
+        pub async fn list_agents(
+            &self,
+            caller_session_id: &str,
+            path_prefix: Option<&str>,
+        ) -> Result<AgentListResult, SubagentError> {
+            let agents = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.list_resident_agents(caller_session_id, path_prefix)?
+            };
+            let result = AgentListResult { agents };
+            let encoded = serde_json::to_vec(&result)
+                .map_err(|err| SubagentError::Runtime(err.to_string()))?;
+            if encoded.len() > MAX_DISPLAY_BYTES {
+                return Err(SubagentError::ResultTooLarge(
+                    "Agent list exceeds 16 KiB; retry with a narrower path_prefix.".to_string(),
+                ));
+            }
+            Ok(result)
+        }
+
+        pub async fn terminate_agent(
+            &self,
+            target_path: &str,
+        ) -> Result<TreeCleanupReport, SubagentError> {
+            let resolved = match AgentPath::root().resolve(target_path) {
+                Ok(path) => path,
+                Err(PathError::NonPathId) => return Err(SubagentError::NotFound),
+                Err(PathError::InvalidPath(detail)) => {
+                    return Err(SubagentError::InvalidArguments(detail))
+                }
+            };
+            if resolved.is_root() {
+                return Err(SubagentError::InvalidArguments(
+                    "cannot terminate /root".into(),
+                ));
+            }
+
+            let _fence_token = self.shared.fence.admit_start()?;
+
+            let mut subtree: Vec<(usize, String, String, Arc<tokio::sync::Mutex<()>>)> = {
+                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                ensure_open(&state)?;
+                let Some(PathEntry::Committed(_)) = state.path_to_session.get(resolved.as_str())
+                else {
+                    return Err(SubagentError::NotFound);
+                };
+
+                let mut matched = Vec::new();
+                for (sid, node) in &mut state.nodes_by_session {
+                    if node.is_root() {
+                        continue;
+                    }
+                    let Ok(node_path) = AgentPath::parse_absolute(&node.canonical_path) else {
+                        continue;
+                    };
+                    if !node_path.matches_prefix(&resolved) {
+                        continue;
+                    }
+                    node.status = AgentStatus::Shutdown;
+                    node.resumable = false;
+                    node.updated_at = utc_now();
+                    matched.push((
+                        node_path.depth(),
+                        sid.clone(),
+                        node.canonical_path.clone(),
+                        Arc::clone(&node.reload_lock),
+                    ));
+                }
+                for (_, sid, _, _) in &matched {
+                    if let Some(rt) = state.runtimes_by_session.get_mut(sid) {
+                        rt.mark_stopping();
+                    }
+                }
+                matched
+            };
+
+            // Deepest descendants first (post-order).
+            subtree.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+
+            let mut report = TreeCleanupReport::default();
+            for (_depth, sid, canonical_path, reload_lock) in subtree {
+                let _reload_guard = reload_lock.lock().await;
+                let resident_gate = {
+                    let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    state
+                        .runtimes_by_session
+                        .get(&sid)
+                        .map(|rt| (rt.runtime_gen, Arc::clone(&rt.residency_gate)))
+                };
+                let Some((rt_gen, gate)) = resident_gate else {
+                    persist_shutdown_node(&self.shared, &sid, None, false, &canonical_path, &mut report);
+                    continue;
+                };
+
+                let _write_guard = gate.write_owned().await;
+                let live_parts = {
+                    let mut handles = self
+                        .shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    handles
+                        .get_mut(&sid)
+                        .filter(|live| live.runtime_gen == rt_gen)
+                        .map(|live| {
+                            (
+                                live.handle.take(),
+                                live.event_stop.clone(),
+                                live.event_task.take(),
+                            )
+                        })
+                };
+
+                let (stop_failed, handle_for_restore, event_stop, event_task) = match live_parts {
+                    Some((Some(handle), event_stop, event_task)) => {
+                        match handle.shutdown_with_report().await {
+                            Ok(cleanup)
+                                if cleanup.cleanup_unconfirmed_task_ids.is_empty()
+                                    && !cleanup.timed_out =>
+                            {
+                                (false, None, Some(event_stop), event_task)
+                            }
+                            Ok(cleanup) => {
+                                report.unconfirmed_agent_paths.push(canonical_path.clone());
+                                report
+                                    .cleanup_unconfirmed_task_ids
+                                    .extend(cleanup.cleanup_unconfirmed_task_ids);
+                                if cleanup.timed_out {
+                                    report.timed_out = true;
+                                }
+                                (true, Some(handle), None, event_task)
+                            }
+                            Err(err) => {
+                                report.unconfirmed_agent_paths.push(canonical_path.clone());
+                                report.errors.push((canonical_path.clone(), err));
+                                (true, Some(handle), None, event_task)
+                            }
+                        }
+                    }
+                    Some((None, event_stop, event_task)) => (false, None, Some(event_stop), event_task),
+                    None => (false, None, None, None),
+                };
+
+                if stop_failed {
+                    let mut handles = self
+                        .shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(live) = handles.get_mut(&sid) {
+                        if live.runtime_gen == rt_gen {
+                            live.handle = handle_for_restore;
+                            live.event_task = event_task;
+                        }
+                    }
+                    drop(handles);
+                    persist_shutdown_node(
+                        &self.shared,
+                        &sid,
+                        Some((rt_gen, true)),
+                        true,
+                        &canonical_path,
+                        &mut report,
+                    );
+                } else {
+                    if let Some(stop) = event_stop {
+                        stop.cancel();
+                    }
+                    if let Some(task) = event_task {
+                        let _ = task.await;
+                    }
+                    self.shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&sid);
+                    persist_shutdown_node(
+                        &self.shared,
+                        &sid,
+                        Some((rt_gen, false)),
+                        false,
+                        &canonical_path,
+                        &mut report,
+                    );
+                }
+            }
+
+            self.shared.turn_settled.notify_waiters();
+            Ok(report)
+        }
+
+        pub async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+            self.on_host_shutdown_flush().await
+        }
+
+        pub async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+            let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let mut out: Vec<AgentSnapshotV2> = state
+                .nodes_by_session
+                .iter()
+                .filter(|(sid, node)| {
+                    node.is_root()
+                        || matches!(
+                            state.path_to_session.get(&node.canonical_path),
+                            Some(PathEntry::Committed(committed_sid)) if committed_sid == *sid
+                        )
+                })
+                .map(|(sid, node)| {
+                    let resident = state.runtimes_by_session.contains_key(sid);
+                    node.to_snapshot_v2(resident)
+                })
+                .collect();
+            out.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
+            Ok(out)
+        }
+
+        pub fn read_transcript(
+            &self,
+            target_path: &str,
+        ) -> Result<Vec<ConversationItem>, SubagentError> {
+            let resolved = match AgentPath::root().resolve(target_path) {
+                Ok(path) => path,
+                Err(PathError::NonPathId) => return Err(SubagentError::NotFound),
+                Err(PathError::InvalidPath(detail)) => {
+                    return Err(SubagentError::InvalidArguments(detail))
+                }
+            };
+            if resolved.is_root() {
+                return Err(SubagentError::InvalidArguments(
+                    "cannot read child transcript for /root".into(),
+                ));
+            }
+            let session_path = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(PathEntry::Committed(sid)) = state.path_to_session.get(resolved.as_str())
+                else {
+                    return Err(SubagentError::NotFound);
+                };
+                state
+                    .nodes_by_session
+                    .get(sid)
+                    .and_then(|node| node.session_path.clone())
+            };
+            let Some(path) = session_path else {
+                return Err(transcript_unavailable());
+            };
+            read_transcript_file(self.shared.store.directory(), Path::new(&path))
+        }
+
+        pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+            let nodes: Vec<(String, String, Option<String>, Option<SessionRef>)> = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                let handles = self
+                    .shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                state
+                    .nodes_by_session
+                    .iter()
+                    .filter(|(sid, node)| {
+                        node.is_root()
+                            || matches!(
+                                state.path_to_session.get(&node.canonical_path),
+                                Some(PathEntry::Committed(committed_sid)) if committed_sid == *sid
+                            )
+                    })
+                    .map(|(sid, node)| {
+                        let sref = if state.runtimes_by_session.contains_key(sid) {
+                            handles.get(sid).map(|live| live.session_ref.clone())
+                        } else {
+                            None
+                        };
+                        (
+                            sid.clone(),
+                            node.canonical_path.clone(),
+                            node.session_path.clone(),
+                            sref,
+                        )
+                    })
+                    .collect()
+            };
+
+            let mut all_tasks = Vec::new();
+            for (sid, canonical_path, session_path, live_ref) in nodes {
+                let mut node_tasks: Option<Vec<TaskRecordSnapshot>> = None;
+                if let Some(ref sref) = live_ref {
+                    if !sref.command_sender().is_closed() {
+                        let (tx, rx) = oneshot::channel();
+                        if sref
+                            .command_sender()
+                            .send(SessionCommand::ListTasks { respond_to: tx })
+                            .is_ok()
+                        {
+                            if let Ok(Ok(Ok(tasks))) =
+                                tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx).await
+                            {
+                                node_tasks = Some(tasks);
+                            }
+                        }
+                    }
+                }
+                let mut tasks = match node_tasks {
+                    Some(tasks) => tasks,
+                    None => match session_path {
+                        Some(ref path) => TaskLogStore::recover_persisted_tasks(Path::new(path))
+                            .map_err(|err| SubagentError::Persistence(err.to_string()))?,
+                        None => Vec::new(),
+                    },
+                };
+                for task in &mut tasks {
+                    task.owner_session_id = Some(sid.clone());
+                    task.owner_agent_path = Some(canonical_path.clone());
+                }
+                all_tasks.extend(tasks);
+            }
+
+            let phase_order = |p: TaskPhase| match p {
+                TaskPhase::Starting | TaskPhase::Running => 0u8,
+                TaskPhase::Draining => 1,
+                TaskPhase::Terminal => 2,
+            };
+            all_tasks.sort_by(|a, b| {
+                phase_order(a.phase)
+                    .cmp(&phase_order(b.phase))
+                    .then_with(|| a.started_at_ms.cmp(&b.started_at_ms))
+                    .then_with(|| a.owner_agent_path.cmp(&b.owner_agent_path))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(all_tasks)
+        }
+
+        pub async fn read_tree_task_log_page(
+            &self,
+            owner_session_id: Option<&str>,
+            task_id: &str,
+            offset: u64,
+            length: usize,
+        ) -> Result<TaskLogPage, SubagentError> {
+            let target_sid = owner_session_id.unwrap_or(&self.shared.root_session_id);
+            let (session_path, reload_lock, live_ref) = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(node) = state.nodes_by_session.get(target_sid) else {
+                    return Err(SubagentError::NotFound);
+                };
+                let committed = node.is_root()
+                    || matches!(
+                        state.path_to_session.get(&node.canonical_path),
+                        Some(PathEntry::Committed(sid)) if sid == target_sid
+                    );
+                if !committed {
+                    return Err(SubagentError::NotFound);
+                }
+                let sref = if state.runtimes_by_session.contains_key(target_sid) {
+                    self.shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(target_sid)
+                        .map(|live| live.session_ref.clone())
+                } else {
+                    None
+                };
+                (
+                    node.session_path.clone(),
+                    Arc::clone(&node.reload_lock),
+                    sref,
+                )
+            };
+
+            if let Some(ref sref) = live_ref {
+                if !sref.command_sender().is_closed() {
+                    let (tx, rx) = oneshot::channel();
+                    if sref
+                        .command_sender()
+                        .send(SessionCommand::ReadTaskLogPage {
+                            task_id: task_id.to_string(),
+                            offset,
+                            length,
+                            respond_to: tx,
+                        })
+                        .is_ok()
+                    {
+                        match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx).await {
+                            Ok(Ok(Ok(page))) => return Ok(page),
+                            Ok(Ok(Err(msg))) => {
+                                if !msg.contains("session shut down") {
+                                    if msg.to_ascii_lowercase().contains("not found") {
+                                        return Err(SubagentError::NotFound);
+                                    }
+                                    return Err(SubagentError::Persistence(msg));
+                                }
+                            }
+                            Ok(Err(_)) => {}
+                            Err(_) => {
+                                return Err(SubagentError::Runtime(
+                                    "timed out waiting for read_task_log_page receipt".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(path) = session_path else {
+                return Err(SubagentError::NotFound);
+            };
+            let _reload_guard = reload_lock.lock().await;
+            let session_path = PathBuf::from(path);
+            let sidecar_dir = task_dir_for(&session_path);
+            match std::fs::symlink_metadata(&sidecar_dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(SubagentError::Persistence(
+                        "task sidecar directory is a symlink or not a directory".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(SubagentError::NotFound);
+                }
+                Err(err) => return Err(SubagentError::Persistence(err.to_string())),
+            }
+            let recovered = TaskLogStore::recover_persisted_tasks(&session_path)
+                .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            if !recovered.iter().any(|t| t.id == task_id) {
+                return Err(SubagentError::NotFound);
+            }
+            let store = TaskLogStore::new_persistent(&session_path, TaskLogConfig::default())
+                .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            let page_res = store.read_log_page(task_id, offset, length);
+            store.quiesce_for_delete().await;
+            match page_res {
+                Ok(page) => Ok(page),
+                Err(tools::TaskLogError::NotFound(_)) => Err(SubagentError::NotFound),
+                Err(tools::TaskLogError::Unavailable) => {
+                    Err(SubagentError::Persistence("task log unavailable".into()))
+                }
+                Err(tools::TaskLogError::Io(err)) => {
+                    Err(SubagentError::Persistence(err.to_string()))
+                }
+            }
+        }
+
+        pub async fn kill_tree_task(
+            &self,
+            owner_session_id: Option<&str>,
+            task_id: &str,
+        ) -> Result<KillOutcome, SubagentError> {
+            let target_sid = owner_session_id.unwrap_or(&self.shared.root_session_id);
+            let (session_path, live_ref) = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(node) = state.nodes_by_session.get(target_sid) else {
+                    return Err(SubagentError::NotFound);
+                };
+                let committed = node.is_root()
+                    || matches!(
+                        state.path_to_session.get(&node.canonical_path),
+                        Some(PathEntry::Committed(sid)) if sid == target_sid
+                    );
+                if !committed {
+                    return Err(SubagentError::NotFound);
+                }
+                let sref = if state.runtimes_by_session.contains_key(target_sid) {
+                    self.shared
+                        .live_handles
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(target_sid)
+                        .map(|live| live.session_ref.clone())
+                } else {
+                    None
+                };
+                (node.session_path.clone(), sref)
+            };
+
+            if let Some(ref sref) = live_ref {
+                if !sref.command_sender().is_closed() {
+                    let (tx, rx) = oneshot::channel();
+                    if sref
+                        .command_sender()
+                        .send(SessionCommand::KillSessionTask {
+                            task_id: task_id.to_string(),
+                            respond_to: tx,
+                        })
+                        .is_ok()
+                    {
+                        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+                            Ok(Ok(Ok(outcome))) => return Ok(outcome),
+                            Ok(Ok(Err(msg))) => {
+                                if !msg.contains("session shut down") {
+                                    return Err(SubagentError::Runtime(msg));
+                                }
+                            }
+                            Ok(Err(_)) => {}
+                            Err(_) => {
+                                return Err(SubagentError::Runtime(
+                                    "timed out waiting for kill_tree_task receipt".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(path) = session_path else {
+                return Ok(KillOutcome::NotFound);
+            };
+            let recovered = TaskLogStore::recover_persisted_tasks(Path::new(&path))
+                .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+            if recovered.iter().any(|t| t.id == task_id) {
+                Ok(KillOutcome::AlreadyExited)
+            } else {
+                Ok(KillOutcome::NotFound)
+            }
+        }
+
+        pub async fn evict_lru_victim(
+            &self,
+            excluded_session_ids: &HashSet<String>,
+            cancel: &CancellationToken,
+        ) -> Result<bool, SubagentError> {
+            let mut excluded = excluded_session_ids.clone();
+            try_evict_one_resident(&self.shared, &mut excluded, cancel).await
         }
 
         pub async fn route_turn_terminal(
@@ -8015,11 +9096,53 @@ mod v2 {
         release.await;
     }
 
+    fn persist_shutdown_node(
+        shared: &Arc<SharedTree>,
+        sid: &str,
+        runtime_update: Option<(u64, bool)>,
+        resident: bool,
+        canonical_path: &str,
+        report: &mut TreeCleanupReport,
+    ) {
+        let rec = {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((rt_gen, mark_failed)) = runtime_update {
+                if mark_failed {
+                    if let Some(rt) = state.runtimes_by_session.get_mut(sid) {
+                        if rt.runtime_gen == rt_gen {
+                            rt.mark_stop_failed();
+                        }
+                    }
+                } else if state
+                    .runtimes_by_session
+                    .get(sid)
+                    .is_some_and(|rt| rt.runtime_gen == rt_gen)
+                {
+                    state.unload_runtime(sid);
+                }
+            }
+            state.nodes_by_session.get_mut(sid).and_then(|node| {
+                node.status = AgentStatus::Shutdown;
+                node.resumable = false;
+                node.updated_at = utc_now();
+                node_to_record_v2(node, resident).ok()
+            })
+        };
+        if let Some(rec) = rec {
+            if let Err(err) = shared.store.write_record_v2(&rec) {
+                report
+                    .errors
+                    .push((canonical_path.to_string(), err.to_string()));
+            }
+        }
+    }
+
     async fn reserve_residency_slot_with_eviction(
         shared: &Arc<SharedTree>,
+        excluded_seed: &HashSet<String>,
         cancel: &CancellationToken,
     ) -> Result<ResidencySlotGuard, SubagentError> {
-        let mut excluded: HashSet<String> = HashSet::new();
+        let mut excluded = excluded_seed.clone();
         loop {
             if cancel.is_cancelled() {
                 return Err(SubagentError::Cancelled);
@@ -8042,188 +9165,200 @@ mod v2 {
         excluded: &mut HashSet<String>,
         cancel: &CancellationToken,
     ) -> Result<bool, SubagentError> {
-        // Snapshot running-bash status before taking TreeState lock.
-        let bash_active: HashSet<String> = {
-            let handles = shared
-                .live_handles
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            handles
-                .iter()
-                .filter(|(_, live)| !live.session_ref.running_tasks().is_empty())
-                .map(|(sid, _)| sid.clone())
-                .collect()
-        };
-
-        let picked = {
-            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            ensure_open(&state)?;
-            let candidates = state.eviction_candidates(excluded, &|sid| bash_active.contains(sid));
-            let mut found = None;
-            for cand in candidates {
-                let Some(node) = state.nodes_by_session.get(&cand.session_id) else {
-                    continue;
-                };
-                let reload_lock = Arc::clone(&node.reload_lock);
-                let Ok(reload_guard) = reload_lock.try_lock_owned() else {
-                    // Busy reloading/evicting; skip without blocking.
-                    continue;
-                };
-                let Some(rt) = state.runtimes_by_session.get(&cand.session_id) else {
-                    continue;
-                };
-                let Ok(write_guard) = Arc::clone(&rt.residency_gate).try_write_owned() else {
-                    // Runtime pinned by an active send/drain/route; skip without blocking.
-                    continue;
-                };
-                let runtime_gen = rt.runtime_gen;
-                found = Some((cand.session_id, runtime_gen, reload_guard, write_guard));
-                break;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(SubagentError::Cancelled);
             }
-            if let Some((ref victim_sid, runtime_gen, _, _)) = found {
-                if let Some(rt) = state.runtimes_by_session.get_mut(victim_sid) {
-                    rt.mark_stopping();
-                }
-                let fence_token = match shared.fence.admit_start() {
-                    Ok(token) => token,
-                    Err(err) => {
-                        if let Some(rt) = state.runtimes_by_session.get_mut(victim_sid) {
-                            if rt.runtime_gen == runtime_gen {
-                                rt.stopping = false;
-                            }
-                        }
-                        return Err(err);
-                    }
-                };
-                found.map(|(sid, gen, rg, wg)| (sid, gen, rg, wg, fence_token))
-            } else {
-                None
-            }
-        };
-
-        let Some((victim_sid, victim_gen, reload_guard, write_guard, fence_token)) = picked else {
-            return Ok(false);
-        };
-
-        let victim_live = {
-            let mut handles = shared
-                .live_handles
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            handles
-                .get_mut(&victim_sid)
-                .filter(|live| live.runtime_gen == victim_gen)
-                .and_then(|live| live.handle.take().map(|h| (h, live.event_stop.clone(), live.event_task.take())))
-        };
-
-        let Some((victim_handle, event_stop, event_task)) = victim_live else {
-            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(rt) = state.runtimes_by_session.get_mut(&victim_sid) {
-                if rt.runtime_gen == victim_gen {
-                    rt.stopping = false;
-                }
-            }
-            excluded.insert(victim_sid);
-            return Ok(true);
-        };
-
-        let (tx, rx) = oneshot::channel();
-        let shared_task = Arc::clone(shared);
-        let victim_sid_task = victim_sid.clone();
-        // Detached task holds fence_token + reload_guard + write_guard so caller cancellation
-        // never leaves a half-stopped victim or allows replacement before shutdown confirms!
-        tokio::spawn(async move {
-            let _token = fence_token;
-            let _reload_guard = reload_guard;
-            let _write_guard = write_guard;
-
-            let shutdown_res = victim_handle.shutdown_with_report().await;
-            let cleanup_ok = match shutdown_res {
-                Ok(report) => {
-                    if !report.cleanup_unconfirmed_task_ids.is_empty() || report.timed_out {
-                        Err(format!(
-                            "eviction cleanup unconfirmed for '{victim_sid_task}'"
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                }
-                Err(msg) => Err(msg),
+            // Snapshot running-bash status before taking TreeState lock.
+            let bash_active: HashSet<String> = {
+                let handles = shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                handles
+                    .iter()
+                    .filter(|(_, live)| !live.session_ref.running_tasks().is_empty())
+                    .map(|(sid, _)| sid.clone())
+                    .collect()
             };
 
-            match cleanup_ok {
-                Ok(()) => {
-                    event_stop.cancel();
-                    if let Some(task) = event_task {
-                        let _ = task.await;
+            let picked = {
+                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                ensure_open(&state)?;
+                let candidates =
+                    state.eviction_candidates(excluded, &|sid| bash_active.contains(sid));
+                let mut found = None;
+                for cand in candidates {
+                    let Some(node) = state.nodes_by_session.get(&cand.session_id) else {
+                        continue;
+                    };
+                    let reload_lock = Arc::clone(&node.reload_lock);
+                    let Ok(reload_guard) = reload_lock.try_lock_owned() else {
+                        // Busy reloading/evicting; skip without blocking.
+                        continue;
+                    };
+                    let Some(rt) = state.runtimes_by_session.get(&cand.session_id) else {
+                        continue;
+                    };
+                    let Ok(write_guard) = Arc::clone(&rt.residency_gate).try_write_owned() else {
+                        // Runtime pinned by an active send/drain/route; skip without blocking.
+                        continue;
+                    };
+                    let runtime_gen = rt.runtime_gen;
+                    found = Some((cand.session_id, runtime_gen, reload_guard, write_guard));
+                    break;
+                }
+                if let Some((ref victim_sid, runtime_gen, _, _)) = found {
+                    if let Some(rt) = state.runtimes_by_session.get_mut(victim_sid) {
+                        rt.mark_stopping();
                     }
-                    shared_task
-                        .live_handles
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove(&victim_sid_task);
-                    let rec = {
-                        let mut state =
-                            shared_task.tree.lock().unwrap_or_else(|p| p.into_inner());
-                        if state
-                            .runtimes_by_session
-                            .get(&victim_sid_task)
-                            .is_some_and(|rt| rt.runtime_gen == victim_gen)
-                        {
-                            state.unload_runtime(&victim_sid_task);
-                        }
-                        if let Some(node) = state.nodes_by_session.get_mut(&victim_sid_task) {
-                            if node.status != AgentStatus::Shutdown {
-                                node.resumable =
-                                    node.session_path.is_some() && node.reload_failure.is_none();
+                    let fence_token = match shared.fence.admit_start() {
+                        Ok(token) => token,
+                        Err(err) => {
+                            if let Some(rt) = state.runtimes_by_session.get_mut(victim_sid) {
+                                if rt.runtime_gen == runtime_gen {
+                                    rt.stopping = false;
+                                }
                             }
-                            node.updated_at = utc_now();
-                            node_to_record_v2(node, false).ok()
-                        } else {
-                            None
+                            return Err(err);
                         }
                     };
-                    if let Some(rec) = rec {
-                        let _ = shared_task.store.write_record_v2(&rec);
-                    }
-                    let _ = tx.send(Ok(()));
+                    found.map(|(sid, gen, rg, wg)| (sid, gen, rg, wg, fence_token))
+                } else {
+                    None
                 }
-                Err(msg) => {
-                    // Retain slot and mark stop_failed so replacement cannot proceed until resolved.
-                    {
-                        let mut handles = shared_task
+            };
+
+            let Some((victim_sid, victim_gen, reload_guard, write_guard, fence_token)) = picked
+            else {
+                return Ok(false);
+            };
+
+            let victim_live = {
+                let mut handles = shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                handles
+                    .get_mut(&victim_sid)
+                    .filter(|live| live.runtime_gen == victim_gen)
+                    .and_then(|live| {
+                        live.handle
+                            .take()
+                            .map(|h| (h, live.event_stop.clone(), live.event_task.take()))
+                    })
+            };
+
+            let Some((victim_handle, event_stop, event_task)) = victim_live else {
+                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(rt) = state.runtimes_by_session.get_mut(&victim_sid) {
+                    if rt.runtime_gen == victim_gen {
+                        rt.stopping = false;
+                    }
+                }
+                excluded.insert(victim_sid);
+                continue;
+            };
+
+            let (tx, rx) = oneshot::channel();
+            let shared_task = Arc::clone(shared);
+            let victim_sid_task = victim_sid.clone();
+            // Detached task holds fence_token + reload_guard + write_guard so caller cancellation
+            // never leaves a half-stopped victim or allows replacement before shutdown confirms!
+            tokio::spawn(async move {
+                let _token = fence_token;
+                let _reload_guard = reload_guard;
+                let _write_guard = write_guard;
+
+                let shutdown_res = victim_handle.shutdown_with_report().await;
+                let cleanup_ok = match shutdown_res {
+                    Ok(report) => {
+                        if !report.cleanup_unconfirmed_task_ids.is_empty() || report.timed_out {
+                            Err(format!(
+                                "eviction cleanup unconfirmed for '{victim_sid_task}'"
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Err(msg) => Err(msg),
+                };
+
+                match cleanup_ok {
+                    Ok(()) => {
+                        event_stop.cancel();
+                        if let Some(task) = event_task {
+                            let _ = task.await;
+                        }
+                        shared_task
                             .live_handles
                             .lock()
-                            .unwrap_or_else(|p| p.into_inner());
-                        if let Some(live) = handles.get_mut(&victim_sid_task) {
-                            if live.runtime_gen == victim_gen {
-                                live.handle = Some(victim_handle);
-                                live.event_task = event_task;
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&victim_sid_task);
+                        let rec = {
+                            let mut state =
+                                shared_task.tree.lock().unwrap_or_else(|p| p.into_inner());
+                            if state
+                                .runtimes_by_session
+                                .get(&victim_sid_task)
+                                .is_some_and(|rt| rt.runtime_gen == victim_gen)
+                            {
+                                state.unload_runtime(&victim_sid_task);
+                            }
+                            if let Some(node) = state.nodes_by_session.get_mut(&victim_sid_task) {
+                                if node.status != AgentStatus::Shutdown {
+                                    node.resumable =
+                                        node.session_path.is_some() && node.reload_failure.is_none();
+                                }
+                                node.updated_at = utc_now();
+                                node_to_record_v2(node, false).ok()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(rec) = rec {
+                            let _ = shared_task.store.write_record_v2(&rec);
+                        }
+                        shared_task.turn_settled.notify_waiters();
+                        let _ = tx.send(Ok(()));
+                    }
+                    Err(msg) => {
+                        // Retain slot and mark stop_failed so replacement cannot proceed until resolved.
+                        {
+                            let mut handles = shared_task
+                                .live_handles
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner());
+                            if let Some(live) = handles.get_mut(&victim_sid_task) {
+                                if live.runtime_gen == victim_gen {
+                                    live.handle = Some(victim_handle);
+                                    live.event_task = event_task;
+                                }
                             }
                         }
-                    }
-                    {
-                        let mut state =
-                            shared_task.tree.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(rt) = state.runtimes_by_session.get_mut(&victim_sid_task) {
-                            if rt.runtime_gen == victim_gen {
-                                rt.mark_stop_failed();
+                        {
+                            let mut state =
+                                shared_task.tree.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(rt) = state.runtimes_by_session.get_mut(&victim_sid_task) {
+                                if rt.runtime_gen == victim_gen {
+                                    rt.mark_stop_failed();
+                                }
                             }
                         }
+                        let _ = tx.send(Err(SubagentError::Runtime(msg)));
                     }
-                    let _ = tx.send(Err(SubagentError::Runtime(msg)));
                 }
-            }
-        });
+            });
 
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(SubagentError::Cancelled),
-            res = rx => match res {
-                Ok(Ok(())) => Ok(true),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(SubagentError::Runtime("eviction task dropped".into())),
-            }
+            return tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                res = rx => match res {
+                    Ok(Ok(())) => Ok(true),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(SubagentError::Runtime("eviction task dropped".into())),
+                }
+            };
         }
     }
 
@@ -8264,15 +9399,17 @@ mod v2 {
                 return;
             };
 
+            shared.turn_settled.notify_waiters();
             let resident = state.runtimes_by_session.contains_key(session_id);
             let (sender_path, sender_record) = match state.nodes_by_session.get_mut(session_id) {
                 Some(node) => {
                     let spath = node.canonical_path.clone();
-                    let rec = if !superseded_or_retired && !node.is_root() {
-                        if node.status != AgentStatus::Shutdown {
-                            node.resumable =
-                                node.session_path.is_some() && node.reload_failure.is_none();
-                        }
+                    let rec = if !superseded_or_retired
+                        && !node.is_root()
+                        && node.status != AgentStatus::Shutdown
+                    {
+                        node.resumable =
+                            node.session_path.is_some() && node.reload_failure.is_none();
                         node.updated_at = utc_now();
                         node_to_record_v2(node, resident).ok()
                     } else {
@@ -8327,7 +9464,7 @@ mod v2 {
                     let sender_resident = state.runtimes_by_session.contains_key(session_id);
                     let rec = state.nodes_by_session.get_mut(session_id).and_then(|snode| {
                         snode.undelivered_result_reason = Some(reason.to_string());
-                        if !snode.is_root() {
+                        if !snode.is_root() && snode.status != AgentStatus::Shutdown {
                             node_to_record_v2(snode, sender_resident).ok()
                         } else {
                             None

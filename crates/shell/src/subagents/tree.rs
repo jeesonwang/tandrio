@@ -400,6 +400,17 @@ pub struct OpAttemptToken {
     pub attempt_id: u64,
 }
 
+impl OpAttemptToken {
+    pub fn into_guard(self, tree: &Arc<Mutex<TreeState>>) -> OpGuard {
+        OpGuard {
+            tree: Arc::clone(tree),
+            key: self.key,
+            attempt_id: self.attempt_id,
+            settled: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum RawOpAdmission {
     Owner(OpAttemptToken),
@@ -841,6 +852,25 @@ impl TreeState {
         self.reserved_slots.load(Ordering::SeqCst)
     }
 
+    pub fn has_open_agents(&self) -> bool {
+        if self.reserved_slots() > 0 {
+            return true;
+        }
+        if self
+            .path_to_session
+            .values()
+            .any(|entry| matches!(entry, PathEntry::ReservedPlaceholder))
+        {
+            return true;
+        }
+        self.nodes_by_session.values().any(|node| {
+            !node.is_root()
+                && (matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running)
+                    || node.inbox.has_pending_followup()
+                    || node.in_flight_delivery_count > 0)
+        })
+    }
+
     pub fn resident_subagent_count(&self) -> usize {
         self.runtimes_by_session
             .keys()
@@ -1139,7 +1169,9 @@ impl TreeState {
                 rt.active_turn_id = None;
             }
             if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-                node.status = agent_status;
+                if node.status != AgentStatus::Shutdown {
+                    node.status = agent_status;
+                }
                 node.last_turn_id = Some(turn_id.to_string());
                 node.last_turn_message = message;
                 node.last_turn_truncated = truncated;
@@ -1147,7 +1179,9 @@ impl TreeState {
             self.touch_lru(session_id);
         } else if is_finished_latest_on_same_runtime {
             if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-                node.status = agent_status;
+                if node.status != AgentStatus::Shutdown {
+                    node.status = agent_status;
+                }
                 node.last_turn_message = message;
                 node.last_turn_truncated = truncated;
             }
@@ -1211,8 +1245,13 @@ impl TreeState {
                 .first_pending_followup()
                 .map(|env| (env.draft.message_id.clone(), env.draft.sender_session_id.clone()))
         });
+        let is_shutdown = self
+            .nodes_by_session
+            .get(session_id)
+            .is_some_and(|node| node.status == AgentStatus::Shutdown);
         let can_chain = self.admission_mode == AdmissionMode::Open
             && !stopping
+            && !is_shutdown
             && allow_chain
             && followup_meta.is_some();
 
@@ -1256,7 +1295,7 @@ impl TreeState {
             rt.active_turn_id = None;
         }
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-            if !was_result_delivered {
+            if !was_result_delivered && node.status != AgentStatus::Shutdown {
                 node.status = agent_status_from_turn_outcome(outcome);
             }
             node.last_turn_id = Some(finished_turn_id.to_string());
