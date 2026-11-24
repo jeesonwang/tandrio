@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use protocol::{ConversationItem, TokenUsage, UsageCompleteness};
+use protocol::{AgentMessageKind, ConversationItem, TokenUsage, UsageCompleteness};
 use serde::{Deserialize, Serialize};
 
 use crate::persist;
@@ -99,6 +99,7 @@ impl TokenLedger {
             let notice_seq = match item {
                 ConversationItem::SubagentNotice(notice) => notice.notice_seq,
                 ConversationItem::BackgroundTaskNotice(notice) => notice.notice_seq,
+                ConversationItem::AgentMessage(msg) => msg.notice_seq,
                 _ => continue,
             };
             if notice_seq > self.authoritative_notice_seq {
@@ -108,7 +109,9 @@ impl TokenLedger {
         for item in tail {
             if matches!(
                 item,
-                ConversationItem::SubagentNotice(_) | ConversationItem::BackgroundTaskNotice(_)
+                ConversationItem::SubagentNotice(_)
+                    | ConversationItem::BackgroundTaskNotice(_)
+                    | ConversationItem::AgentMessage(_)
             ) {
                 continue;
             }
@@ -258,6 +261,28 @@ pub fn bg_task_notice_key(delivery_id: &str) -> String {
     format!("bg_task\0{delivery_id}")
 }
 
+pub fn agent_message_key(message_id: &str) -> String {
+    format!("agent_msg\0{message_id}")
+}
+
+pub fn agent_turn_result_key(sender_session_id: &str, turn_id: &str) -> String {
+    format!("agent_turn\u{1f}{sender_session_id}\u{1f}{turn_id}")
+}
+
+pub(crate) fn agent_message_dedup_key(
+    kind: AgentMessageKind,
+    message_id: &str,
+    sender_session_id: &str,
+    turn_id: Option<&str>,
+) -> String {
+    if kind == AgentMessageKind::TurnResult {
+        if let Some(turn_id) = turn_id {
+            return agent_turn_result_key(sender_session_id, turn_id);
+        }
+    }
+    agent_message_key(message_id)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NoticeBook {
     pub high_water: u64,
@@ -282,6 +307,15 @@ pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> 
             ConversationItem::BackgroundTaskNotice(notice) => (
                 bg_task_notice_key(&notice.delivery_id),
                 notice.notice_seq,
+            ),
+            ConversationItem::AgentMessage(msg) => (
+                agent_message_dedup_key(
+                    msg.kind,
+                    &msg.message_id,
+                    &msg.sender_session_id,
+                    msg.turn_id.as_deref(),
+                ),
+                msg.notice_seq,
             ),
             _ => continue,
         };

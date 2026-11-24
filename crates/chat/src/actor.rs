@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use protocol::{
-    BackgroundTaskNoticeDraft, BackgroundTaskNoticeItem, BackgroundTaskNoticeReceipt,
-    ConversationItem, RouteItem, SubagentNoticeDraft, SubagentNoticeItem, SubagentNoticeReceipt,
-    TokenUsage,
+    AgentMessageDraft, AgentMessageItem, AgentMessageReceipt, BackgroundTaskNoticeDraft,
+    BackgroundTaskNoticeItem, BackgroundTaskNoticeReceipt, ConversationItem, RouteItem,
+    SubagentNoticeDraft, SubagentNoticeItem, SubagentNoticeReceipt, TokenUsage,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
@@ -13,7 +13,7 @@ use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
 use crate::compact::merge_rewind_history;
 use crate::persist;
 use crate::usage::{
-    attach_extension_context, bg_task_notice_key, estimate_items_tokens,
+    agent_message_dedup_key, attach_extension_context, bg_task_notice_key, estimate_items_tokens,
     estimate_items_tokens_with_extension_context, is_provider_output_item, meta_path_for,
     notice_key, read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
 };
@@ -439,6 +439,23 @@ pub(crate) async fn run(
                     .await,
                 );
             }
+            ChatCommand::AppendAgentMessage { message, reply } => {
+                let _ = reply.send(
+                    append_agent_message(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &mut meta_dirty,
+                        &rewind_pause,
+                        &mut notices,
+                        next_prompt_index,
+                        history_epoch,
+                        message,
+                    )
+                    .await,
+                );
+            }
             ChatCommand::SnapshotForCompact { reply } => {
                 let _ = reply.send(snapshot_for_compact(
                     &items,
@@ -646,6 +663,18 @@ fn route_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
     }
 }
 
+fn v4_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
+    match persistence {
+        ChatPersistence::File { format, .. } => matches!(
+            format,
+            persist::PersistenceFormat::LegacyV1
+                | persist::PersistenceFormat::SchemaV2
+                | persist::PersistenceFormat::SchemaV3
+        ),
+        ChatPersistence::Injected(_) => false,
+    }
+}
+
 async fn append_route(
     persistence: &mut ChatPersistence,
     items: &mut Vec<ConversationItem>,
@@ -680,12 +709,13 @@ async fn append_route(
         }
         Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
         Err(err) => {
-            // A short write on an existing v3 file can leave a partial line.
+            // A short write on an existing v3/v4 file can leave a partial line.
             // The v1/v2 upgrade rewrites atomically and does not use this path.
             if matches!(
                 persistence,
                 ChatPersistence::File {
-                    format: persist::PersistenceFormat::SchemaV3,
+                    format: persist::PersistenceFormat::SchemaV3
+                        | persist::PersistenceFormat::SchemaV4,
                     ..
                 }
             ) {
@@ -749,6 +779,25 @@ async fn push(
         }
     }
     stamp_created_at(&mut item);
+    if matches!(
+        item,
+        ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+    ) && v4_file_needs_upgrade(persistence)
+    {
+        persist::validate_jsonl_items(std::slice::from_ref(&item))?;
+        let mut next = items.clone();
+        next.push(item.clone());
+        let rewrite = persistence.rewrite(&next).await;
+        if recover_committed_rewrite(persistence, rewrite, failed).await? {
+            if !is_provider_output_item(&item) {
+                ledger.estimated_since_model = ledger
+                    .estimated_since_model
+                    .saturating_add(estimate_items_tokens(std::slice::from_ref(&item)));
+            }
+            *items = next;
+        }
+        return Ok(());
+    }
     match persistence.append(&item).await {
         Ok(()) => {
             if !is_provider_output_item(&item) {
@@ -1299,6 +1348,7 @@ fn max_notice_seq(items: &[ConversationItem]) -> u64 {
         .filter_map(|item| match item {
             ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
             ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+            ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
             _ => None,
         })
         .max()
@@ -1311,6 +1361,7 @@ fn uncovered_notice_tokens(items: &[ConversationItem], covered_seq: u64) -> u64 
         let notice_seq = match item {
             ConversationItem::SubagentNotice(notice) => notice.notice_seq,
             ConversationItem::BackgroundTaskNotice(notice) => notice.notice_seq,
+            ConversationItem::AgentMessage(msg) => msg.notice_seq,
             _ => continue,
         };
         if notice_seq > covered_seq {
@@ -1335,6 +1386,7 @@ fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_ep
             item,
             ConversationItem::SubagentNotice(_)
                 | ConversationItem::BackgroundTaskNotice(_)
+                | ConversationItem::AgentMessage(_)
                 | ConversationItem::Route(_)
                 | ConversationItem::SessionMeta(_)
         )
@@ -1353,6 +1405,7 @@ fn live_matches_snapshot(snapshot: &[ConversationItem], live: &[ConversationItem
             item,
             ConversationItem::SubagentNotice(_)
                 | ConversationItem::BackgroundTaskNotice(_)
+                | ConversationItem::AgentMessage(_)
                 | ConversationItem::Route(_)
                 | ConversationItem::SessionMeta(_)
         )
@@ -1397,6 +1450,9 @@ fn merge_compact_candidate(
             ConversationItem::BackgroundTaskNotice(notice) => {
                 seen_seq.insert(notice.notice_seq);
             }
+            ConversationItem::AgentMessage(msg) => {
+                seen_seq.insert(msg.notice_seq);
+            }
             _ => {}
         }
     }
@@ -1409,6 +1465,11 @@ fn merge_compact_candidate(
             }
             ConversationItem::BackgroundTaskNotice(notice) => {
                 if seen_seq.insert(notice.notice_seq) {
+                    candidate.push(item.clone());
+                }
+            }
+            ConversationItem::AgentMessage(msg) => {
+                if seen_seq.insert(msg.notice_seq) {
                     candidate.push(item.clone());
                 }
             }
@@ -1538,6 +1599,59 @@ async fn append_background_task_notice(
         notices,
     )?;
     Ok(BackgroundTaskNoticeReceipt { notice_seq })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn append_agent_message(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    meta_dirty: &mut bool,
+    rewind_pause: &Option<RewindPause>,
+    notices: &mut NoticeBook,
+    next_prompt_index: u64,
+    history_epoch: u64,
+    draft: AgentMessageDraft,
+) -> ChatResult<AgentMessageReceipt> {
+    rewind_blocked(rewind_pause)?;
+    snapshot(failed, || ())?;
+    let key = agent_message_dedup_key(
+        draft.kind,
+        &draft.message_id,
+        &draft.sender_session_id,
+        draft.turn_id.as_deref(),
+    );
+    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
+        return Ok(AgentMessageReceipt { notice_seq });
+    }
+    let notice_seq = notices.high_water.saturating_add(1);
+    let item = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq,
+        message_id: draft.message_id,
+        sender_session_id: draft.sender_session_id,
+        sender_path: draft.sender_path,
+        recipient_session_id: draft.recipient_session_id,
+        recipient_path: draft.recipient_path,
+        kind: draft.kind,
+        turn_id: draft.turn_id,
+        status: draft.status,
+        body: draft.body,
+        truncated: draft.truncated,
+    });
+    push(persistence, items, ledger, failed, rewind_pause, item).await?;
+    notices.high_water = notice_seq;
+    notices.receipts.insert(key, notice_seq);
+    persist_meta(
+        persistence,
+        items,
+        ledger,
+        next_prompt_index,
+        meta_dirty,
+        history_epoch,
+        notices,
+    )?;
+    Ok(AgentMessageReceipt { notice_seq })
 }
 
 fn commit_persistence_error(error: ChatError) -> ChatError {

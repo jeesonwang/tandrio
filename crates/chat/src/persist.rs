@@ -8,8 +8,10 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{ChatError, ChatResult};
 
-/// Highest JSONL header this binary accepts. Route rows require this version.
-pub(crate) const JSONL_SCHEMA_VERSION: u32 = 3;
+/// Highest JSONL header this binary accepts. Agent messages and aborted turns require this version.
+pub const JSONL_SCHEMA_VERSION: u32 = 4;
+/// Route rows require at least this version.
+pub(crate) const ROUTE_SCHEMA_VERSION: u32 = 3;
 /// Header emitted by route-free spawn and rewrite. Older route-free files stay here.
 pub(crate) const ROUTE_FREE_SCHEMA_VERSION: u32 = 2;
 /// Usage sidecar. Independent of the transcript header.
@@ -20,12 +22,14 @@ const UNIX_DIR_MODE: u32 = 0o700;
 
 /// On-disk JSONL layout. Append never writes a schema header. Route-free
 /// spawn and atomic rewrite emit `{"schema_version":2}`. A write whose items
-/// contain a route emits `{"schema_version":3}`.
+/// contain a route emits `{"schema_version":3}`. A write whose items contain
+/// `AgentMessage` or `TurnAborted` emits `{"schema_version":4}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistenceFormat {
     LegacyV1,
     SchemaV2,
     SchemaV3,
+    SchemaV4,
 }
 
 impl PersistenceFormat {
@@ -34,18 +38,27 @@ impl PersistenceFormat {
             Self::LegacyV1
         } else if version == ROUTE_FREE_SCHEMA_VERSION {
             Self::SchemaV2
-        } else {
+        } else if version == ROUTE_SCHEMA_VERSION {
             Self::SchemaV3
+        } else {
+            Self::SchemaV4
         }
     }
 }
 
 pub(crate) fn jsonl_header_for_items(items: &[ConversationItem]) -> u32 {
-    if items
+    if items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::AgentMessage(_) | ConversationItem::TurnAborted(_)
+        )
+    }) {
+        JSONL_SCHEMA_VERSION
+    } else if items
         .iter()
         .any(|item| matches!(item, ConversationItem::Route(_)))
     {
-        JSONL_SCHEMA_VERSION
+        ROUTE_SCHEMA_VERSION
     } else {
         ROUTE_FREE_SCHEMA_VERSION
     }
@@ -507,7 +520,8 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
                     | ConversationItem::SessionMeta(_)
                     | ConversationItem::Route(_)
                     | ConversationItem::SubagentNotice(_)
-                    | ConversationItem::BackgroundTaskNotice(_),
+                    | ConversationItem::BackgroundTaskNotice(_)
+                    | ConversationItem::AgentMessage(_),
                 ) => {
                     insert_at += 1;
                 }
@@ -578,7 +592,7 @@ pub(crate) async fn rewrite_jsonl(
 pub async fn append_route_item(path: &Path, item: RouteItem) -> ChatResult<()> {
     let (version, mut items) = read_jsonl(path)?;
     let route = ConversationItem::Route(item);
-    if version >= JSONL_SCHEMA_VERSION {
+    if version >= ROUTE_SCHEMA_VERSION {
         let mut file = open_private_append(path).await?;
         write_item(&mut file, &route).await?;
         file.sync_data().await?;

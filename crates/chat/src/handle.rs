@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use protocol::{
-    AssistantItem, BackgroundTaskNoticeDraft, BackgroundTaskNoticeReceipt, ConversationItem,
-    ProviderScope, RouteItem, SubagentNoticeDraft, SubagentNoticeReceipt, TokenUsage,
-    ToolResultItem, ToolSpec,
+    AgentMessageDraft, AgentMessageReceipt, AssistantItem, BackgroundTaskNoticeDraft,
+    BackgroundTaskNoticeReceipt, ConversationItem, ProviderScope, RouteItem, SubagentNoticeDraft,
+    SubagentNoticeReceipt, TokenUsage, ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -130,6 +130,32 @@ impl ChatStateHandle {
             1,
             0,
             NoticeBook::default(),
+        ))
+    }
+
+    pub async fn spawn_forked(path: PathBuf, items: Vec<ConversationItem>) -> ChatResult<Self> {
+        persist::write_jsonl_file_atomic(&path, &items).await?;
+        let file = persist::open_private_append(&path).await?;
+        let format =
+            persist::PersistenceFormat::from_schema_version(persist::jsonl_header_for_items(
+                &items,
+            ));
+        let persistence = actor::ChatPersistence::File {
+            path: path.clone(),
+            writer: file,
+            format,
+        };
+        let meta = usage::SessionMeta::new(1, items.len() as u64, TokenLedger::default());
+        let (notices, _) = usage::reconcile_notice_book(&meta, &items);
+        Ok(Self::start(
+            path.clone(),
+            Some(path),
+            persistence,
+            items,
+            TokenLedger::default(),
+            1,
+            0,
+            notices,
         ))
     }
 
@@ -398,6 +424,17 @@ impl ChatStateHandle {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(ChatCommand::AppendBackgroundTaskNotice { notice, reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
+    pub async fn append_agent_message(
+        &self,
+        message: AgentMessageDraft,
+    ) -> ChatResult<AgentMessageReceipt> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::AppendAgentMessage { message, reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }

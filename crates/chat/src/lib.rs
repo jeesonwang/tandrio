@@ -18,16 +18,16 @@ pub use changes::{
 pub use compact::{
     assemble_compacted_history, assemble_compacted_history_with, drop_extra_compaction_reminders,
     drop_working_tail, fit_conversation_to_budget, fit_skeleton_working_tail, is_compactable,
-    last_user_index, merge_rewind_history, overlay_live_envelope, prepare_compact_history,
-    prepare_lossy_history, select_working_tail, CompactAssembleError, CompactAssembleOptions,
-    CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
+    is_fork_boundary_reminder, last_turn_anchor_index, last_user_index, merge_rewind_history,
+    overlay_live_envelope, prepare_compact_history, prepare_lossy_history, select_working_tail,
+    CompactAssembleError, CompactAssembleOptions, CONTINUATION_PREFIX, WORKING_TAIL_TOKEN_BUDGET,
 };
 pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use images::{image_dir_for, SessionImageStore};
 pub use persist::fault as persist_fault;
 pub use persist::{
     append_route_item, ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
-    session_artifact_paths, validate_jsonl_items,
+    session_artifact_paths, validate_jsonl_items, JSONL_SCHEMA_VERSION,
 };
 pub use protocol::UsageCompleteness;
 pub use session_id::{

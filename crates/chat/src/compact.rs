@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use protocol::{ConversationItem, ProviderRawItem};
+use protocol::{AgentMessageKind, ConversationItem, ProviderRawItem};
 
 use crate::usage::estimate_items_tokens;
 
@@ -30,6 +30,13 @@ pub enum CompactAssembleError {
     MissingSystem,
 }
 
+pub fn is_fork_boundary_reminder(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::SystemReminder(r) if r.content.starts_with("<fork_context")
+    )
+}
+
 pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
     items.iter().rposition(|item| {
         matches!(item, ConversationItem::User(user) if !user.interjection)
@@ -37,20 +44,33 @@ pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
     })
 }
 
+pub fn last_turn_anchor_index(items: &[ConversationItem]) -> Option<usize> {
+    let search_start = items
+        .iter()
+        .rposition(is_fork_boundary_reminder)
+        .map_or(0, |idx| idx + 1);
+    items[search_start..]
+        .iter()
+        .rposition(|item| match item {
+            ConversationItem::User(user) if !user.interjection => !item.is_environment_context(),
+            ConversationItem::AgentMessage(msg) => msg.kind == AgentMessageKind::Followup,
+            _ => false,
+        })
+        .map(|rel| search_start + rel)
+}
+
 pub fn is_compactable(items: &[ConversationItem]) -> bool {
-    let last_user = last_user_index(items);
+    let anchor = last_turn_anchor_index(items);
     items.iter().enumerate().any(|(i, item)| match item {
         ConversationItem::User(_) if item.is_environment_context() => false,
-        ConversationItem::User(_) => last_user != Some(i),
+        ConversationItem::User(_) => anchor != Some(i),
         ConversationItem::Assistant(_)
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
         ConversationItem::SubagentNotice(_)
         | ConversationItem::BackgroundTaskNotice(_)
-        | ConversationItem::AgentMessage(_) => {
-            last_user.is_some_and(|index| i < index)
-        }
+        | ConversationItem::AgentMessage(_) => anchor.is_some_and(|index| i < index),
         ConversationItem::TurnAborted(_) => true,
         ConversationItem::System(_)
         | ConversationItem::SystemReminder(_)
@@ -77,7 +97,14 @@ pub fn assemble_compacted_history_with(
     }
     let mut out = Vec::with_capacity(4);
     out.push(items[0].clone());
-    if let Some(index) = last_user_index(items) {
+    if let Some(boundary) = items
+        .iter()
+        .rfind(|item| is_fork_boundary_reminder(item))
+        .cloned()
+    {
+        out.push(boundary);
+    }
+    if let Some(index) = last_turn_anchor_index(items) {
         out.push(items[index].clone());
         out.extend(select_working_tail(
             &items[index + 1..],
@@ -102,7 +129,9 @@ fn is_keepable_tail_item(item: &ConversationItem) -> bool {
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_)
         | ConversationItem::SubagentNotice(_)
-        | ConversationItem::BackgroundTaskNotice(_) => true,
+        | ConversationItem::BackgroundTaskNotice(_)
+        | ConversationItem::AgentMessage(_)
+        | ConversationItem::TurnAborted(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
         ConversationItem::SystemReminder(r)
             if r.content
@@ -342,7 +371,7 @@ fn is_continuation_reminder(item: &ConversationItem) -> bool {
     )
 }
 
-/// Shrink only the keepable working tail between the last real User and the
+/// Shrink only the keepable working tail between the last turn anchor and the
 /// continuation reminder. Protected envelope items are never dropped.
 pub fn fit_skeleton_working_tail(
     items: Vec<ConversationItem>,
@@ -351,18 +380,18 @@ pub fn fit_skeleton_working_tail(
     if estimate_items_tokens(&items) <= max_tokens {
         return items;
     }
-    let Some(user_idx) = last_user_index(&items) else {
+    let Some(anchor_idx) = last_turn_anchor_index(&items) else {
         return items;
     };
     let Some(cont_idx) = items.iter().position(is_continuation_reminder) else {
         return items;
     };
-    if cont_idx <= user_idx {
+    if cont_idx <= anchor_idx {
         return items;
     }
 
-    let prefix = items[..=user_idx].to_vec();
-    let middle = &items[user_idx + 1..cont_idx];
+    let prefix = items[..=anchor_idx].to_vec();
+    let middle = &items[anchor_idx + 1..cont_idx];
     let suffix = items[cont_idx..].to_vec();
     let keepable: Vec<ConversationItem> = middle
         .iter()
@@ -442,10 +471,10 @@ fn drop_orphan_tool_results(items: Vec<ConversationItem>) -> Vec<ConversationIte
         .collect()
 }
 
-/// Drop Assistant/Tool/Reasoning/BackendToolCall between the last real User and
+/// Drop Assistant/Tool/Reasoning/BackendToolCall between the last turn anchor and
 /// the continuation reminder. Other item types in that span are kept.
 pub fn drop_working_tail(items: Vec<ConversationItem>) -> Vec<ConversationItem> {
-    let Some(user_idx) = last_user_index(&items) else {
+    let Some(anchor_idx) = last_turn_anchor_index(&items) else {
         return items;
     };
     let Some(cont_idx) = items.iter().position(|item| {
@@ -460,7 +489,7 @@ pub fn drop_working_tail(items: Vec<ConversationItem>) -> Vec<ConversationItem> 
         .into_iter()
         .enumerate()
         .filter(|(i, item)| {
-            if *i <= user_idx || *i >= cont_idx {
+            if *i <= anchor_idx || *i >= cont_idx {
                 return true;
             }
             match item {
@@ -476,7 +505,7 @@ pub fn drop_working_tail(items: Vec<ConversationItem>) -> Vec<ConversationItem> 
 }
 
 /// Remove compaction extra reminders whose content starts with any of `prefixes`.
-/// Continuation reminders are always kept.
+/// Continuation and fork-boundary reminders are always kept.
 pub fn drop_extra_compaction_reminders(
     items: Vec<ConversationItem>,
     prefixes: &[&str],
@@ -485,7 +514,7 @@ pub fn drop_extra_compaction_reminders(
         .into_iter()
         .filter(|item| match item {
             ConversationItem::SystemReminder(r) => {
-                if r.content.starts_with(CONTINUATION_PREFIX) {
+                if r.content.starts_with(CONTINUATION_PREFIX) || is_fork_boundary_reminder(item) {
                     return true;
                 }
                 !prefixes.iter().any(|prefix| r.content.starts_with(prefix))
@@ -593,8 +622,9 @@ fn merge_rewind_tails(
     out
 }
 
-/// Replace archive System / environment context / SessionMeta with live's
-/// current envelope so `/rewind` does not restore a stale prompt, cwd, or title.
+/// Replace archive System / environment context / SessionMeta / fork-boundary
+/// reminder with live's current envelope so neither compaction nor `/rewind`
+/// drops or duplicates `<fork_context...>` or restores stale metadata.
 pub fn overlay_live_envelope(
     mut history: Vec<ConversationItem>,
     live: &[ConversationItem],
@@ -609,7 +639,9 @@ pub fn overlay_live_envelope(
         }
     }
     history.retain(|item| {
-        !item.is_environment_context() && !matches!(item, ConversationItem::SessionMeta(_))
+        !item.is_environment_context()
+            && !matches!(item, ConversationItem::SessionMeta(_))
+            && !is_fork_boundary_reminder(item)
     });
     if let Some(ConversationItem::User(env)) =
         live.iter().find(|item| item.is_environment_context())
@@ -631,6 +663,27 @@ pub fn overlay_live_envelope(
                 _ => 0,
             });
         history.splice(insert_at..insert_at, metas);
+    }
+    if let Some(boundary) = live
+        .iter()
+        .rfind(|item| is_fork_boundary_reminder(item))
+        .cloned()
+    {
+        let insert_at = history
+            .iter()
+            .rposition(|item| matches!(item, ConversationItem::SessionMeta(_)))
+            .map(|idx| idx + 1)
+            .or_else(|| {
+                history
+                    .iter()
+                    .position(ConversationItem::is_environment_context)
+                    .map(|idx| idx + 1)
+            })
+            .unwrap_or_else(|| match history.first() {
+                Some(ConversationItem::System(_)) => 1,
+                _ => 0,
+            });
+        history.insert(insert_at, boundary);
     }
     history
 }
