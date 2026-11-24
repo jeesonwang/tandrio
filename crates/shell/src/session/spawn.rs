@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
 use super::actor::SessionActor;
@@ -7,7 +8,7 @@ use super::{
     SessionCommand, SessionEventReceiver, SessionHandle, SessionHub, ShutdownTestHold,
     SubagentAcceptSendHold, SubagentTaintTestHold, TurnCtx,
 };
-use crate::subagents::{PersistedChildConfig, SubagentOrigins};
+use crate::subagents::{PersistedChildConfig, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS};
 use agent::Agent;
 use mcp::McpServerConfig;
 use tokio::sync::mpsc;
@@ -22,12 +23,26 @@ pub(crate) struct PreparedSession {
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
     origins: SubagentOrigins,
+    root_wait_bounds: tools::WaitBounds,
+    root_max_resident_subagents: usize,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    shutdown_hold_epoch: Arc<AtomicU64>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     pub(crate) handle: SessionHandle,
+}
+
+impl PreparedSession {
+    pub(crate) fn set_subagent_tree_config(
+        &mut self,
+        wait_bounds: tools::WaitBounds,
+        max_resident_subagents: usize,
+    ) {
+        self.root_wait_bounds = wait_bounds;
+        self.root_max_resident_subagents = max_resident_subagents;
+    }
 }
 
 pub(crate) fn prepare_session(
@@ -60,6 +75,7 @@ pub(crate) fn prepare_session(
     let rewind_test_hold = turn_ctx.rewind_test_hold.clone();
     let live_route = turn_ctx.live_route.clone();
     let shutdown_test_hold = Arc::new(Mutex::new(None::<ShutdownTestHold>));
+    let shutdown_hold_epoch = Arc::new(AtomicU64::new(0));
     let subagent_taint_hold = Arc::new(Mutex::new(None::<SubagentTaintTestHold>));
     let accept_send_hold = Arc::new(Mutex::new(None::<SubagentAcceptSendHold>));
     let events = turn_ctx.events.clone();
@@ -81,6 +97,7 @@ pub(crate) fn prepare_session(
     .with_rewind_test_hold(rewind_test_hold)
     .with_live_route(live_route)
     .with_shutdown_test_hold(Arc::clone(&shutdown_test_hold))
+    .with_shutdown_hold_epoch(Arc::clone(&shutdown_hold_epoch))
     .with_event_sender(events)
     .with_rewind(rewind)
     .with_subagents_enabled(subagents_enabled)
@@ -104,7 +121,10 @@ pub(crate) fn prepare_session(
         mcp_servers,
         reload_seed,
         origins,
+        root_wait_bounds: tools::WaitBounds::default(),
+        root_max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
         shutdown_test_hold,
+        shutdown_hold_epoch,
         subagent_taint_hold,
         accept_send_hold,
         hub,
@@ -124,32 +144,35 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
         mcp_servers,
         reload_seed,
         origins,
+        root_wait_bounds,
+        root_max_resident_subagents,
         shutdown_test_hold,
+        shutdown_hold_epoch,
         subagent_taint_hold,
         accept_send_hold,
         hub,
         task_event_rx,
         handle,
     } = prepared;
-    tokio::spawn(
-        SessionActor::new(
-            agent,
-            turn_ctx,
-            mailbox,
-            cmd_tx,
-            finished_tx,
-            finished_rx,
-            mcp_servers,
-            reload_seed,
-            origins,
-            shutdown_test_hold,
-            subagent_taint_hold,
-            accept_send_hold,
-            hub,
-            task_event_rx,
-        )
-        .run(),
-    );
+    let actor = SessionActor::new(
+        agent,
+        turn_ctx,
+        mailbox,
+        cmd_tx,
+        finished_tx,
+        finished_rx,
+        mcp_servers,
+        reload_seed,
+        origins,
+        shutdown_test_hold,
+        subagent_taint_hold,
+        accept_send_hold,
+        hub,
+        task_event_rx,
+    )
+    .with_subagent_tree_config(root_wait_bounds, root_max_resident_subagents)
+    .with_shutdown_hold_epoch(shutdown_hold_epoch);
+    tokio::spawn(actor.run());
     handle
 }
 

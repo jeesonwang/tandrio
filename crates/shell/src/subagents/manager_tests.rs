@@ -5715,4 +5715,1635 @@ mod v2_tests {
         h.manager.on_host_shutdown_flush().await.unwrap();
         h.root_handle.shutdown().await.unwrap();
     }
+
+    fn v2_tool_call(id: &str, name: &str, args: serde_json::Value) -> protocol::ToolCall {
+        protocol::ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: args.to_string(),
+        }
+    }
+
+    fn v2_calls_response(calls: Vec<protocol::ToolCall>) -> ScriptedResponse {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                "",
+                calls,
+            )]),
+        }])
+    }
+
+    async fn prompt_outcome(
+        handle: &SessionHandle,
+        prompt_id: &str,
+        text: &str,
+    ) -> crate::TurnOutcome {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: prompt_id.to_string(),
+            text: text.to_string(),
+            route: crate::session::FollowUpRoute::Queue,
+            respond_to: tx,
+            image_spans: Vec::new(),
+        });
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .expect("prompt completion timeout")
+            .expect("prompt channel closed")
+    }
+
+    async fn rewind_outcome(handle: &SessionHandle, target: Option<u64>) -> crate::RewindReport {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        handle.send(SessionCommand::Rewind {
+            target,
+            respond_to: tx,
+        });
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("rewind completion timeout")
+            .expect("rewind channel closed")
+    }
+
+    struct HostV2TreeFixture {
+        _dir: tempfile::TempDir,
+        root_path: std::path::PathBuf,
+        root_chat: ChatStateHandle,
+        root_probe: ScriptedProbe,
+        root_handle: Arc<SessionHandle>,
+        child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>>,
+        child_refs: Arc<Mutex<HashMap<String, SessionRef>>>,
+        child_refs_by_path: Arc<Mutex<HashMap<String, SessionRef>>>,
+        manager: AgentTreeManager,
+    }
+
+    impl HostV2TreeFixture {
+        async fn new(
+            root_scripts: Vec<ScriptedResponse>,
+            child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
+            wiring_fn: impl FnOnce(SessionWiring, std::path::PathBuf) -> SessionWiring,
+        ) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root_dir = dir.path().to_path_buf();
+            let root_path = root_dir.join("root-host.jsonl");
+            let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+                .await
+                .unwrap();
+            let (root_sampler, root_probe) = scripted_handle(root_scripts);
+
+            let script_queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
+                Arc::new(Mutex::new(
+                    child_batches
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), VecDeque::from(v)))
+                        .collect(),
+                ));
+            let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let child_refs_by_path: Arc<Mutex<HashMap<String, SessionRef>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+
+            let resolver = ScriptedTestResolver::ok();
+            let boot = SubagentBootV2::load(root_path.clone(), resolver.as_ref())
+                .await
+                .unwrap();
+
+            let queues_for_factory = Arc::clone(&script_queues);
+            let probes_for_factory = Arc::clone(&child_probes);
+            let refs_for_observer = Arc::clone(&child_refs);
+            let route = test_route("test-model");
+            let base_wiring = SessionWiring::new(ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                "test",
+                "test-model",
+            ))
+            .with_active_route(route.clone())
+            .with_route_catalog(vec![route], ThinkingLevel::Medium)
+            .with_file_op_lock(FileOpLock::new())
+            .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+            .with_prepared_subagent_boot_v2(boot)
+            .with_max_resident_subagents(8)
+            .with_wait_bounds(WaitBounds::default())
+            .with_role_catalog(RoleCatalog::builtin())
+            .with_child_sampler_factory(move |cfg| {
+                let mut map = queues_for_factory.lock().unwrap();
+                let next_batch = map
+                    .get_mut(&cfg.role.name)
+                    .and_then(VecDeque::pop_front)
+                    .or_else(|| map.get_mut("default").and_then(VecDeque::pop_front))
+                    .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
+                let (sampler, probe) = scripted_handle(next_batch);
+                probes_for_factory
+                    .lock()
+                    .unwrap()
+                    .entry(cfg.role.name.clone())
+                    .or_default()
+                    .push(probe);
+                sampler
+            })
+            .with_child_observer(move |child| {
+                refs_for_observer
+                    .lock()
+                    .unwrap()
+                    .insert(child.session_id(), child.session_ref());
+            });
+            let wiring = wiring_fn(base_wiring, root_dir.clone());
+            let root_handle = Arc::new(AgentHost::new_session_with_handles(
+                root_dir,
+                AgentDefinition::builtin(),
+                root_sampler,
+                root_chat.clone(),
+                Arc::new(AtomicPermission::allow_all()),
+                wiring,
+            ));
+
+            let manager = root_handle
+                .cleanup_coordinator()
+                .manager()
+                .expect("AgentHost must attach AgentTreeManager to TreeCleanupCoordinator");
+
+            Self {
+                _dir: dir,
+                root_path,
+                root_chat,
+                root_probe,
+                root_handle,
+                child_probes,
+                child_refs,
+                child_refs_by_path,
+                manager,
+            }
+        }
+
+        async fn sync_child_paths(&self) {
+            let snaps = self.root_handle.agent_snapshots().await.unwrap();
+            let refs = self.child_refs.lock().unwrap().clone();
+            let mut by_path = self.child_refs_by_path.lock().unwrap();
+            for snap in snaps {
+                if let Some(r) = refs.get(&snap.session_id) {
+                    by_path.insert(snap.canonical_path, r.clone());
+                }
+            }
+        }
+
+        fn child_ref(&self, canonical_path: &str) -> SessionRef {
+            self.child_refs_by_path
+                .lock()
+                .unwrap()
+                .get(canonical_path)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing handle for {canonical_path}"))
+        }
+    }
+
+    async fn build_three_level_tree_fixture(
+        root_scripts: Vec<ScriptedResponse>,
+        a_scripts: Vec<ScriptedResponse>,
+        b_scripts: Vec<ScriptedResponse>,
+        leaf1_scripts: Vec<ScriptedResponse>,
+        leaf2_scripts: Vec<ScriptedResponse>,
+    ) -> HostV2TreeFixture {
+        let mut full_root_scripts = vec![
+            v2_calls_response(vec![v2_tool_call(
+                "call-a",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "a",
+                    "message": "spawn /root/a/leaf1",
+                    "agent_type": "worker"
+                }),
+            )]),
+            completed_text_response("tree-a-spawned"),
+            v2_calls_response(vec![v2_tool_call(
+                "call-b",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "b",
+                    "message": "spawn /root/b/leaf2",
+                    "agent_type": "worker"
+                }),
+            )]),
+            completed_text_response("tree-b-spawned"),
+        ];
+        full_root_scripts.extend(root_scripts);
+
+        let f = HostV2TreeFixture::new(
+            full_root_scripts,
+            vec![
+                ("worker", vec![a_scripts, b_scripts]),
+                ("default", vec![leaf1_scripts, leaf2_scripts]),
+            ],
+            |w, _| w,
+        )
+        .await;
+        let out_a = prompt_outcome(&f.root_handle, "boot-a", "spawn a").await;
+        assert!(matches!(out_a, crate::TurnOutcome::Completed { .. }), "{out_a:?}");
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/a",
+            AgentStatus::Completed,
+        )
+        .await;
+        let out_b = prompt_outcome(&f.root_handle, "boot-b", "spawn b").await;
+        assert!(matches!(out_b, crate::TurnOutcome::Completed { .. }), "{out_b:?}");
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/b",
+            AgentStatus::Completed,
+        )
+        .await;
+        f.sync_child_paths().await;
+        f
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_reports_partial_failure_for_retry(
+    ) {
+        use crate::session::ShutdownTestHold;
+
+        let leaf1_started = Arc::new(Notify::new());
+        let leaf1_release = Arc::new(Notify::new());
+
+        // Scenario 1: 3-level tree with running grandchild (/root/a/leaf1), in-flight spawn,
+        // parallel sibling verification, post-order verification, root cleanup last, and independent root failure -> retry -> partial unlink failure -> retry.
+        let f1 = build_three_level_tree_fixture(
+            vec![],
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "call-leaf1",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "leaf1",
+                        "message": "stay running",
+                        "agent_type": "default"
+                    }),
+                )]),
+                completed_text_response("a-done"),
+            ],
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "call-leaf2",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "leaf2",
+                        "message": "leaf2 finish",
+                        "agent_type": "default"
+                    }),
+                )]),
+                completed_text_response("b-done"),
+            ],
+            vec![ScriptedResponse::Gated {
+                started: Arc::clone(&leaf1_started),
+                release: Arc::clone(&leaf1_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                        "leaf1-done",
+                        vec![],
+                    )]),
+                }],
+            }],
+            vec![completed_text_response("leaf2-done")],
+        )
+        .await;
+
+        leaf1_started.notified().await;
+        wait_for_status(
+            &f1.manager,
+            &f1.root_handle.session_id(),
+            "/root/b/leaf2",
+            AgentStatus::Completed,
+        )
+        .await;
+        f1.sync_child_paths().await;
+
+        let leaf1_ref = f1.child_ref("/root/a/leaf1");
+        let a_ref = f1.child_ref("/root/a");
+        let leaf2_ref = f1.child_ref("/root/b/leaf2");
+
+        // Start an in-flight spawn /root/c paused in BeforeTaint so delete() must freeze admissions & cancel/settle it.
+        f1.root_handle.rewind_state().unwrap().begin_prompt(2);
+        let inflight_gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
+        f1.manager.set_test_gate(Some(inflight_gate.clone()));
+        let ctrl_c = f1.root_handle.agent_control().unwrap();
+        let cancel_c = CancellationToken::new();
+        let inflight_task = tokio::spawn(async move {
+            ctrl_c
+                .spawn_agent(
+                    "c",
+                    "blocked".to_string(),
+                    Some("default"),
+                    ForkTurns::None,
+                    None,
+                    None,
+                    None,
+                    "s-c",
+                    &cancel_c,
+                )
+                .await
+        });
+        inflight_gate.entered.notified().await;
+        f1.manager.set_test_gate(None);
+
+        // Hold leaf1 & leaf2 shutdowns simultaneously -> sibling subtrees must run in parallel!
+        // Hold a & root to assert strict post-order: descendant before ancestor, root last.
+        let l1_started = Arc::new(Notify::new());
+        let l1_rel = Arc::new(Notify::new());
+        let l2_started = Arc::new(Notify::new());
+        let l2_rel = Arc::new(Notify::new());
+        f1.manager.set_child_shutdown_test_hold(
+            leaf1_ref.session_id(),
+            Some(ShutdownTestHold {
+                started: Arc::clone(&l1_started),
+                release: Arc::clone(&l1_rel),
+                fail_with: None,
+            }),
+        );
+        f1.manager.set_child_shutdown_test_hold(
+            leaf2_ref.session_id(),
+            Some(ShutdownTestHold {
+                started: Arc::clone(&l2_started),
+                release: Arc::clone(&l2_rel),
+                fail_with: None,
+            }),
+        );
+
+        let a_started = Arc::new(Notify::new());
+        let a_rel = Arc::new(Notify::new());
+        f1.manager.set_child_shutdown_test_hold(
+            a_ref.session_id(),
+            Some(ShutdownTestHold {
+                started: Arc::clone(&a_started),
+                release: Arc::clone(&a_rel),
+                fail_with: None,
+            }),
+        );
+
+        let root_started = Arc::new(Notify::new());
+        let root_rel = Arc::new(Notify::new());
+        f1.root_handle
+            .set_shutdown_test_hold(Some(ShutdownTestHold {
+                started: Arc::clone(&root_started),
+                release: Arc::clone(&root_rel),
+                fail_with: Some("injected root cleanup failure".to_string()),
+            }));
+
+        // Trigger delete() directly without calling any separate tree-shutdown helper first.
+        let del_handle = Arc::clone(&f1.root_handle);
+        let delete_task = tokio::spawn(async move { del_handle.delete().await });
+
+        // Both siblings enter shutdown concurrently (before either is released), proving JoinSet parallelism.
+        tokio::time::timeout(Duration::from_secs(3), l1_started.notified())
+            .await
+            .expect("leaf1 shutdown started");
+        tokio::time::timeout(Duration::from_secs(3), l2_started.notified())
+            .await
+            .expect("leaf2 shutdown started in parallel sibling subtree");
+
+        // Admissions are frozen immediately; late spawn fails cleanly and in-flight spawn unblocks!
+        let frozen_spawn = f1
+            .root_handle
+            .agent_control()
+            .unwrap()
+            .spawn_agent(
+                "late",
+                "late".to_string(),
+                Some("default"),
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "s-late",
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(frozen_spawn.is_err(), "admissions must freeze first: {frozen_spawn:?}");
+
+        inflight_gate.release.notify_waiters();
+        let inflight_res = tokio::time::timeout(Duration::from_secs(2), inflight_task)
+            .await
+            .expect("in-flight spawn must unblock on delete")
+            .unwrap();
+        assert!(inflight_res.is_err(), "in-flight unaccepted spawn must cancel: {inflight_res:?}");
+
+        // While leaf1 is still held, /root/a and /root must NOT start stopping!
+        tokio::select! {
+            _ = a_started.notified() => panic!("/root/a stopped before /root/a/leaf1 finished"),
+            _ = root_started.notified() => panic!("/root stopped before descendants settled"),
+            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+        }
+
+        // Release leaf2 and leaf1 -> then /root/a starts stopping ONLY AFTER leaf1 finishes!
+        l2_rel.notify_one();
+        l1_rel.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), a_started.notified())
+            .await
+            .expect("/root/a must start shutdown only after /root/a/leaf1 stops");
+
+        // While /root/a is held, /root must NOT enter shutdown!
+        tokio::select! {
+            _ = root_started.notified() => panic!("/root entered shutdown before /root/a finished"),
+            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
+        }
+        a_rel.notify_one();
+
+        // /root enters shutdown ONLY AFTER all descendants settle!
+        tokio::time::timeout(Duration::from_secs(3), root_started.notified())
+            .await
+            .expect("/root must enter shutdown after descendants");
+
+        // Hold root beyond a caller receipt timeout on shutdown_tree_with_report to test joining in-progress cleanup!
+        f1.root_handle
+            .set_receipt_timeout_for_test(Duration::from_millis(30));
+        let concurrent_report_err = f1.root_handle.shutdown_tree_with_report().await;
+        assert!(
+            concurrent_report_err.is_err(),
+            "short receipt deadline must time out while root cleanup is held: {concurrent_report_err:?}"
+        );
+        f1.root_handle
+            .set_receipt_timeout_for_test(Duration::from_secs(5));
+
+        // Retry joins the single in-progress cleanup (must NOT re-trigger leaf/child stops!).
+        let join_handle = Arc::clone(&f1.root_handle);
+        let retry_join_task =
+            tokio::spawn(async move { join_handle.shutdown_tree_with_report().await });
+
+        // Release root failure -> both delete_task and retry_join_task report /root unconfirmed, zero artifacts deleted!
+        root_rel.notify_one();
+        let del_err = tokio::time::timeout(Duration::from_secs(3), delete_task)
+            .await
+            .expect("delete task finish")
+            .unwrap()
+            .expect_err("root failure must reject delete");
+        assert!(
+            del_err.contains("/root") || del_err.contains("injected root cleanup failure"),
+            "unexpected root delete error: {del_err}"
+        );
+        let joined_report = tokio::time::timeout(Duration::from_secs(3), retry_join_task)
+            .await
+            .expect("retry join finish")
+            .unwrap()
+            .expect("shutdown_tree_with_report returns report");
+        assert_eq!(joined_report.unconfirmed_agent_paths, vec!["/root".to_string()]);
+        assert!(f1.root_path.exists(), "root JSONL must NOT be deleted after root failure");
+        assert!(
+            f1.manager.store_directory().exists(),
+            "child directory must NOT be deleted after root failure"
+        );
+
+        // Clear root fault, inject partial unlink failure on a child artifact first, then retry delete():
+        // Only /root cleanup runs (descendants already confirmed and not re-stopped); child unlink failure stops BEFORE root JSONL!
+        let hold2_started = Arc::new(Notify::new());
+        let hold2_rel = Arc::new(Notify::new());
+        hold2_rel.notify_one();
+        f1.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
+            started: hold2_started,
+            release: hold2_rel,
+            fail_with: None,
+        }));
+        let failed_child_artifact = f1
+            .manager
+            .store_directory()
+            .join(format!("{}.jsonl", leaf1_ref.session_id()));
+        chat::persist_fault::fail_remove_for(failed_child_artifact.clone());
+        let retry_partial = f1.root_handle.delete().await;
+        assert!(
+            retry_partial.is_err(),
+            "injected child artifact unlink failure must fail delete: {retry_partial:?}"
+        );
+        assert!(
+            failed_child_artifact.exists(),
+            "failed child artifact must remain on disk until retry"
+        );
+        assert!(
+            f1.root_path.exists(),
+            "root JSONL must remain on disk until child artifacts finish unlinking"
+        );
+        // Retry same delete() after partial unlink failure (even though ChatActor exited) -> removes child artifacts first and root JSONL last!
+        f1.root_handle.delete().await.expect("final retry delete must succeed");
+        assert!(
+            !f1.manager.store_directory().exists() && !f1.root_path.exists(),
+            "all child artifacts and root JSONL must be deleted after final retry"
+        );
+
+        // Scenario 2: Independent leaf failure -> all siblings attempted, ancestor & leaf reported, clear & retry -> only failed paths retried.
+        let f2 = build_three_level_tree_fixture(
+            vec![],
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "call-leaf1",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "leaf1",
+                        "message": "finish",
+                        "agent_type": "default"
+                    }),
+                )]),
+                completed_text_response("a-done"),
+            ],
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "call-leaf2",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "leaf2",
+                        "message": "finish",
+                        "agent_type": "default"
+                    }),
+                )]),
+                completed_text_response("b-done"),
+            ],
+            vec![completed_text_response("leaf1-ok")],
+            vec![completed_text_response("leaf2-ok")],
+        )
+        .await;
+        wait_for_status(
+            &f2.manager,
+            &f2.root_handle.session_id(),
+            "/root/a/leaf1",
+            AgentStatus::Completed,
+        )
+        .await;
+        wait_for_status(
+            &f2.manager,
+            &f2.root_handle.session_id(),
+            "/root/b/leaf2",
+            AgentStatus::Completed,
+        )
+        .await;
+        f2.sync_child_paths().await;
+        let f2_leaf1 = f2.child_ref("/root/a/leaf1");
+        let f2_leaf2 = f2.child_ref("/root/b/leaf2");
+        let f2_b = f2.child_ref("/root/b");
+        let l2_probe = f2_leaf2.actor_exit_probe();
+        let b_probe = f2_b.actor_exit_probe();
+
+        let l1_fail_rel = Arc::new(Notify::new());
+        l1_fail_rel.notify_one();
+        f2.manager.set_child_shutdown_test_hold(
+            f2_leaf1.session_id(),
+            Some(ShutdownTestHold {
+                started: Arc::new(Notify::new()),
+                release: l1_fail_rel,
+                fail_with: Some("leaf1 stop boom".to_string()),
+            }),
+        );
+        let report_leaf_fail = f2.root_handle.shutdown_tree_with_report().await.unwrap();
+        assert!(
+            report_leaf_fail
+                .unconfirmed_agent_paths
+                .contains(&"/root/a/leaf1".to_string()),
+            "must report /root/a/leaf1: {report_leaf_fail:?}"
+        );
+        assert!(
+            report_leaf_fail
+                .unconfirmed_agent_paths
+                .contains(&"/root/a".to_string()),
+            "must keep ancestor /root/a unconfirmed when leaf1 failed: {report_leaf_fail:?}"
+        );
+        // Sibling subtree /root/b/leaf2 and /root/b MUST still have been attempted & confirmed!
+        assert!(
+            !report_leaf_fail
+                .unconfirmed_agent_paths
+                .contains(&"/root/b/leaf2".to_string())
+                && !report_leaf_fail
+                    .unconfirmed_agent_paths
+                    .contains(&"/root/b".to_string()),
+            "sibling subtree /root/b/* must still confirm: {report_leaf_fail:?}"
+        );
+        assert!(l2_probe.exited() && b_probe.exited(), "sibling actors must stop cleanly");
+        assert!(f2.root_path.exists() && f2.manager.store_directory().exists());
+
+        // Clear leaf1 fault -> retry delete() on same coordinator confirms /root/a/leaf1 & /root/a and removes all files.
+        f2.manager.set_child_shutdown_test_hold(f2_leaf1.session_id(), None);
+        f2.root_handle.delete().await.expect("retry after leaf fix must succeed");
+        assert!(!f2.root_path.exists() && !f2.manager.store_directory().exists());
+
+        // Scenario 3: Both leaf failure AND root failure injected together -> ALL siblings attempted, BOTH leaf(+ancestor) and /root reported unconfirmed, retry clears & deletes all!
+        let f3 = build_three_level_tree_fixture(
+            vec![],
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "call-leaf1",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "leaf1",
+                        "message": "finish",
+                        "agent_type": "default"
+                    }),
+                )]),
+                completed_text_response("a-done"),
+            ],
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "call-leaf2",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "leaf2",
+                        "message": "finish",
+                        "agent_type": "default"
+                    }),
+                )]),
+                completed_text_response("b-done"),
+            ],
+            vec![completed_text_response("leaf1-ok")],
+            vec![completed_text_response("leaf2-ok")],
+        )
+        .await;
+        wait_for_status(
+            &f3.manager,
+            &f3.root_handle.session_id(),
+            "/root/a/leaf1",
+            AgentStatus::Completed,
+        )
+        .await;
+        wait_for_status(
+            &f3.manager,
+            &f3.root_handle.session_id(),
+            "/root/b/leaf2",
+            AgentStatus::Completed,
+        )
+        .await;
+        f3.sync_child_paths().await;
+        let f3_leaf1 = f3.child_ref("/root/a/leaf1");
+        let f3_b_probe = f3.child_ref("/root/b").actor_exit_probe();
+
+        let rel_l1 = Arc::new(Notify::new());
+        rel_l1.notify_one();
+        let rel_root = Arc::new(Notify::new());
+        rel_root.notify_one();
+        f3.manager.set_child_shutdown_test_hold(
+            f3_leaf1.session_id(),
+            Some(ShutdownTestHold {
+                started: Arc::new(Notify::new()),
+                release: rel_l1,
+                fail_with: Some("leaf1 fail".to_string()),
+            }),
+        );
+        f3.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release: rel_root,
+            fail_with: Some("root fail".to_string()),
+        }));
+        let report_both = f3.root_handle.shutdown_tree_with_report().await.unwrap();
+        assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a/leaf1".to_string()));
+        assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a".to_string()));
+        assert!(report_both.unconfirmed_agent_paths.contains(&"/root".to_string()));
+        assert!(f3_b_probe.exited(), "sibling /root/b must still attempt and confirm");
+        assert!(f3.root_path.exists() && f3.manager.store_directory().exists());
+
+        f3.manager.set_child_shutdown_test_hold(f3_leaf1.session_id(), None);
+        f3.root_handle.set_shutdown_test_hold(None);
+        f3.root_handle
+            .delete()
+            .await
+            .expect("retry after clearing both faults succeeds");
+        assert!(!f3.root_path.exists() && !f3.manager.store_directory().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_does_not_taint_later_turn(
+    ) {
+        let leaf_started = Arc::new(Notify::new());
+        let leaf_release = Arc::new(Notify::new());
+        let a_started = Arc::new(Notify::new());
+        let a_release = Arc::new(Notify::new());
+
+        let f = HostV2TreeFixture::new(
+            vec![
+                // Prompt 1: denied spawn_agent (unknown role), list_agents, wait_agent (missing/unused) -> NO taint!
+                v2_calls_response(vec![
+                    v2_tool_call(
+                        "c-denied-spawn",
+                        "spawn_agent",
+                        serde_json::json!({
+                            "task_name": "nope",
+                            "message": "should fail",
+                            "agent_type": "unknown_role"
+                        }),
+                    ),
+                    v2_tool_call("c-list", "list_agents", serde_json::json!({})),
+                    v2_tool_call("c-wait", "wait_agent", serde_json::json!({"timeout_ms": 50})),
+                ]),
+                completed_text_response("queries-no-taint"),
+                // Prompt 2: active spawn_agent(/root/a) which spawns /root/a/leaf -> TAINTS prompt 2!
+                v2_calls_response(vec![v2_tool_call(
+                    "c-spawn-a",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "a",
+                        "message": "spawn leaf",
+                        "agent_type": "worker"
+                    }),
+                )]),
+                completed_text_response("spawned-a"),
+                // Prompt 3 (after /root/a & /root/a/leaf complete & remain idle resident): edit foo.rs WITHOUT calling subagent tools.
+                v2_calls_response(vec![v2_tool_call(
+                    "c-edit-foo",
+                    "write_file",
+                    serde_json::json!({"path": "foo.rs", "content": "pub fn v2() {}\n"}),
+                )]),
+                completed_text_response("edited-foo"),
+                // Prompt 4: no-op interrupt on idle /root/a + list_agents + wait_agent -> NO taint!
+                v2_calls_response(vec![
+                    v2_tool_call(
+                        "c-noop-int",
+                        "interrupt_agent",
+                        serde_json::json!({"target": "/root/a"}),
+                    ),
+                    v2_tool_call("c-list-2", "list_agents", serde_json::json!({})),
+                    v2_tool_call("c-wait-2", "wait_agent", serde_json::json!({"timeout_ms": 50})),
+                    v2_tool_call(
+                        "c-edit-bar",
+                        "write_file",
+                        serde_json::json!({"path": "bar.rs", "content": "pub fn bar() {}\n"}),
+                    ),
+                ]),
+                completed_text_response("noop-interrupt-clean"),
+            ],
+            vec![
+                (
+                    "worker",
+                    vec![vec![
+                        v2_calls_response(vec![v2_tool_call(
+                            "c-spawn-leaf",
+                            "spawn_agent",
+                            serde_json::json!({
+                                "task_name": "leaf",
+                                "message": "hold leaf",
+                                "agent_type": "default"
+                            }),
+                        )]),
+                        ScriptedResponse::Gated {
+                            started: Arc::clone(&leaf_started),
+                            release: Arc::clone(&a_release),
+                            events: vec![SamplingEvent::Completed {
+                                request_id: String::new(),
+                                response: ConversationResponse::with_items(vec![
+                                    ConversationItem::assistant("a-finished", vec![]),
+                                ]),
+                            }],
+                        },
+                    ]],
+                ),
+                (
+                    "default",
+                    vec![vec![ScriptedResponse::Gated {
+                        started: Arc::clone(&a_started),
+                        release: Arc::clone(&leaf_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("leaf-finished", vec![]),
+                            ]),
+                        }],
+                    }]],
+                ),
+            ],
+            |w, _| {
+                w.with_wait_bounds(WaitBounds {
+                    min_ms: 50,
+                    default_ms: 100,
+                    max_ms: 5_000,
+                })
+            },
+        )
+        .await;
+
+        // 1. Prompt 1: denied spawn_agent + list_agents + wait_agent -> zero CheckpointTaint::Subagent
+        let o1 = prompt_outcome(&f.root_handle, "p1", "try invalid spawn & query").await;
+        assert!(matches!(o1, crate::TurnOutcome::Completed { .. }), "{o1:?}");
+        let points1 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+            .await
+            .unwrap();
+        assert_eq!(points1.len(), 1);
+        assert!(
+            !points1[0]
+                .taints
+                .iter()
+                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+            "denied spawn/list/wait must NOT taint prompt 1: {:?}",
+            points1[0].taints
+        );
+
+        // 2. Prompt 2: active spawn_agent -> taints prompt 2, and /rewind 2 refuses pre-flight while subtree stays running.
+        let o2 = prompt_outcome(&f.root_handle, "p2", "spawn running subtree").await;
+        assert!(matches!(o2, crate::TurnOutcome::Completed { .. }), "{o2:?}");
+        a_started.notified().await;
+        leaf_started.notified().await;
+
+        let points2 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+            .await
+            .unwrap();
+        assert!(
+            points2
+                .iter()
+                .find(|p| p.prompt_index == 2)
+                .expect("prompt 2 point")
+                .taints
+                .iter()
+                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+            "accepted spawn_agent must taint prompt 2"
+        );
+
+        let refused = rewind_outcome(&f.root_handle, Some(2)).await;
+        assert!(
+            refused.message.contains("Rewind refused"),
+            "expected rewind refusal on prompt 2, got: {refused:?}"
+        );
+        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/a", AgentStatus::Running)
+            .await;
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/a/leaf",
+            AgentStatus::Running,
+        )
+        .await;
+
+        // 3. Release subtree -> both /root/a and /root/a/leaf complete and remain resident + idle.
+        leaf_release.notify_waiters();
+        a_release.notify_waiters();
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/a/leaf",
+            AgentStatus::Completed,
+        )
+        .await;
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/a",
+            AgentStatus::Completed,
+        )
+        .await;
+        let snaps = f.root_handle.agent_snapshots().await.unwrap();
+        assert!(
+            snaps.iter().any(|s| {
+                s.canonical_path == "/root/a" && s.resident && s.status == AgentStatus::Completed
+            }),
+            "/root/a must be idle completed resident: {snaps:?}"
+        );
+
+        // Prompt 3 edits foo.rs WITHOUT calling any subagent tool -> MUST NOT inherit Subagent taint!
+        let o3 = prompt_outcome(&f.root_handle, "p3", "edit foo.rs").await;
+        assert!(matches!(o3, crate::TurnOutcome::Completed { .. }), "{o3:?}");
+        let points3 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+            .await
+            .unwrap();
+        let p3_point = points3
+            .iter()
+            .find(|p| p.prompt_index == 3)
+            .expect("prompt 3 point");
+        assert!(
+            !p3_point
+                .taints
+                .iter()
+                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+            "idle completed resident must NOT taint later turn (active-only has_open_agents): {:?}",
+            p3_point.taints
+        );
+
+        // /rewind 3 must succeed while keeping /root/a idle resident!
+        let rew3 = rewind_outcome(&f.root_handle, Some(3)).await;
+        assert_eq!(rew3.message, "rewound", "rewind 3 must succeed: {rew3:?}");
+
+        // 4. Prompt 4: no-op interrupt on idle /root/a + list_agents + wait_agent -> NO taint, rewind 4 succeeds!
+        let o4 = prompt_outcome(&f.root_handle, "p4", "noop interrupt and edit bar.rs").await;
+        assert!(matches!(o4, crate::TurnOutcome::Completed { .. }), "{o4:?}");
+        let points4 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+            .await
+            .unwrap();
+        let last_point = points4.last().unwrap();
+        assert!(
+            !last_point
+                .taints
+                .iter()
+                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+            "no-op interrupt + queries on idle child must NOT taint: {:?}",
+            last_point.taints
+        );
+        let rew4 = rewind_outcome(&f.root_handle, Some(last_point.prompt_index)).await;
+        assert_eq!(rew4.message, "rewound", "rewind after noop interrupt must succeed: {rew4:?}");
+
+        f.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreground_only_bash(
+    ) {
+        let mut catalog = RoleCatalog::builtin();
+        catalog
+            .register(agent::AgentRole {
+                name: "fg_delegator".to_string(),
+                description: "Can delegate and run foreground bash only; no skills".to_string(),
+                instructions: "Respect restricted tool scope.".to_string(),
+                allowed_tools: Some(vec!["read_file".to_string(), "bash".to_string()]),
+                default_model: None,
+                default_reasoning_effort: None,
+                can_delegate: true,
+                can_background_bash: false,
+            })
+            .unwrap();
+
+        let marker_dir = tempfile::tempdir().unwrap();
+        let bash_marker = marker_dir.path().join("bash-running.flag");
+        let marker_cmd = format!(
+            "touch '{}' && sleep 0.35 && echo fg-after-xfer",
+            bash_marker.display()
+        );
+
+        let child_fg_calls = vec![
+            v2_calls_response(vec![
+                // 1. Denied load_skill -> preflight rejects before LoadSkillTool prepared handler.
+                v2_tool_call(
+                    "call-skill",
+                    "load_skill",
+                    serde_json::json!({"skill": "review"}),
+                ),
+                // 2. Foreground bash works cleanly.
+                v2_tool_call(
+                    "call-fg",
+                    "bash",
+                    serde_json::json!({"command": "echo fg-ok"}),
+                ),
+                // 3. Immediate background (block_until_ms: 0) rejected.
+                v2_tool_call(
+                    "call-bg-0",
+                    "bash",
+                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 0}),
+                ),
+                // 4. Delayed background (block_until_ms: 50) rejected.
+                v2_tool_call(
+                    "call-bg-50",
+                    "bash",
+                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 50}),
+                ),
+                // 5. Long foreground bash so test issues live BackgroundActiveBash transfer while running!
+                v2_tool_call(
+                    "call-live-xfer",
+                    "bash",
+                    serde_json::json!({"command": marker_cmd}),
+                ),
+            ]),
+            // Spawn grandchild with `default` role (which normally has all tools + background bash) -> inherits restriction!
+            v2_calls_response(vec![v2_tool_call(
+                "call-spawn-gc",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "gc",
+                    "message": "exercise grandchild tools",
+                    "agent_type": "default"
+                }),
+            )]),
+            completed_text_response("restricted-child-done"),
+        ];
+
+        let grandchild_calls = vec![
+            v2_calls_response(vec![
+                v2_tool_call(
+                    "gc-skill",
+                    "load_skill",
+                    serde_json::json!({"skill": "review"}),
+                ),
+                v2_tool_call("gc-fg", "bash", serde_json::json!({"command": "echo gc-fg-ok"})),
+                v2_tool_call(
+                    "gc-bg-0",
+                    "bash",
+                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 0}),
+                ),
+                v2_tool_call(
+                    "gc-bg-50",
+                    "bash",
+                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 50}),
+                ),
+            ]),
+            completed_text_response("restricted-gc-done"),
+        ];
+
+        let f = HostV2TreeFixture::new(
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "root-spawn-worker",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "worker",
+                        "message": "run restricted checks",
+                        "agent_type": "fg_delegator"
+                    }),
+                )]),
+                completed_text_response("root-spawned-worker"),
+            ],
+            vec![
+                ("fg_delegator", vec![child_fg_calls]),
+                ("default", vec![grandchild_calls]),
+            ],
+            |w, root_dir| {
+                // Seed a real project skill so root has `<skill_catalog>` and child's absence proves gating.
+                let skill_dir = root_dir.join(".tandrio").join("skills").join("review");
+                std::fs::create_dir_all(&skill_dir).unwrap();
+                std::fs::write(
+                    skill_dir.join("SKILL.md"),
+                    "---\nname: review\ndescription: review skill\n---\nSECRET_SKILL_BODY\n",
+                )
+                .unwrap();
+                w.with_role_catalog(catalog)
+                    .with_tool_scope(tools::ToolScope::All)
+                    .with_can_background_bash(true)
+            },
+        )
+        .await;
+
+        let spawn_out = prompt_outcome(&f.root_handle, "p-spawn-worker", "spawn worker").await;
+        assert!(matches!(spawn_out, crate::TurnOutcome::Completed { .. }), "{spawn_out:?}");
+        let root_reqs = f.root_probe.captured_requests();
+        let root_sys = match root_reqs[0].items.first() {
+            Some(ConversationItem::System(s)) => s.content.as_str(),
+            other => panic!("root missing system item: {other:?}"),
+        };
+        assert!(
+            root_sys.contains("<skill_catalog>"),
+            "unrestricted root must see <skill_catalog>"
+        );
+
+        // Wait until live bash inside /root/worker creates the marker, then test live BackgroundActiveBash transfer rejection!
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !bash_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for child foreground bash to start"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        f.sync_child_paths().await;
+        let worker_ref = f.child_ref("/root/worker");
+        let (xfer_tx, xfer_rx) = tokio::sync::oneshot::channel();
+        worker_ref.send(SessionCommand::BackgroundActiveBash { respond_to: xfer_tx });
+        let xfer_res = xfer_rx.await.unwrap();
+        assert!(
+            xfer_res.is_err(),
+            "live background transfer request on foreground-only child must fail: {xfer_res:?}"
+        );
+
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/worker",
+            AgentStatus::Completed,
+        )
+        .await;
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/worker/gc",
+            AgentStatus::Completed,
+        )
+        .await;
+        f.sync_child_paths().await;
+
+        let gc_ref = f.child_ref("/root/worker/gc");
+
+        let child_reqs = f.child_probes.lock().unwrap()["fg_delegator"][0].captured_requests();
+        let gc_reqs = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+        for (label, req) in [("worker", &child_reqs[0]), ("grandchild", &gc_reqs[0])] {
+            let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+            assert!(!tool_names.contains(&"load_skill"), "{label} must omit load_skill: {tool_names:?}");
+            assert!(
+                !tool_names.contains(&"get_task_output"),
+                "{label} must omit get_task_output: {tool_names:?}"
+            );
+            assert!(!tool_names.contains(&"kill_task"), "{label} must omit kill_task: {tool_names:?}");
+            let bash_spec = req.tools.iter().find(|t| t.name == "bash").expect("bash tool present");
+            assert!(
+                bash_spec
+                    .parameters
+                    .get("properties")
+                    .and_then(|p| p.get("block_until_ms"))
+                    .is_none(),
+                "{label} bash schema must omit block_until_ms: {}",
+                bash_spec.parameters
+            );
+            let sys = match req.items.first() {
+                Some(ConversationItem::System(s)) => s.content.as_str(),
+                other => panic!("{label} missing system item: {other:?}"),
+            };
+            assert!(
+                sys.contains("## Agent Capabilities"),
+                "{label} system prompt missing capabilities"
+            );
+            assert!(
+                !sys.contains("<skill_catalog>"),
+                "{label} system prompt must omit <skill_catalog>"
+            );
+            assert!(!sys.contains("SECRET_SKILL_BODY"), "{label} must not see skill body");
+        }
+
+        assert!(
+            f.root_handle.list_tree_tasks().await.unwrap().is_empty(),
+            "zero background tasks must be registered"
+        );
+        assert!(worker_ref.running_tasks().is_empty() && gc_ref.running_tasks().is_empty());
+
+        let worker_snap_req = &child_reqs.last().unwrap().items;
+        let has_fg_ok = worker_snap_req
+            .iter()
+            .any(|item| format!("{item:?}").contains("fg-ok"));
+        let has_xfer_fg_ok = worker_snap_req
+            .iter()
+            .any(|item| format!("{item:?}").contains("fg-after-xfer"));
+        let has_skill_body = worker_snap_req
+            .iter()
+            .any(|item| format!("{item:?}").contains("SECRET_SKILL_BODY"));
+        assert!(has_fg_ok && has_xfer_fg_ok, "foreground bash output missing in worker transcript");
+        assert!(
+            !has_skill_body,
+            "denied load_skill must never reach handler or return skill body"
+        );
+
+        let gc_snap_req = &gc_reqs.last().unwrap().items;
+        let has_gc_fg_ok = gc_snap_req
+            .iter()
+            .any(|item| format!("{item:?}").contains("gc-fg-ok"));
+        assert!(has_gc_fg_ok, "foreground bash output missing in grandchild transcript");
+
+        f.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_index_and_tracks_live_root_status(
+    ) {
+        let root_turn_started = Arc::new(Notify::new());
+        let root_turn_release = Arc::new(Notify::new());
+        let peer_running_started = Arc::new(Notify::new());
+        let peer_running_release = Arc::new(Notify::new());
+
+        let f = HostV2TreeFixture::new(
+            vec![
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&root_turn_started),
+                    release: Arc::clone(&root_turn_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("root-turn-1", vec![]),
+                        ]),
+                    }],
+                },
+                ScriptedResponse::Events(vec![SamplingEvent::Error {
+                    request_id: String::new(),
+                    error: sampler::SamplingError::Transport {
+                        message: "boom".into(),
+                    },
+                }]),
+                ScriptedResponse::HangUntilCancel,
+            ],
+            vec![
+                (
+                    "worker",
+                    vec![vec![
+                        completed_text_response("lead-init-done"),
+                        v2_calls_response(vec![
+                            // Rejected spawn_agent (unknown role) -> NO mark
+                            v2_tool_call(
+                                "w-bad-spawn",
+                                "spawn_agent",
+                                serde_json::json!({
+                                    "task_name": "bad",
+                                    "message": "nope",
+                                    "agent_type": "no_such_role"
+                                }),
+                            ),
+                            // Accepted spawn_agent (/root/lead/sub) -> 1 mark
+                            v2_tool_call(
+                                "w-good-spawn",
+                                "spawn_agent",
+                                serde_json::json!({
+                                    "task_name": "sub",
+                                    "message": "do sub work",
+                                    "agent_type": "default"
+                                }),
+                            ),
+                            // Accepted send_agent_message to /root/peer_idle (note) -> 1 mark
+                            v2_tool_call(
+                                "w-send-note",
+                                "send_agent_message",
+                                serde_json::json!({
+                                    "target": "/root/peer_idle",
+                                    "message": "fyi note",
+                                    "mode": "note"
+                                }),
+                            ),
+                            // Effective interrupt on /root/peer_running -> 1 mark
+                            v2_tool_call(
+                                "w-int-running",
+                                "interrupt_agent",
+                                serde_json::json!({"target": "/root/peer_running"}),
+                            ),
+                            // No-op interrupt on already-idle /root/peer_idle -> NO mark
+                            v2_tool_call(
+                                "w-int-noop",
+                                "interrupt_agent",
+                                serde_json::json!({"target": "/root/peer_idle"}),
+                            ),
+                        ]),
+                        completed_text_response("lead-wake-done"),
+                    ]],
+                ),
+                (
+                    "default",
+                    vec![
+                        vec![completed_text_response("peer-idle-done")],
+                        vec![ScriptedResponse::Gated {
+                            started: Arc::clone(&peer_running_started),
+                            release: Arc::clone(&peer_running_release),
+                            events: vec![SamplingEvent::Completed {
+                                request_id: String::new(),
+                                response: ConversationResponse::with_items(vec![
+                                    ConversationItem::assistant("peer-running-done", vec![]),
+                                ]),
+                            }],
+                        }],
+                        vec![completed_text_response("lead-sub-done")],
+                    ],
+                ),
+            ],
+            |w, _| w,
+        )
+        .await;
+
+        // 1. Live /root status begins Completed, flips to Running mid-turn, back to Completed, Errored on error, and Interrupted on cancel!
+        let init_snaps = f.root_handle.agent_snapshots().await.unwrap();
+        let init_root = init_snaps
+            .iter()
+            .find(|s| s.canonical_path == "/root")
+            .expect("/root snapshot");
+        assert_eq!(init_root.status, AgentStatus::Completed);
+
+        let r1_task = tokio::spawn({
+            let h = Arc::clone(&f.root_handle);
+            async move { prompt_outcome(&h, "r-p1", "first root prompt").await }
+        });
+        root_turn_started.notified().await;
+        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
+            .await;
+        root_turn_release.notify_waiters();
+        let r1_out = r1_task.await.unwrap();
+        assert!(matches!(r1_out, crate::TurnOutcome::Completed { .. }));
+        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Completed)
+            .await;
+
+        let r2_out = prompt_outcome(&f.root_handle, "r-p2", "error root prompt").await;
+        assert!(matches!(r2_out, crate::TurnOutcome::Error { .. }), "{r2_out:?}");
+        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Errored)
+            .await;
+
+        let r3_task = tokio::spawn({
+            let h = Arc::clone(&f.root_handle);
+            async move { prompt_outcome(&h, "r-p3", "cancel root prompt").await }
+        });
+        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
+            .await;
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        f.root_handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+            respond_to: cancel_tx,
+        });
+        let _ = cancel_rx.await;
+        let r3_out = r3_task.await.unwrap();
+        assert!(matches!(r3_out, crate::TurnOutcome::Cancelled), "{r3_out:?}");
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root",
+            AgentStatus::Interrupted,
+        )
+        .await;
+
+        // 2. Spawn /root/lead (worker), /root/peer_idle (default), and /root/peer_running (default, gated).
+        f.root_handle.rewind_state().unwrap().begin_prompt(4);
+        let ctrl = f.root_handle.agent_control().unwrap();
+        let cancel = CancellationToken::new();
+        ctrl.spawn_agent(
+            "lead",
+            "init lead".to_string(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-lead",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
+            .await;
+
+        ctrl.spawn_agent(
+            "peer_idle",
+            "init peer idle".to_string(),
+            Some("default"),
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-pi",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/peer_idle",
+            AgentStatus::Completed,
+        )
+        .await;
+
+        ctrl.spawn_agent(
+            "peer_running",
+            "init peer running".to_string(),
+            Some("default"),
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-pr",
+            &cancel,
+        )
+        .await
+        .unwrap();
+        peer_running_started.notified().await;
+
+        // Wake /root/lead with queue -> executes mixed spawn/send/interrupt!
+        ctrl.send_agent_message(
+            "/root/lead",
+            "run child wake turn".to_string(),
+            AgentMessageMode::Queue,
+            None,
+            "wake-lead",
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+        wait_for_status(
+            &f.manager,
+            &f.root_handle.session_id(),
+            "/root/lead/sub",
+            AgentStatus::Completed,
+        )
+        .await;
+        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
+            .await;
+
+        // Verify zero new user prompt_index created by child wake on root!
+        let root_items = f.root_chat.items().await.unwrap();
+        let user_prompt_count = root_items
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::User(u) if u.prompt_index.is_some()))
+            .count();
+        assert_eq!(user_prompt_count, 3, "only the 3 explicit user prompts may exist on /root");
+
+        // Inspect /root/lead persisted AgentRecordV2 turn_effects:
+        // Exactly 3 accepted operations under the wake turn_id (SpawnAgent, SendAgentMessage, InterruptAgent),
+        // zero for rejected spawn_agent and zero for no-op interrupt!
+        let lead_sid = f
+            .manager
+            .resolve_target(&f.root_handle.session_id(), "/root/lead")
+            .unwrap();
+        let store = SubagentStore::open(&f.root_path).unwrap();
+        let lead_record = store
+            .read_record_v2(&lead_sid)
+            .expect("lead record exists");
+        let accepted: Vec<_> = lead_record
+            .turn_effects
+            .iter()
+            .filter(|e| e.state == TurnEffectState::Accepted)
+            .collect();
+        assert_eq!(accepted.len(), 3, "expected 3 accepted turn effects, got {accepted:?}");
+        assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SpawnAgent));
+        assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SendAgentMessage));
+        assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::InterruptAgent));
+        let turn_ids: std::collections::BTreeSet<_> =
+            accepted.iter().map(|e| e.turn_id.clone()).collect();
+        assert_eq!(
+            turn_ids.len(),
+            1,
+            "all wake effects must share child wake turn_id: {accepted:?}"
+        );
+
+        peer_running_release.notify_waiters();
+        f.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subagents_and_terminate_agent(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().to_path_buf();
+        let root_path = root_dir.join("async-root.jsonl");
+        let seed_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        drop(seed_chat);
+
+        let resolver = ScriptedTestResolver::ok();
+        let route = test_route("test-model");
+        let sampler_cfg = crate::sampler_config_from_route(&route, 75).unwrap();
+        let (root_sampler, _root_probe) = scripted_handle(vec![
+            v2_calls_response(vec![
+                v2_tool_call(
+                    "a-spawn-worker",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "worker",
+                        "message": "run capped log bash",
+                        "agent_type": "worker"
+                    }),
+                ),
+                v2_tool_call(
+                    "a-spawn-victim",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "victim",
+                        "message": "victim init",
+                        "agent_type": "default"
+                    }),
+                ),
+            ]),
+            completed_text_response("both-spawned"),
+            completed_text_response("root-still-live-after-shutdown-subagents"),
+        ]);
+
+        let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let refs_obs = Arc::clone(&child_refs);
+        let child_batches: Arc<Mutex<std::collections::HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::from([
+                (
+                    "worker".to_string(),
+                    VecDeque::from(vec![vec![
+                        v2_calls_response(vec![v2_tool_call(
+                            "c-bg-bash",
+                            "bash",
+                            serde_json::json!({
+                                "command": "printf '%01024d' 0",
+                                "block_until_ms": 0
+                            }),
+                        )]),
+                        completed_text_response("worker-bg-launched"),
+                    ]]),
+                ),
+                (
+                    "default".to_string(),
+                    VecDeque::from(vec![vec![completed_text_response("victim-ok")]]),
+                ),
+            ])));
+        let queues = Arc::clone(&child_batches);
+        let custom_bounds = WaitBounds {
+            min_ms: 50,
+            default_ms: 150,
+            max_ms: 2_000,
+        };
+        let wiring = SessionWiring::new(sampler_cfg.provider_scope.clone())
+            .with_active_route(route.clone())
+            .with_route_slots(route.clone(), Arc::new(Mutex::new(route.clone())))
+            .with_route_catalog(vec![route], ThinkingLevel::Medium)
+            .with_sampler_override(root_sampler)
+            .with_file_op_lock(FileOpLock::new())
+            .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+            .with_max_resident_subagents(3)
+            .with_wait_bounds(custom_bounds)
+            .with_task_log_limits(Some(256), Some(512))
+            .with_child_sampler_factory(move |cfg| {
+                let batch = queues
+                    .lock()
+                    .unwrap()
+                    .get_mut(&cfg.role.name)
+                    .and_then(VecDeque::pop_front)
+                    .unwrap_or_else(|| vec![completed_text_response("fallback")]);
+                let (s, _p) = scripted_handle(batch);
+                s
+            })
+            .with_child_observer(move |h| {
+                refs_obs
+                    .lock()
+                    .unwrap()
+                    .insert(h.session_id(), h.session_ref());
+            });
+
+        let root_handle = AgentHost::new_session_with_max_turns(
+            root_dir,
+            AgentDefinition::builtin(),
+            sampler_cfg,
+            Arc::new(AtomicPermission::allow_all()),
+            Some(root_path.clone()),
+            Some(12),
+            wiring,
+        )
+        .await
+        .expect("async AgentHost::new_session_with_max_turns");
+
+        let root_snap = root_handle.snapshot_for_subagent().await.unwrap();
+        assert_eq!(root_snap.reload_spec.wait_bounds, custom_bounds);
+        assert_eq!(root_snap.reload_spec.max_resident_subagents, 3);
+
+        let out1 = prompt_outcome(&root_handle, "p-spawn", "spawn children").await;
+        assert!(matches!(out1, crate::TurnOutcome::Completed { .. }), "{out1:?}");
+
+        let manager = root_handle
+            .cleanup_coordinator()
+            .manager()
+            .expect("SubagentBootV2 auto-loaded and bound");
+        wait_for_status(
+            &manager,
+            &root_handle.session_id(),
+            "/root/worker",
+            AgentStatus::Completed,
+        )
+        .await;
+        wait_for_status(
+            &manager,
+            &root_handle.session_id(),
+            "/root/victim",
+            AgentStatus::Completed,
+        )
+        .await;
+
+        let worker_sid = manager
+            .resolve_target(&root_handle.session_id(), "/root/worker")
+            .unwrap();
+        let worker_ref = child_refs.lock().unwrap()[&worker_sid].clone();
+        let child_snap = worker_ref.snapshot_for_fork().await.unwrap().child_config;
+        assert_eq!(child_snap.max_turns, 100);
+        assert_eq!(child_snap.reload_spec.max_turns, 100);
+
+        // Wait for child's background bash task to finish so log size cap (256 bytes) is observable.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let task_snap = loop {
+            let tasks = root_handle.list_tree_tasks().await.unwrap();
+            if let Some(t) = tasks
+                .iter()
+                .find(|t| t.owner_session_id.as_deref() == Some(worker_sid.as_str()))
+            {
+                if t.phase == tools::TaskPhase::Terminal {
+                    break t.clone();
+                }
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for worker bash task");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        let page = root_handle
+            .read_tree_task_log_page(Some(&worker_sid), &task_snap.id, 0, 1024)
+            .await
+            .unwrap();
+        assert!(
+            page.total_log_bytes <= 256 && !page.content.is_empty(),
+            "child task log limit 256 from SessionWiring must cap 1024B output: {page:?}"
+        );
+
+        // Explicit terminate_agent marks /root/victim Shutdown and unloads runtime.
+        let term_report = root_handle.terminate_agent("/root/victim").await.unwrap();
+        assert!(term_report.is_clean(), "{term_report:?}");
+        let snaps = root_handle.agent_snapshots().await.unwrap();
+        let victim_snap = snaps
+            .iter()
+            .find(|s| s.canonical_path == "/root/victim")
+            .expect("victim snapshot");
+        assert_eq!(victim_snap.status, AgentStatus::Shutdown);
+        assert!(!victim_snap.resident);
+
+        // shutdown_subagents() stops remaining descendants while keeping /root live!
+        root_handle
+            .shutdown_subagents()
+            .await
+            .expect("shutdown_subagents clean");
+        let after_desc_snaps = root_handle.agent_snapshots().await.unwrap();
+        assert!(
+            after_desc_snaps
+                .iter()
+                .filter(|s| s.canonical_path != "/root")
+                .all(|s| !s.resident),
+            "all descendants must be non-resident after shutdown_subagents: {after_desc_snaps:?}"
+        );
+        let out2 = prompt_outcome(&root_handle, "p-after", "ping live root").await;
+        assert_eq!(
+            out2,
+            crate::TurnOutcome::Completed {
+                final_text: "root-still-live-after-shutdown-subagents".into()
+            }
+        );
+
+        // Follow-up shutdown_tree_with_report reuses cached descendant confirmations cleanly and stops /root.
+        let tree_report = root_handle.shutdown_tree_with_report().await.unwrap();
+        assert!(tree_report.is_clean(), "{tree_report:?}");
+        assert!(root_handle.actor_exit_probe().exited());
+    }
 }

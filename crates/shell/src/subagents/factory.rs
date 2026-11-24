@@ -214,6 +214,8 @@ pub struct ChildSessionFactory {
     sessions_dir: PathBuf,
     hooks: Arc<FactoryHooks>,
     changes: Option<Arc<crate::ChangesLedger>>,
+    task_log_limit_bytes: Option<u64>,
+    session_log_limit_bytes: Option<u64>,
 }
 
 impl ChildSessionFactory {
@@ -223,7 +225,19 @@ impl ChildSessionFactory {
             sessions_dir,
             hooks: Arc::new(FactoryHooks::new()),
             changes: None,
+            task_log_limit_bytes: None,
+            session_log_limit_bytes: None,
         }
+    }
+
+    pub fn with_task_log_limits(
+        mut self,
+        task_log_limit_bytes: Option<u64>,
+        session_log_limit_bytes: Option<u64>,
+    ) -> Self {
+        self.task_log_limit_bytes = task_log_limit_bytes;
+        self.session_log_limit_bytes = session_log_limit_bytes;
+        self
     }
 
     pub fn with_changes(mut self, ledger: Arc<crate::ChangesLedger>) -> Self {
@@ -457,6 +471,9 @@ impl ChildSessionFactory {
             req.config.policy = tightened.clone();
             req.config.reload_spec.policy = PersistedSessionPolicy::from_policy(&tightened);
         }
+        let caller_taint = req
+            .caller_taint
+            .or_else(|| Some(Arc::new(CallerTaintSession::new(req.session_id.clone()))));
         self.start_v2(
             &mut req.config,
             req.session_path,
@@ -467,7 +484,7 @@ impl ChildSessionFactory {
             req.parent_session_id,
             &req.role_catalog,
             req.live_root_policy,
-            req.caller_taint,
+            caller_taint,
             req.inbox_drainer,
             req.waiting_counter,
             req.child_control_slot,
@@ -541,6 +558,8 @@ impl ChildSessionFactory {
                 live_root_policy,
                 caller_taint,
                 event_correlation: Some(correlation),
+                task_log_limit_bytes: self.task_log_limit_bytes,
+                session_log_limit_bytes: self.session_log_limit_bytes,
             },
         );
         self.notify_created(&handle);

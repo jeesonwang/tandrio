@@ -352,20 +352,25 @@ pub(crate) fn build_child_tool_bridge_and_agent(
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
 ) -> (Agent, Arc<ToolBridge>) {
+    let effective_can_bg =
+        config.can_background_bash && config.effective_tool_scope.allows("bash");
+    let effective_scope =
+        tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg);
     let mut bridge = ToolBridge::mvp()
         .with_file_op_lock(file_op_lock)
-        .with_can_background_bash(config.can_background_bash)
-        .with_tool_scope(config.effective_tool_scope.clone());
+        .with_can_background_bash(effective_can_bg)
+        .with_tool_scope(effective_scope.clone());
     let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
         .iter()
-        .any(|name| config.effective_tool_scope.allows(name));
+        .any(|name| effective_scope.allows(name));
     if config.reload_spec.can_delegate && coord_allowed {
         if let Some(slot) = child_control_slot {
             bridge.register_agents(slot, config.reload_spec.wait_bounds);
         }
     }
     let bridge = Arc::new(bridge);
-    let caps = build_child_capabilities(config, agent_path, &bridge, role_catalog);
+    let mut caps = build_child_capabilities(config, agent_path, &bridge, role_catalog);
+    caps.can_background_bash = caps.can_background_bash && effective_can_bg;
     let agent = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
         .tools(Arc::clone(&bridge))
         .with_capabilities(caps)

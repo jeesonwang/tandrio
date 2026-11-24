@@ -18,20 +18,25 @@ pub use session::{
     RewindTestHold, RouteSnapshot, RunningTurn, SessionCommand, SessionEvent, SessionEventReceiver,
     SessionEventSender, SessionHandle, SessionOperation, SessionTaskCoordinator, SessionTaskRecord,
     SharedSamplerEvents, SteerLease, SteerPayload, SteerResolveReason, SubagentAcceptSendHold,
-    SubmittedOperation, SubmittedSkill, SubscribeError, TurnCtx, TurnKey, TurnOutcome,
-    TurnPreparation, TurnRequest, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
+    SubmittedOperation, SubmittedSkill, SubscribeError, TreeCleanupCoordinator, TurnCtx, TurnKey,
+    TurnOutcome, TurnPreparation, TurnRequest, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
     SUMMARY_BUDGET_RESERVE_TOKENS, UNFINISHED_TASKS_REMINDER,
 };
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use subagents::{
-    default_child_role, definition_fingerprint, CallerTaintCoordinator, CallerTaintSession,
-    CallerTurnOrigin, ChildConfigResolver, ChildPermissionHandle, ChildSessionConfig,
-    ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, InMemoryTurnEffectRecorder,
-    PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
-    PersistedSessionPolicy, ProviderOrigin, ProvisionalTaintGuard, ReloadConfigError,
-    SessionCheckpointTaint, SpawnPause, SpawnTestGate, SubagentBoot, SubagentControlSlot,
-    SubagentManager, SubagentOrigins, SubagentParent, SubagentRecord, SubagentStore,
-    TurnEffectKey, TurnEffectKind, TurnEffectRecord, TurnEffectRecorder, TurnEffectState,
-    UserCheckpointTaint, WaitTestHooks, DEFAULT_MAX_RESIDENT_SUBAGENTS, V2_SUBAGENT_TAINT_REASON,
+    child_control_for, default_child_role, definition_fingerprint, root_control, AgentControlSlot,
+    AgentControlView, AgentInboxDrainerSlot, AgentRecordV2, AgentTreeManager,
+    AgentTreeManagerConfig, CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin,
+    ChildConfigResolver, ChildPermissionHandle, ChildSessionConfig, ChildSessionFactory,
+    ConfigRef, ConfigSourceRef, CredentialRef, InMemoryTurnEffectRecorder, PersistedAgentDefinition,
+    PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin,
+    ProvisionalTaintGuard, ReloadConfigError, SessionCheckpointTaint, SpawnPause, SpawnTestGate,
+    SubagentBoot, SubagentBootV2, SubagentControlSlot, SubagentManager, SubagentOrigins,
+    SubagentParent, SubagentRecord, SubagentStore, TurnEffectKey, TurnEffectKind,
+    TurnEffectRecord, TurnEffectRecorder, TurnEffectState, UserCheckpointTaint, WaitTestHooks,
+    AGENT_RECORD_V2_VERSION, DEFAULT_MAX_RESIDENT_SUBAGENTS, V2_SUBAGENT_TAINT_REASON,
 };
-pub use tools::{ShutdownCleanupReport, SubagentError, SubagentStatus};
+pub use tools::{
+    AgentControl, AgentSnapshotV2, AgentStatus, ShutdownCleanupReport, SubagentError,
+    SubagentStatus, ToolScope, TreeCleanupReport, WaitBounds,
+};

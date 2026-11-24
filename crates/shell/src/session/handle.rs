@@ -1,6 +1,7 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,8 +11,9 @@ use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot, watch};
 use tools::{
-    FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, SubagentError, SubagentSnapshot,
-    ToolBridge,
+    AgentControl, AgentSnapshotV2, FileOpLock, KillOutcome, PermissionHandle, SessionPolicy,
+    SubagentControl, SubagentError, SubagentSnapshot, TaskLogPage, TaskRecordSnapshot, ToolBridge,
+    TreeCleanupReport,
 };
 
 use protocol::ThinkingLevel;
@@ -23,31 +25,501 @@ use super::{
     SessionHub, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError,
     TurnOutcome,
 };
-use crate::subagents::ChildSessionConfig;
+use crate::subagents::{AgentTreeManager, ChildSessionConfig};
 
 pub const DEFAULT_HANDLE_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_HANDLE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-const SHUTDOWN_IDLE: u8 = 0;
-const SHUTDOWN_STOPPING: u8 = 1;
-const SHUTDOWN_STOPPED: u8 = 2;
-
-#[derive(Clone)]
-struct ShutdownGate {
-    phase: Arc<AtomicU8>,
-    result: watch::Sender<Option<Result<tools::ShutdownCleanupReport, String>>>,
-    wait: watch::Receiver<Option<Result<tools::ShutdownCleanupReport, String>>>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupMode {
+    DescendantsOnly,
+    FullTree,
+    Delete,
 }
 
-impl ShutdownGate {
-    fn new() -> Self {
-        let (result, wait) = watch::channel(None);
-        Self {
-            phase: Arc::new(AtomicU8::new(SHUTDOWN_IDLE)),
-            result,
-            wait,
+#[derive(Default)]
+struct CleanupTarget {
+    bridge: Option<Arc<ToolBridge>>,
+    chat: Option<ChatStateHandle>,
+    changes: Option<Arc<super::ChangesLedger>>,
+    hub: Option<SessionHub>,
+    manager: Option<AgentTreeManager>,
+}
+
+#[derive(Default)]
+struct CleanupProgress {
+    confirmed_descendants: HashSet<String>,
+    descendants_confirmed: bool,
+    root_confirmed: bool,
+    root_report: Option<tools::ShutdownCleanupReport>,
+    chat_delete_attempted: bool,
+}
+
+#[derive(Clone)]
+struct InflightCleanup {
+    mode: CleanupMode,
+    tree_rx: watch::Receiver<Option<Result<TreeCleanupReport, String>>>,
+    delete_rx: watch::Receiver<Option<Result<(), String>>>,
+}
+
+/// Actor-independent coordinator for bounded single-flight tree shutdown,
+/// per-path confirmation caching, and retry-safe root deletion.
+pub struct TreeCleanupCoordinator {
+    cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+    session_path: PathBuf,
+    cleanup_timeout_nanos: Arc<AtomicU64>,
+    target: Mutex<CleanupTarget>,
+    op_lock: Arc<tokio::sync::Mutex<CleanupProgress>>,
+    inflight: Mutex<Option<InflightCleanup>>,
+    delete_completed: AtomicBool,
+}
+
+impl TreeCleanupCoordinator {
+    fn new(
+        cmd_tx: mpsc::UnboundedSender<SessionCommand>,
+        session_path: PathBuf,
+        cleanup_timeout_nanos: Arc<AtomicU64>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            cmd_tx,
+            session_path,
+            cleanup_timeout_nanos,
+            target: Mutex::new(CleanupTarget::default()),
+            op_lock: Arc::new(tokio::sync::Mutex::new(CleanupProgress::default())),
+            inflight: Mutex::new(None),
+            delete_completed: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn bind_manager(&self, manager: AgentTreeManager) {
+        self.target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .manager = Some(manager);
+    }
+
+    pub(crate) fn manager(&self) -> Option<AgentTreeManager> {
+        self.target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .manager
+            .clone()
+    }
+
+    fn set_bridge(&self, bridge: Arc<ToolBridge>) {
+        self.target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bridge = Some(bridge);
+    }
+
+    fn set_chat(&self, chat: ChatStateHandle) {
+        self.target.lock().unwrap_or_else(|p| p.into_inner()).chat = Some(chat);
+    }
+
+    fn set_changes(&self, changes: Option<Arc<super::ChangesLedger>>) {
+        self.target
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .changes = changes;
+    }
+
+    fn set_hub(&self, hub: SessionHub) {
+        self.target.lock().unwrap_or_else(|p| p.into_inner()).hub = Some(hub);
+    }
+
+    fn cleanup_timeout(&self) -> Duration {
+        Duration::from_nanos(self.cleanup_timeout_nanos.load(Ordering::Acquire))
+    }
+
+    fn start_or_join_inflight(
+        self: &Arc<Self>,
+        mode: CleanupMode,
+    ) -> InflightCleanup {
+        let mut guard = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = guard.as_ref() {
+            // Serialize concurrent cleanup calls through single-flight; narrower
+            // callers wait on the active watch before starting their wider step.
+            return active.clone();
+        }
+
+        let (tree_tx, tree_rx) = watch::channel(None);
+        let (delete_tx, delete_rx) = watch::channel(None);
+        let inflight = InflightCleanup {
+            mode,
+            tree_rx,
+            delete_rx,
+        };
+        *guard = Some(inflight.clone());
+        drop(guard);
+
+        let coord = Arc::clone(self);
+        tokio::spawn(async move {
+            coord.run_cleanup_worker(mode, tree_tx, delete_tx).await;
+        });
+        inflight
+    }
+
+    async fn run_cleanup_worker(
+        self: Arc<Self>,
+        mode: CleanupMode,
+        tree_tx: watch::Sender<Option<Result<TreeCleanupReport, String>>>,
+        delete_tx: watch::Sender<Option<Result<(), String>>>,
+    ) {
+        let mut progress = self.op_lock.lock().await;
+        if self.delete_completed.load(Ordering::Acquire) {
+            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = tree_tx.send(Some(Ok(TreeCleanupReport::default())));
+            let _ = delete_tx.send(Some(Ok(())));
+            return;
+        }
+
+        let (manager, chat, changes) = {
+            let t = self.target.lock().unwrap_or_else(|p| p.into_inner());
+            (t.manager.clone(), t.chat.clone(), t.changes.clone())
+        };
+
+        let mut report = TreeCleanupReport::default();
+        if let Some(ref manager) = manager {
+            if !progress.descendants_confirmed {
+                match manager
+                    .shutdown_descendants_with_cache(&mut progress.confirmed_descendants)
+                    .await
+                {
+                    Ok(desc) => {
+                        if desc.is_clean() {
+                            progress.descendants_confirmed = true;
+                        } else {
+                            merge_tree_cleanup_reports(&mut report, desc);
+                        }
+                    }
+                    Err(err) => {
+                        push_unique_str(&mut report.unconfirmed_agent_paths, "/root".to_string());
+                        report.errors.push(("/root".to_string(), err.to_string()));
+                    }
+                }
+            }
+        } else {
+            progress.descendants_confirmed = true;
+        }
+
+        if mode == CleanupMode::DescendantsOnly {
+            let outcome = Ok(report);
+            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = tree_tx.send(Some(outcome));
+            let _ = delete_tx.send(Some(Ok(())));
+            return;
+        }
+
+        if !progress.root_confirmed {
+            let (tx, rx) = oneshot::channel();
+            if self
+                .cmd_tx
+                .send(SessionCommand::ConfirmShutdownWithReport { respond_to: tx })
+                .is_err()
+            {
+                let err = "session actor closed before cleanup could be confirmed".to_string();
+                *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                let _ = tree_tx.send(Some(Err(err.clone())));
+                let _ = delete_tx.send(Some(Err(err)));
+                return;
+            }
+            match rx.await {
+                Err(_) => {
+                    let err =
+                        "session actor closed before cleanup could be confirmed".to_string();
+                    *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    let _ = tree_tx.send(Some(Err(err.clone())));
+                    let _ = delete_tx.send(Some(Err(err)));
+                    return;
+                }
+                Ok(Err(msg)) => {
+                    push_unique_str(&mut report.unconfirmed_agent_paths, "/root".to_string());
+                    report.errors.push(("/root".to_string(), msg));
+                }
+                Ok(Ok(root_report)) => {
+                    if !root_report.cleanup_unconfirmed_task_ids.is_empty() || root_report.timed_out
+                    {
+                        for tid in &root_report.cleanup_unconfirmed_task_ids {
+                            push_unique_str(
+                                &mut report.cleanup_unconfirmed_task_ids,
+                                tid.clone(),
+                            );
+                        }
+                        if root_report.timed_out {
+                            report.timed_out = true;
+                        }
+                        if manager.is_some() {
+                            push_unique_str(
+                                &mut report.unconfirmed_agent_paths,
+                                "/root".to_string(),
+                            );
+                        }
+                        progress.root_report = Some(root_report);
+                    } else {
+                        progress.root_confirmed = true;
+                        progress.root_report = Some(root_report);
+                    }
+                }
+            }
+        } else if let Some(ref root_report) = progress.root_report {
+            if !root_report.cleanup_unconfirmed_task_ids.is_empty() || root_report.timed_out {
+                for tid in &root_report.cleanup_unconfirmed_task_ids {
+                    push_unique_str(&mut report.cleanup_unconfirmed_task_ids, tid.clone());
+                }
+                report.timed_out |= root_report.timed_out;
+                if manager.is_some() {
+                    push_unique_str(&mut report.unconfirmed_agent_paths, "/root".to_string());
+                }
+            }
+        }
+
+        if mode == CleanupMode::FullTree {
+            let outcome = Ok(report);
+            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = tree_tx.send(Some(outcome));
+            let _ = delete_tx.send(Some(Ok(())));
+            return;
+        }
+
+        // CleanupMode::Delete
+        if !report.is_clean() {
+            let delete_err = format_tree_cleanup_error("session delete failed", &report);
+            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = tree_tx.send(Some(Ok(report)));
+            let _ = delete_tx.send(Some(Err(delete_err)));
+            return;
+        }
+
+        // All descendants and /root have cleanly confirmed; now quiesce ledger & unlink artifacts (children first, root last).
+        if let Some(ledger) = changes.as_ref() {
+            let path = chat
+                .as_ref()
+                .and_then(|c| c.persistent_path())
+                .unwrap_or_else(|| self.session_path.clone());
+            if ledger.stores_session(&path) {
+                ledger.quiesce_for_delete().await;
+            }
+            ledger.wait_saves().await;
+        }
+
+        let delete_res = if let Some(chat) = chat.as_ref() {
+            let persistent = chat.persistent_path();
+            let first_attempt = !progress.chat_delete_attempted;
+            progress.chat_delete_attempted = true;
+            if first_attempt {
+                match chat.delete().await {
+                    Ok(()) => Ok(()),
+                    Err(chat::ChatError::ActorClosed) => match persistent.as_deref() {
+                        Some(path) => chat::remove_session_artifacts(path)
+                            .await
+                            .map_err(|err| err.to_string()),
+                        None => Ok(()),
+                    },
+                    Err(other) => Err(other.to_string()),
+                }
+            } else {
+                match persistent.as_deref() {
+                    Some(path) => chat::remove_session_artifacts(path)
+                        .await
+                        .map_err(|err| err.to_string()),
+                    None => Ok(()),
+                }
+            }
+        } else {
+            Ok(())
+        };
+
+        if delete_res.is_ok() {
+            self.delete_completed.store(true, Ordering::Release);
+        }
+        *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let _ = tree_tx.send(Some(Ok(report)));
+        let _ = delete_tx.send(Some(delete_res));
+    }
+
+    async fn await_tree_watch(
+        mut rx: watch::Receiver<Option<Result<TreeCleanupReport, String>>>,
+        timeout: Duration,
+        op: &str,
+    ) -> Result<TreeCleanupReport, String> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(result) = rx.borrow().clone() {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return Err("session actor closed before cleanup could be confirmed".into());
+                }
+            }
+        })
+        .await
+        .map_err(|_| format!("session actor timed out waiting for {op} receipt after {timeout:?}"))?
+    }
+
+    async fn await_delete_watch(
+        mut rx: watch::Receiver<Option<Result<(), String>>>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(result) = rx.borrow().clone() {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return Err("session actor closed before delete could be confirmed".into());
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!("session actor timed out waiting for delete receipt after {timeout:?}")
+        })?
+    }
+
+    pub async fn shutdown_subagents(self: &Arc<Self>) -> Result<(), SubagentError> {
+        let (has_manager, v1_control) = {
+            let t = self.target.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                t.manager.is_some(),
+                t.bridge.as_ref().and_then(|b| b.subagent_control()),
+            )
+        };
+        if !has_manager {
+            return match v1_control {
+                Some(control) => control.shutdown().await,
+                None => Ok(()),
+            };
+        }
+        let timeout = self.cleanup_timeout();
+        let inflight = self.start_or_join_inflight(CleanupMode::DescendantsOnly);
+        let report = Self::await_tree_watch(inflight.tree_rx, timeout, "shutdown_subagents")
+            .await
+            .map_err(SubagentError::Runtime)?;
+        if report.is_clean() {
+            Ok(())
+        } else {
+            Err(SubagentError::Runtime(format_tree_cleanup_error(
+                "subagent tree shutdown incomplete",
+                &report,
+            )))
         }
     }
+
+    pub async fn shutdown_tree_with_report(
+        self: &Arc<Self>,
+    ) -> Result<TreeCleanupReport, String> {
+        let timeout = self.cleanup_timeout();
+        loop {
+            let inflight = self.start_or_join_inflight(CleanupMode::FullTree);
+            let res = Self::await_tree_watch(
+                inflight.tree_rx,
+                timeout,
+                "shutdown_tree_with_report",
+            )
+            .await;
+            if inflight.mode == CleanupMode::DescendantsOnly {
+                res?;
+                continue;
+            }
+            return res;
+        }
+    }
+
+    pub async fn shutdown_with_report(
+        self: &Arc<Self>,
+    ) -> Result<tools::ShutdownCleanupReport, String> {
+        let report = self.shutdown_tree_with_report().await?;
+        if !report.errors.is_empty() {
+            if report.errors.len() == 1 && report.unconfirmed_agent_paths.len() <= 1 {
+                return Err(report.errors[0].1.clone());
+            }
+            let detail = report
+                .errors
+                .iter()
+                .map(|(path, err)| format!("{path}: {err}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(detail);
+        }
+        Ok(report.to_shutdown_report())
+    }
+
+    pub async fn shutdown(self: &Arc<Self>) -> Result<(), String> {
+        self.shutdown_with_report().await.map(|_| ())
+    }
+
+    pub async fn delete(self: &Arc<Self>) -> Result<(), String> {
+        if self.delete_completed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let timeout = self.cleanup_timeout();
+        let use_v1_delete_cmd = {
+            let t = self.target.lock().unwrap_or_else(|p| p.into_inner());
+            let has_hook = t.hub.as_ref().is_some_and(|h| {
+                h.before_delete
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_some()
+            });
+            t.manager.is_none() && has_hook
+        };
+        if use_v1_delete_cmd {
+            let (tx, rx) = oneshot::channel();
+            self.cmd_tx
+                .send(SessionCommand::Delete { respond_to: tx })
+                .map_err(|_| "session actor closed".to_string())?;
+            return await_receipt(rx, timeout, "delete").await?;
+        }
+        loop {
+            let inflight = self.start_or_join_inflight(CleanupMode::Delete);
+            if inflight.mode != CleanupMode::Delete {
+                let _ = Self::await_tree_watch(inflight.tree_rx, timeout, "delete").await?;
+                continue;
+            }
+            return Self::await_delete_watch(inflight.delete_rx, timeout).await;
+        }
+    }
+}
+
+fn push_unique_str(vec: &mut Vec<String>, item: String) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+fn merge_tree_cleanup_reports(dst: &mut TreeCleanupReport, src: TreeCleanupReport) {
+    for path in src.unconfirmed_agent_paths {
+        push_unique_str(&mut dst.unconfirmed_agent_paths, path);
+    }
+    for task_id in src.cleanup_unconfirmed_task_ids {
+        push_unique_str(&mut dst.cleanup_unconfirmed_task_ids, task_id);
+    }
+    dst.timed_out |= src.timed_out;
+    dst.errors.extend(src.errors);
+}
+
+fn format_tree_cleanup_error(prefix: &str, report: &TreeCleanupReport) -> String {
+    let mut parts = Vec::new();
+    if !report.unconfirmed_agent_paths.is_empty() {
+        parts.push(format!(
+            "unconfirmed agents: [{}]",
+            report.unconfirmed_agent_paths.join(", ")
+        ));
+    }
+    if !report.cleanup_unconfirmed_task_ids.is_empty() {
+        parts.push(format!(
+            "unconfirmed background tasks: [{}]",
+            report.cleanup_unconfirmed_task_ids.join(", ")
+        ));
+    }
+    if report.timed_out {
+        parts.push("timed out".to_string());
+    }
+    for (path, err) in &report.errors {
+        parts.push(format!("{path}: {err}"));
+    }
+    format!("{prefix}: {}", parts.join("; "))
 }
 
 pub struct SubmittedOperation {
@@ -101,15 +573,16 @@ pub struct SessionHandle {
     rewind_test_hold: Arc<Mutex<Option<RewindTestHold>>>,
     live_route: Option<Arc<Mutex<RouteSnapshot>>>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    shutdown_hold_epoch: Arc<AtomicU64>,
     events: Option<super::WeakSessionEventSender>,
     rewind: Option<Arc<RewindState>>,
     subagents_enabled: bool,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
-    shutdown_gate: ShutdownGate,
-    receipt_timeout: Duration,
-    cleanup_timeout: Duration,
+    cleanup_coordinator: Arc<TreeCleanupCoordinator>,
+    receipt_timeout_nanos: Arc<AtomicU64>,
+    cleanup_timeout_nanos: Arc<AtomicU64>,
     changes: Option<Arc<super::ChangesLedger>>,
     /// Keeps a no-ledger subscription pending. A dropped sender would make
     /// `recv` ready forever and spin the session loop.
@@ -294,6 +767,17 @@ impl SessionHandle {
         session_path: PathBuf,
         permission: Arc<dyn PermissionHandle>,
     ) -> Self {
+        let receipt_timeout_nanos = Arc::new(AtomicU64::new(
+            DEFAULT_HANDLE_RECEIPT_TIMEOUT.as_nanos() as u64,
+        ));
+        let cleanup_timeout_nanos = Arc::new(AtomicU64::new(
+            DEFAULT_HANDLE_CLEANUP_TIMEOUT.as_nanos() as u64,
+        ));
+        let cleanup_coordinator = TreeCleanupCoordinator::new(
+            cmd_tx.clone(),
+            session_path.clone(),
+            Arc::clone(&cleanup_timeout_nanos),
+        );
         Self {
             cmd_tx,
             event_rx: Mutex::new(Some(event_rx)),
@@ -309,15 +793,16 @@ impl SessionHandle {
             rewind_test_hold: Arc::new(Mutex::new(None)),
             live_route: None,
             shutdown_test_hold: Arc::new(Mutex::new(None)),
+            shutdown_hold_epoch: Arc::new(AtomicU64::new(0)),
             events: None,
             rewind: None,
             subagents_enabled: true,
             subagent_taint_hold: Arc::new(Mutex::new(None)),
             accept_send_hold: Arc::new(Mutex::new(None)),
             hub: SessionHub::new(),
-            shutdown_gate: ShutdownGate::new(),
-            receipt_timeout: DEFAULT_HANDLE_RECEIPT_TIMEOUT,
-            cleanup_timeout: DEFAULT_HANDLE_CLEANUP_TIMEOUT,
+            cleanup_coordinator,
+            receipt_timeout_nanos,
+            cleanup_timeout_nanos,
             changes: None,
             changes_keepalive: Mutex::new(Vec::new()),
             tasks_coordinator: Arc::new(Mutex::new(super::SessionTaskCoordinator::new())),
@@ -326,14 +811,27 @@ impl SessionHandle {
         }
     }
 
+    pub fn cleanup_coordinator(&self) -> &Arc<TreeCleanupCoordinator> {
+        &self.cleanup_coordinator
+    }
+
     pub fn with_receipt_timeout(mut self, timeout: Duration) -> Self {
         self.set_receipt_timeout(timeout);
         self
     }
 
     pub fn set_receipt_timeout(&mut self, timeout: Duration) {
-        self.receipt_timeout = timeout;
-        self.cleanup_timeout = timeout;
+        self.set_receipt_timeout_for_test(timeout);
+    }
+
+    pub fn set_receipt_timeout_for_test(&self, timeout: Duration) {
+        let nanos = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        self.receipt_timeout_nanos.store(nanos, Ordering::Release);
+        self.cleanup_timeout_nanos.store(nanos, Ordering::Release);
+    }
+
+    fn receipt_timeout(&self) -> Duration {
+        Duration::from_nanos(self.receipt_timeout_nanos.load(Ordering::Acquire))
     }
 
     async fn receipt<T>(
@@ -343,9 +841,9 @@ impl SessionHandle {
         cleanup: bool,
     ) -> Result<T, String> {
         let timeout = if cleanup {
-            self.cleanup_timeout
+            self.cleanup_coordinator.cleanup_timeout()
         } else {
-            self.receipt_timeout
+            self.receipt_timeout()
         };
         await_receipt(rx, timeout, op).await
     }
@@ -363,6 +861,7 @@ impl SessionHandle {
     }
 
     pub(crate) fn with_changes(mut self, changes: Option<Arc<super::ChangesLedger>>) -> Self {
+        self.cleanup_coordinator.set_changes(changes.clone());
         self.changes = changes;
         self
     }
@@ -446,8 +945,14 @@ impl SessionHandle {
         self
     }
 
+    pub(crate) fn with_shutdown_hold_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        self.shutdown_hold_epoch = epoch;
+        self
+    }
+
     pub fn set_shutdown_test_hold(&self, hold: Option<ShutdownTestHold>) {
         *self.shutdown_test_hold.lock().expect("shutdown hold") = hold;
+        self.shutdown_hold_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
     pub(crate) fn with_event_sender(mut self, events: SessionEventSender) -> Self {
@@ -496,6 +1001,7 @@ impl SessionHandle {
     }
 
     pub(crate) fn with_hub(mut self, hub: SessionHub) -> Self {
+        self.cleanup_coordinator.set_hub(hub.clone());
         self.hub = hub;
         self
     }
@@ -538,17 +1044,97 @@ impl SessionHandle {
             .and_then(|bridge| bridge.subagent_control())
     }
 
-    pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
-        match self.subagent_control() {
-            Some(control) => control.shutdown().await,
-            None => Ok(()),
+    pub fn agent_control(&self) -> Option<Arc<dyn AgentControl>> {
+        self.bridge
+            .as_ref()
+            .and_then(|bridge| bridge.agent_control())
+    }
+
+    pub async fn agent_snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager.snapshots().await;
         }
+        match self.agent_control() {
+            Some(control) => control.snapshots().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn terminate_agent(&self, target_path: &str) -> Result<TreeCleanupReport, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager.terminate_agent(target_path).await;
+        }
+        match self.agent_control() {
+            Some(control) => control.terminate_agent(target_path).await,
+            None => Err(SubagentError::Runtime(
+                "agent tree manager unavailable".into(),
+            )),
+        }
+    }
+
+    pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
+        self.cleanup_coordinator.shutdown_subagents().await
     }
 
     pub async fn subagents(&self) -> Result<Vec<SubagentSnapshot>, SubagentError> {
         match self.subagent_control() {
             Some(control) => control.snapshots().await,
             None => Ok(Vec::new()),
+        }
+    }
+
+    pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager.list_tree_tasks().await;
+        }
+        match self.agent_control() {
+            Some(control) => control.list_tree_tasks().await,
+            None => self
+                .list_tasks()
+                .await
+                .map_err(SubagentError::Runtime),
+        }
+    }
+
+    pub async fn read_tree_task_log_page(
+        &self,
+        owner_session_id: Option<&str>,
+        task_id: &str,
+        offset: u64,
+        length: usize,
+    ) -> Result<TaskLogPage, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager
+                .read_tree_task_log_page(owner_session_id, task_id, offset, length)
+                .await;
+        }
+        match self.agent_control() {
+            Some(control) => {
+                control
+                    .read_tree_task_log_page(owner_session_id, task_id, offset, length)
+                    .await
+            }
+            None => self
+                .read_task_log_page(task_id, offset, length)
+                .await
+                .map_err(SubagentError::Runtime),
+        }
+    }
+
+    pub async fn kill_tree_task(
+        &self,
+        owner_session_id: Option<&str>,
+        task_id: &str,
+    ) -> Result<KillOutcome, SubagentError> {
+        if let Some(manager) = self.cleanup_coordinator.manager() {
+            return manager.kill_tree_task(owner_session_id, task_id).await;
+        }
+        match self.agent_control() {
+            Some(control) => control.kill_tree_task(owner_session_id, task_id).await,
+            None => self
+                .kill_task_from_ui(task_id)
+                .await
+                .map_err(SubagentError::Runtime),
         }
     }
 
@@ -618,45 +1204,16 @@ impl SessionHandle {
         })
     }
 
+    pub async fn shutdown_tree_with_report(&self) -> Result<TreeCleanupReport, String> {
+        self.cleanup_coordinator.shutdown_tree_with_report().await
+    }
+
     pub async fn shutdown_with_report(&self) -> Result<tools::ShutdownCleanupReport, String> {
-        match self.shutdown_gate.phase.compare_exchange(
-            SHUTDOWN_IDLE,
-            SHUTDOWN_STOPPING,
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-        ) {
-            Ok(_) => {
-                let (tx, rx) = oneshot::channel();
-                if self
-                    .cmd_tx
-                    .send(SessionCommand::ConfirmShutdownWithReport { respond_to: tx })
-                    .is_err()
-                {
-                    let error = "session actor closed before cleanup could be confirmed".to_string();
-                    let _ = self
-                        .shutdown_gate
-                        .result
-                        .send(Some(Err(error.clone())));
-                    self.shutdown_gate
-                        .phase
-                        .store(SHUTDOWN_STOPPED, Ordering::SeqCst);
-                    return Err(error);
-                }
-                let result_tx = self.shutdown_gate.result.clone();
-                let phase = Arc::clone(&self.shutdown_gate.phase);
-                tokio::spawn(async move {
-                    let result = rx.await.unwrap_or_else(|_| Err("session actor closed before cleanup could be confirmed".into()));
-                    let _ = result_tx.send(Some(result));
-                    phase.store(SHUTDOWN_STOPPED, Ordering::SeqCst);
-                });
-                self.await_shutdown_receipt().await
-            }
-            Err(_) => self.await_shutdown_receipt().await,
-        }
+        self.cleanup_coordinator.shutdown_with_report().await
     }
 
     pub async fn shutdown(&self) -> Result<(), String> {
-        self.shutdown_with_report().await.map(|_| ())
+        self.cleanup_coordinator.shutdown().await
     }
 
     pub async fn list_tasks(&self) -> Result<Vec<tools::TaskRecordSnapshot>, String> {
@@ -706,20 +1263,6 @@ impl SessionHandle {
             .map_err(tools::TransferError::Other)?
     }
 
-    /// Callers that arrive while stopping, or after `STOPPED`, share the
-    /// receipt the collector task stored. An empty watch is waited on; `Ok(())`
-    /// is not invented for a value that is about to be published.
-    async fn await_shutdown_receipt(&self) -> Result<tools::ShutdownCleanupReport, String> {
-        let mut wait = self.shutdown_gate.wait.clone();
-        let timeout = self.cleanup_timeout;
-        tokio::time::timeout(timeout, async {
-            loop {
-                if let Some(result) = wait.borrow().clone() { return result; }
-                if wait.changed().await.is_err() { return Err("session actor closed".to_string()); }
-            }
-        }).await.map_err(|_| format!("session actor timed out waiting for shutdown_with_report receipt after {timeout:?}"))?
-    }
-
     pub async fn snapshot_for_subagent(&self) -> Result<ChildSessionConfig, String> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -729,7 +1272,7 @@ impl SessionHandle {
     }
 
     pub async fn snapshot_for_fork(&self) -> Result<ForkSnapshot, String> {
-        fetch_snapshot_for_fork(&self.cmd_tx, self.receipt_timeout).await
+        fetch_snapshot_for_fork(&self.cmd_tx, self.receipt_timeout()).await
     }
 
     pub async fn drain_agent_inbox(
@@ -741,7 +1284,7 @@ impl SessionHandle {
     ) -> Result<String, String> {
         send_drain_agent_inbox(
             &self.cmd_tx,
-            self.receipt_timeout,
+            self.receipt_timeout(),
             wake_if_idle,
             turn_id,
             origin_message_id,
@@ -758,7 +1301,7 @@ impl SessionHandle {
             bridge: self.bridge.clone(),
             chat: self.chat.clone(),
             hub: self.hub.clone(),
-            receipt_timeout: self.receipt_timeout,
+            receipt_timeout: self.receipt_timeout(),
             live_root_policy: self.live_root_policy.clone(),
             caller_taint: self.caller_taint.clone(),
         }
@@ -805,11 +1348,13 @@ impl SessionHandle {
     }
 
     pub(crate) fn with_bridge(mut self, bridge: Arc<ToolBridge>) -> Self {
+        self.cleanup_coordinator.set_bridge(Arc::clone(&bridge));
         self.bridge = Some(bridge);
         self
     }
 
     pub(crate) fn with_chat(mut self, chat: ChatStateHandle) -> Self {
+        self.cleanup_coordinator.set_chat(chat.clone());
         self.chat = Some(chat);
         self
     }
@@ -894,7 +1439,7 @@ impl SessionHandle {
     }
 
     pub async fn items(&self) -> Result<Vec<ConversationItem>, String> {
-        fetch_items(&self.cmd_tx, self.receipt_timeout).await
+        fetch_items(&self.cmd_tx, self.receipt_timeout()).await
     }
 
     pub async fn append_agent_message(
@@ -920,9 +1465,7 @@ impl SessionHandle {
     }
 
     pub async fn delete(&self) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        self.send(SessionCommand::Delete { respond_to: tx });
-        self.receipt(rx, "delete", true).await?
+        self.cleanup_coordinator.delete().await
     }
 
     pub async fn set_model(

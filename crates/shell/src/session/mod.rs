@@ -41,6 +41,7 @@ pub use events::{
 pub(crate) use handle::SessionRef;
 pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
+    TreeCleanupCoordinator,
 };
 pub use rewind_state::RewindState;
 pub use tasks::{
@@ -317,6 +318,7 @@ impl AdmissionMirror {
 }
 
 type PromptStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
+type TurnEndedHook = Arc<dyn Fn(&str, &TurnOutcome) + Send + Sync>;
 
 /// Shared session objects the manager observes without taking the actor mailbox.
 #[derive(Clone)]
@@ -328,6 +330,7 @@ pub(crate) struct SessionHub {
     pub last_accepted: Arc<Mutex<Option<String>>>,
     pub admission: Arc<AdmissionMirror>,
     pub prompt_started: Arc<Mutex<Option<PromptStartedHook>>>,
+    pub turn_ended: Arc<Mutex<Option<TurnEndedHook>>>,
     pub before_delete: Arc<Mutex<Option<SessionStopHook>>>,
     /// Test hook. The next N parent notice appends fail before they touch the transcript.
     pub notice_failures: Arc<AtomicUsize>,
@@ -343,6 +346,7 @@ impl SessionHub {
             last_accepted: Arc::new(Mutex::new(None)),
             admission: Arc::new(AdmissionMirror::new()),
             prompt_started: Arc::new(Mutex::new(None)),
+            turn_ended: Arc::new(Mutex::new(None)),
             before_delete: Arc::new(Mutex::new(None)),
             notice_failures: Arc::new(AtomicUsize::new(0)),
         }
@@ -959,7 +963,7 @@ impl ExtensionOps {
             .lock()
             .expect("skills_config")
             .enabled;
-        if enabled && catalog.expose_load_skill() {
+        if enabled && catalog.expose_load_skill() && bridge.tool_scope().allows("load_skill") {
             bridge.set_skill_loader(Some(catalog));
         } else {
             bridge.set_skill_loader(None);
@@ -969,7 +973,11 @@ impl ExtensionOps {
     pub fn turn_snapshot(&self, bridge: &ToolBridge) -> crate::ExtensionTurnSnapshot {
         let tools = bridge.snapshot();
         let skills = self.skills();
-        let extension_context = crate::skill_extension_context(&skills);
+        let extension_context = if bridge.tool_scope().allows("load_skill") {
+            crate::skill_extension_context(&skills)
+        } else {
+            String::new()
+        };
         crate::ExtensionTurnSnapshot {
             tools,
             skills,

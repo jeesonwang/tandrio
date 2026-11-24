@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent::Agent;
@@ -104,21 +104,27 @@ pub(crate) struct SessionActor {
     mcp_servers: BTreeMap<String, McpServerConfig>,
     reload_seed: Option<PersistedChildConfig>,
     origins: SubagentOrigins,
+    root_wait_bounds: tools::WaitBounds,
+    root_max_resident_subagents: usize,
     catalog_provider_origins: BTreeMap<String, ProviderOrigin>,
     startup_provider_origin: Option<ProviderOrigin>,
     live_config: Option<LiveRouteConfig>,
     shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+    shutdown_hold_epoch: Arc<AtomicU64>,
+    fired_hold_epoch: Option<(u64, Option<String>)>,
     subagent_taint_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
     accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
     hub: SessionHub,
     shutdown_replies: Vec<oneshot::Sender<Result<(), String>>>,
     shutdown_with_report_replies: Vec<oneshot::Sender<Result<tools::ShutdownCleanupReport, String>>>,
     shutdown_finished: bool,
+    local_teardown_done: bool,
     shutdown_report: Option<Result<tools::ShutdownCleanupReport, String>>,
     task_event_rx: mpsc::UnboundedReceiver<tools::TaskLifecycleEvent>,
     coordinator: Arc<Mutex<super::tasks::SessionTaskCoordinator>>,
     max_turns_exhausted: bool,
     task_turn_ids: HashMap<String, Option<String>>,
+    active_turn_for_drop: Option<String>,
 }
 
 impl SessionActor {
@@ -168,24 +174,57 @@ impl SessionActor {
             mcp_servers,
             reload_seed,
             origins,
+            root_wait_bounds: tools::WaitBounds::default(),
+            root_max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
             catalog_provider_origins,
             startup_provider_origin,
             live_config: None,
             shutdown_test_hold,
+            shutdown_hold_epoch: Arc::new(AtomicU64::new(0)),
+            fired_hold_epoch: None,
             subagent_taint_hold,
             accept_send_hold,
             hub,
             shutdown_replies: Vec::new(),
             shutdown_with_report_replies: Vec::new(),
             shutdown_finished: false,
+            local_teardown_done: false,
             shutdown_report: None,
             task_event_rx,
             coordinator,
             max_turns_exhausted: false,
             task_turn_ids: HashMap::new(),
+            active_turn_for_drop: None,
         };
         actor.prime_initialize();
         actor
+    }
+
+    pub(crate) fn with_subagent_tree_config(
+        mut self,
+        wait_bounds: tools::WaitBounds,
+        max_resident_subagents: usize,
+    ) -> Self {
+        self.root_wait_bounds = wait_bounds;
+        self.root_max_resident_subagents = max_resident_subagents;
+        self
+    }
+
+    pub(crate) fn with_shutdown_hold_epoch(mut self, epoch: Arc<AtomicU64>) -> Self {
+        self.shutdown_hold_epoch = epoch;
+        self
+    }
+
+    fn emit_turn_ended_hook(&self, prompt_id: &str, outcome: &TurnOutcome) {
+        if let Some(hook) = self
+            .hub
+            .turn_ended
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            hook(prompt_id, outcome);
+        }
     }
 
     fn build_task_correlation(
@@ -885,6 +924,7 @@ impl SessionActor {
         if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
             *turn = Some(prompt_id.clone());
         }
+        self.active_turn_for_drop = Some(prompt_id.clone());
         if let Some(taint) = &self.turn_ctx.caller_taint {
             taint.note_turn_started(&prompt_id, !is_synthetic_wake);
         }
@@ -1492,17 +1532,20 @@ impl SessionActor {
                 }
                 PendingTurnTransition::Finish | PendingTurnTransition::TerminalError => true,
             };
+        self.emit_turn_ended_hook(&run.prompt_id, &outcome);
         let chained_next = self.turn_ctx.inbox_drainer.as_ref().and_then(|drainer| {
             drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, allow_chain)
         });
+        if self.active_turn_for_drop.as_deref() == Some(run.prompt_id.as_str()) {
+            self.active_turn_for_drop = None;
+        }
         if matches!(
             pending,
             PendingTurnTransition::Shutdown | PendingTurnTransition::Delete
         ) || self.exit_after_transition
         {
             drop(old_permit);
-            self.shutdown_session().await;
-            return true;
+            return self.shutdown_session().await;
         }
         self.flush_pending_skills_reload();
         if let Some(next) = chained_next {
@@ -1571,8 +1614,7 @@ impl SessionActor {
         if let Some(reply) = delete_reply {
             self.delete_reply = Some(reply);
         }
-        self.shutdown_session().await;
-        true
+        self.shutdown_session().await
     }
 
     async fn shutdown_running(&mut self) {
@@ -1613,8 +1655,12 @@ impl SessionActor {
             let _ = reply.send(outcome.clone());
         }
         self.ack_finished_cancel_episode(&mut run.cancel_acks);
+        self.emit_turn_ended_hook(&run.prompt_id, &outcome);
         if let Some(drainer) = &self.turn_ctx.inbox_drainer {
             let _ = drainer.on_turn_finished_and_claim_next(&run.prompt_id, &outcome, false);
+        }
+        if self.active_turn_for_drop.as_deref() == Some(run.prompt_id.as_str()) {
+            self.active_turn_for_drop = None;
         }
         drop(old_permit);
     }
@@ -2108,6 +2154,11 @@ impl SessionActor {
         };
         let role = default_child_role();
         let effective_policy = self.turn_ctx.effective_policy();
+        let effective_tool_scope = self.turn_ctx.bridge.tool_scope();
+        let can_background_bash = self.turn_ctx.bridge.can_background_bash();
+        let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
+            .iter()
+            .any(|name| effective_tool_scope.allows(name));
         let mut spec = PersistedChildConfig {
             version: 2,
             cwd: self.turn_ctx.cwd.clone(),
@@ -2127,12 +2178,12 @@ impl SessionActor {
             credential_refs,
             role_name: role.name.clone(),
             role_instructions: role.instructions,
-            effective_tool_scope: tools::ToolScope::All,
-            can_delegate: role.can_delegate,
-            can_background_bash: role.can_background_bash,
+            effective_tool_scope,
+            can_delegate: role.can_delegate && coord_allowed,
+            can_background_bash,
             fork_turns: tools::ForkTurns::None,
-            wait_bounds: tools::WaitBounds::default(),
-            max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            wait_bounds: self.root_wait_bounds,
+            max_resident_subagents: self.root_max_resident_subagents,
         };
         self.overlay_origins(&mut spec, route);
         spec
@@ -2316,36 +2367,46 @@ impl SessionActor {
         }
     }
 
-    async fn shutdown_session(&mut self) {
+    async fn shutdown_session(&mut self) -> bool {
         if self.shutdown_finished {
-            return;
+            return true;
         }
-        self.shutdown_finished = true;
         self.turn_ctx.bridge.tasks.close_admissions();
+        let hold_epoch = self.shutdown_hold_epoch.load(Ordering::SeqCst);
         let hold = self
             .shutdown_test_hold
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let mut failure = None;
-        if let Some(hold) = hold {
-            hold.started.notify_one();
-            hold.release.notified().await;
-            failure = hold.fail_with;
-        }
-        self.fail_queue(TurnOutcome::Cancelled);
-        self.publish_queue_state();
-        self.cancel_skills_reload();
-        if let Some(op) = self.skills_reload.take() {
-            let _ = op.respond_to.send(Err("cancelled".into()));
-        }
-        if let Err(error) = self.shutdown_extension_op().await {
-            if failure.is_none() {
-                failure = Some(error);
+        let mut failure = match (&self.fired_hold_epoch, hold) {
+            (Some((prev_epoch, prev_err)), _) if *prev_epoch == hold_epoch => prev_err.clone(),
+            (_, Some(hold)) => {
+                hold.started.notify_one();
+                hold.release.notified().await;
+                let err = hold.fail_with;
+                self.fired_hold_epoch = Some((hold_epoch, err.clone()));
+                err
             }
+            (_, None) => {
+                self.fired_hold_epoch = Some((hold_epoch, None));
+                None
+            }
+        };
+        if !self.local_teardown_done {
+            self.fail_queue(TurnOutcome::Cancelled);
+            self.publish_queue_state();
+            self.cancel_skills_reload();
+            if let Some(op) = self.skills_reload.take() {
+                let _ = op.respond_to.send(Err("cancelled".into()));
+            }
+            if let Err(error) = self.shutdown_extension_op().await {
+                if failure.is_none() {
+                    failure = Some(error);
+                }
+            }
+            self.shutdown_running().await;
+            self.publish_queue_state();
         }
-        self.shutdown_running().await;
-        self.publish_queue_state();
         let shutdown_report = self
             .turn_ctx
             .bridge
@@ -2353,10 +2414,13 @@ impl SessionActor {
             .shutdown_all_bounded(tools::SHUTDOWN_BUDGET)
             .await;
         let is_delete = self.delete_reply.is_some();
-        if !is_delete {
+        if !is_delete && !self.local_teardown_done {
             self.drain_task_events();
         }
-        self.discard_unprocessed();
+        if !self.local_teardown_done {
+            self.discard_unprocessed();
+            self.local_teardown_done = true;
+        }
 
         if let Some(store) = self.turn_ctx.bridge.tasks.log_store() {
             if let Err(error) = store.sync_meta().await {
@@ -2364,25 +2428,38 @@ impl SessionActor {
                     failure = Some(format!("failed to persist task metadata: {error}"));
                 }
             }
-            store.quiesce_for_delete().await;
+            if failure.is_none()
+                && shutdown_report.cleanup_unconfirmed_task_ids.is_empty()
+                && !shutdown_report.timed_out
+            {
+                store.quiesce_for_delete().await;
+            }
         }
 
+        let clean = failure.is_none()
+            && shutdown_report.cleanup_unconfirmed_task_ids.is_empty()
+            && !shutdown_report.timed_out;
+
         if let Some(reply) = self.delete_reply.take() {
-            if let Some(ledger) = &self.turn_ctx.changes {
-                let session_path = self.turn_ctx.chat.persistent_path();
-                if session_path
-                    .as_deref()
-                    .is_some_and(|path| ledger.stores_session(path))
-                {
-                    ledger.quiesce_for_delete().await;
-                }
-            }
-            let delete_result = if !shutdown_report.cleanup_unconfirmed_task_ids.is_empty() {
+            let delete_result = if let Some(msg) = &failure {
+                Err(msg.clone())
+            } else if !shutdown_report.cleanup_unconfirmed_task_ids.is_empty() {
                 Err(format!(
                     "session delete failed: unconfirmed background tasks: [{}]",
                     shutdown_report.cleanup_unconfirmed_task_ids.join(", ")
                 ))
+            } else if shutdown_report.timed_out {
+                Err("session delete failed: background task cleanup timed out".into())
             } else {
+                if let Some(ledger) = &self.turn_ctx.changes {
+                    let session_path = self.turn_ctx.chat.persistent_path();
+                    if session_path
+                        .as_deref()
+                        .is_some_and(|path| ledger.stores_session(path))
+                    {
+                        ledger.quiesce_for_delete().await;
+                    }
+                }
                 let hook = self
                     .hub
                     .before_delete
@@ -2416,6 +2493,11 @@ impl SessionActor {
             Some(message) => Err(message),
             None => Ok(shutdown_report),
         };
+        if clean {
+            self.shutdown_finished = true;
+        } else {
+            self.exit_after_transition = false;
+        }
         self.shutdown_report = Some(result.clone());
         for reply in self.shutdown_replies.drain(..) {
             let _ = reply.send(result.as_ref().map(|_| ()).map_err(|e| e.clone()));
@@ -2423,6 +2505,7 @@ impl SessionActor {
         for reply in self.shutdown_with_report_replies.drain(..) {
             let _ = reply.send(result.clone());
         }
+        clean
     }
 
     /// Child shutdown publishes its terminal notice back to this actor.
@@ -3816,7 +3899,7 @@ impl SessionActor {
             };
             match cmd {
                 None => {
-                    self.shutdown_session().await;
+                    let _ = self.shutdown_session().await;
                     stop = true;
                 }
                 Some(SessionCommand::Prompt {
@@ -4342,6 +4425,32 @@ fn first_line_truncated(text: &str, max_chars: usize) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
     line.chars().take(max_chars).collect()
+}
+
+impl Drop for SessionActor {
+    fn drop(&mut self) {
+        if let Some(turn_id) = self.active_turn_for_drop.take() {
+            if let Ok(mut turn) = self.turn_ctx.current_turn_id.lock() {
+                if turn.as_deref() == Some(turn_id.as_str()) {
+                    *turn = None;
+                }
+            }
+            if let Some(taint) = &self.turn_ctx.caller_taint {
+                taint.note_turn_finished(&turn_id);
+            }
+            let outcome = TurnOutcome::Error {
+                message: "session actor exited mid-turn".into(),
+            };
+            self.emit_turn_ended_hook(&turn_id, &outcome);
+            if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &outcome, false);
+            }
+            let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+                prompt_id: turn_id,
+                outcome,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
