@@ -38,9 +38,9 @@ use shell::{
     AgentTreeManager, AgentTreeManagerConfig, ChildConfigResolver, ChildSessionConfig,
     ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, FollowUpRoute,
     PersistedChildConfig, PersistedRouteSettings, ProviderOrigin, ReloadConfigError, RewindReport,
-    RouteSnapshot, SessionCommand, SessionHandle, SessionWiring, SpawnPause, SpawnTestGate,
-    SubagentBootV2, SubagentOrigins, SubagentStore, TurnEffectKind, TurnEffectState, TurnOutcome,
-    WaitTestHooks,
+    RouteSnapshot, SessionCommand, SessionEvent, SessionHandle, SessionWiring, SpawnPause,
+    SpawnTestGate, SubagentBootV2, SubagentOrigins, SubagentStore, TurnEffectKind, TurnEffectState,
+    TurnOutcome, WaitTestHooks,
 };
 use tokio::sync::{oneshot, Barrier, Notify};
 use tokio::time::timeout;
@@ -53,6 +53,7 @@ use tools::{
     PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy, PermissionPreview,
     PermissionRule, RuleAction, RuleTool, SessionPolicy, SubagentError, TaskRegistry, TaskStatus,
     ToolAdapter, ToolContext, ToolRunResult, WaitAgentTool, WaitBounds,
+    V2_AGENT_COORDINATION_TOOLS,
 };
 
 const NOTICE_CAP: usize = 8 * 1024;
@@ -1156,6 +1157,13 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
                 ),
             ]),
             completed("root-spawned-tree"),
+            // Turn 2 on root: invoke relative 2-hop target "build/recovery" directly from /root!
+            calls_response(vec![tool_call(
+                "r-send-2hop",
+                "send_agent_message",
+                json!({"target": "build/recovery", "message": "relative two-hop ping from root", "mode": "queue"}),
+            )]),
+            completed("root-sent-2hop"),
         ],
         vec![
             (
@@ -1207,6 +1215,7 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
                         ),
                     ]),
                     completed("build-recovery-done"),
+                    completed("build-recovery-after-2hop"),
                 ]],
             ),
             (
@@ -1270,13 +1279,54 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
         item,
         ConversationItem::ToolResult(r) if r.tool_call_id == "br-steer-root" && r.ok == Some(false) && r.content.contains("invalid_arguments")
     )));
+    assert!(br_items.iter().any(|item| matches!(
+        item,
+        ConversationItem::AgentMessage(m)
+            if m.sender_path == "/root/build"
+                && m.recipient_path == "/root/build/recovery"
+                && m.kind == AgentMessageKind::Message
+                && m.body == "note from direct parent"
+    )), "expected note from direct parent /root/build in /root/build/recovery items");
     assert!(f
         .read_agent_messages_on_root()
         .await
         .iter()
         .any(|m| m.sender_path == "/root/build/recovery" && m.body == "grandchild note to root"));
 
-    // Relative 2-hop target "build/recovery" from /root works, and list_agents(path_prefix="build") excludes /root/builder!
+    // Relative 2-hop target "build/recovery" from /root delivers into /root/build/recovery,
+    // and list_agents(path_prefix="build") excludes /root/builder!
+    let out2 = prompt_outcome(&f.root_handle, "p2", "send relative 2-hop ping").await;
+    assert!(matches!(out2, TurnOutcome::Completed { .. }), "{out2:?}");
+    let root_reqs = f.root_probe.captured_requests();
+    assert!(root_reqs.last().unwrap().items.iter().any(|item| matches!(
+        item,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "r-send-2hop" && r.ok == Some(true)
+    )), "root relative 2-hop send_agent_message must succeed: {:?}", root_reqs.last().unwrap().items);
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/build/recovery",
+        AgentStatus::Completed,
+        "build-recovery-after-2hop",
+    )
+    .await;
+    let br_items_after_2hop = ChatStateHandle::load(
+        PathBuf::from(br_snap.session_path.clone().unwrap()),
+        "sys".into(),
+    )
+    .await
+    .unwrap()
+    .items()
+    .await
+    .unwrap();
+    assert!(br_items_after_2hop.iter().any(|item| matches!(
+        item,
+        ConversationItem::AgentMessage(m)
+            if m.sender_path == "/root"
+                && m.recipient_path == "/root/build/recovery"
+                && m.kind == AgentMessageKind::Followup
+                && m.body == "relative two-hop ping from root"
+    )), "relative two-hop target build/recovery must deliver from /root");
+
     let list_res = call_v2_tool(
         ListAgentsTool::new(Arc::clone(&ctrl)),
         &f.cwd,
@@ -1987,6 +2037,30 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             can_background_bash: false,
         })
         .unwrap();
+    catalog
+        .register(AgentRole {
+            name: "no_delegate".into(),
+            description: "Non-delegating role.".into(),
+            instructions: "Cannot spawn or coordinate subagents.".into(),
+            allowed_tools: None,
+            default_model: None,
+            default_reasoning_effort: None,
+            can_delegate: false,
+            can_background_bash: true,
+        })
+        .unwrap();
+    catalog
+        .register(AgentRole {
+            name: "filler_role".into(),
+            description: "Filler leaf role for eviction.".into(),
+            instructions: "Minimal leaf.".into(),
+            allowed_tools: None,
+            default_model: None,
+            default_reasoning_effort: None,
+            can_delegate: false,
+            can_background_bash: false,
+        })
+        .unwrap();
 
     let perm = QueuedAskPermission::new(false);
     let route_startup = plain_route("startup", "startup-model", 64_000, true);
@@ -2033,6 +2107,36 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         ],
         vec![
             ("roled_model", vec![vec![completed("role-done")], vec![completed("exp-done")]]),
+            (
+                "no_delegate",
+                vec![
+                    vec![
+                        calls_response(vec![tool_call(
+                            "nd-spawn",
+                            "spawn_agent",
+                            json!({"task_name": "illegal_gc", "message": "should fail", "fork_turns": "none"}),
+                        )]),
+                        completed("nd-turn1"),
+                    ],
+                    vec![
+                        calls_response(vec![tool_call(
+                            "nd-spawn-reload",
+                            "spawn_agent",
+                            json!({"task_name": "illegal_gc_reload", "message": "should fail after reload", "fork_turns": "none"}),
+                        )]),
+                        completed("nd-reloaded-done"),
+                    ],
+                ],
+            ),
+            (
+                "filler_role",
+                vec![
+                    vec![completed("fill1")],
+                    vec![completed("fill2")],
+                    vec![completed("fill3")],
+                    vec![completed("fill4")],
+                ],
+            ),
             (
                 "fg_delegator",
                 vec![vec![
@@ -2216,6 +2320,42 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
         assert!(!last_blob.contains("SECRET_SKILL_PAYLOAD"), "denied load_skill leaked");
     }
 
+    let fg_req1 = &fg_probe.captured_requests()[1];
+    assert!(fg_req1.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r)
+            if r.tool_call_id == "fg-skill" && r.ok == Some(false) && !r.content.contains("SECRET_SKILL_PAYLOAD")
+    )), "fg_worker load_skill must fail cleanly");
+    assert!(fg_req1.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "fg-bg" && r.ok == Some(false)
+    )), "fg_worker background bash must fail cleanly");
+    assert!(fg_req1.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r)
+            if r.tool_call_id == "fg-ok" && r.ok == Some(true) && r.content.contains("FG_ALLOWED_OK")
+    )), "fg_worker foreground bash must succeed");
+    assert!(fg_req1.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "fg-spawn-gc" && r.ok == Some(true)
+    )), "fg_worker spawn_agent must succeed");
+
+    let gc_req1 = &gc_probe.captured_requests()[1];
+    assert!(gc_req1.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r)
+            if r.tool_call_id == "gc-skill" && r.ok == Some(false) && !r.content.contains("SECRET_SKILL_PAYLOAD")
+    )), "grandchild load_skill must fail cleanly");
+    assert!(gc_req1.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "gc-bg" && r.ok == Some(false)
+    )), "grandchild background bash must fail cleanly");
+    assert!(gc_req1.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r)
+            if r.tool_call_id == "gc-ok" && r.ok == Some(true) && r.content.contains("GC_FG_OK")
+    )), "grandchild foreground bash must succeed");
+
     // Tighten live policy on /root BEFORE execution of next fg_worker turn and BEFORE reload of fg_worker/gc!
     let mut tightened = f.root_handle.policy().clone();
     tightened.policy = PermissionPolicy::compile(&[PermissionRule {
@@ -2383,6 +2523,102 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     wait_for_status(ctrl.as_ref(), "/root/stay_b", AgentStatus::Completed).await;
     ca_release.notify_waiters();
 
+    // `can_delegate: false` capability cap: coordination tools stripped both initially and across reload,
+    // `spawn_agent` rejected, and descendant role intersection preserves the non-delegation cap!
+    ctrl.spawn_agent(
+        "leaf_nd",
+        "attempt delegation".into(),
+        Some("no_delegate"),
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "sp-nd",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_settled_message(ctrl.as_ref(), "/root/leaf_nd", AgentStatus::Completed, "nd-turn1").await;
+    let nd_probe0 = f.child_probes.lock().unwrap()["no_delegate"][0].clone();
+    let nd_reqs0 = nd_probe0.captured_requests();
+    let nd_tool_names0: Vec<_> = nd_reqs0[0].tools.iter().map(|t| t.name.as_str()).collect();
+    for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+        assert!(
+            !nd_tool_names0.contains(&coord_tool),
+            "no_delegate must strip coordination tool {coord_tool}: {nd_tool_names0:?}"
+        );
+    }
+    assert!(nd_reqs0[1].items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "nd-spawn" && r.ok == Some(false)
+    )), "no_delegate spawn_agent invocation must fail");
+    let nd_cfg = f
+        .child_configs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.role.name == "no_delegate")
+        .cloned()
+        .expect("captured no_delegate ChildSessionConfig");
+    assert!(!nd_cfg.reload_spec.can_delegate);
+    let worker_role = RoleCatalog::builtin().get("worker").unwrap().clone();
+    assert!(worker_role.can_delegate);
+    let inherited_descendant_scope = nd_cfg.effective_tool_scope.intersect(&worker_role.tool_scope());
+    for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+        assert!(
+            !inherited_descendant_scope.allows(coord_tool),
+            "descendant of can_delegate=false must inherit stripped {coord_tool}"
+        );
+    }
+
+    for idx in 1..=4 {
+        ctrl.spawn_agent(
+            &format!("nd_fill_{idx}"),
+            "evict nd".into(),
+            Some("filler_role"),
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            &format!("sp-nd-fill-{idx}"),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        wait_for_status(ctrl.as_ref(), &format!("/root/nd_fill_{idx}"), AgentStatus::Completed).await;
+    }
+    wait_for_resident(ctrl.as_ref(), "/root/leaf_nd", false).await;
+    ctrl.send_agent_message(
+        "/root/leaf_nd",
+        "retry spawn after reload".into(),
+        AgentMessageMode::Queue,
+        None,
+        "wake-nd-reload",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/leaf_nd",
+        AgentStatus::Completed,
+        "nd-reloaded-done",
+    )
+    .await;
+    let nd_probe1 = f.child_probes.lock().unwrap()["no_delegate"][1].clone();
+    let nd_reqs1 = nd_probe1.captured_requests();
+    let nd_tool_names1: Vec<_> = nd_reqs1[0].tools.iter().map(|t| t.name.as_str()).collect();
+    for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+        assert!(
+            !nd_tool_names1.contains(&coord_tool),
+            "reloaded no_delegate must still strip coordination tool {coord_tool}: {nd_tool_names1:?}"
+        );
+    }
+    assert!(nd_reqs1[1].items.iter().any(|i| matches!(
+        i,
+        ConversationItem::ToolResult(r) if r.tool_call_id == "nd-spawn-reload" && r.ok == Some(false)
+    )), "reloaded no_delegate spawn_agent invocation must fail");
+
     f.root_handle.shutdown().await.unwrap();
 }
 
@@ -2543,30 +2779,20 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
     assert_eq!(snap_by_path(ctrl.as_ref(), "/root/worker").await.status, AgentStatus::Completed);
     assert_eq!(worker_probe.submits.load(Ordering::SeqCst), submits_before_note);
 
-    // Wake T3 with steer -> receives N_IDLE_1 + T3_WAKE_STEER; pause at finishing empty lease -> send N_LATE + Q_NEXT + finishing S_LATE!
-    // Earlier notes + finishing steer drain in T3; deferred Q_NEXT waits until T4!
-    let worker_sid = snap_by_path(ctrl.as_ref(), "/root/worker").await.session_id;
+    // Wake T3 with steer -> receives N_IDLE_1 + T3_WAKE_STEER; send late Note, deferred Queue, and finishing Steer while gated in T3!
+    // Earlier notes + finishing steer drain in T3; deferred Q_NEXT waits until T4.
     ctrl.send_agent_message("/root/worker", "T3_WAKE_STEER".into(), AgentMessageMode::Steer, None, "c-t3", &cancel).await.unwrap();
     t3_started.notified().await;
 
-    // Wait until child is injected with InjectTestPause on empty lease before releasing T3!
-    let empty_lease_hit = Arc::new(Notify::new());
-    let resume_lease = Arc::new(Notify::new());
-    // Note: use GatedTreeFixture / AgentTreeManager if we want set_child_inject_test_pause, OR
-    // queue N_LATE + Q_NEXT while T3 is gated in sampling! Even simpler: pause T3 in sampling, send N_LATE & Q_NEXT & S_LATE?
-    // Wait: during sampling, S_LATE drains at post-sampling safe point, keeping T3 open, while Q_NEXT stays for T4!
-    // And let's ALSO test `after_empty_lease` on GatedTreeFixture below!
-    let _ = (empty_lease_hit, resume_lease, worker_sid);
     ctrl.send_agent_message("/root/worker", "N3_ALONGSIDE_STEER".into(), AgentMessageMode::Note, None, "c-n3", &cancel).await.unwrap();
     ctrl.send_agent_message("/root/worker", "Q4_DEFERRED".into(), AgentMessageMode::Queue, None, "c-q4", &cancel).await.unwrap();
     ctrl.send_agent_message("/root/worker", "S3_KEEP_OPEN".into(), AgentMessageMode::Steer, None, "c-s3", &cancel).await.unwrap();
     t3_release.notify_waiters();
 
-    let done_t4 = wait_until_async("T4_DEFERRED_QUEUE_DONE", || async {
+    wait_until_async("T4_DEFERRED_QUEUE_DONE", || async {
         snap_by_path(ctrl.as_ref(), "/root/worker").await.message.as_deref() == Some("T4_DEFERRED_QUEUE_DONE")
     })
     .await;
-    let _ = done_t4;
     let reqs_after_t4 = worker_probe.captured_requests();
     let t3_cont_req = &reqs_after_t4[162];
     let t4_req = &reqs_after_t4[163];
@@ -2592,10 +2818,10 @@ async fn s9_04_delivery_modes_running_idle_evicted_and_reload_failure() {
 
     let probe_count_before = f.child_probes.lock().unwrap()["default"].len();
     ctrl.send_agent_message("/root/worker", "EV_QUEUE_RELOAD".into(), AgentMessageMode::Queue, None, "c-ev3", &cancel).await.unwrap();
-    let reloaded_done = wait_until_async("T5_RELOADED_AFTER_EVICTION", || async {
+    wait_until_async("T5_RELOADED_AFTER_EVICTION", || async {
         snap_by_path(ctrl.as_ref(), "/root/worker").await.message.as_deref() == Some("T5_RELOADED_AFTER_EVICTION")
-    }).await;
-    let _ = reloaded_done;
+    })
+    .await;
     let reloaded_probe = f.child_probes.lock().unwrap()["default"][probe_count_before].clone();
     let rel_req0 = &reloaded_probe.captured_requests()[0];
     let seq_bodies: Vec<&str> = rel_req0
@@ -3019,10 +3245,20 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
         .send_agent_message("/root", "PRESERVED_MAIL".into(), AgentMessageMode::Note, None, "n-piw", &cancel)
         .await
         .unwrap();
-    // Real user prompt queued while turn is held -> activates ParentInputWatch!
+    // Real user prompt queued while turn is held -> updates queue & activates ParentInputWatch!
+    let mut root_events = gf3.root_handle.subscribe().unwrap();
     let queued_user_rx = begin_prompt(&gf3.root_handle, "user-interject", "user interjection!");
-    // Yield briefly so SessionActor processes Prompt into queued list & updates ParentInputWatch.
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    timeout(Duration::from_secs(5), async {
+        while let Some(ev) = root_events.recv().await {
+            if let SessionEvent::PromptQueueState { queued, .. } = ev {
+                if queued.iter().any(|q| q.prompt_id == "user-interject") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for queued PromptQueueState");
     gf3.manager.set_wait_hooks(WaitTestHooks::default());
     gate_piw.release.notify_waiters();
 
@@ -3399,11 +3635,15 @@ async fn s9_06_capacity_contention_and_evicted_parent_with_running_grandchild() 
     assert!(!snap_by_path(c3.as_ref(), "/root/parent").await.resident);
     assert_eq!(snap_by_path(c3.as_ref(), "/root/parent/gc").await.status, AgentStatus::Running);
 
-    // Release /root/parent/gc -> TurnResult enters evicted /root/parent's inbox!
+    // Release /root/parent/gc -> TurnResult enters evicted /root/parent's inbox atomically before snapshot settles!
     gc_rel.notify_waiters();
-    wait_for_status(c3.as_ref(), "/root/parent/gc", AgentStatus::Completed).await;
-    // Wait briefly for terminal delivery into /root/parent's inbox before reload, then reload /root/parent!
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_for_settled_message(
+        c3.as_ref(),
+        "/root/parent/gc",
+        AgentStatus::Completed,
+        "GC_RESULT_TO_EVICTED_PARENT",
+    )
+    .await;
     assert!(!snap_by_path(c3.as_ref(), "/root/parent").await.resident);
 
     // Also test permission_waiting_count: evict fill1 when /root/perm_wait is waiting permission -> cannot evict perm_wait!
@@ -3556,18 +3796,37 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
         "natural bash exit must NOT wake or notify parent"
     );
 
-    // Parent sends steer follow-up -> child wakes in its original session and retrieves real output via TaskOutputTool!
+    // Parent sends steer follow-up -> child wakes in its original session and receives BOTH Steer + BackgroundTaskNotice!
     ctrl.send_agent_message("/root/worker", "read task output".into(), AgentMessageMode::Steer, None, "s-read", &cancel)
         .await
         .unwrap();
-    let woken = wait_until_async("worker woke in original session", || async {
-        snap_by_path(ctrl.as_ref(), "/root/worker").await.message.as_deref() == Some("worker-read-real-output")
-    })
+    let woken_snap = wait_for_settled_message(
+        ctrl.as_ref(),
+        "/root/worker",
+        AgentStatus::Completed,
+        "worker-read-real-output",
+    )
     .await;
-    let woken_snap = snap_by_path(ctrl.as_ref(), "/root/worker").await;
     assert_eq!(woken_snap.session_id, worker_snap.session_id);
     assert!(worker_probe.submits.load(Ordering::SeqCst) > worker_submits_before_exit);
-    let _ = woken;
+    let worker_reqs = worker_probe.captured_requests();
+    let turn2_req = worker_reqs.last().expect("worker Turn 2 request");
+    assert!(turn2_req.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::AgentMessage(m)
+            if m.sender_path == "/root"
+                && m.kind == AgentMessageKind::Followup
+                && m.body == "read task output"
+    )), "Turn 2 must deliver parent Steer message: {:?}", turn2_req.items);
+    assert!(turn2_req.items.iter().any(|i| matches!(
+        i,
+        ConversationItem::BackgroundTaskNotice(n)
+            if n.entries.iter().any(|e| {
+                e.task_id == task_id
+                    && e.status == BackgroundTaskNoticeStatus::Completed
+                    && e.exit_code == Some(0)
+            })
+    )), "Turn 2 must deliver natural-exit BackgroundTaskNotice alongside Steer: {:?}", turn2_req.items);
     let read_res = call_v2_tool(
         TaskOutputTool { tasks: Arc::clone(&worker_tasks) },
         &f.cwd,
@@ -3597,7 +3856,6 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     let flag_dir = tempfile::tempdir().unwrap();
     let fg_started = flag_dir.path().join("fg_started.flag");
     let bg_keep_go = flag_dir.path().join("bg_keep_go.flag");
-    let vic_started = flag_dir.path().join("vic_started.flag");
     let sib_started = flag_dir.path().join("sib_started.flag");
     let sib_go = flag_dir.path().join("sib_go.flag");
 
@@ -3606,7 +3864,6 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         "while [ ! -f '{}' ]; do sleep 0.02; done; echo BG_KEPT_ALIVE",
         bg_keep_go.display()
     );
-    let vic_cmd = format!("touch '{}'; sleep 60", vic_started.display());
     let sib_cmd = format!(
         "touch '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; echo SIB_KEPT_ALIVE",
         sib_started.display(),
@@ -3676,8 +3933,6 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
     std::fs::write(&sib_go, b"go").unwrap();
     std::fs::write(&bg_keep_go, b"go").unwrap();
     f1.root_handle.shutdown().await.unwrap();
-    let _ = vic_cmd;
-    let _ = vic_started;
 
     // Part B: Cancelled mid-eviction spawn completes detached victim teardown & rejects late mail behind shutdown!
     let gf_ev = GatedTreeFixture::new(
@@ -3955,6 +4210,8 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
     let rev = definition_fingerprint("v2-config-source");
 
     let secret_r = secret_route("secret_prov", "secret-model");
+    let ephem_r = plain_route("ephem_prov", "ephem-model", 64_000, true);
+    let cred_gap_r = plain_route("cred_gap_prov", "cred-gap-model", 64_000, true);
     let mut mcp_servers = BTreeMap::new();
     let mut docs = shell::McpServerConfig::http(
         "docs",
@@ -3978,6 +4235,21 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
             credential_refs: vec![CredentialRef::Env { name: "TEST_SECRET_KEY".into() }],
         },
     );
+    providers.insert(
+        "cred_gap_prov".to_string(),
+        ProviderOrigin {
+            config_ref: ConfigRef {
+                source: ConfigSourceRef::Builtin {
+                    name: "cred-gap".into(),
+                    version: "1".into(),
+                },
+                selector: "provider:cred_gap_prov".into(),
+                revision: "1".into(),
+            },
+            credential_refs: vec![CredentialRef::Unavailable],
+        },
+    );
+    // Notice `ephem_prov` is intentionally omitted from `origins.providers` -> persists `ConfigSourceRef::Ephemeral`.
     let mut mcp_origins = BTreeMap::new();
     mcp_origins.insert(
         "docs".to_string(),
@@ -4001,13 +4273,14 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
     let creates_c = Arc::clone(&creates);
     let plans = Arc::new(Mutex::new(VecDeque::from([
         vec![completed_with_usage("build-pre-restart", 1_234)],
-        vec![completed_with_usage("recovery-pre-restart", 5_678)],
+        vec![completed("ephem-pre-restart")],
+        vec![completed("cred-gap-pre-restart")],
     ])));
     let plans_c = Arc::clone(&plans);
 
     let wiring1 = SessionWiring::new(ProviderScope::new(ApiBackend::ChatCompletions, "secret_prov", "secret-model"))
         .with_active_route(secret_r.clone())
-        .with_route_catalog(vec![secret_r.clone()], ThinkingLevel::Medium)
+        .with_route_catalog(vec![secret_r.clone(), ephem_r.clone(), cred_gap_r.clone()], ThinkingLevel::Medium)
         .with_mcp_servers(mcp_servers.clone())
         .with_subagent_origins(origins.clone())
         .with_policy(marker_policy(cwd.clone()))
@@ -4030,26 +4303,34 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
 
     let cancel = CancellationToken::new();
     let ctrl1 = root1.agent_control().unwrap();
-    root1.begin_idle_checkpoint_for_test(1);
+    root1.begin_idle_checkpoint_for_test(3);
     ctrl1.spawn_agent("build", "build task".into(), None, ForkTurns::None, None, None, None, "p-b", &cancel).await.unwrap();
     let build_snap1 = wait_for_status(ctrl1.as_ref(), "/root/build", AgentStatus::Completed).await;
-    // Wait until /root/build's TurnResult is persisted on idle root1.
-    wait_until_async("pre-restart TurnResult persisted", || async {
-        root1.items().await.unwrap().iter().any(|i| matches!(
-            i,
-            ConversationItem::AgentMessage(m) if m.kind == AgentMessageKind::TurnResult && m.body == "build-pre-restart"
-        ))
+    // Switch active route on root1 before spawning `ephem_node` & `cred_gap_node` so each inherits
+    // the corresponding `SubagentOrigins` entry (`Ephemeral` vs `CredentialRef::Unavailable`).
+    root1.set_route("ephem_prov".into(), "ephem-model".into()).await.unwrap();
+    ctrl1.spawn_agent("ephem_node", "ephem task".into(), None, ForkTurns::None, None, None, None, "p-ep", &cancel).await.unwrap();
+    let ephem_snap1 = wait_for_status(ctrl1.as_ref(), "/root/ephem_node", AgentStatus::Completed).await;
+    root1.set_route("cred_gap_prov".into(), "cred-gap-model".into()).await.unwrap();
+    ctrl1.spawn_agent("cred_gap_node", "cred gap task".into(), None, ForkTurns::None, None, None, None, "p-cg", &cancel).await.unwrap();
+    let cred_snap1 = wait_for_status(ctrl1.as_ref(), "/root/cred_gap_node", AgentStatus::Completed).await;
+    assert_eq!(creates.load(Ordering::SeqCst), 3);
+    // Wait until all 3 pre-restart TurnResults are persisted on idle root1.
+    wait_until_async("pre-restart TurnResults persisted", || async {
+        let items = root1.items().await.unwrap();
+        ["build-pre-restart", "ephem-pre-restart", "cred-gap-pre-restart"]
+            .iter()
+            .all(|body| {
+                items.iter().any(|i| matches!(
+                    i,
+                    ConversationItem::AgentMessage(m) if m.kind == AgentMessageKind::TurnResult && m.body == *body
+                ))
+            })
     })
     .await;
 
-    // Seed grandchild /root/build/recovery via direct send_agent_message(steer) waking /root/build?
-    // Even simpler: use GatedTreeFixture or run child script that spawns recovery! Let's check:
-    // Here plans[0] only had `completed_with_usage`. Let's check disk records for /root/build & test lazy reload + V1 reject!
     let store = SubagentStore::open(&root_path).unwrap();
-    // Create a grandchild V2 record + usage sidecar + pre-restart interrupted task file cleanly via Store/Chat, OR spawn via child turn.
-    // Even cleaner: spawn a second child /root/build/recovery via a 2nd turn on /root/build? Wait: we only scripted 1 turn on /root/build,
-    // so let's seed a 2nd turn on /root/build or let build spawn recovery in turn 1! Let's check: we can just wake /root/build if needed, OR let's verify!
-    // Wait: let's inspect EVERY file under store.directory() for zero secret leakage!
+    // Inspect EVERY file under store.directory() for zero secret leakage!
     for entry in std::fs::read_dir(store.directory()).unwrap() {
         let path = entry.unwrap().path();
         if path.is_file() {
@@ -4136,15 +4417,40 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
     let snaps2 = ctrl2.snapshots().await.unwrap();
     let b2 = snaps2.iter().find(|s| s.canonical_path == "/root/build").unwrap();
     let g2 = snaps2.iter().find(|s| s.canonical_path == "/root/build/recovery").unwrap();
+    let ep2 = snaps2.iter().find(|s| s.canonical_path == "/root/ephem_node").unwrap();
+    let cg2 = snaps2.iter().find(|s| s.canonical_path == "/root/cred_gap_node").unwrap();
     assert_eq!(b2.session_id, build_snap1.session_id);
     assert_eq!(g2.session_id, gc_sid);
+    assert_eq!(ep2.session_id, ephem_snap1.session_id);
+    assert_eq!(cg2.session_id, cred_snap1.session_id);
     assert!(!b2.resident && b2.resumable && b2.status == AgentStatus::Completed);
     assert!(!g2.resident && g2.resumable && g2.status == AgentStatus::Interrupted);
+    assert!(!ep2.resident && !ep2.resumable && ep2.reload_failure.as_deref() == Some("ephemeral_config"));
+    assert!(!cg2.resident && !cg2.resumable && cg2.reload_failure.as_deref() == Some("credential_missing"));
     assert!(root2.list_tree_tasks().await.unwrap().is_empty(), "no pre-restart PIDs re-adopted");
 
     // Old pre-restart TurnResult is NOT broadcast as new wait_agent activity!
     let wait_reopen = ctrl2.wait_agent(50, &cancel).await.unwrap();
     assert!(wait_reopen.timed_out, "old pre-restart TurnResult must not replay as new wait activity");
+
+    // Explicit `EphemeralConfig` & `CredentialMissing` reload failures reject sends cleanly without spawning actors or waking root!
+    let ep_err = ctrl2
+        .send_agent_message("/root/ephem_node", "try ephem".into(), AgentMessageMode::Steer, None, "s-ep-err", &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&ep_err, SubagentError::NotResumable(msg) if msg.contains("ephemeral_config")),
+        "expected EphemeralConfig NotResumable error: {ep_err:?}"
+    );
+    let cg_err = ctrl2
+        .send_agent_message("/root/cred_gap_node", "try cred gap".into(), AgentMessageMode::Steer, None, "s-cg-err", &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&cg_err, SubagentError::NotResumable(msg) if msg.contains("credential_missing")),
+        "expected CredentialMissing NotResumable error: {cg_err:?}"
+    );
+    assert_eq!(creates2.load(Ordering::SeqCst), 0);
 
     // NameConflict still applies to persisted unloaded path `/root/build` (stable identity!).
     assert!(matches!(
@@ -4170,6 +4476,44 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
     let rec_reqs = reopened_probes.lock().unwrap()[0].captured_requests();
     assert!(rec_reqs[0].items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "NOTE_BEFORE_LAZY_LOAD")));
     assert!(rec_reqs[0].items.iter().any(|i| matches!(i, ConversationItem::AgentMessage(m) if m.body == "STEER_LAZY_LOAD")));
+
+    // Explicit runtime `SourceMissing` on lazy reload: delete `origin_file` before sending to `/root/build`!
+    std::fs::remove_file(&origin_file).unwrap();
+    let src_err = ctrl2
+        .send_agent_message("/root/build", "try deleted origin".into(), AgentMessageMode::Steer, None, "s-src-miss", &cancel)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&src_err, SubagentError::NotResumable(msg) if msg.contains("source_missing")),
+        "expected SourceMissing NotResumable error: {src_err:?}"
+    );
+    let b2_failed = snap_by_path(ctrl2.as_ref(), "/root/build").await;
+    assert!(!b2_failed.resident && !b2_failed.resumable);
+    assert_eq!(b2_failed.reload_failure.as_deref(), Some("source_missing"));
+    assert_eq!(creates2.load(Ordering::SeqCst), 1, "reload failures must not spawn child actors");
+    assert_eq!(root_probe2.submits.load(Ordering::SeqCst), 0, "reload failures must not wake root");
+
+    // Spec §7: Persisted JSONL history of all non-resumable nodes remains readable!
+    for (snap_ref, expected_text) in [
+        (&b2_failed, "build-pre-restart"),
+        (ep2, "ephem-pre-restart"),
+        (cg2, "cred-gap-pre-restart"),
+    ] {
+        let hist_items = ChatStateHandle::load(
+            PathBuf::from(snap_ref.session_path.clone().unwrap()),
+            "sys".into(),
+        )
+        .await
+        .unwrap()
+        .items()
+        .await
+        .unwrap();
+        assert!(
+            hist_items.iter().any(|i| matches!(i, ConversationItem::Assistant(a) if a.content == expected_text)),
+            "persisted history for {} must remain readable: {hist_items:?}",
+            snap_ref.canonical_path
+        );
+    }
 
     root2.shutdown().await.unwrap();
 
@@ -4422,13 +4766,15 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
 
     // Check three wire adapters on /root's items + verify JSONL schema v4 & zero duplicate message_ids on reopen!
     let root_items_after_compact = f.root_handle.items().await.unwrap();
-    let msg_ids: Vec<_> = root_items_after_compact
+    let agent_msgs: Vec<_> = root_items_after_compact
         .iter()
         .filter_map(|i| match i {
-            ConversationItem::AgentMessage(m) => Some(m.message_id.as_str()),
+            ConversationItem::AgentMessage(m) => Some(m),
             _ => None,
         })
         .collect();
+    assert!(!agent_msgs.is_empty(), "post-compact transcript must retain AgentMessage items");
+    let msg_ids: Vec<_> = agent_msgs.iter().map(|m| m.message_id.as_str()).collect();
     let unique_ids: BTreeSet<_> = msg_ids.iter().copied().collect();
     assert_eq!(msg_ids.len(), unique_ids.len(), "no duplicate AgentMessage rows: {msg_ids:?}");
 
@@ -4437,19 +4783,74 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
         root_items_after_compact.clone(),
         vec![],
     );
-    let _cc = encode_chat_completions(&req).unwrap();
-    let _anth = encode_messages(&ConversationRequest::new(
+    let cc = encode_chat_completions(&req).unwrap();
+    let anth = encode_messages(&ConversationRequest::new(
         ProviderScope::new(ApiBackend::Messages, "p", "m"),
         root_items_after_compact.clone(),
         vec![],
     ))
     .unwrap();
-    let _resp = encode_responses(&ConversationRequest::new(
+    let resp = encode_responses(&ConversationRequest::new(
         ProviderScope::new(ApiBackend::Responses, "p", "m"),
         root_items_after_compact.clone(),
         vec![],
     ))
     .unwrap();
+
+    fn collect_json_strings(val: &Value, out: &mut Vec<String>) {
+        match val {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_json_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    collect_json_strings(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn assert_wire_encodes_agent_msgs(backend: &str, container: &Value, msgs: &[&AgentMessageItem]) {
+        let mut texts = Vec::new();
+        collect_json_strings(container, &mut texts);
+        assert!(!texts.is_empty(), "{backend} encoded payload must not be empty");
+        for msg in msgs {
+            let needle = format!("message_id=\"{}\"", msg.message_id);
+            let container_text = texts
+                .iter()
+                .find(|t| t.contains(&needle))
+                .unwrap_or_else(|| panic!("{backend} missing {needle} in {texts:?}"));
+            let idx = container_text.find(&needle).unwrap();
+            let start = container_text[..idx]
+                .rfind("<agent_message ")
+                .unwrap_or_else(|| panic!("{backend} missing <agent_message start for {needle}"));
+            let rel_end = container_text[idx..]
+                .find("</agent_message>")
+                .unwrap_or_else(|| panic!("{backend} missing </agent_message> end for {needle}"));
+            let frag = &container_text[start..idx + rel_end + "</agent_message>".len()];
+            let kind_str = match msg.kind {
+                AgentMessageKind::Message => "message",
+                AgentMessageKind::Followup => "followup",
+                AgentMessageKind::TurnResult => "turn_result",
+            };
+            assert!(frag.contains(&format!("from=\"{}\"", msg.sender_path)), "{backend}: {frag}");
+            assert!(frag.contains(&format!("to=\"{}\"", msg.recipient_path)), "{backend}: {frag}");
+            assert!(frag.contains(&format!("kind=\"{kind_str}\"")), "{backend}: {frag}");
+            if let Some(tid) = &msg.turn_id {
+                assert!(frag.contains(&format!("turn_id=\"{tid}\"")), "{backend}: {frag}");
+            }
+            let (_, payload) = frag.split_once(">\n").unwrap();
+            let encoded_body = payload.strip_suffix("\n</agent_message>").unwrap();
+            assert_eq!(serde_json::from_str::<String>(encoded_body).unwrap(), msg.body, "{backend}");
+        }
+    }
+
+    assert_wire_encodes_agent_msgs("chat_completions", &cc["messages"], &agent_msgs);
+    assert_wire_encodes_agent_msgs("messages", &anth["messages"], &agent_msgs);
+    assert_wire_encodes_agent_msgs("responses", &resp["input"], &agent_msgs);
 
     let header_line = std::fs::read_to_string(&f.root_path).unwrap();
     let first_line = header_line.lines().next().unwrap();

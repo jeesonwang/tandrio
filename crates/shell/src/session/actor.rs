@@ -845,6 +845,10 @@ impl SessionActor {
             TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. }
         ) {
             self.flush_pending_task_notices_before_user_turn().await;
+        } else if matches!(request, TurnRequest::AgentWake { .. }) {
+            // Pull completed background task events into `self.coordinator` before
+            // the `AgentWake` turn worker flushes pending notices into chat.
+            self.drain_task_events();
         }
         self.start_turn_input(
             prompt_id,
@@ -990,35 +994,13 @@ impl SessionActor {
         self.drain_task_events();
         self.max_turns_exhausted = false;
         self.coordinator.lock().unwrap().set_auto_wake_suppressed(false);
-        if !self.coordinator.lock().unwrap().has_pending_delivery() {
-            return;
-        }
-        let reservation = self.coordinator.lock().unwrap().reserve_next_batch(
-            super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
-            super::tasks::DEFAULT_MAX_NOTICE_BYTES,
-        );
-        let Some((draft, task_ids)) = reservation else {
-            return;
-        };
-        let delivery_id = draft.delivery_id.clone();
-        match self.turn_ctx.chat.append_background_task_notice(draft).await {
-            Ok(receipt) => {
-                let anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
-                self.coordinator.lock().unwrap().commit_batch_delivered(
-                    &task_ids,
-                    &delivery_id,
-                    receipt.notice_seq,
-                    anchor,
-                    &self.turn_ctx.bridge.tasks,
-                );
-            }
-            Err(err) => {
-                self.coordinator.lock().unwrap().rollback_reservation(&task_ids, &delivery_id);
-                let _ = self.turn_ctx.events.send(SessionEvent::Error {
-                    message: format!("failed to append background task notice: {err}"),
-                });
-            }
-        }
+        flush_pending_task_notices(
+            &self.coordinator,
+            &self.turn_ctx.chat,
+            &self.turn_ctx.bridge.tasks,
+            &self.turn_ctx.events,
+        )
+        .await;
     }
 
     async fn maybe_trigger_synthetic_wake(&mut self) {
@@ -1541,6 +1523,7 @@ impl SessionActor {
         }
         self.flush_pending_skills_reload();
         if let Some(next) = chained_next {
+            self.drain_task_events();
             let (dummy_tx, _) = oneshot::channel();
             let turn_id = next.turn_id.clone();
             self.start_turn_input(
@@ -1782,6 +1765,7 @@ impl SessionActor {
             && self.queued.is_empty()
             && self.queue_edit_hold.is_none()
         {
+            self.drain_task_events();
             if self.start_turn_input(
                 turn_id,
                 TurnStart {
@@ -4326,6 +4310,48 @@ fn first_line_truncated(text: &str, max_chars: usize) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or("");
     line.chars().take(max_chars).collect()
+}
+
+/// Reserve and append at most one pending background-task notice batch to `chat`
+/// before sampling the next non-background-wake turn (`Prompt`, `Skill`, or `AgentWake`).
+pub(crate) async fn flush_pending_task_notices(
+    coordinator: &Mutex<super::tasks::SessionTaskCoordinator>,
+    chat: &chat::ChatStateHandle,
+    tasks: &tools::TaskRegistry,
+    events: &super::SessionEventSender,
+) {
+    if !coordinator.lock().unwrap().has_pending_delivery() {
+        return;
+    }
+    let reservation = coordinator.lock().unwrap().reserve_next_batch(
+        super::tasks::DEFAULT_MAX_NOTICE_ENTRIES,
+        super::tasks::DEFAULT_MAX_NOTICE_BYTES,
+    );
+    let Some((draft, task_ids)) = reservation else {
+        return;
+    };
+    let delivery_id = draft.delivery_id.clone();
+    match chat.append_background_task_notice(draft).await {
+        Ok(receipt) => {
+            let anchor = coordinator.lock().unwrap().last_committed_prompt_index();
+            coordinator.lock().unwrap().commit_batch_delivered(
+                &task_ids,
+                &delivery_id,
+                receipt.notice_seq,
+                anchor,
+                tasks,
+            );
+        }
+        Err(err) => {
+            coordinator
+                .lock()
+                .unwrap()
+                .rollback_reservation(&task_ids, &delivery_id);
+            let _ = events.send(SessionEvent::Error {
+                message: format!("failed to append background task notice: {err}"),
+            });
+        }
+    }
 }
 
 impl Drop for SessionActor {

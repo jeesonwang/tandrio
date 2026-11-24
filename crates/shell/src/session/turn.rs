@@ -1414,6 +1414,13 @@ pub(crate) fn spawn_turn_supervisor(
                         Err(error) => return persistence_outcome(&ctx.events, error),
                     }
                 }
+                super::actor::flush_pending_task_notices(
+                    &ctx.tasks_coordinator,
+                    &ctx.chat,
+                    &ctx.bridge.tasks,
+                    &ctx.events,
+                )
+                .await;
                 PreparedTurnInput {
                     persisted_prompt_index: None,
                     content: String::new(),
