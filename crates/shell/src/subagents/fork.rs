@@ -1,0 +1,1513 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use agent::{Agent, AgentBuilder, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog};
+use protocol::{
+    AgentMessageItem, AgentMessageKind, ApiBackend, ConversationItem, ConversationRequest,
+    ImageRef, ReasoningRequest, ThinkingLevel, ToolSpec, TurnAbortedItem,
+};
+use sampler::estimate_request_token_budget;
+use tools::{FileOpLock, ForkTurns, SessionPolicy, SubagentError, ToolBridge, ToolScope};
+
+use super::config::{
+    default_child_role, ChildSessionConfig, PersistedChildConfig, PersistedRouteSettings,
+    PersistedSessionPolicy,
+};
+use crate::session::RouteSnapshot;
+
+const DRY_RUN_TINY_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreflightBudgetReport {
+    pub skeleton_tokens: u64,
+    pub full_tokens: u64,
+    pub exceeds_full_window: bool,
+}
+
+pub fn resolve_role(
+    catalog: &RoleCatalog,
+    agent_type: Option<&str>,
+) -> Result<AgentRole, SubagentError> {
+    match agent_type {
+        None => Ok(catalog
+            .get("default")
+            .cloned()
+            .unwrap_or_else(default_child_role)),
+        Some(name) => catalog
+            .get(name)
+            .cloned()
+            .ok_or_else(|| SubagentError::InvalidArguments(format!("unknown agent_type '{name}'"))),
+    }
+}
+
+pub fn resolve_child_tool_scope(parent_scope: &ToolScope, role: &AgentRole) -> ToolScope {
+    parent_scope.intersect(&role.tool_scope())
+}
+
+pub fn resolve_can_background_bash(
+    parent_can_background_bash: bool,
+    role: &AgentRole,
+    effective_scope: &ToolScope,
+) -> bool {
+    parent_can_background_bash && role.can_background_bash && effective_scope.allows("bash")
+}
+
+pub fn tighten_scope_for_background_bash(
+    scope: ToolScope,
+    can_background_bash: bool,
+) -> ToolScope {
+    if can_background_bash {
+        scope
+    } else {
+        scope.intersect(&ToolScope::Exclude(BTreeSet::from([
+            "get_task_output".to_string(),
+            "kill_task".to_string(),
+        ])))
+    }
+}
+
+pub fn tighten_session_policy(saved: &SessionPolicy, live_root: &SessionPolicy) -> SessionPolicy {
+    saved.tighten_with(live_root)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_child_route_and_effort(
+    parent_route: &RouteSnapshot,
+    parent_thinking: Option<ThinkingLevel>,
+    routes: &[RouteSnapshot],
+    role: &AgentRole,
+    fork_turns: ForkTurns,
+    explicit_model: Option<&str>,
+    explicit_reasoning_effort: Option<&str>,
+    default_thinking_level: ThinkingLevel,
+) -> Result<(RouteSnapshot, Option<ThinkingLevel>), SubagentError> {
+    let selected_route = match explicit_model {
+        Some(token) => find_route_by_token(routes, parent_route, token)?,
+        None => match fork_turns {
+            ForkTurns::All => parent_route.clone(),
+            ForkTurns::None => match role.default_model.as_deref() {
+                Some(role_model) => find_route_by_token(routes, parent_route, role_model)?,
+                None => parent_route.clone(),
+            },
+        },
+    };
+
+    if let Some(raw_effort) = explicit_reasoning_effort {
+        let trimmed = raw_effort.trim();
+        let level = ThinkingLevel::parse(trimmed).ok_or_else(|| {
+            SubagentError::InvalidArguments(format!("unknown reasoning_effort '{raw_effort}'"))
+        })?;
+        if !selected_route.reasoning {
+            return Err(SubagentError::InvalidArguments(format!(
+                "model '{}' does not support reasoning_effort",
+                selected_route.model_id
+            )));
+        }
+        if !selected_route.thinking_map.contains_key(&level) {
+            return Err(SubagentError::InvalidArguments(format!(
+                "reasoning_effort '{}' is not supported by model '{}'",
+                level.as_str(),
+                selected_route.model_id
+            )));
+        }
+        return Ok((selected_route, Some(level)));
+    }
+
+    if !selected_route.reasoning {
+        return Ok((selected_route, None));
+    }
+
+    let available: Vec<ThinkingLevel> = ThinkingLevel::ORDER
+        .iter()
+        .copied()
+        .filter(|level| selected_route.thinking_map.contains_key(level))
+        .collect();
+    let switched_route = selected_route.route_name != parent_route.route_name
+        || selected_route.model_id != parent_route.model_id;
+
+    let preferred = match fork_turns {
+        ForkTurns::All => {
+            if switched_route {
+                selected_route
+                    .startup_thinking
+                    .or(parent_thinking)
+                    .unwrap_or(default_thinking_level)
+            } else {
+                parent_thinking
+                    .or(selected_route.startup_thinking)
+                    .unwrap_or(default_thinking_level)
+            }
+        }
+        ForkTurns::None => {
+            if explicit_model.is_some() {
+                selected_route
+                    .startup_thinking
+                    .or(role.default_reasoning_effort)
+                    .or(parent_thinking)
+                    .unwrap_or(default_thinking_level)
+            } else if role.default_model.is_some() {
+                role.default_reasoning_effort
+                    .or(selected_route.startup_thinking)
+                    .or(parent_thinking)
+                    .unwrap_or(default_thinking_level)
+            } else {
+                role.default_reasoning_effort
+                    .or(parent_thinking)
+                    .or(selected_route.startup_thinking)
+                    .unwrap_or(default_thinking_level)
+            }
+        }
+    };
+
+    let resolved = protocol::clamp_thinking_level(preferred, &available);
+    Ok((selected_route, resolved))
+}
+
+fn find_route_by_token(
+    routes: &[RouteSnapshot],
+    parent_route: &RouteSnapshot,
+    raw_token: &str,
+) -> Result<RouteSnapshot, SubagentError> {
+    let token = raw_token.trim();
+    if token.is_empty() {
+        return Err(SubagentError::InvalidArguments(
+            "model must not be empty".to_string(),
+        ));
+    }
+
+    let fallback = [parent_route.clone()];
+    let candidates: &[RouteSnapshot] = if routes.is_empty() { &fallback } else { routes };
+
+    if let Some(route) = candidates.iter().find(|r| {
+        !r.route_name.is_empty() && format!("{}/{}", r.route_name, r.model_id) == token
+    }) {
+        return Ok(route.clone());
+    }
+
+    let by_model: Vec<&RouteSnapshot> = candidates
+        .iter()
+        .filter(|r| r.model_id == token)
+        .collect();
+    if by_model.len() == 1 {
+        return Ok(by_model[0].clone());
+    }
+    if by_model.len() > 1 {
+        if let Some(same_provider) = by_model
+            .iter()
+            .find(|r| r.route_name == parent_route.route_name)
+        {
+            return Ok((*same_provider).clone());
+        }
+        return Err(SubagentError::InvalidArguments(format!(
+            "ambiguous model '{token}'; specify provider/model"
+        )));
+    }
+
+    let by_route_name: Vec<&RouteSnapshot> = candidates
+        .iter()
+        .filter(|r| !r.route_name.is_empty() && r.route_name == token)
+        .collect();
+    if by_route_name.len() == 1 {
+        return Ok(by_route_name[0].clone());
+    }
+
+    Err(SubagentError::InvalidArguments(format!(
+        "unknown model '{token}'"
+    )))
+}
+
+pub fn available_model_options(
+    routes: &[RouteSnapshot],
+    fallback_route: &RouteSnapshot,
+) -> Vec<ModelOptionInfo> {
+    let fallback = [fallback_route.clone()];
+    let source: &[RouteSnapshot] = if routes.is_empty() { &fallback } else { routes };
+    let mut model_counts: HashMap<&str, usize> = HashMap::with_capacity(source.len());
+    for route in source {
+        *model_counts.entry(route.model_id.as_str()).or_insert(0) += 1;
+    }
+    source
+        .iter()
+        .map(|route| {
+            let count = model_counts
+                .get(route.model_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            let token = if count > 1 && !route.route_name.is_empty() {
+                format!("{}/{}", route.route_name, route.model_id)
+            } else {
+                route.model_id.clone()
+            };
+            let reasoning_efforts = if route.reasoning {
+                ThinkingLevel::ORDER
+                    .iter()
+                    .copied()
+                    .filter(|level| route.thinking_map.contains_key(level))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            ModelOptionInfo {
+                token,
+                reasoning_efforts,
+            }
+        })
+        .collect()
+}
+
+pub fn build_child_capabilities(
+    config: &ChildSessionConfig,
+    agent_path: &str,
+    bridge: &ToolBridge,
+    role_catalog: &RoleCatalog,
+) -> AgentCapabilities {
+    let registered_tools: BTreeSet<String> = bridge
+        .tool_definitions()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    let can_background_bash = config.can_background_bash
+        && bridge.can_background_bash()
+        && registered_tools.contains("bash");
+    AgentCapabilities {
+        self_path: agent_path.to_string(),
+        role_name: config.role.name.clone(),
+        role_instructions: config.role.instructions.clone(),
+        registered_tools,
+        can_background_bash,
+        max_resident_subagents: config.reload_spec.max_resident_subagents,
+        wait_bounds: config.reload_spec.wait_bounds,
+        available_roles: role_catalog.roles().into_iter().cloned().collect(),
+        available_models: available_model_options(&config.routes, &config.route),
+    }
+}
+
+pub(crate) fn build_child_config_for_spawn(
+    parent_config: &ChildSessionConfig,
+    role: AgentRole,
+    fork_turns: ForkTurns,
+    route: RouteSnapshot,
+    thinking_level: Option<ThinkingLevel>,
+    live_root_policy: Option<&Arc<std::sync::RwLock<SessionPolicy>>>,
+) -> ChildSessionConfig {
+    let base_scope = resolve_child_tool_scope(&parent_config.effective_tool_scope, &role);
+    let can_background_bash =
+        resolve_can_background_bash(parent_config.can_background_bash, &role, &base_scope);
+    let effective_tool_scope =
+        tighten_scope_for_background_bash(base_scope, can_background_bash);
+    let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
+        .iter()
+        .any(|name| effective_tool_scope.allows(name));
+    let can_delegate = role.can_delegate && coord_allowed;
+
+    let policy = match live_root_policy {
+        Some(live) => tighten_session_policy(
+            &parent_config.policy,
+            &live.read().unwrap_or_else(|poisoned| poisoned.into_inner()),
+        ),
+        None => parent_config.policy.clone(),
+    };
+
+    let mut reload_spec: PersistedChildConfig = parent_config.reload_spec.clone();
+    reload_spec.version = 2;
+    reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
+    reload_spec.route = PersistedRouteSettings::from_route(&route, thinking_level);
+    if route.route_name != parent_config.route.route_name
+        || route.model_id != parent_config.route.model_id
+    {
+        reload_spec.provider.selector = route.model_id.clone();
+    }
+    reload_spec.role_name = role.name.clone();
+    reload_spec.role_instructions = role.instructions.clone();
+    reload_spec.effective_tool_scope = effective_tool_scope.clone();
+    reload_spec.can_delegate = can_delegate;
+    reload_spec.can_background_bash = can_background_bash;
+    reload_spec.fork_turns = fork_turns;
+
+    ChildSessionConfig {
+        cwd: parent_config.cwd.clone(),
+        definition: parent_config.definition.clone(),
+        route,
+        routes: parent_config.routes.clone(),
+        thinking_level,
+        policy,
+        mcp_servers: parent_config.mcp_servers.clone(),
+        skills: parent_config.skills.clone(),
+        discovery_roots: parent_config.discovery_roots.clone(),
+        auto_compact_threshold_percent: parent_config.auto_compact_threshold_percent,
+        max_turns: parent_config.max_turns,
+        role,
+        effective_tool_scope,
+        can_background_bash,
+        initial_items: None,
+        reload_spec,
+    }
+}
+
+pub(crate) fn build_child_tool_bridge_and_agent(
+    config: &ChildSessionConfig,
+    file_op_lock: FileOpLock,
+    agent_path: &str,
+    role_catalog: &RoleCatalog,
+    child_control_slot: Option<Arc<dyn tools::AgentControl>>,
+) -> (Agent, Arc<ToolBridge>) {
+    let mut bridge = ToolBridge::mvp()
+        .with_file_op_lock(file_op_lock)
+        .with_can_background_bash(config.can_background_bash)
+        .with_tool_scope(config.effective_tool_scope.clone());
+    let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
+        .iter()
+        .any(|name| config.effective_tool_scope.allows(name));
+    if config.reload_spec.can_delegate && coord_allowed {
+        if let Some(slot) = child_control_slot {
+            bridge.register_agents(slot, config.reload_spec.wait_bounds);
+        }
+    }
+    let bridge = Arc::new(bridge);
+    let caps = build_child_capabilities(config, agent_path, &bridge, role_catalog);
+    let agent = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
+        .tools(Arc::clone(&bridge))
+        .with_capabilities(caps)
+        .build();
+    (agent, bridge)
+}
+
+/// Builds a preview `ToolBridge` + `Agent` to compute the child's exact system prompt,
+/// `<environment_context>`, and `ToolSpec` definitions before `spawn_forked`.
+pub(crate) fn preview_child_agent_surface(
+    config: &ChildSessionConfig,
+    agent_path: &str,
+    role_catalog: &RoleCatalog,
+    child_control_slot: Option<Arc<dyn tools::AgentControl>>,
+) -> (String, String, Vec<ToolSpec>) {
+    let slot = child_control_slot
+        .unwrap_or_else(|| Arc::new(NoopPreviewAgentControl) as Arc<dyn tools::AgentControl>);
+    let (agent, bridge) = build_child_tool_bridge_and_agent(
+        config,
+        FileOpLock::new(),
+        agent_path,
+        role_catalog,
+        Some(slot),
+    );
+    let tool_defs = bridge.tool_definitions();
+    (agent.system_prompt, agent.environment_context, tool_defs)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_child_initial_items(
+    child_system_prompt: String,
+    child_env_context: String,
+    agent_path: &str,
+    child_session_id: &str,
+    role_name: &str,
+    initial_task: &str,
+    fork_turns: ForkTurns,
+    parent_items: &[ConversationItem],
+    parent_is_mid_turn: bool,
+) -> Result<Vec<ConversationItem>, SubagentError> {
+    let mut items = vec![
+        ConversationItem::system(child_system_prompt),
+        ConversationItem::user(child_env_context),
+    ];
+
+    if fork_turns == ForkTurns::None {
+        return Ok(items);
+    }
+
+    let boundary = agent::render_fork_boundary_message(
+        agent_path,
+        child_session_id,
+        role_name,
+        initial_task,
+    );
+    items.push(ConversationItem::system_reminder(boundary));
+
+    for item in parent_items {
+        match item {
+            ConversationItem::System(_)
+            | ConversationItem::SessionMeta(_)
+            | ConversationItem::Route(_) => continue,
+            ConversationItem::User(_) if item.is_environment_context() => continue,
+            ConversationItem::User(user) => {
+                let mut cloned = user.clone();
+                cloned.prompt_index = None;
+                items.push(ConversationItem::User(cloned));
+            }
+            other => items.push(other.clone()),
+        }
+    }
+
+    if parent_is_mid_turn {
+        items.push(ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".to_string(),
+        }));
+    }
+
+    Ok(items)
+}
+
+pub fn copy_inherited_images_nofollow(
+    items: &mut [ConversationItem],
+    parent_session_path: &Path,
+    child_images_dir: &Path,
+) -> Result<(), SubagentError> {
+    let has_path_images = items.iter().any(|item| match item {
+        ConversationItem::User(user) => user
+            .images
+            .iter()
+            .any(|img| matches!(img, ImageRef::Path { .. })),
+        ConversationItem::ToolResult(tool) => tool
+            .images
+            .iter()
+            .any(|img| matches!(img, ImageRef::Path { .. })),
+        _ => false,
+    });
+    if !has_path_images {
+        return Ok(());
+    }
+
+    ensure_private_real_dir(child_images_dir)?;
+
+    let mut copied: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+
+    for item in items {
+        let images = match item {
+            ConversationItem::User(user) => &mut user.images,
+            ConversationItem::ToolResult(tool) => &mut tool.images,
+            _ => continue,
+        };
+        for image in images.iter_mut() {
+            let ImageRef::Path { path } = image else {
+                continue;
+            };
+            let src = resolve_source_image_path(Path::new(path.as_str()), parent_session_path);
+            let dst = if let Some(existing) = copied.get(&src) {
+                existing.clone()
+            } else {
+                let file_name = src
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+                    .ok_or_else(|| {
+                        SubagentError::Persistence("invalid inherited image file name".into())
+                    })?;
+                let target_name = allocate_unique_filename(file_name, &mut used_names);
+                let dst = child_images_dir.join(target_name);
+                copy_image_file_nofollow(&src, &dst)?;
+                copied.insert(src, dst.clone());
+                dst
+            };
+            *path = dst.to_string_lossy().into_owned();
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_source_image_path(src: &Path, parent_session_path: &Path) -> PathBuf {
+    if src.is_absolute() {
+        src.to_path_buf()
+    } else if let Some(parent) = parent_session_path.parent() {
+        parent.join(src)
+    } else {
+        src.to_path_buf()
+    }
+}
+
+fn allocate_unique_filename(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut counter = 1usize;
+    loop {
+        let candidate = format!("{counter}-{base}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn ensure_private_real_dir(dir: &Path) -> Result<(), SubagentError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SubagentError::Persistence(format!(
+                    "image directory is a symlink or not a directory: {}",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(dir)
+                    .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir(dir).map_err(|e| SubagentError::Persistence(e.to_string()))?;
+            }
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|e| SubagentError::Persistence(e.to_string()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(SubagentError::Persistence(format!(
+                    "image directory is a symlink or not a directory: {}",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(SubagentError::Persistence(err.to_string())),
+    }
+}
+
+fn copy_image_file_nofollow(src: &Path, dst: &Path) -> Result<(), SubagentError> {
+    let common = common_lexical_ancestor(src, dst);
+    if let Some(root) = common.filter(|path| has_normal_component(path)) {
+        return tools::copy_nofollow(&root, src, dst)
+            .map_err(|err| SubagentError::Persistence(err.to_string()));
+    }
+
+    // Fallback when `src` and `dst` live under separate filesystem roots (e.g. `/tmp` vs `/var` on macOS).
+    let src_parent = src
+        .parent()
+        .ok_or_else(|| SubagentError::Persistence("inherited image has no parent dir".into()))?;
+    let parent_meta = std::fs::symlink_metadata(src_parent)
+        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(SubagentError::Persistence(format!(
+            "inherited image parent directory is a symlink or not a directory: {}",
+            src_parent.display()
+        )));
+    }
+    let dst_parent = dst
+        .parent()
+        .ok_or_else(|| SubagentError::Persistence("destination image has no parent dir".into()))?;
+    let mut file = match tools::open_snapshot_nofollow(src_parent, src)
+        .map_err(|err| SubagentError::Persistence(err.to_string()))?
+    {
+        tools::SnapshotOpen::File(file) => file,
+        tools::SnapshotOpen::Absent => {
+            return Err(SubagentError::Persistence(format!(
+                "inherited image not found: {}",
+                src.display()
+            )));
+        }
+        tools::SnapshotOpen::Unsupported(reason) => {
+            return Err(SubagentError::Persistence(format!(
+                "inherited image rejected ({reason}): {}",
+                src.display()
+            )));
+        }
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)
+        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
+    tools::write_nofollow_with_mode(dst_parent, dst, &bytes, Some(0o600))
+        .map_err(|err| SubagentError::Persistence(err.to_string()))
+}
+
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    if !path.is_absolute() {
+                        out.push(component);
+                    }
+                } else {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn common_lexical_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {
+    let a_norm = normalize_path_lexically(a);
+    let b_norm = normalize_path_lexically(b);
+    let mut common = PathBuf::new();
+    for (ca, cb) in a_norm.components().zip(b_norm.components()) {
+        if ca == cb {
+            common.push(ca.as_os_str());
+        } else {
+            break;
+        }
+    }
+    if common.as_os_str().is_empty() {
+        None
+    } else {
+        Some(common)
+    }
+}
+
+fn has_normal_component(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::Normal(_)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_child_request(
+    initial_items: &[ConversationItem],
+    fork_turns: ForkTurns,
+    route: &RouteSnapshot,
+    thinking_level: Option<ThinkingLevel>,
+    tool_defs: &[ToolSpec],
+    agent_path: &str,
+    child_session_id: &str,
+    parent_session_id: &str,
+    parent_path: &str,
+    initial_task: &str,
+) -> Result<PreflightBudgetReport, SubagentError> {
+    let provider_scope = sampler::derive_provider_scope(
+        route.endpoint.api_backend,
+        None,
+        route.model_id.clone(),
+        &route.endpoint.base_url,
+    )
+    .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
+
+    let followup_placeholder = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: u64::MAX,
+        message_id: "preflight-followup".to_string(),
+        sender_session_id: parent_session_id.to_string(),
+        sender_path: parent_path.to_string(),
+        recipient_session_id: child_session_id.to_string(),
+        recipient_path: agent_path.to_string(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("preflight-turn".to_string()),
+        status: None,
+        body: initial_task.to_string(),
+        truncated: false,
+    });
+
+    // 1. Validate structural encoding of the full staged candidate request.
+    let mut staged_items = initial_items.to_vec();
+    staged_items.push(followup_placeholder.clone());
+    chat::fill_missing_tool_results(&mut staged_items);
+    let filtered_full =
+        protocol::filter_images_for_model(&staged_items, route.endpoint.accepts_images);
+    let full_budget_req = ConversationRequest::new(
+        provider_scope.clone(),
+        filtered_full.items.clone(),
+        tool_defs.to_vec(),
+    );
+    let full_tokens = estimate_request_token_budget(&full_budget_req).input_tokens();
+
+    let mut dry_run_items = filtered_full.items;
+    replace_path_images_with_dry_run_url(&mut dry_run_items);
+    let reasoning = reasoning_request_for_route(route, thinking_level);
+    let dry_run_req = ConversationRequest::new(provider_scope.clone(), dry_run_items, tool_defs.to_vec())
+        .with_reasoning(reasoning);
+    dry_run_encode(route, &dry_run_req)?;
+
+    // 2. Validate that the minimum non-compactable skeleton fits within the child's context_window.
+    let min_envelope_len = match fork_turns {
+        ForkTurns::None => 2,
+        ForkTurns::All => 3,
+    };
+    if initial_items.len() < min_envelope_len {
+        return Err(SubagentError::InvalidArguments(
+            "child initial items missing required system/environment envelope".into(),
+        ));
+    }
+    let mut skeleton_items = initial_items[..min_envelope_len].to_vec();
+    skeleton_items.push(followup_placeholder);
+    let filtered_skeleton =
+        protocol::filter_images_for_model(&skeleton_items, route.endpoint.accepts_images);
+    let skeleton_req =
+        ConversationRequest::new(provider_scope, filtered_skeleton.items, tool_defs.to_vec());
+    let skeleton_tokens = estimate_request_token_budget(&skeleton_req).input_tokens();
+
+    let window = route.endpoint.context_window;
+    if window > 0 && skeleton_tokens > window {
+        return Err(SubagentError::InvalidArguments(format!(
+            "child minimum context skeleton ({skeleton_tokens} tokens) exceeds model '{}' context_window ({window})",
+            route.model_id
+        )));
+    }
+
+    Ok(PreflightBudgetReport {
+        skeleton_tokens,
+        full_tokens,
+        exceeds_full_window: window > 0 && full_tokens > window,
+    })
+}
+
+fn replace_path_images_with_dry_run_url(items: &mut [ConversationItem]) {
+    for item in items {
+        let images = match item {
+            ConversationItem::User(user) => &mut user.images,
+            ConversationItem::ToolResult(tool) => &mut tool.images,
+            _ => continue,
+        };
+        for image in images.iter_mut() {
+            if matches!(image, ImageRef::Path { .. }) {
+                *image = ImageRef::Url {
+                    url: DRY_RUN_TINY_PNG_DATA_URL.to_string(),
+                };
+            }
+        }
+    }
+}
+
+fn reasoning_request_for_route(
+    route: &RouteSnapshot,
+    thinking_level: Option<ThinkingLevel>,
+) -> ReasoningRequest {
+    let Some(level) = thinking_level else {
+        return ReasoningRequest::Omit;
+    };
+    let Some(effort) = route.thinking_map.get(&level).cloned() else {
+        return ReasoningRequest::Omit;
+    };
+    match route.endpoint.api_backend {
+        ApiBackend::Messages => {
+            if level == ThinkingLevel::Off {
+                ReasoningRequest::MessagesDisabled
+            } else {
+                ReasoningRequest::MessagesAdaptive { effort }
+            }
+        }
+        ApiBackend::ChatCompletions | ApiBackend::Responses => ReasoningRequest::Effort(effort),
+    }
+}
+
+fn dry_run_encode(
+    route: &RouteSnapshot,
+    req: &ConversationRequest,
+) -> Result<(), SubagentError> {
+    let max_tokens = Some(route.endpoint.max_completion_tokens);
+    let encoded = match route.endpoint.api_backend {
+        ApiBackend::ChatCompletions => {
+            protocol::conversation::chat_completions::encode_chat_completions_with_options(
+                req,
+                max_tokens,
+                route.endpoint.include_stream_options,
+            )
+        }
+        ApiBackend::Responses => {
+            protocol::conversation::responses::encode_responses_with_options(req, max_tokens)
+        }
+        ApiBackend::Messages => {
+            protocol::conversation::messages::encode_messages_with_options(req, max_tokens)
+        }
+    };
+    encoded
+        .map(|_| ())
+        .map_err(|err| SubagentError::InvalidArguments(format!("preflight encode failed: {err}")))
+}
+
+struct NoopPreviewAgentControl;
+
+#[async_trait::async_trait]
+impl tools::AgentControl for NoopPreviewAgentControl {
+    async fn spawn_agent(
+        &self,
+        _task_name: &str,
+        _message: String,
+        _agent_type: Option<&str>,
+        _fork_turns: ForkTurns,
+        _model: Option<&str>,
+        _reasoning_effort: Option<&str>,
+        _caller_turn_id: Option<&str>,
+        _caller_call_id: &str,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSpawnResult, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn send_agent_message(
+        &self,
+        _target: &str,
+        _message: String,
+        _mode: tools::AgentMessageMode,
+        _caller_turn_id: Option<&str>,
+        _caller_call_id: &str,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSendResult, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn interrupt_agent(
+        &self,
+        _target: &str,
+        _caller_turn_id: Option<&str>,
+        _caller_call_id: &str,
+    ) -> Result<tools::AgentInterruptResult, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn list_agents(
+        &self,
+        _path_prefix: Option<&str>,
+    ) -> Result<tools::AgentListResult, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn wait_agent(
+        &self,
+        _timeout_ms: u64,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentWaitResult, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn terminate_agent(
+        &self,
+        _target_path: &str,
+    ) -> Result<tools::TreeCleanupReport, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshotV2>, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    fn has_open_agents(&self) -> bool {
+        false
+    }
+
+    fn read_transcript(&self, _target_path: &str) -> Result<Vec<ConversationItem>, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn list_tree_tasks(&self) -> Result<Vec<tools::TaskRecordSnapshot>, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn read_tree_task_log_page(
+        &self,
+        _owner_session_id: Option<&str>,
+        _task_id: &str,
+        _offset: u64,
+        _length: usize,
+    ) -> Result<tools::TaskLogPage, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+
+    async fn kill_tree_task(
+        &self,
+        _owner_session_id: Option<&str>,
+        _task_id: &str,
+    ) -> Result<tools::KillOutcome, SubagentError> {
+        Err(SubagentError::Runtime("preview control".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use agent::{AgentRole, RoleCatalog};
+    use chat::ChatStateHandle;
+    use protocol::{
+        AgentMessageDraft, AgentMessageItem, AgentMessageKind, ApiBackend, AuthScheme,
+        ConversationItem, ImageRef, RouteItem, SessionMetaItem, ThinkingLevel, ToolCall,
+        ToolSpec, TurnAbortedItem, UserItem,
+    };
+    use sampler::EndpointUpdate;
+    use tools::{
+        BashEnforcement, ForkTurns, PermissionPolicy, PermissionRule, RuleAction, RuleTool,
+        SessionPolicy, SubagentError, ToolScope, V2_AGENT_COORDINATION_TOOLS,
+    };
+
+    use super::*;
+    use crate::session::RouteSnapshot;
+
+    fn test_route(
+        route_name: &str,
+        model_id: &str,
+        backend: ApiBackend,
+        reasoning: bool,
+        startup_thinking: Option<ThinkingLevel>,
+        efforts: &[ThinkingLevel],
+        context_window: u64,
+        accepts_images: bool,
+    ) -> RouteSnapshot {
+        let mut thinking_map = BTreeMap::new();
+        for &lvl in efforts {
+            thinking_map.insert(lvl, lvl.as_str().to_string());
+        }
+        RouteSnapshot {
+            route_name: route_name.to_string(),
+            model_id: model_id.to_string(),
+            endpoint: EndpointUpdate {
+                base_url: "https://test.example/v1".to_string(),
+                api_key: None,
+                api_backend: backend,
+                auth_scheme: AuthScheme::None,
+                headers: Vec::new(),
+                query_params: Vec::new(),
+                model: model_id.to_string(),
+                context_window,
+                max_completion_tokens: 1024,
+                context_window_overridden: false,
+                max_completion_tokens_overridden: false,
+                parallel_tool_calls: None,
+                parallel_tool_calls_overridden: false,
+                model_discovery: false,
+                models_url: None,
+                models_inherit_request_config: false,
+                include_stream_options: false,
+                accepts_images,
+            },
+            parallel_tool_calls: None,
+            reasoning,
+            startup_thinking,
+            thinking_map,
+        }
+    }
+
+    #[tokio::test]
+    async fn fork_all_places_system_reminder_boundary_retains_unclosed_calls_strips_meta_route_prompt_index_and_copies_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_jsonl = dir.path().join("parent-1.jsonl");
+        let parent_img_dir = chat::image_dir_for(&parent_jsonl);
+        std::fs::create_dir_all(&parent_img_dir).unwrap();
+        let img1_path = parent_img_dir.join("img1.png");
+        let tiny_png: [u8; 69] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        std::fs::write(&img1_path, &tiny_png).unwrap();
+
+        let sub_dir = dir.path().join("subagents").join("parent-1");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let child_id = "0193a2b4-1234-7000-8000-000000000099";
+        let child_jsonl = sub_dir.join(format!("{child_id}.jsonl"));
+        let child_img_dir = chat::image_dir_for(&child_jsonl);
+
+        let parent_items = vec![
+            ConversationItem::system("PARENT-SYSTEM"),
+            ConversationItem::user("<environment_context>\nparent-env\n</environment_context>"),
+            ConversationItem::SessionMeta(SessionMetaItem {
+                title: Some("parent-title".to_string()),
+                manual: false,
+            }),
+            ConversationItem::Route(RouteItem {
+                provider: "openai".to_string(),
+                model: "gpt-5".to_string(),
+                thinking: Some(ThinkingLevel::High),
+            }),
+            ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 7,
+                message_id: "prior-msg-1".to_string(),
+                sender_session_id: "other".to_string(),
+                sender_path: "/root/other".to_string(),
+                recipient_session_id: "parent-1".to_string(),
+                recipient_path: "/root".to_string(),
+                kind: AgentMessageKind::Message,
+                turn_id: None,
+                status: None,
+                body: "prior note".to_string(),
+                truncated: false,
+            }),
+            ConversationItem::User(UserItem {
+                content: "inspect this image".to_string(),
+                images: vec![ImageRef::path(img1_path.to_string_lossy().into_owned())],
+                prompt_index: Some(1),
+                skill_invocation: None,
+                created_at: None,
+                interjection: false,
+            }),
+            ConversationItem::assistant(
+                "",
+                vec![
+                    ToolCall {
+                        id: "c_read".to_string(),
+                        name: "read_file".to_string(),
+                        arguments: "{\"path\":\"README.md\"}".to_string(),
+                    },
+                    ToolCall {
+                        id: "c_spawn".to_string(),
+                        name: "spawn_agent".to_string(),
+                        arguments: "{\"task_name\":\"build\",\"message\":\"go\"}".to_string(),
+                    },
+                ],
+            ),
+        ];
+
+        let mut initial_items = build_child_initial_items(
+            "CHILD-SYSTEM".to_string(),
+            "<environment_context>\nchild-env\n</environment_context>".to_string(),
+            "/root/build",
+            child_id,
+            "worker",
+            "investigate failure",
+            ForkTurns::All,
+            &parent_items,
+            true,
+        )
+        .unwrap();
+
+        copy_inherited_images_nofollow(&mut initial_items, &parent_jsonl, &child_img_dir).unwrap();
+
+        assert_eq!(initial_items[0], ConversationItem::system("CHILD-SYSTEM"));
+        assert_eq!(
+            initial_items[1],
+            ConversationItem::user("<environment_context>\nchild-env\n</environment_context>")
+        );
+        match &initial_items[2] {
+            ConversationItem::SystemReminder(rem) => {
+                assert!(rem.content.starts_with("<fork_context"));
+                assert!(rem
+                    .content
+                    .contains("以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容"));
+                assert!(rem.content.contains(child_id));
+                assert!(rem.content.contains("/root/build"));
+                assert!(rem.content.contains("worker"));
+                assert!(rem.content.contains("investigate failure"));
+            }
+            other => panic!("expected SystemReminder at [2], got {other:?}"),
+        }
+
+        // Stripped items: parent System, parent env User, SessionMeta, Route.
+        assert!(!initial_items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::System(s) if s.content == "PARENT-SYSTEM")));
+        assert!(!initial_items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::User(u) if u.content.contains("parent-env"))));
+        assert!(!initial_items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::SessionMeta(_))));
+        assert!(!initial_items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Route(_))));
+
+        // Inherited User has prompt_index == None and image path rewritten to child.jsonl.images/.
+        let inherited_user = initial_items
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::User(u) if u.content == "inspect this image" => Some(u),
+                _ => None,
+            })
+            .expect("inherited user item present");
+        assert_eq!(inherited_user.prompt_index, None);
+        assert_eq!(inherited_user.images.len(), 1);
+        let ImageRef::Path { path: copied_path } = &inherited_user.images[0] else {
+            panic!("expected ImageRef::Path");
+        };
+        let copied_pb = PathBuf::from(copied_path);
+        assert_eq!(copied_pb.parent(), Some(child_img_dir.as_path()));
+        assert_eq!(std::fs::read(&copied_pb).unwrap(), tiny_png);
+
+        // Trailing item is TurnAborted("fork_boundary") immediately after Assistant([c_read, c_spawn]).
+        let len = initial_items.len();
+        assert!(matches!(
+            &initial_items[len - 2],
+            ConversationItem::Assistant(a) if a.tool_calls.len() == 2
+        ));
+        assert_eq!(
+            initial_items[len - 1],
+            ConversationItem::TurnAborted(TurnAbortedItem {
+                reason: "fork_boundary".to_string(),
+            })
+        );
+        // No initial Followup baked in.
+        assert!(!initial_items.iter().any(|item| matches!(
+            item,
+            ConversationItem::AgentMessage(m) if m.kind == AgentMessageKind::Followup
+        )));
+
+        // Subsequent spawn_forked + append_agent_message assigns strictly monotonic high_water + 1 (= 8).
+        let chat = ChatStateHandle::spawn_forked(child_jsonl.clone(), initial_items.clone())
+            .await
+            .unwrap();
+        let receipt = chat
+            .append_agent_message(AgentMessageDraft {
+                message_id: "followup-1".to_string(),
+                sender_session_id: "parent-1".to_string(),
+                sender_path: "/root".to_string(),
+                recipient_session_id: child_id.to_string(),
+                recipient_path: "/root/build".to_string(),
+                kind: AgentMessageKind::Followup,
+                turn_id: Some("turn-1".to_string()),
+                status: None,
+                body: "investigate failure".to_string(),
+                truncated: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.notice_seq, 8);
+        drop(chat);
+
+        // Symlinked image fails with Err without fallback to empty.
+        #[cfg(unix)]
+        {
+            let secret = dir.path().join("secret.png");
+            std::fs::write(&secret, b"secret").unwrap();
+            let symlink_img = parent_img_dir.join("evil-link.png");
+            std::os::unix::fs::symlink(&secret, &symlink_img).unwrap();
+            let mut bad_items = vec![ConversationItem::User(UserItem {
+                content: "bad".to_string(),
+                images: vec![ImageRef::path(symlink_img.to_string_lossy().into_owned())],
+                prompt_index: None,
+                skill_invocation: None,
+                created_at: None,
+                interjection: false,
+            })];
+            let err = copy_inherited_images_nofollow(&mut bad_items, &parent_jsonl, &child_img_dir)
+                .unwrap_err();
+            assert!(matches!(err, SubagentError::Persistence(_)));
+        }
+    }
+
+    #[test]
+    fn role_tool_scope_strips_coordination_when_can_delegate_false_tightens_policy_and_enforces_model_effort_precedence() {
+        let leaf_none_tools = AgentRole {
+            name: "leaf".to_string(),
+            description: "Leaf role".to_string(),
+            instructions: String::new(),
+            allowed_tools: None,
+            default_model: None,
+            default_reasoning_effort: None,
+            can_delegate: false,
+            can_background_bash: true,
+        };
+        let leaf_scope = resolve_child_tool_scope(&ToolScope::All, &leaf_none_tools);
+        for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+            assert!(
+                !leaf_scope.allows(coord_tool),
+                "{coord_tool} must be excluded when can_delegate=false"
+            );
+        }
+        assert!(leaf_scope.allows("read_file"));
+        assert!(leaf_scope.allows("bash"));
+
+        // Grandchild intersection keeps ancestor restriction even when grandchild role can_delegate=true.
+        let catalog = RoleCatalog::builtin();
+        let worker = catalog.get("worker").unwrap();
+        let grandchild_scope = resolve_child_tool_scope(&leaf_scope, worker);
+        for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+            assert!(
+                !grandchild_scope.allows(coord_tool),
+                "grandchild must inherit ancestor restriction on {coord_tool}"
+            );
+        }
+        assert!(grandchild_scope.allows("read_file"));
+        assert!(!grandchild_scope.allows("mcp__server__tool"));
+
+        // Unknown agent_type -> Err(InvalidArguments).
+        assert!(matches!(
+            resolve_role(&catalog, Some("does_not_exist")),
+            Err(SubagentError::InvalidArguments(_))
+        ));
+
+        // Model & reasoning_effort precedence.
+        let parent_route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::Responses,
+            true,
+            Some(ThinkingLevel::Medium),
+            &[ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
+            128_000,
+            true,
+        );
+        let non_reasoning_route = test_route(
+            "fast",
+            "fast-plain",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            64_000,
+            false,
+        );
+        let limited_reasoning_route = test_route(
+            "mini",
+            "mini-reason",
+            ApiBackend::Messages,
+            true,
+            Some(ThinkingLevel::Low),
+            &[ThinkingLevel::Low, ThinkingLevel::Medium],
+            64_000,
+            false,
+        );
+        let routes = vec![
+            parent_route.clone(),
+            non_reasoning_route.clone(),
+            limited_reasoning_route.clone(),
+        ];
+
+        let role_with_defaults = AgentRole {
+            name: "specialist".to_string(),
+            description: "Specialist".to_string(),
+            instructions: String::new(),
+            allowed_tools: None,
+            default_model: Some("mini-reason".to_string()),
+            default_reasoning_effort: Some(ThinkingLevel::Low),
+            can_delegate: true,
+            can_background_bash: true,
+        };
+
+        // ForkTurns::All ignores role defaults: uses explicit > parent.
+        let (r_all, e_all) = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &role_with_defaults,
+            ForkTurns::All,
+            None,
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(r_all.model_id, "gpt-5");
+        assert_eq!(e_all, Some(ThinkingLevel::High));
+
+        // ForkTurns::None uses explicit > role.default > parent.
+        let (r_none, e_none) = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &role_with_defaults,
+            ForkTurns::None,
+            None,
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(r_none.model_id, "mini-reason");
+        assert_eq!(e_none, Some(ThinkingLevel::Low));
+
+        // Overriding model to a non-reasoning route while omitting reasoning_effort resolves to None (does NOT fail on parent's High).
+        let (r_non_reason, e_non_reason) = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            &role_with_defaults,
+            ForkTurns::All,
+            Some("fast-plain"),
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(r_non_reason.model_id, "fast-plain");
+        assert_eq!(e_non_reason, None);
+
+        // Overriding model to a different-effort route while omitting reasoning_effort resolves cleanly via target default / clamp.
+        let (r_diff, e_diff) = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            worker,
+            ForkTurns::All,
+            Some("mini-reason"),
+            None,
+            ThinkingLevel::Medium,
+        )
+        .unwrap();
+        assert_eq!(r_diff.model_id, "mini-reason");
+        assert!(matches!(
+            e_diff,
+            Some(ThinkingLevel::Low | ThinkingLevel::Medium)
+        ));
+
+        // Explicitly requesting unsupported reasoning_effort -> Err(InvalidArguments).
+        let err_non_reason = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            worker,
+            ForkTurns::All,
+            Some("fast-plain"),
+            Some("high"),
+            ThinkingLevel::Medium,
+        )
+        .unwrap_err();
+        assert!(matches!(err_non_reason, SubagentError::InvalidArguments(_)));
+
+        let err_unsupported_effort = resolve_child_route_and_effort(
+            &parent_route,
+            Some(ThinkingLevel::High),
+            &routes,
+            worker,
+            ForkTurns::All,
+            Some("mini-reason"),
+            Some("high"),
+            ThinkingLevel::Medium,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_unsupported_effort,
+            SubagentError::InvalidArguments(_)
+        ));
+
+        // tighten_session_policy verification.
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("workspace");
+        let root_b = root_a.join("sub");
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let saved = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                tool: RuleTool::Bash,
+                pattern: Some("ls*".to_string()),
+                action: RuleAction::Ask,
+            }])
+            .unwrap(),
+            writable_roots: vec![root_a.clone()],
+            enforce_workspace_boundary: false,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+        let live_root = SessionPolicy {
+            policy: PermissionPolicy::compile(&[
+                PermissionRule {
+                    tool: RuleTool::Bash,
+                    pattern: Some("ls*".to_string()),
+                    action: RuleAction::Allow, // Looser Allow must be ignored!
+                },
+                PermissionRule {
+                    tool: RuleTool::Bash,
+                    pattern: Some("rm*".to_string()),
+                    action: RuleAction::Deny, // Stricter Deny must be merged!
+                },
+            ])
+            .unwrap(),
+            writable_roots: vec![root_b.clone()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        };
+
+        let tightened = tighten_session_policy(&saved, &live_root);
+        assert_eq!(tightened.bash_enforcement, BashEnforcement::RequireSandbox);
+        assert!(!tightened.sandbox_available);
+        assert!(tightened.enforce_workspace_boundary);
+        assert_eq!(
+            tightened.writable_roots,
+            vec![std::fs::canonicalize(&root_b).unwrap()]
+        );
+        // Deny from live_root applies, while Allow from live_root does NOT loosen saved Ask!
+        let rules = tightened.policy.source_rules();
+        assert!(!rules.iter().any(|r| r.action == RuleAction::Allow));
+        assert!(rules
+            .iter()
+            .any(|r| r.action == RuleAction::Deny && r.pattern.as_deref() == Some("rm*")));
+        assert!(rules
+            .iter()
+            .any(|r| r.action == RuleAction::Ask && r.pattern.as_deref() == Some("ls*")));
+    }
+
+    #[test]
+    fn preflight_rejects_oversized_skeleton_and_accepts_oversized_inherited_history_for_compaction() {
+        let route_tiny = test_route(
+            "openai",
+            "tiny-model",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            50, // Too small even for skeleton
+            false,
+        );
+        let route_medium = test_route(
+            "openai",
+            "medium-model",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            1_000, // Skeleton fits, large inherited history exceeds -> allowed for auto/hard compaction
+            false,
+        );
+        let tool_defs: Vec<ToolSpec> = Vec::new();
+        let initial_none = build_child_initial_items(
+            "sys".to_string(),
+            "<environment_context>env</environment_context>".to_string(),
+            "/root/a",
+            "sess-1",
+            "default",
+            "do work",
+            ForkTurns::None,
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(initial_none.len(), 2);
+
+        let err = preflight_child_request(
+            &initial_none,
+            ForkTurns::None,
+            &route_tiny,
+            None,
+            &tool_defs,
+            "/root/a",
+            "sess-1",
+            "root-1",
+            "/root",
+            "do work",
+        )
+        .unwrap_err();
+        assert!(matches!(err, SubagentError::InvalidArguments(_)));
+
+        let large_parent = vec![
+            ConversationItem::User(UserItem {
+                content: "X".repeat(8_000),
+                images: Vec::new(),
+                prompt_index: Some(1),
+                skill_invocation: None,
+                created_at: None,
+                interjection: false,
+            }),
+            ConversationItem::assistant(
+                "",
+                vec![ToolCall {
+                    id: "c_open".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            ),
+        ];
+        let initial_all = build_child_initial_items(
+            "sys".to_string(),
+            "<environment_context>env</environment_context>".to_string(),
+            "/root/a",
+            "sess-1",
+            "default",
+            "do work",
+            ForkTurns::All,
+            &large_parent,
+            true,
+        )
+        .unwrap();
+
+        let report = preflight_child_request(
+            &initial_all,
+            ForkTurns::All,
+            &route_medium,
+            None,
+            &tool_defs,
+            "/root/a",
+            "sess-1",
+            "root-1",
+            "/root",
+            "do work",
+        )
+        .unwrap();
+        assert!(report.skeleton_tokens <= 1_000);
+        assert!(report.exceeds_full_window);
+    }
+}

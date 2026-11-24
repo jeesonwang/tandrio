@@ -26,8 +26,9 @@ pub use handle::{ChatRequest, ChatRewindGuard, ChatStateHandle};
 pub use images::{image_dir_for, SessionImageStore};
 pub use persist::fault as persist_fault;
 pub use persist::{
-    append_route_item, ensure_private_session_dir, remove_session_artifacts, rewind_history_path,
-    session_artifact_paths, validate_jsonl_items, JSONL_SCHEMA_VERSION,
+    append_route_item, ensure_private_session_dir, fill_missing_tool_results,
+    remove_session_artifacts, rewind_history_path, session_artifact_paths, validate_jsonl_items,
+    JSONL_SCHEMA_VERSION,
 };
 pub use protocol::UsageCompleteness;
 pub use session_id::{

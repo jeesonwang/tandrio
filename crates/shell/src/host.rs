@@ -6,23 +6,26 @@ use crate::extensions::ExtensionRuntime;
 use crate::session::{
     self, bind_recorded_route, in_effect_endpoint, last_route, memory_from_parts,
     publish_in_effect, sampler_config_from_route, session_event_channel, thinking_for_snapshot,
-    ChangesLedger, CompactPolicy, ExtensionOps, RewindState, RouteMemoryState, RouteSnapshot,
-    SessionEvent, SessionEventSender, SessionHandle, TurnCtx, INTERJECTION_NOTE,
-    SUBAGENT_FOLLOWUP_NOTE,
+    AgentEventCorrelation, AgentInboxDrainer, ChangesLedger, CompactPolicy, ExtensionOps,
+    RewindState, RouteMemoryState, RouteSnapshot, SessionEvent, SessionEventSender, SessionHandle,
+    TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
-use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode};
+use agent::{Agent, AgentBuilder, AgentDefinition, DelegationPromptMode, PermissionMode, RoleCatalog};
 use chat::ChatStateHandle;
 use mcp::McpServerConfig;
 use protocol::{ProviderScope, RouteItem, ThinkingLevel};
 use sampler::{SamplerConfig, SamplerHandle};
 use skills::SkillsConfig;
 use tokio::sync::mpsc;
-use tools::{FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, ToolBridge};
+use tools::{
+    AgentControl, FileOpLock, PermissionHandle, SessionPolicy, SubagentControl, ToolBridge,
+    V2_AGENT_COORDINATION_TOOLS,
+};
 
 use crate::subagents::{
-    ChildConfigResolver, ChildSamplerFactory, ChildSessionConfig, ChildSessionFactory,
-    ChildSessionObserver, SubagentBoot, SubagentControlSlot, SubagentManager, SubagentOrigins,
-    SubagentParent,
+    fork as subagent_fork, CallerTaintSession, ChildConfigResolver, ChildSamplerFactory,
+    ChildSessionConfig, ChildSessionFactory, ChildSessionObserver, SubagentBoot,
+    SubagentControlSlot, SubagentManager, SubagentOrigins, SubagentParent,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -483,13 +486,111 @@ pub(crate) async fn load_child_chat(
     })
 }
 
+pub(crate) async fn load_child_chat_v2(
+    config: &mut ChildSessionConfig,
+    session_path: PathBuf,
+    file_op_lock: FileOpLock,
+    reload: bool,
+    agent_path: &str,
+    role_catalog: &RoleCatalog,
+    child_control_slot: Option<Arc<dyn AgentControl>>,
+) -> Result<LoadedChildChat, HostError> {
+    let (agent, bridge) = subagent_fork::build_child_tool_bridge_and_agent(
+        config,
+        file_op_lock,
+        agent_path,
+        role_catalog,
+        child_control_slot,
+    );
+    let initial_items = config.initial_items.take();
+    let chat = if reload {
+        ChatStateHandle::load_with_environment(
+            session_path,
+            agent.system_prompt.clone(),
+            Some(agent.environment_context.clone()),
+        )
+        .await?
+    } else if let Some(items) = initial_items {
+        ChatStateHandle::spawn_forked(session_path, items).await?
+    } else {
+        ChatStateHandle::spawn_with_environment(
+            session_path,
+            agent.system_prompt.clone(),
+            Some(agent.environment_context.clone()),
+        )
+        .await?
+    };
+    Ok(LoadedChildChat {
+        agent,
+        chat,
+        bridge,
+    })
+}
+
+pub(crate) struct ChildSessionV2Wiring {
+    pub changes: Option<Arc<crate::ChangesLedger>>,
+    pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+    pub caller_taint: Option<Arc<CallerTaintSession>>,
+    pub event_correlation: Option<AgentEventCorrelation>,
+}
+
 pub(crate) fn finish_child_session(
-    mut config: ChildSessionConfig,
+    config: ChildSessionConfig,
     loaded: LoadedChildChat,
     sampler: SamplerHandle,
     permission: Arc<dyn PermissionHandle>,
     provider_scope: ProviderScope,
     changes: Option<Arc<crate::ChangesLedger>>,
+) -> SessionHandle {
+    finish_child_session_inner(
+        config,
+        loaded,
+        sampler,
+        permission,
+        provider_scope,
+        ChildSessionV2Wiring {
+            changes,
+            inbox_drainer: None,
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+        },
+        false,
+    )
+}
+
+pub(crate) fn finish_child_session_v2(
+    config: ChildSessionConfig,
+    loaded: LoadedChildChat,
+    sampler: SamplerHandle,
+    permission: Arc<dyn PermissionHandle>,
+    provider_scope: ProviderScope,
+    v2: ChildSessionV2Wiring,
+) -> SessionHandle {
+    let subagents_enabled = config.reload_spec.can_delegate
+        && V2_AGENT_COORDINATION_TOOLS
+            .iter()
+            .any(|name| config.effective_tool_scope.allows(name));
+    finish_child_session_inner(
+        config,
+        loaded,
+        sampler,
+        permission,
+        provider_scope,
+        v2,
+        subagents_enabled,
+    )
+}
+
+fn finish_child_session_inner(
+    mut config: ChildSessionConfig,
+    loaded: LoadedChildChat,
+    sampler: SamplerHandle,
+    permission: Arc<dyn PermissionHandle>,
+    provider_scope: ProviderScope,
+    v2: ChildSessionV2Wiring,
+    subagents_enabled: bool,
 ) -> SessionHandle {
     let LoadedChildChat {
         agent,
@@ -527,6 +628,11 @@ pub(crate) fn finish_child_session(
     let store = open_task_log_store(&chat, log_config, &event_tx);
     bridge.tasks.set_log_store(store);
     bridge.bind_owner_session_id(executor_session_id.clone());
+    let routes = if config.routes.is_empty() {
+        vec![config.route.clone()]
+    } else {
+        config.routes.clone()
+    };
 
     let turn_ctx = TurnCtx {
         sampler,
@@ -546,7 +652,7 @@ pub(crate) fn finish_child_session(
         cmd_tx: mpsc::unbounded_channel().0,
         inject_pause: TurnCtx::idle_inject_pause(),
         accepts_images: config.route.endpoint.accepts_images,
-        routes: vec![config.route.clone()],
+        routes,
         default_thinking_level: config.thinking_level.unwrap_or(ThinkingLevel::Medium),
         route_name: config.route.route_name.clone(),
         reasoning: config.route.reasoning,
@@ -558,16 +664,16 @@ pub(crate) fn finish_child_session(
         rewind_test_hold: TurnCtx::idle_rewind_hold(),
         steer_note: SUBAGENT_FOLLOWUP_NOTE,
         resume_queue_after_cancel: true,
-        changes,
+        changes: v2.changes,
         executor_session_id,
         change_turn: TurnCtx::idle_change_turn(),
         background_task_auto_wake: false,
         tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
-        inbox_drainer: None,
+        inbox_drainer: v2.inbox_drainer,
         current_turn_id: TurnCtx::idle_current_turn_id(),
-        live_root_policy: None,
-        caller_taint: None,
-        event_correlation: None,
+        live_root_policy: v2.live_root_policy,
+        caller_taint: v2.caller_taint,
+        event_correlation: v2.event_correlation,
     };
     session::spawn(
         agent,
@@ -575,7 +681,7 @@ pub(crate) fn finish_child_session(
         event_rx,
         mcp_servers,
         Some(config.reload_spec),
-        false,
+        subagents_enabled,
     )
 }
 

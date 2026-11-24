@@ -2,6 +2,7 @@ mod boot;
 mod config;
 mod control_slot;
 mod factory;
+pub mod fork;
 mod inbox;
 mod manager;
 mod permission;
@@ -19,7 +20,11 @@ pub use config::{
 };
 pub use control_slot::SubagentControlSlot;
 pub(crate) use factory::{ChildSamplerFactory, ChildSessionObserver};
-pub use factory::{ChildSessionFactory, SpawnPause, SpawnTestGate};
+#[allow(unused_imports)]
+pub use factory::{
+    ChildSessionFactory, SpawnPause, SpawnTestGate, StagedChildArtifacts, StagedSpawnFilesGuard,
+    V2ReloadRequest, V2SpawnRequest, V2SpawnedChild,
+};
 #[allow(unused_imports)]
 pub use inbox::{ActivityEvent, AgentEnvelope, DeliveryTiming, NodeActivityLog, NodeInbox};
 pub(crate) use manager::SUBAGENT_TAINT_REASON;

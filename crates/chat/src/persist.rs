@@ -491,7 +491,7 @@ pub(crate) fn apply_current_system(
     }
 }
 
-pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
+pub fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
     let mut repairs = Vec::new();
     let mut index = 0;
 
