@@ -7346,4 +7346,532 @@ mod v2_tests {
         assert!(tree_report.is_clean(), "{tree_report:?}");
         assert!(root_handle.actor_exit_probe().exited());
     }
+
+    #[tokio::test]
+    async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstopped_ancestors_usable() {
+        let leaf_calls = vec![
+            v2_calls_response(vec![v2_tool_call(
+                "call-leaf",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "leaf",
+                    "message": "work under a",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("a-spawned-leaf"),
+            completed_text_response("a-followup-ok"),
+        ];
+        let root_scripts = vec![
+            v2_calls_response(vec![v2_tool_call(
+                "r-spawn-a",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "a",
+                    "message": "spawn leaf",
+                    "fork_turns": "none"
+                }),
+            )]),
+            v2_calls_response(vec![v2_tool_call(
+                "r-spawn-b",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "b",
+                    "message": "quick child",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("root-tree-ready"),
+            v2_calls_response(vec![
+                v2_tool_call(
+                    "r-msg-a",
+                    "send_agent_message",
+                    serde_json::json!({
+                        "target": "/root/a",
+                        "mode": "queue",
+                        "message": "still alive after leaf failure"
+                    }),
+                ),
+                v2_tool_call(
+                    "r-spawn-fresh",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "fresh",
+                        "message": "new child after failed shutdown_subagents",
+                        "fork_turns": "none"
+                    }),
+                ),
+            ]),
+            completed_text_response("root-used-a-and-fresh"),
+            v2_calls_response(vec![v2_tool_call(
+                "r-spawn-after-clean",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "after_clean",
+                    "message": "spawned after clean shutdown_subagents",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("root-spawned-after-clean"),
+        ];
+        let f = HostV2TreeFixture::new(
+            root_scripts,
+            vec![(
+                "default",
+                vec![
+                    leaf_calls,
+                    vec![completed_text_response("b-ok")],
+                    vec![completed_text_response("leaf-ok")],
+                    vec![completed_text_response("fresh-ok")],
+                    vec![completed_text_response("after-clean-ok")],
+                ],
+            )],
+            |w, _| w,
+        )
+        .await;
+
+        let out1 = prompt_outcome(&f.root_handle, "p1", "build tree").await;
+        assert_eq!(
+            out1,
+            crate::TurnOutcome::Completed {
+                final_text: "root-tree-ready".into()
+            }
+        );
+
+        // Wait until /root/a/leaf and /root/b exist and settle idle before testing shutdown_subagents.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snaps = f.root_handle.agent_snapshots().await.unwrap();
+            let leaf_done = snaps.iter().any(|s| {
+                s.canonical_path == "/root/a/leaf" && s.status == AgentStatus::Completed
+            });
+            let b_done = snaps.iter().any(|s| {
+                s.canonical_path == "/root/b" && s.status == AgentStatus::Completed
+            });
+            if leaf_done && b_done {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for tree settle: {snaps:?}");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        f.sync_child_paths().await;
+
+        let a_ref = f.child_ref("/root/a");
+        let leaf_ref = f.child_ref("/root/a/leaf");
+        let b_ref = f.child_ref("/root/b");
+
+        // Fail /root/a/leaf shutdown during DescendantsOnly (shutdown_subagents).
+        let leaf_started = Arc::new(tokio::sync::Notify::new());
+        let leaf_release = Arc::new(tokio::sync::Notify::new());
+        f.manager.set_child_shutdown_test_hold(
+            leaf_ref.session_id(),
+            Some(crate::session::ShutdownTestHold {
+                started: Arc::clone(&leaf_started),
+                release: Arc::clone(&leaf_release),
+                fail_with: Some("leaf cleanup failed".into()),
+            }),
+        );
+        let rel_task = tokio::spawn({
+            let s = Arc::clone(&leaf_started);
+            let r = Arc::clone(&leaf_release);
+            async move {
+                s.notified().await;
+                r.notify_one();
+            }
+        });
+
+        let partial_err = f
+            .root_handle
+            .shutdown_subagents()
+            .await
+            .expect_err("partial failure in shutdown_subagents must return Err");
+        rel_task.await.unwrap();
+        assert!(
+            matches!(
+                partial_err,
+                SubagentError::Runtime(ref msg) if msg.contains("leaf cleanup failed")
+            ),
+            "{partial_err:?}"
+        );
+
+        // /root/b stopped cleanly; /root/a was NOT prematurely marked stopping=true or exited!
+        assert!(b_ref.actor_exit_probe().exited());
+        assert!(!a_ref.actor_exit_probe().exited());
+        assert!(!f.root_handle.actor_exit_probe().exited());
+
+        // /root remains usable AND unstopped ancestor /root/a accepts queued followup & /root can spawn /root/fresh!
+        let out2 = prompt_outcome(&f.root_handle, "p2", "use /root/a and spawn /root/fresh").await;
+        assert_eq!(
+            out2,
+            crate::TurnOutcome::Completed {
+                final_text: "root-used-a-and-fresh".into()
+            }
+        );
+        let wait_a_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snaps = f.root_handle.agent_snapshots().await.unwrap();
+            let a_snap = snaps.iter().find(|s| s.canonical_path == "/root/a").unwrap();
+            let fresh_snap = snaps.iter().find(|s| s.canonical_path == "/root/fresh");
+            if a_snap.status == AgentStatus::Completed
+                && fresh_snap.is_some_and(|s| s.status == AgentStatus::Completed)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_a_deadline,
+                "timed out waiting for /root/a and /root/fresh to finish: {snaps:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        f.sync_child_paths().await;
+        let fresh_ref = f.child_ref("/root/fresh");
+
+        // Clear leaf failure and run clean shutdown_subagents() -> stops /root/a/leaf, /root/a, /root/fresh while keeping /root live.
+        f.manager.set_child_shutdown_test_hold(leaf_ref.session_id(), None);
+        f.root_handle
+            .shutdown_subagents()
+            .await
+            .expect("retry shutdown_subagents after clearing hold must succeed");
+        assert!(leaf_ref.actor_exit_probe().exited());
+        assert!(a_ref.actor_exit_probe().exited());
+        assert!(fresh_ref.actor_exit_probe().exited());
+        assert!(!f.root_handle.actor_exit_probe().exited());
+
+        // After clean shutdown_subagents(), /root can STILL spawn new agents AND later delete() stops them!
+        let out3 = prompt_outcome(&f.root_handle, "p3", "spawn after_clean").await;
+        assert_eq!(
+            out3,
+            crate::TurnOutcome::Completed {
+                final_text: "root-spawned-after-clean".into()
+            }
+        );
+        let wait_after = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snaps = f.root_handle.agent_snapshots().await.unwrap();
+            if snaps
+                .iter()
+                .any(|s| s.canonical_path == "/root/after_clean" && s.status == AgentStatus::Completed)
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < wait_after);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        f.sync_child_paths().await;
+        let after_clean_ref = f.child_ref("/root/after_clean");
+        assert!(!after_clean_ref.actor_exit_probe().exited());
+
+        f.root_handle.delete().await.expect("delete must stop post-clean child and /root");
+        assert!(after_clean_ref.actor_exit_probe().exited());
+        assert!(f.root_handle.actor_exit_probe().exited());
+    }
+
+    #[tokio::test]
+    async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attribution() {
+        // 1. Worker panic resets inflight via RAII Drop guard so subsequent calls succeed.
+        let dir1 = tempfile::tempdir().unwrap();
+        let path1 = dir1.path().join("panic.jsonl");
+        let (s1, _p1) = scripted_handle(vec![completed_text_response("ok")]);
+        let chat1 = ChatStateHandle::spawn(path1, "sys".into()).await.unwrap();
+        let h1 = Arc::new(AgentHost::new_session_with_handles(
+            dir1.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            s1,
+            chat1,
+            Arc::new(AtomicPermission::allow_all()),
+            SessionWiring::new(ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                "test",
+                "test-model",
+            ))
+            .with_subagents(false),
+        ));
+        h1.cleanup_coordinator().force_cleanup_panic_for_test();
+        let panic_err = h1
+            .shutdown_tree_with_report()
+            .await
+            .expect_err("panicking cleanup worker must fail waiter");
+        assert!(panic_err.contains("closed"), "{panic_err}");
+        let recovered = h1
+            .shutdown_tree_with_report()
+            .await
+            .expect("after worker panic, inflight guard must clear so retry succeeds");
+        assert!(recovered.is_clean());
+
+        // 2. Standalone / non-manager child handle error must NOT attribute "/root".
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("child.jsonl");
+        let (s2, _p2) = scripted_handle(vec![completed_text_response("ok")]);
+        let chat2 = ChatStateHandle::spawn(path2, "sys".into()).await.unwrap();
+        let h2 = Arc::new(AgentHost::new_session_with_handles(
+            dir2.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            s2,
+            chat2,
+            Arc::new(AtomicPermission::allow_all()),
+            SessionWiring::new(ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                "test",
+                "test-model",
+            ))
+            .with_subagents(false),
+        ));
+        let h2_started = Arc::new(tokio::sync::Notify::new());
+        let h2_release = Arc::new(tokio::sync::Notify::new());
+        h2.set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
+            started: Arc::clone(&h2_started),
+            release: Arc::clone(&h2_release),
+            fail_with: Some("child-boom".into()),
+        }));
+        let rel2 = tokio::spawn({
+            let st = Arc::clone(&h2_started);
+            let rl = Arc::clone(&h2_release);
+            async move {
+                st.notified().await;
+                rl.notify_one();
+            }
+        });
+        let h2_report = h2.shutdown_tree_with_report().await.unwrap();
+        rel2.await.unwrap();
+        assert!(
+            h2_report.unconfirmed_agent_paths.is_empty(),
+            "non-manager handle must not mislabel /root: {h2_report:?}"
+        );
+        assert!(
+            !h2_report.errors.iter().any(|(p, _)| p == "/root"),
+            "non-manager error must not attribute /root: {h2_report:?}"
+        );
+        assert!(h2_report.errors.iter().any(|(_, m)| m == "child-boom"));
+        h2.set_shutdown_test_hold(None);
+        assert!(h2.shutdown_tree_with_report().await.unwrap().is_clean());
+
+        // 3. delete() joining an in-flight dirty FullTree fails fast WITHOUT a second cleanup pass.
+        let dir3 = tempfile::tempdir().unwrap();
+        let path3 = dir3.path().join("dirty-join.jsonl");
+        let (s3, _p3) = scripted_handle(vec![completed_text_response("ok")]);
+        let chat3 = ChatStateHandle::spawn(path3, "sys".into()).await.unwrap();
+        let h3 = Arc::new(AgentHost::new_session_with_handles(
+            dir3.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            s3,
+            chat3,
+            Arc::new(AtomicPermission::allow_all()),
+            SessionWiring::new(ProviderScope::new(
+                ApiBackend::ChatCompletions,
+                "test",
+                "test-model",
+            ))
+            .with_subagents(false),
+        ));
+        let s3_started = Arc::new(tokio::sync::Notify::new());
+        let s3_release = Arc::new(tokio::sync::Notify::new());
+        h3.set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
+            started: Arc::clone(&s3_started),
+            release: Arc::clone(&s3_release),
+            fail_with: Some("dirty-fulltree".into()),
+        }));
+        let h3_full = tokio::spawn({
+            let h = Arc::clone(&h3);
+            async move { h.shutdown_tree_with_report().await }
+        });
+        s3_started.notified().await;
+        let h3_del = tokio::spawn({
+            let h = Arc::clone(&h3);
+            async move { h.delete().await }
+        });
+        tokio::task::yield_now().await;
+        // Swap hold to clean BEFORE releasing FullTree; if delete() erroneously ran a second pass it would succeed!
+        h3.set_shutdown_test_hold(None);
+        s3_release.notify_one();
+        let full_res = h3_full.await.unwrap().unwrap();
+        assert!(!full_res.is_clean());
+        let del_err = h3_del
+            .await
+            .unwrap()
+            .expect_err("delete() joining dirty FullTree must fail without running a second pass");
+        assert!(del_err.contains("dirty-fulltree"), "{del_err}");
+        assert!(!h3.actor_exit_probe().exited());
+        h3.delete().await.expect("explicit retry delete after clear must succeed");
+        assert!(h3.actor_exit_probe().exited());
+
+        // 4. Single timeout deadline is shared when delete() joins an active DescendantsOnly run.
+        let f4 = HostV2TreeFixture::new(
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "s4",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "worker",
+                        "message": "go",
+                        "fork_turns": "none"
+                    }),
+                )]),
+                completed_text_response("spawned"),
+            ],
+            vec![("default", vec![vec![completed_text_response("c-ok")]])],
+            |w, _| w,
+        )
+        .await;
+        assert_eq!(
+            prompt_outcome(&f4.root_handle, "p1", "go").await,
+            crate::TurnOutcome::Completed {
+                final_text: "spawned".into()
+            }
+        );
+        let d4 = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snaps = f4.root_handle.agent_snapshots().await.unwrap();
+            if snaps
+                .iter()
+                .any(|s| s.canonical_path == "/root/worker" && s.status == AgentStatus::Completed)
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < d4);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        f4.sync_child_paths().await;
+        let w4_ref = f4.child_ref("/root/worker");
+
+        let w4_started = Arc::new(tokio::sync::Notify::new());
+        let w4_release = Arc::new(tokio::sync::Notify::new());
+        f4.manager.set_child_shutdown_test_hold(
+            w4_ref.session_id(),
+            Some(crate::session::ShutdownTestHold {
+                started: Arc::clone(&w4_started),
+                release: Arc::clone(&w4_release),
+                fail_with: None,
+            }),
+        );
+        let r4_started = Arc::new(tokio::sync::Notify::new());
+        let r4_release = Arc::new(tokio::sync::Notify::new());
+        f4.root_handle
+            .set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
+                started: Arc::clone(&r4_started),
+                release: Arc::clone(&r4_release),
+                fail_with: None,
+            }));
+        f4.root_handle
+            .set_receipt_timeout_for_test(Duration::from_millis(140));
+
+        let sub_task = tokio::spawn({
+            let h = Arc::clone(&f4.root_handle);
+            async move { h.shutdown_subagents().await }
+        });
+        w4_started.notified().await;
+
+        let t0 = tokio::time::Instant::now();
+        let del_task = tokio::spawn({
+            let h = Arc::clone(&f4.root_handle);
+            async move { h.delete().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        w4_release.notify_one();
+        let del_timeout_err = del_task.await.unwrap().expect_err("must hit shared 140ms budget");
+        let elapsed = t0.elapsed();
+        assert!(del_timeout_err.contains("timed out"), "{del_timeout_err}");
+        assert!(
+            elapsed < Duration::from_millis(220),
+            "timeout budget must NOT reset across join loop (elapsed={elapsed:?})"
+        );
+        let _ = sub_task.await;
+        f4.root_handle
+            .set_receipt_timeout_for_test(Duration::from_secs(5));
+        f4.root_handle.set_shutdown_test_hold(None);
+        r4_release.notify_waiters();
+        f4.root_handle.delete().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rewind_actively_cancels_paused_uncommitted_spawn_and_reopens_admission() {
+        let root_scripts = vec![
+            completed_text_response("turn-1-ok"),
+            v2_calls_response(vec![v2_tool_call(
+                "post-rw",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "post_rewind",
+                    "message": "hello after rewind",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("post-rewind-spawned"),
+        ];
+        let f = HostV2TreeFixture::new(
+            root_scripts,
+            vec![("default", vec![vec![completed_text_response("child-after")]])],
+            |w, _| w,
+        )
+        .await;
+
+        assert_eq!(
+            prompt_outcome(&f.root_handle, "p1", "seed checkpoint 1").await,
+            crate::TurnOutcome::Completed {
+                final_text: "turn-1-ok".into()
+            }
+        );
+
+        let gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
+        f.manager.set_test_gate(Some(gate.clone()));
+        let root_sid = f.root_handle.session_id();
+        let mgr = f.manager.clone();
+        let spawn_cancel = CancellationToken::new();
+        let sc = spawn_cancel.clone();
+        let paused_spawn = tokio::spawn(async move {
+            mgr.spawn_agent(
+                &root_sid,
+                "paused_child",
+                "should be actively cancelled by rewind".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "rewind-paused-call",
+                &sc,
+            )
+            .await
+        });
+
+        gate.entered.notified().await;
+        assert!(
+            f.manager.has_open_agents(),
+            "paused uncommitted spawn holds reservation and open_agents before cancel"
+        );
+
+        let t0 = tokio::time::Instant::now();
+        let rw = rewind_outcome(&f.root_handle, Some(1)).await;
+        let elapsed = t0.elapsed();
+        assert_eq!(rw.message, "rewound", "rewind must succeed cleanly: {rw:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "rewind must actively cancel uncommitted spawn instead of 5s passive poll (elapsed={elapsed:?})"
+        );
+
+        let spawn_res = paused_spawn.await.unwrap();
+        assert_eq!(spawn_res, Err(SubagentError::ShuttingDown));
+        f.manager.set_test_gate(None);
+        assert!(!f.manager.has_open_agents());
+
+        // Admission must be reopened to AdmissionMode::Open so subsequent spawns succeed.
+        assert_eq!(
+            prompt_outcome(&f.root_handle, "p2", "spawn post_rewind").await,
+            crate::TurnOutcome::Completed {
+                final_text: "post-rewind-spawned".into()
+            }
+        );
+        let d = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snaps = f.root_handle.agent_snapshots().await.unwrap();
+            if snaps
+                .iter()
+                .any(|s| s.canonical_path == "/root/post_rewind" && s.status == AgentStatus::Completed)
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < d);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        f.root_handle.delete().await.unwrap();
+    }
 }

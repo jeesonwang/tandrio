@@ -361,7 +361,6 @@ fn build_agent_and_bridge_v2(
     if let Some(lock) = wiring.file_op_lock.clone() {
         bridge = bridge.with_file_op_lock(lock);
     }
-    let has_agent_slot = agent_slot.is_some();
     if let Some(slot) = agent_slot {
         if V2_AGENT_COORDINATION_TOOLS
             .iter()
@@ -371,42 +370,40 @@ fn build_agent_and_bridge_v2(
         }
     }
     let bridge = Arc::new(bridge);
-    let agent = if has_agent_slot {
-        let registered_tools: BTreeSet<String> = bridge
-            .tool_definitions()
-            .into_iter()
-            .map(|spec| spec.name)
-            .collect();
-        let fallback_route = wiring
-            .active_route
-            .as_ref()
-            .or(wiring.startup_route.as_ref())
-            .or_else(|| wiring.routes.first());
-        let available_models = match fallback_route {
-            Some(route) => subagent_fork::available_model_options(&wiring.routes, route),
-            None => Vec::new(),
-        };
-        let caps = AgentCapabilities {
-            self_path: AgentPath::ROOT_STR.to_string(),
-            role_name: "default".to_string(),
-            role_instructions: String::new(),
-            can_background_bash: effective_can_bg && registered_tools.contains("bash"),
-            max_resident_subagents: wiring.max_resident_subagents,
-            wait_bounds: wiring.wait_bounds,
-            available_roles: wiring.role_catalog.roles().into_iter().cloned().collect(),
-            available_models,
-            registered_tools,
-        };
-        AgentBuilder::new(cwd, definition)
-            .tools(Arc::clone(&bridge))
-            .with_capabilities(caps)
-            .build()
-    } else {
-        AgentBuilder::new(cwd, definition)
-            .tools(Arc::clone(&bridge))
-            .delegation_prompt_mode(DelegationPromptMode::Disabled)
-            .build()
+    let registered_tools: BTreeSet<String> = bridge
+        .tool_definitions()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    let fallback_route = wiring
+        .active_route
+        .as_ref()
+        .or(wiring.startup_route.as_ref())
+        .or_else(|| wiring.routes.first());
+    let available_models = match fallback_route {
+        Some(route) => subagent_fork::available_model_options(&wiring.routes, route),
+        None => Vec::new(),
     };
+    let available_roles = if registered_tools.contains("spawn_agent") {
+        wiring.role_catalog.roles().into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let caps = AgentCapabilities {
+        self_path: AgentPath::ROOT_STR.to_string(),
+        role_name: "default".to_string(),
+        role_instructions: String::new(),
+        can_background_bash: effective_can_bg && registered_tools.contains("bash"),
+        max_resident_subagents: wiring.max_resident_subagents,
+        wait_bounds: wiring.wait_bounds,
+        available_roles,
+        available_models,
+        registered_tools,
+    };
+    let agent = AgentBuilder::new(cwd, definition)
+        .tools(Arc::clone(&bridge))
+        .with_capabilities(caps)
+        .build();
     BuiltTools { agent, bridge }
 }
 
@@ -1347,5 +1344,86 @@ mod tests {
         assert!(handle.policy().enforce_workspace_boundary);
         assert!(handle.policy().bash_verdict().is_none());
         handle.send(SessionCommand::Shutdown);
+    }
+
+    #[tokio::test]
+    async fn disabled_subagents_restricted_scope_aligns_prompt_capabilities_and_tools() {
+        let scope = ToolScope::AllowSet(BTreeSet::from([
+            "read_file".to_string(),
+            "grep".to_string(),
+            "bash".to_string(),
+        ]));
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ))
+        .with_subagents(false)
+        .with_tool_scope(scope)
+        .with_can_background_bash(false);
+
+        let built = build_agent_and_bridge_v2(
+            std::env::temp_dir(),
+            AgentDefinition::builtin(),
+            &wiring,
+            None,
+        );
+        let registered: BTreeSet<String> = built
+            .bridge
+            .tool_definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        assert_eq!(
+            registered,
+            BTreeSet::from(["read_file".to_string(), "grep".to_string(), "bash".to_string()])
+        );
+        assert!(!built.bridge.can_background_bash());
+        let sys = &built.agent.system_prompt;
+        assert!(sys.contains("## Agent Capabilities"));
+        assert!(sys.contains("foreground-only execution (background execution disabled)"));
+        assert!(!sys.contains("write_file"));
+        assert!(!sys.contains("get_task_output"));
+        assert!(!sys.contains("kill_task"));
+        assert!(!sys.contains("block_until_ms"));
+        assert!(!sys.contains("# Multi-Agent Coordination (V2)"));
+        assert!(!sys.contains("spawn_agent"));
+        assert!(sys.contains("- Available roles: (none)"));
+        assert!(!sys.contains("`worker`:"));
+
+        // Also exercise AgentHost::new_session_with_max_turns with subagents_enabled = false.
+        let dir = tempfile::tempdir().unwrap();
+        let resume = dir.path().join("session.jsonl");
+        write_resume_jsonl(&resume);
+        let sampler = unused_sampler(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ));
+        let handle = AgentHost::new_session_with_max_turns(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler,
+            Arc::new(AtomicPermission::allow_all()),
+            Some(resume),
+            None,
+            wiring,
+        )
+        .await
+        .expect("disabled subagents restricted session should spawn");
+        assert!(handle.agent_control().is_none());
+        let snap_tools: BTreeSet<String> = handle
+            .snapshot_for_fork()
+            .await
+            .unwrap()
+            .child_config
+            .effective_tool_scope
+            .allows("write_file")
+            .then(|| "write_file".to_string())
+            .into_iter()
+            .collect();
+        assert!(snap_tools.is_empty());
+        assert!(!handle.snapshot_for_fork().await.unwrap().child_config.can_background_bash);
+        handle.shutdown().await.unwrap();
     }
 }

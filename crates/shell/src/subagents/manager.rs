@@ -4095,7 +4095,7 @@ mod v2 {
     use std::future::Future;
     use std::path::{Path, PathBuf};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Weak};
     use std::time::Duration;
 
@@ -4136,9 +4136,9 @@ mod v2 {
     };
     use super::super::tree::{
         agent_status_from_turn_outcome, AdmissionMode, CachedOpResult, ExecutionPermit,
-        IdempotencyKey, OpAdmission, OpFingerprint, OpGuard, PathEntry, PathReservationGuard,
-        ResidencySlotGuard, ResidentRuntime, TerminalDisposition, TreeAdmissionFence, TreeNode,
-        TreeState,
+        FenceBarrierGuard, IdempotencyKey, OpAdmission, OpFingerprint, OpGuard, PathEntry,
+        PathReservationGuard, ResidencySlotGuard, ResidentRuntime, TerminalDisposition,
+        TreeAdmissionFence, TreeNode, TreeState,
     };
     use super::{cap_notice, read_transcript_file, transcript_unavailable, utc_now, WaitTestHooks, MAX_MESSAGE_BYTES};
     use crate::session::rewind_state::RewindAdmission;
@@ -4256,8 +4256,6 @@ mod v2 {
         tree: Arc<Mutex<TreeState>>,
         fence: Arc<TreeAdmissionFence>,
         shutdown_cancel: CancellationToken,
-        next_rewind_owner: AtomicU64,
-        rewind_epoch: AtomicU64,
         terminal_tasks: TaskTracker,
         turn_settled: Arc<Notify>,
         store: SubagentStore,
@@ -5354,7 +5352,7 @@ mod v2 {
             let session_id = self.resolve_session_id()?;
 
             if session_id == shared.root_session_id {
-                let shutting_down = shared.fence.is_closed();
+                let shutting_down = shared.fence.is_permanently_closed();
                 let root_status = match outcome {
                     TurnOutcome::Error { message }
                         if message == SHUTDOWN_TURN_ERROR && shutting_down =>
@@ -5540,8 +5538,6 @@ mod v2 {
                 tree: Arc::new(Mutex::new(tree_state)),
                 fence: Arc::new(TreeAdmissionFence::new()),
                 shutdown_cancel: CancellationToken::new(),
-                next_rewind_owner: AtomicU64::new(1),
-                rewind_epoch: AtomicU64::new(0),
                 terminal_tasks: TaskTracker::new(),
                 turn_settled: Arc::new(Notify::new()),
                 store: boot.store,
@@ -5609,36 +5605,24 @@ mod v2 {
                     })
                 }));
                 let close_shared = Arc::downgrade(&shared);
-                let restore_shared = Arc::downgrade(&shared);
                 let cancel_shared = Arc::downgrade(&shared);
-                let rewind_owner = Arc::new(Mutex::new(None::<u64>));
-                let close_owner = Arc::clone(&rewind_owner);
-                let restore_owner = Arc::clone(&rewind_owner);
+                let rewind_scope = Arc::new(Mutex::new(None::<TreeBarrierScope>));
+                let close_scope = Arc::clone(&rewind_scope);
+                let restore_scope = Arc::clone(&rewind_scope);
                 rewind.set_admission(Some(RewindAdmission {
                     close: Arc::new(move || {
                         if let Some(s) = close_shared.upgrade() {
-                            let mut state = s.tree.lock().unwrap_or_else(|p| p.into_inner());
-                            if state.admission_mode() == AdmissionMode::Open {
-                                state.set_admission_mode(AdmissionMode::Barrier);
-                                let owner = s.next_rewind_owner.fetch_add(1, Ordering::SeqCst);
-                                *close_owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(owner);
+                            let mut slot = close_scope.lock().unwrap_or_else(|p| p.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(TreeBarrierScope::enter(&s));
                             }
                         }
                     }),
                     restore: Arc::new(move || {
-                        if let Some(s) = restore_shared.upgrade() {
-                            if restore_owner
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .take()
-                                .is_some()
-                            {
-                                let mut state = s.tree.lock().unwrap_or_else(|p| p.into_inner());
-                                if state.admission_mode() == AdmissionMode::Barrier {
-                                    state.set_admission_mode(AdmissionMode::Open);
-                                }
-                            }
-                        }
+                        let _ = restore_scope
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .take();
                     }),
                     cancel_uncommitted: Arc::new(move || {
                         let s = cancel_shared.upgrade();
@@ -5646,27 +5630,30 @@ mod v2 {
                             let Some(s) = s else {
                                 return Ok(());
                             };
-                            s.rewind_epoch.fetch_add(1, Ordering::SeqCst);
-                            let deadline =
-                                tokio::time::Instant::now() + Duration::from_secs(5);
-                            loop {
-                                let uncommitted = {
-                                    let state = s.tree.lock().unwrap_or_else(|p| p.into_inner());
-                                    state.reserved_slots() > 0
-                                        || state
-                                            .path_to_session
-                                            .values()
-                                            .any(|e| matches!(e, PathEntry::ReservedPlaceholder))
-                                };
-                                if !uncommitted {
-                                    return Ok(());
+                            // Actively wake and cancel any uncommitted in-flight ops holding a barrier/fence token.
+                            s.fence.cancel_barriers();
+                            let settled = tokio::time::timeout(Duration::from_secs(5), async {
+                                s.fence.wait().await;
+                                loop {
+                                    let uncommitted = {
+                                        let state =
+                                            s.tree.lock().unwrap_or_else(|p| p.into_inner());
+                                        state.reserved_slots() > 0
+                                            || state
+                                                .path_to_session
+                                                .values()
+                                                .any(|e| matches!(e, PathEntry::ReservedPlaceholder))
+                                    };
+                                    if !uncommitted {
+                                        return;
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
                                 }
-                                if tokio::time::Instant::now() >= deadline {
-                                    return Err(
-                                        "in-flight subagent attempt did not finish".into(),
-                                    );
-                                }
-                                tokio::time::sleep(Duration::from_millis(10)).await;
+                            })
+                            .await;
+                            match settled {
+                                Ok(()) => Ok(()),
+                                Err(_) => Err("in-flight subagent attempt did not finish".into()),
                             }
                         })
                     }),
@@ -6028,7 +6015,7 @@ mod v2 {
                 return Err(SubagentError::Cancelled);
             }
 
-            let fence_token = self.shared.fence.admit_start()?;
+            let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
             let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
             let op_fp = OpFingerprint::spawn(
                 caller_session_id,
@@ -6050,6 +6037,7 @@ mod v2 {
                     let result = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                        _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                         _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                         res = waiter.wait() => res?,
                     };
@@ -6135,6 +6123,11 @@ mod v2 {
                     op_guard.rollback(SubagentError::Cancelled);
                     return Err(SubagentError::Cancelled);
                 }
+                _ = barrier_cancel.cancelled() => {
+                    drop(path_guard);
+                    op_guard.rollback(SubagentError::ShuttingDown);
+                    return Err(SubagentError::ShuttingDown);
+                }
                 _ = self.shared.shutdown_cancel.cancelled() => {
                     drop(path_guard);
                     op_guard.rollback(SubagentError::ShuttingDown);
@@ -6174,6 +6167,7 @@ mod v2 {
                 &self.shared,
                 &spawn_excluded,
                 cancel,
+                &barrier_cancel,
             )
             .await
             {
@@ -6199,7 +6193,10 @@ mod v2 {
                 }
             };
 
-            if let Err(err) = self.pause_gate(SpawnPause::BeforeTaint, cancel).await {
+            if let Err(err) = self
+                .pause_gate(SpawnPause::BeforeTaint, cancel, &barrier_cancel)
+                .await
+            {
                 drop(exec_permit);
                 drop(slot_guard);
                 drop(path_guard);
@@ -6303,6 +6300,7 @@ mod v2 {
             let created = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 res = self.shared.factory.create_tracked_v2(
                     req,
@@ -6494,7 +6492,7 @@ mod v2 {
             }
 
             if let Err(err) = self
-                .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
+                .pause_gate(SpawnPause::BeforeAcceptObserve, cancel, &barrier_cancel)
                 .await
             {
                 if let Some(_admitted) = check_cancelled_accept(&mut accept_rx) {
@@ -6520,6 +6518,7 @@ mod v2 {
             let accept_outcome = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx) => Ok(res),
             };
@@ -6744,7 +6743,7 @@ mod v2 {
                 return Err(SubagentError::Cancelled);
             }
 
-            let fence_token = self.shared.fence.admit_start()?;
+            let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
             let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
             let op_fp = OpFingerprint::send(caller_session_id, target, mode, &message);
             let op_guard = match TreeState::begin_op(&self.shared.tree, op_key, op_fp)? {
@@ -6758,6 +6757,7 @@ mod v2 {
                     let result = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                        _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                         _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                         res = waiter.wait() => res?,
                     };
@@ -6848,6 +6848,7 @@ mod v2 {
                         &sender_path,
                         draft,
                         cancel,
+                        &barrier_cancel,
                     )
                     .await;
             }
@@ -6859,6 +6860,7 @@ mod v2 {
                     &target_sid,
                     &reload_lock,
                     cancel,
+                    &barrier_cancel,
                 )
                 .await
             {
@@ -7076,7 +7078,7 @@ mod v2 {
                     );
 
                     if let Err(err) = self
-                        .pause_gate(SpawnPause::BeforeInitialSubmit, cancel)
+                        .pause_gate(SpawnPause::BeforeInitialSubmit, cancel, &barrier_cancel)
                         .await
                     {
                         pending.rollback_now(err.clone(), false).await;
@@ -7104,7 +7106,7 @@ mod v2 {
                     pending.set_accept_rx(accept_rx);
 
                     if let Err(err) = self
-                        .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
+                        .pause_gate(SpawnPause::BeforeAcceptObserve, cancel, &barrier_cancel)
                         .await
                     {
                         match pending.probe_and_mark_accept(true) {
@@ -7145,6 +7147,7 @@ mod v2 {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                                _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                                 _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                                 res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
                             }
@@ -7266,6 +7269,7 @@ mod v2 {
             sender_path: &str,
             draft: AgentMessageDraft,
             cancel: &CancellationToken,
+            barrier_cancel: &CancellationToken,
         ) -> Result<AgentSendResult, SubagentError> {
             let message_id = draft.message_id.clone();
 
@@ -7427,7 +7431,7 @@ mod v2 {
                 );
 
                 if let Err(err) = self
-                    .pause_gate(SpawnPause::BeforeInitialSubmit, cancel)
+                    .pause_gate(SpawnPause::BeforeInitialSubmit, cancel, barrier_cancel)
                     .await
                 {
                     pending.rollback_now(err.clone(), false).await;
@@ -7453,7 +7457,7 @@ mod v2 {
                 pending.set_accept_rx(accept_rx);
 
                 if let Err(err) = self
-                    .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
+                    .pause_gate(SpawnPause::BeforeAcceptObserve, cancel, barrier_cancel)
                     .await
                 {
                     let accepted = match pending.probe_and_mark_accept(!is_target_root) {
@@ -7511,6 +7515,7 @@ mod v2 {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                            _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                             _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                             res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
                         }
@@ -7727,6 +7732,7 @@ mod v2 {
             target_sid: &str,
             reload_lock: &Arc<tokio::sync::Mutex<()>>,
             cancel: &CancellationToken,
+            barrier_cancel: &CancellationToken,
         ) -> Result<(OwnedRwLockReadGuard<()>, u64), SubagentError> {
             loop {
                 let fast = {
@@ -7753,6 +7759,7 @@ mod v2 {
                 let _reload_guard = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                    _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                     _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                     guard = reload_lock.lock() => guard,
                 };
@@ -7791,6 +7798,7 @@ mod v2 {
                     &self.shared,
                     &reload_excluded,
                     cancel,
+                    barrier_cancel,
                 )
                 .await?;
 
@@ -7823,6 +7831,7 @@ mod v2 {
                 let resolved = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                    _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                     _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                     res = self.shared.config_resolver.resolve(&saved_cfg) => res,
                 };
@@ -7900,6 +7909,9 @@ mod v2 {
                         // Note: factory.reload_v2 awaits load_child_chat_v2; if cancelled at await,
                         // start_v2's synchronous finish_child_session_v2 did not run yet.
                         return Err(SubagentError::Cancelled);
+                    }
+                    _ = barrier_cancel.cancelled() => {
+                        return Err(SubagentError::ShuttingDown);
                     }
                     _ = self.shared.shutdown_cancel.cancelled() => {
                         return Err(SubagentError::ShuttingDown);
@@ -7988,6 +8000,10 @@ mod v2 {
             if cancel.is_cancelled() {
                 return Err(SubagentError::Cancelled);
             }
+            if self.shared.fence.is_closed() {
+                return Err(SubagentError::ShuttingDown);
+            }
+            let barrier_cancel = self.shared.fence.barrier_token();
 
             let (activity_notify, is_root) = {
                 let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -8066,7 +8082,7 @@ mod v2 {
                 }
 
                 if let Some(ref gate) = hooks.after_recheck_before_park {
-                    super::park_wait_gate(gate, cancel, &self.shared.shutdown_cancel).await?;
+                    super::park_wait_gate(gate, cancel, &barrier_cancel).await?;
                 }
                 if let Some(ref parked) = hooks.parked {
                     parked.notify_one();
@@ -8075,6 +8091,7 @@ mod v2 {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                    _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                     _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
                     _ = &mut parent_notified, if is_root => {
                         if parent_input.is_pending() {
@@ -8542,22 +8559,31 @@ mod v2 {
         pub async fn shutdown_descendants_with_cache(
             &self,
             confirmed_paths: &mut HashSet<String>,
+            permanent: bool,
         ) -> Result<TreeCleanupReport, SubagentError> {
-            self.shared.fence.close();
-            self.shared.shutdown_cancel.cancel();
-            {
-                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                state.set_admission_mode(AdmissionMode::Barrier);
-            }
-            self.shared.fence.wait().await;
-            {
-                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                state.set_admission_mode(AdmissionMode::Closed);
-            }
+            let _barrier_scope = if permanent {
+                self.shared.fence.close();
+                self.shared.shutdown_cancel.cancel();
+                {
+                    let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    state.enter_admission_barrier();
+                }
+                self.shared.fence.wait().await;
+                {
+                    let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    state.close_permanently();
+                }
+                None
+            } else {
+                let scope = TreeBarrierScope::enter(&self.shared);
+                self.shared.fence.cancel_barriers();
+                self.shared.fence.wait().await;
+                Some(scope)
+            };
 
             let top_subtrees = {
-                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                build_descendant_subtree_plans(&mut state, &self.shared.root_session_id, confirmed_paths)
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                build_descendant_subtree_plans(&state, &self.shared.root_session_id, confirmed_paths)
             };
 
             let mut report = TreeCleanupReport::default();
@@ -8588,6 +8614,9 @@ mod v2 {
             // Wait for any in-flight terminal routing (e.g. from running children stopped above).
             self.shared.terminal_tasks.close();
             self.shared.terminal_tasks.wait().await;
+            if !permanent && !self.shared.fence.is_permanently_closed() {
+                self.shared.terminal_tasks.reopen();
+            }
 
             // If /root still has pending TurnResult/Note envelopes and is idle, flush best-effort.
             let should_flush_root = {
@@ -8651,7 +8680,8 @@ mod v2 {
 
         pub async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
             let mut confirmed = HashSet::new();
-            self.shutdown_descendants_with_cache(&mut confirmed).await
+            self.shutdown_descendants_with_cache(&mut confirmed, false)
+                .await
         }
 
         pub async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
@@ -8981,7 +9011,8 @@ mod v2 {
             cancel: &CancellationToken,
         ) -> Result<bool, SubagentError> {
             let mut excluded = excluded_session_ids.clone();
-            try_evict_one_resident(&self.shared, &mut excluded, cancel).await
+            let barrier_cancel = self.shared.fence.barrier_token();
+            try_evict_one_resident(&self.shared, &mut excluded, cancel, &barrier_cancel).await
         }
 
         pub async fn route_turn_terminal(
@@ -9023,13 +9054,16 @@ mod v2 {
         }
 
         pub async fn on_host_shutdown_flush(&self) -> Result<TreeCleanupReport, SubagentError> {
-            self.shutdown_descendants().await
+            let mut confirmed = HashSet::new();
+            self.shutdown_descendants_with_cache(&mut confirmed, true)
+                .await
         }
 
         async fn pause_gate(
             &self,
             phase: SpawnPause,
             cancel: &CancellationToken,
+            barrier_cancel: &CancellationToken,
         ) -> Result<(), SubagentError> {
             let gate = self
                 .shared
@@ -9051,6 +9085,7 @@ mod v2 {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 _ = &mut release => Ok(()),
             }
@@ -9091,12 +9126,45 @@ mod v2 {
         release.await;
     }
 
+    struct TreeBarrierScope {
+        shared: Arc<SharedTree>,
+        fence_guard: Option<FenceBarrierGuard>,
+        tree_barrier_held: bool,
+    }
+
+    impl TreeBarrierScope {
+        fn enter(shared: &Arc<SharedTree>) -> Self {
+            let fence_guard = Some(shared.fence.enter_barrier());
+            let tree_barrier_held = {
+                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.enter_admission_barrier()
+            };
+            Self {
+                shared: Arc::clone(shared),
+                fence_guard,
+                tree_barrier_held,
+            }
+        }
+    }
+
+    impl Drop for TreeBarrierScope {
+        fn drop(&mut self) {
+            if self.tree_barrier_held {
+                self.tree_barrier_held = false;
+                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.exit_admission_barrier();
+            }
+            // Drop fence_guard AFTER TreeState returns to Open so newly admitted ops see Open.
+            let _ = self.fence_guard.take();
+        }
+    }
+
     fn update_root_status_on_turn_end(
         shared: &Arc<SharedTree>,
         turn_id: &str,
         outcome: &TurnOutcome,
     ) {
-        let shutting_down = shared.fence.is_closed();
+        let shutting_down = shared.fence.is_permanently_closed();
         let root_status = match outcome {
             TurnOutcome::Error { message }
                 if message == SHUTDOWN_TURN_ERROR && shutting_down =>
@@ -9133,7 +9201,7 @@ mod v2 {
     }
 
     fn build_descendant_subtree_plans(
-        state: &mut TreeState,
+        state: &TreeState,
         root_sid: &str,
         confirmed_paths: &HashSet<String>,
     ) -> Vec<SubtreePlan> {
@@ -9157,7 +9225,7 @@ mod v2 {
         }
 
         fn build_node(
-            state: &mut TreeState,
+            state: &TreeState,
             sid: &str,
             children_by_parent: &HashMap<String, Vec<String>>,
             confirmed_paths: &HashSet<String>,
@@ -9172,11 +9240,6 @@ mod v2 {
             };
             let is_resident = state.runtimes_by_session.contains_key(sid);
             let already_confirmed = confirmed_paths.contains(&canonical_path) && !is_resident;
-            if let Some(rt) = state.runtimes_by_session.get_mut(sid) {
-                if !confirmed_paths.contains(&canonical_path) {
-                    rt.mark_stopping();
-                }
-            }
             let mut child_sids = children_by_parent.get(sid).cloned().unwrap_or_default();
             child_sids.sort_by(|a, b| {
                 let pa = state
@@ -9514,11 +9577,15 @@ mod v2 {
         shared: &Arc<SharedTree>,
         excluded_seed: &HashSet<String>,
         cancel: &CancellationToken,
+        barrier_cancel: &CancellationToken,
     ) -> Result<ResidencySlotGuard, SubagentError> {
         let mut excluded = excluded_seed.clone();
         loop {
             if cancel.is_cancelled() {
                 return Err(SubagentError::Cancelled);
+            }
+            if barrier_cancel.is_cancelled() {
+                return Err(SubagentError::ShuttingDown);
             }
             {
                 let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -9527,7 +9594,7 @@ mod v2 {
                     return Ok(slot);
                 }
             }
-            if !try_evict_one_resident(shared, &mut excluded, cancel).await? {
+            if !try_evict_one_resident(shared, &mut excluded, cancel, barrier_cancel).await? {
                 return Err(SubagentError::CapacityExceeded);
             }
         }
@@ -9537,10 +9604,14 @@ mod v2 {
         shared: &Arc<SharedTree>,
         excluded: &mut HashSet<String>,
         cancel: &CancellationToken,
+        barrier_cancel: &CancellationToken,
     ) -> Result<bool, SubagentError> {
         loop {
             if cancel.is_cancelled() {
                 return Err(SubagentError::Cancelled);
+            }
+            if barrier_cancel.is_cancelled() {
+                return Err(SubagentError::ShuttingDown);
             }
             // Snapshot running-bash status before taking TreeState lock.
             let bash_active: HashSet<String> = {
@@ -9726,6 +9797,7 @@ mod v2 {
             return tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 _ = shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
                 res = rx => match res {
                     Ok(Ok(())) => Ok(true),

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use protocol::AgentTurnStatus;
 use sha2::{Digest, Sha256};
 use tokio::sync::{watch, OwnedRwLockReadGuard, RwLock};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 use tools::{
@@ -732,16 +733,49 @@ impl Drop for ExecutionPermit {
     }
 }
 
+#[derive(Debug)]
+struct FenceState {
+    barriers: usize,
+    permanently_closed: bool,
+    barrier_cancel: CancellationToken,
+}
+
+impl Default for FenceState {
+    fn default() -> Self {
+        Self {
+            barriers: 0,
+            permanently_closed: false,
+            barrier_cancel: CancellationToken::new(),
+        }
+    }
+}
+
+/// RAII guard for a reversible admission barrier on [`TreeAdmissionFence`].
+#[derive(Debug)]
+pub struct FenceBarrierGuard {
+    fence: Option<Arc<TreeAdmissionFence>>,
+}
+
+impl Drop for FenceBarrierGuard {
+    fn drop(&mut self) {
+        if let Some(fence) = self.fence.take() {
+            fence.exit_barrier();
+        }
+    }
+}
+
 /// Check-mint-recheck admission fence around background and admission tasks.
 #[derive(Debug, Default)]
 pub struct TreeAdmissionFence {
     tracker: TaskTracker,
+    state: Mutex<FenceState>,
 }
 
 impl TreeAdmissionFence {
     pub fn new() -> Self {
         Self {
             tracker: TaskTracker::new(),
+            state: Mutex::new(FenceState::default()),
         }
     }
 
@@ -758,12 +792,67 @@ impl TreeAdmissionFence {
         Ok(token)
     }
 
+    /// Admits an operation and returns the current scoped barrier cancellation token.
+    pub fn admit_start_with_barrier(
+        &self,
+    ) -> Result<(TaskTrackerToken, CancellationToken), SubagentError> {
+        let token = self.admit_start()?;
+        let cancel = self.barrier_token();
+        Ok((token, cancel))
+    }
+
+    pub fn barrier_token(&self) -> CancellationToken {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .barrier_cancel
+            .clone()
+    }
+
+    /// Enters a reversible admission barrier, closing new starts until all active
+    /// guards drop (unless permanently closed via [`Self::close`]).
+    pub fn enter_barrier(self: &Arc<Self>) -> FenceBarrierGuard {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.barriers = guard.barriers.saturating_add(1);
+        self.tracker.close();
+        FenceBarrierGuard {
+            fence: Some(Arc::clone(self)),
+        }
+    }
+
+    /// Cancels all operations holding the current scoped barrier token.
+    pub fn cancel_barriers(&self) {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.barrier_cancel.cancel();
+    }
+
+    fn exit_barrier(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.barriers = guard.barriers.saturating_sub(1);
+        if guard.barriers == 0 && !guard.permanently_closed {
+            // Swap a fresh uncancelled token BEFORE reopening tracker admissions.
+            guard.barrier_cancel = CancellationToken::new();
+            self.tracker.reopen();
+        }
+    }
+
+    /// Permanently closes the fence for tree teardown. Never reopens.
     pub fn close(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.permanently_closed = true;
+        guard.barrier_cancel.cancel();
         self.tracker.close()
     }
 
     pub fn is_closed(&self) -> bool {
         self.tracker.is_closed()
+    }
+
+    pub fn is_permanently_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .permanently_closed
     }
 
     pub async fn wait(&self) {
@@ -804,6 +893,7 @@ pub struct TreeState {
     next_runtime_gen: u64,
     next_op_attempt_id: u64,
     admission_mode: AdmissionMode,
+    barrier_holders: usize,
     reserved_slots: Arc<AtomicUsize>,
     execution_pool: Arc<ExecutionPool>,
     pub nodes_by_session: HashMap<String, TreeNode>,
@@ -835,6 +925,7 @@ impl TreeState {
             next_runtime_gen: 2,
             next_op_attempt_id: 1,
             admission_mode: AdmissionMode::Open,
+            barrier_holders: 0,
             reserved_slots: Arc::new(AtomicUsize::new(0)),
             execution_pool: Arc::new(ExecutionPool::new(1usize.saturating_add(max_resident_subagents))),
             nodes_by_session,
@@ -927,6 +1018,26 @@ impl TreeState {
 
     pub fn set_admission_mode(&mut self, mode: AdmissionMode) {
         self.admission_mode = mode;
+    }
+
+    pub fn enter_admission_barrier(&mut self) -> bool {
+        if self.admission_mode == AdmissionMode::Closed {
+            return false;
+        }
+        self.barrier_holders = self.barrier_holders.saturating_add(1);
+        self.admission_mode = AdmissionMode::Barrier;
+        true
+    }
+
+    pub fn exit_admission_barrier(&mut self) {
+        self.barrier_holders = self.barrier_holders.saturating_sub(1);
+        if self.barrier_holders == 0 && self.admission_mode == AdmissionMode::Barrier {
+            self.admission_mode = AdmissionMode::Open;
+        }
+    }
+
+    pub fn close_permanently(&mut self) {
+        self.admission_mode = AdmissionMode::Closed;
     }
 
     pub fn allocate_runtime_gen(&mut self) -> u64 {

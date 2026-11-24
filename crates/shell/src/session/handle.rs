@@ -51,7 +51,6 @@ struct CleanupProgress {
     confirmed_descendants: HashSet<String>,
     descendants_confirmed: bool,
     root_confirmed: bool,
-    root_report: Option<tools::ShutdownCleanupReport>,
     chat_delete_attempted: bool,
 }
 
@@ -72,6 +71,8 @@ pub struct TreeCleanupCoordinator {
     op_lock: Arc<tokio::sync::Mutex<CleanupProgress>>,
     inflight: Mutex<Option<InflightCleanup>>,
     delete_completed: AtomicBool,
+    #[cfg(test)]
+    panic_next_cleanup: AtomicBool,
 }
 
 impl TreeCleanupCoordinator {
@@ -88,7 +89,14 @@ impl TreeCleanupCoordinator {
             op_lock: Arc::new(tokio::sync::Mutex::new(CleanupProgress::default())),
             inflight: Mutex::new(None),
             delete_completed: AtomicBool::new(false),
+            #[cfg(test)]
+            panic_next_cleanup: AtomicBool::new(false),
         })
+    }
+
+    #[cfg(test)]
+    pub fn force_cleanup_panic_for_test(&self) {
+        self.panic_next_cleanup.store(true, Ordering::Release);
     }
 
     pub(crate) fn bind_manager(&self, manager: AgentTreeManager) {
@@ -166,12 +174,30 @@ impl TreeCleanupCoordinator {
         tree_tx: watch::Sender<Option<Result<TreeCleanupReport, String>>>,
         delete_tx: watch::Sender<Option<Result<(), String>>>,
     ) {
+        struct InflightResetGuard(Arc<TreeCleanupCoordinator>);
+        impl Drop for InflightResetGuard {
+            fn drop(&mut self) {
+                *self.0.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            }
+        }
+        let reset_guard = InflightResetGuard(Arc::clone(&self));
+        let (tree_res, delete_res) = self.execute_cleanup_worker(mode).await;
+        drop(reset_guard);
+        let _ = tree_tx.send(Some(tree_res));
+        let _ = delete_tx.send(Some(delete_res));
+    }
+
+    async fn execute_cleanup_worker(
+        &self,
+        mode: CleanupMode,
+    ) -> (Result<TreeCleanupReport, String>, Result<(), String>) {
         let mut progress = self.op_lock.lock().await;
+        #[cfg(test)]
+        if self.panic_next_cleanup.swap(false, Ordering::AcqRel) {
+            panic!("injected cleanup worker panic");
+        }
         if self.delete_completed.load(Ordering::Acquire) {
-            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            let _ = tree_tx.send(Some(Ok(TreeCleanupReport::default())));
-            let _ = delete_tx.send(Some(Ok(())));
-            return;
+            return (Ok(TreeCleanupReport::default()), Ok(()));
         }
 
         let (manager, chat, changes) = {
@@ -179,16 +205,23 @@ impl TreeCleanupCoordinator {
             (t.manager.clone(), t.chat.clone(), t.changes.clone())
         };
 
+        let permanent = mode != CleanupMode::DescendantsOnly;
         let mut report = TreeCleanupReport::default();
         if let Some(ref manager) = manager {
             if !progress.descendants_confirmed {
                 match manager
-                    .shutdown_descendants_with_cache(&mut progress.confirmed_descendants)
+                    .shutdown_descendants_with_cache(&mut progress.confirmed_descendants, permanent)
                     .await
                 {
                     Ok(desc) => {
                         if desc.is_clean() {
-                            progress.descendants_confirmed = true;
+                            if permanent {
+                                progress.descendants_confirmed = true;
+                            } else {
+                                // Keep-root path: admissions reopen after DescendantsOnly, so do
+                                // not suppress stopping subsequently spawned/reloaded children.
+                                progress.confirmed_descendants.clear();
+                            }
                         } else {
                             merge_tree_cleanup_reports(&mut report, desc);
                         }
@@ -199,16 +232,12 @@ impl TreeCleanupCoordinator {
                     }
                 }
             }
-        } else {
+        } else if permanent {
             progress.descendants_confirmed = true;
         }
 
         if mode == CleanupMode::DescendantsOnly {
-            let outcome = Ok(report);
-            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            let _ = tree_tx.send(Some(outcome));
-            let _ = delete_tx.send(Some(Ok(())));
-            return;
+            return (Ok(report), Ok(()));
         }
 
         if !progress.root_confirmed {
@@ -219,23 +248,21 @@ impl TreeCleanupCoordinator {
                 .is_err()
             {
                 let err = "session actor closed before cleanup could be confirmed".to_string();
-                *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                let _ = tree_tx.send(Some(Err(err.clone())));
-                let _ = delete_tx.send(Some(Err(err)));
-                return;
+                return (Err(err.clone()), Err(err));
             }
             match rx.await {
                 Err(_) => {
                     let err =
                         "session actor closed before cleanup could be confirmed".to_string();
-                    *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                    let _ = tree_tx.send(Some(Err(err.clone())));
-                    let _ = delete_tx.send(Some(Err(err)));
-                    return;
+                    return (Err(err.clone()), Err(err));
                 }
                 Ok(Err(msg)) => {
-                    push_unique_str(&mut report.unconfirmed_agent_paths, "/root".to_string());
-                    report.errors.push(("/root".to_string(), msg));
+                    if manager.is_some() {
+                        push_unique_str(&mut report.unconfirmed_agent_paths, "/root".to_string());
+                        report.errors.push(("/root".to_string(), msg));
+                    } else {
+                        report.errors.push(("session".to_string(), msg));
+                    }
                 }
                 Ok(Ok(root_report)) => {
                     if !root_report.cleanup_unconfirmed_task_ids.is_empty() || root_report.timed_out
@@ -255,40 +282,21 @@ impl TreeCleanupCoordinator {
                                 "/root".to_string(),
                             );
                         }
-                        progress.root_report = Some(root_report);
                     } else {
                         progress.root_confirmed = true;
-                        progress.root_report = Some(root_report);
                     }
-                }
-            }
-        } else if let Some(ref root_report) = progress.root_report {
-            if !root_report.cleanup_unconfirmed_task_ids.is_empty() || root_report.timed_out {
-                for tid in &root_report.cleanup_unconfirmed_task_ids {
-                    push_unique_str(&mut report.cleanup_unconfirmed_task_ids, tid.clone());
-                }
-                report.timed_out |= root_report.timed_out;
-                if manager.is_some() {
-                    push_unique_str(&mut report.unconfirmed_agent_paths, "/root".to_string());
                 }
             }
         }
 
         if mode == CleanupMode::FullTree {
-            let outcome = Ok(report);
-            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            let _ = tree_tx.send(Some(outcome));
-            let _ = delete_tx.send(Some(Ok(())));
-            return;
+            return (Ok(report), Ok(()));
         }
 
         // CleanupMode::Delete
         if !report.is_clean() {
             let delete_err = format_tree_cleanup_error("session delete failed", &report);
-            *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            let _ = tree_tx.send(Some(Ok(report)));
-            let _ = delete_tx.send(Some(Err(delete_err)));
-            return;
+            return (Ok(report), Err(delete_err));
         }
 
         // All descendants and /root have cleanly confirmed; now quiesce ledger & unlink artifacts (children first, root last).
@@ -333,48 +341,66 @@ impl TreeCleanupCoordinator {
         if delete_res.is_ok() {
             self.delete_completed.store(true, Ordering::Release);
         }
-        *self.inflight.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        let _ = tree_tx.send(Some(Ok(report)));
-        let _ = delete_tx.send(Some(delete_res));
+        (Ok(report), delete_res)
     }
 
-    async fn await_tree_watch(
-        mut rx: watch::Receiver<Option<Result<TreeCleanupReport, String>>>,
-        timeout: Duration,
+    async fn await_watch_until<T: Clone>(
+        mut rx: watch::Receiver<Option<Result<T, String>>>,
+        deadline: tokio::time::Instant,
+        total_timeout: Duration,
+        closed_msg: &str,
         op: &str,
-    ) -> Result<TreeCleanupReport, String> {
-        tokio::time::timeout(timeout, async {
+    ) -> Result<T, String> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "session actor timed out waiting for {op} receipt after {total_timeout:?}"
+            ));
+        }
+        tokio::time::timeout_at(deadline, async {
             loop {
                 if let Some(result) = rx.borrow().clone() {
                     return result;
                 }
                 if rx.changed().await.is_err() {
-                    return Err("session actor closed before cleanup could be confirmed".into());
-                }
-            }
-        })
-        .await
-        .map_err(|_| format!("session actor timed out waiting for {op} receipt after {timeout:?}"))?
-    }
-
-    async fn await_delete_watch(
-        mut rx: watch::Receiver<Option<Result<(), String>>>,
-        timeout: Duration,
-    ) -> Result<(), String> {
-        tokio::time::timeout(timeout, async {
-            loop {
-                if let Some(result) = rx.borrow().clone() {
-                    return result;
-                }
-                if rx.changed().await.is_err() {
-                    return Err("session actor closed before delete could be confirmed".into());
+                    return Err(closed_msg.to_string());
                 }
             }
         })
         .await
         .map_err(|_| {
-            format!("session actor timed out waiting for delete receipt after {timeout:?}")
+            format!("session actor timed out waiting for {op} receipt after {total_timeout:?}")
         })?
+    }
+
+    async fn await_tree_watch_until(
+        rx: watch::Receiver<Option<Result<TreeCleanupReport, String>>>,
+        deadline: tokio::time::Instant,
+        total_timeout: Duration,
+        op: &str,
+    ) -> Result<TreeCleanupReport, String> {
+        Self::await_watch_until(
+            rx,
+            deadline,
+            total_timeout,
+            "session actor closed before cleanup could be confirmed",
+            op,
+        )
+        .await
+    }
+
+    async fn await_delete_watch_until(
+        rx: watch::Receiver<Option<Result<(), String>>>,
+        deadline: tokio::time::Instant,
+        total_timeout: Duration,
+    ) -> Result<(), String> {
+        Self::await_watch_until(
+            rx,
+            deadline,
+            total_timeout,
+            "session actor closed before delete could be confirmed",
+            "delete",
+        )
+        .await
     }
 
     pub async fn shutdown_subagents(self: &Arc<Self>) -> Result<(), SubagentError> {
@@ -392,10 +418,16 @@ impl TreeCleanupCoordinator {
             };
         }
         let timeout = self.cleanup_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
         let inflight = self.start_or_join_inflight(CleanupMode::DescendantsOnly);
-        let report = Self::await_tree_watch(inflight.tree_rx, timeout, "shutdown_subagents")
-            .await
-            .map_err(SubagentError::Runtime)?;
+        let report = Self::await_tree_watch_until(
+            inflight.tree_rx,
+            deadline,
+            timeout,
+            "shutdown_subagents",
+        )
+        .await
+        .map_err(SubagentError::Runtime)?;
         if report.is_clean() {
             Ok(())
         } else {
@@ -410,10 +442,12 @@ impl TreeCleanupCoordinator {
         self: &Arc<Self>,
     ) -> Result<TreeCleanupReport, String> {
         let timeout = self.cleanup_timeout();
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let inflight = self.start_or_join_inflight(CleanupMode::FullTree);
-            let res = Self::await_tree_watch(
+            let res = Self::await_tree_watch_until(
                 inflight.tree_rx,
+                deadline,
                 timeout,
                 "shutdown_tree_with_report",
             )
@@ -471,13 +505,23 @@ impl TreeCleanupCoordinator {
                 .map_err(|_| "session actor closed".to_string())?;
             return await_receipt(rx, timeout, "delete").await?;
         }
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let inflight = self.start_or_join_inflight(CleanupMode::Delete);
             if inflight.mode != CleanupMode::Delete {
-                let _ = Self::await_tree_watch(inflight.tree_rx, timeout, "delete").await?;
+                let report = Self::await_tree_watch_until(
+                    inflight.tree_rx,
+                    deadline,
+                    timeout,
+                    "delete",
+                )
+                .await?;
+                if !report.is_clean() {
+                    return Err(format_tree_cleanup_error("session delete failed", &report));
+                }
                 continue;
             }
-            return Self::await_delete_watch(inflight.delete_rx, timeout).await;
+            return Self::await_delete_watch_until(inflight.delete_rx, deadline, timeout).await;
         }
     }
 }
