@@ -15,6 +15,7 @@ dependencies = [
  "chrono",
  "dirs",
  "protocol",
+ "serde",
  "skills",
  "tempfile",
  "tools",

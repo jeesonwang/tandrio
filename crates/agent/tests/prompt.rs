@@ -328,3 +328,228 @@ fn builtin_prompt_stays_under_size_budget() {
         BUILTIN_SYSTEM_PROMPT.len()
     );
 }
+
+#[test]
+fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
+    use std::collections::BTreeSet;
+
+    let tmp = tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let catalog = agent::RoleCatalog::builtin();
+    let explorer = catalog.get("explorer").expect("builtin explorer role");
+    let worker = catalog.get("worker").expect("builtin worker role");
+
+    let explorer_caps = agent::AgentCapabilities {
+        self_path: "/root/search".to_string(),
+        role_name: explorer.name.clone(),
+        role_instructions: "Search only.".to_string(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "list_dir".to_string(),
+            "grep".to_string(),
+        ]),
+        can_background_bash: false,
+        max_resident_subagents: 4,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: vec![explorer.clone()],
+        available_models: vec![agent::ModelOptionInfo {
+            token: "fast-model".to_string(),
+            reasoning_efforts: vec![protocol::ThinkingLevel::Low, protocol::ThinkingLevel::Medium],
+        }],
+    };
+
+    let explorer_prompt = agent::render_v2_system_prompt(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        date,
+        Some(&explorer_caps),
+    );
+    assert!(explorer_prompt.contains("read_file"));
+    assert!(explorer_prompt.contains("list_dir"));
+    assert!(explorer_prompt.contains("grep"));
+    assert!(!explorer_prompt.contains("spawn_agent"));
+    assert!(!explorer_prompt.contains("send_agent_message"));
+    assert!(!explorer_prompt.contains("write_file"));
+    assert!(!explorer_prompt.contains("bash"));
+    assert!(!explorer_prompt.contains("block_until_ms"));
+    assert!(explorer_prompt.contains("explorer"));
+    assert!(!explorer_prompt.contains("worker"));
+    assert!(explorer_prompt.contains("fast-model"));
+    assert!(explorer_prompt.contains("low"));
+    assert!(explorer_prompt.contains("medium"));
+    assert!(!explorer_prompt.contains("slow-model"));
+
+    let worker_caps = agent::AgentCapabilities {
+        self_path: "/root".to_string(),
+        role_name: "default".to_string(),
+        role_instructions: "Coordinate subtasks.".to_string(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "list_dir".to_string(),
+            "grep".to_string(),
+            "write_file".to_string(),
+            "search_replace".to_string(),
+            "bash".to_string(),
+            "get_task_output".to_string(),
+            "kill_task".to_string(),
+            "todo_write".to_string(),
+            "spawn_agent".to_string(),
+            "send_agent_message".to_string(),
+            "interrupt_agent".to_string(),
+            "list_agents".to_string(),
+            "wait_agent".to_string(),
+        ]),
+        can_background_bash: true,
+        max_resident_subagents: 6,
+        wait_bounds: tools::WaitBounds {
+            min_ms: 5_000,
+            default_ms: 20_000,
+            max_ms: 120_000,
+        },
+        available_roles: vec![explorer.clone(), worker.clone()],
+        available_models: vec![agent::ModelOptionInfo {
+            token: "deep-model".to_string(),
+            reasoning_efforts: vec![protocol::ThinkingLevel::High],
+        }],
+    };
+
+    let root_prompt = agent::render_v2_system_prompt(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        date,
+        Some(&worker_caps),
+    );
+    assert!(root_prompt.contains("/root/"));
+    assert!(root_prompt.contains("6"));
+    assert!(root_prompt.contains("5000"));
+    assert!(root_prompt.contains("20000"));
+    assert!(root_prompt.contains("120000"));
+    assert!(root_prompt.contains("steer"));
+    assert!(root_prompt.contains("queue"));
+    assert!(root_prompt.contains("note"));
+    assert!(root_prompt.contains("/root"));
+    assert!(root_prompt.contains("shared") || root_prompt.contains("Shared"));
+    assert!(root_prompt.contains("deep-model"));
+    assert!(root_prompt.contains("explorer"));
+    assert!(root_prompt.contains("worker"));
+}
+
+#[test]
+fn fork_boundary_message_contains_required_spec_copy() {
+    let boundary =
+        agent::render_fork_boundary_message("/root/build", "sess-123", "worker", "run tests");
+    assert!(boundary.starts_with("<fork_context"));
+    assert!(boundary.ends_with("</fork_context>"));
+    assert!(boundary.contains("以下为派生时继承的父会话历史，截至本次派生调用；此后为本会话自己的内容"));
+    assert!(boundary.contains("/root/build"));
+    assert!(boundary.contains("sess-123"));
+    assert!(boundary.contains("worker"));
+    assert!(boundary.contains("run tests"));
+    assert!(boundary.contains("继承的工具调用只是历史记录，活的工具会话和进程句柄不继承；未返回结果的调用在父会话继续跑，`interrupted` 只表示继承到此为止，不代表父会话的工具失败了"));
+}
+
+#[test]
+fn fork_boundary_message_bounds_large_utf8_initial_task() {
+    let long_task = "测".repeat(20_000);
+    let boundary =
+        agent::render_fork_boundary_message("/root/big", "sess-999", "worker", &long_task);
+    assert!(boundary.starts_with("<fork_context"));
+    assert!(boundary.ends_with("</fork_context>"));
+    assert!(
+        boundary.len() < 4096,
+        "expected bounded preview, got {} bytes",
+        boundary.len()
+    );
+    assert!(boundary.contains("truncated"));
+    assert!(boundary.contains("followup"));
+}
+
+#[test]
+fn foreground_only_bash_prompt_and_schema_agree() {
+    use std::collections::BTreeSet;
+
+    let tmp = tempdir().unwrap();
+    let fg_bridge = Arc::new(ToolBridge::mvp().with_can_background_bash(false));
+    let fg_defs = fg_bridge.tool_definitions();
+    let bash_spec = fg_defs
+        .iter()
+        .find(|spec| spec.name == "bash")
+        .expect("bash registered");
+    let bash_props = bash_spec.parameters["properties"]
+        .as_object()
+        .expect("bash properties object");
+    assert!(
+        !bash_props.contains_key("block_until_ms"),
+        "foreground-only bash schema must omit block_until_ms"
+    );
+    assert!(!fg_defs
+        .iter()
+        .any(|spec| spec.name == "get_task_output" || spec.name == "kill_task"));
+
+    // Pass overly broad capabilities; AgentBuilder must intersect with ToolBridge::tool_definitions().
+    let overstated_caps = agent::AgentCapabilities {
+        self_path: "/root/fg".to_string(),
+        role_name: "custom".to_string(),
+        role_instructions: String::new(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "bash".to_string(),
+            "get_task_output".to_string(),
+            "kill_task".to_string(),
+            "spawn_agent".to_string(),
+        ]),
+        can_background_bash: true,
+        max_resident_subagents: 4,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+    };
+
+    let fg_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .tools(fg_bridge)
+        .with_capabilities(overstated_caps)
+        .build();
+    assert!(fg_agent.system_prompt.contains("foreground only"));
+    assert!(!fg_agent.system_prompt.contains("block_until_ms"));
+    assert!(!fg_agent.system_prompt.contains("get_task_output"));
+    assert!(!fg_agent.system_prompt.contains("kill_task"));
+    assert!(!fg_agent.system_prompt.contains("spawn_agent"));
+
+    // Contrast with background-enabled bridge & capabilities.
+    let bg_bridge = Arc::new(ToolBridge::mvp());
+    let bg_defs = bg_bridge.tool_definitions();
+    let bg_bash_props = bg_defs
+        .iter()
+        .find(|spec| spec.name == "bash")
+        .unwrap()
+        .parameters["properties"]
+        .as_object()
+        .unwrap();
+    assert!(bg_bash_props.contains_key("block_until_ms"));
+
+    let bg_caps = agent::AgentCapabilities {
+        self_path: "/root/bg".to_string(),
+        role_name: "worker".to_string(),
+        role_instructions: String::new(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "write_file".to_string(),
+            "bash".to_string(),
+            "get_task_output".to_string(),
+            "kill_task".to_string(),
+        ]),
+        can_background_bash: true,
+        max_resident_subagents: 4,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+    };
+
+    let bg_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .tools(bg_bridge)
+        .with_capabilities(bg_caps)
+        .build();
+    assert!(bg_agent.system_prompt.contains("block_until_ms"));
+    assert!(bg_agent.system_prompt.contains("get_task_output"));
+    assert!(bg_agent.system_prompt.contains("kill_task"));
+}
