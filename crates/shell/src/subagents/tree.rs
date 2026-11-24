@@ -21,6 +21,16 @@ use super::inbox::{NodeActivityLog, NodeInbox};
 use super::store::AgentRecordV2;
 use crate::session::{NextAgentTurn, TurnOutcome};
 
+pub(crate) fn task_line_from(message: &str) -> Option<String> {
+    let line = message.lines().next()?;
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Two-phase path index entry; uncommitted placeholders stay invisible to target resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathEntry {
@@ -802,6 +812,11 @@ impl TreeAdmissionFence {
         self.admit_start_with_barrier().map(|(token, _)| token)
     }
 
+    /// Mints an extra fence token for async rollback/cleanup detached by an admitted caller.
+    pub fn mint_cleanup_token(&self, _owner: &TaskTrackerToken) -> TaskTrackerToken {
+        self.tracker.token()
+    }
+
     /// Atomically checks open state, mints `TaskTrackerToken`, and clones the scoped barrier
     /// cancellation token under `self.state` so concurrent `enter_barrier`/`exit_barrier`
     /// transitions cannot orphan tokens.
@@ -1436,9 +1451,13 @@ impl TreeState {
         };
 
         let followup_meta = self.nodes_by_session.get(session_id).and_then(|node| {
-            node.inbox
-                .first_pending_followup()
-                .map(|env| (env.draft.message_id.clone(), env.draft.sender_session_id.clone()))
+            node.inbox.first_pending_followup().map(|env| {
+                (
+                    env.draft.message_id.clone(),
+                    env.draft.sender_session_id.clone(),
+                    task_line_from(&env.draft.body),
+                )
+            })
         });
         let is_shutdown = self
             .nodes_by_session
@@ -1451,7 +1470,8 @@ impl TreeState {
             && followup_meta.is_some();
 
         if can_chain {
-            let (origin_message_id, initiator_session_id) = followup_meta.expect("checked Some");
+            let (origin_message_id, initiator_session_id, next_task_line) =
+                followup_meta.expect("checked Some");
             let next_turn_id = uuid::Uuid::now_v7().to_string();
             if let Ok(new_permit) = self.execution_pool.handoff_or_acquire(
                 session_id,
@@ -1464,6 +1484,9 @@ impl TreeState {
                 if let Some(node) = self.nodes_by_session.get_mut(session_id) {
                     node.status = AgentStatus::Running;
                     node.last_turn_id = Some(finished_turn_id.to_string());
+                    if !node.is_root() {
+                        node.task_line = next_task_line;
+                    }
                 }
                 self.touch_lru(session_id);
                 self.admitted_turns.insert(
@@ -1507,6 +1530,7 @@ impl TreeState {
         runtime_gen: u64,
         turn_id: &str,
         prev_status: AgentStatus,
+        prev_task_line: Option<String>,
     ) {
         if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
             if rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id) {
@@ -1519,6 +1543,9 @@ impl TreeState {
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
             if node.status == AgentStatus::Running {
                 node.status = prev_status;
+                if !node.is_root() {
+                    node.task_line = prev_task_line;
+                }
             }
         }
     }
@@ -1533,6 +1560,7 @@ impl TreeState {
         runtime_gen: u64,
         turn_id: &str,
         prev_status: AgentStatus,
+        prev_task_line: Option<String>,
         allow_handoff: bool,
     ) -> Option<NextAgentTurn> {
         let rt_matches = self.runtimes_by_session.get(session_id).is_some_and(|rt| {
@@ -1543,15 +1571,19 @@ impl TreeState {
         let followup_meta = if allow_handoff && self.admission_mode == AdmissionMode::Open && rt_matches
         {
             self.nodes_by_session.get(session_id).and_then(|node| {
-                node.inbox
-                    .first_pending_followup()
-                    .map(|env| (env.draft.message_id.clone(), env.draft.sender_session_id.clone()))
+                node.inbox.first_pending_followup().map(|env| {
+                    (
+                        env.draft.message_id.clone(),
+                        env.draft.sender_session_id.clone(),
+                        task_line_from(&env.draft.body),
+                    )
+                })
             })
         } else {
             None
         };
 
-        if let Some((origin_message_id, initiator_session_id)) = followup_meta {
+        if let Some((origin_message_id, initiator_session_id, next_task_line)) = followup_meta {
             let next_turn_id = uuid::Uuid::now_v7().to_string();
             if let Ok(new_permit) = self.execution_pool.handoff_or_acquire(
                 session_id,
@@ -1565,6 +1597,9 @@ impl TreeState {
                 }
                 if let Some(node) = self.nodes_by_session.get_mut(session_id) {
                     node.status = AgentStatus::Running;
+                    if !node.is_root() {
+                        node.task_line = next_task_line;
+                    }
                 }
                 self.touch_lru(session_id);
                 self.admitted_turns.insert(
@@ -1585,7 +1620,13 @@ impl TreeState {
             }
         }
 
-        self.rollback_unstarted_turn(session_id, runtime_gen, turn_id, prev_status);
+        self.rollback_unstarted_turn(
+            session_id,
+            runtime_gen,
+            turn_id,
+            prev_status,
+            prev_task_line,
+        );
         None
     }
 

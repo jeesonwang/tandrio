@@ -1,6 +1,7 @@
 //! Task 4 (V2): follow-up modes (steer/queue/note), wait_agent, interrupt_agent,
 //! concurrent reload/eviction races, and AgentMessage compaction retention.
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,10 @@ use shell::{
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tools::{AgentMessageMode, AgentSnapshotV2, AgentStatus, ForkTurns};
+use tools::{
+    AgentMessageMode, AgentSnapshotV2, AgentStatus, AgentWaitResult, ForkTurns, Tool, ToolContext,
+    WaitAgentTool, WaitBounds, MAX_DISPLAY_BYTES,
+};
 
 use super::{
     agent_definition, completed, has_subagent_taint, scripted_session, summary_event, wait_until,
@@ -351,7 +355,11 @@ async fn subagent_followup_and_wait() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_followup_cancel_before_accept() {
-    let fixture = ParentFixture::boot_with_turns(2).await;
+    let fixture = ParentFixture::boot_with(
+        2,
+        vec![completed("resident-ok"), completed("accepted-turn-2")],
+    )
+    .await;
     fixture.open_checkpoint().await;
     let manager = manager_with_template(&fixture).await;
     let root_id = fixture.handle.session_id();
@@ -412,12 +420,116 @@ async fn subagent_followup_cancel_before_accept() {
 
     let persisted = fixture.finish_turn().await;
     assert!(has_subagent_taint(&persisted));
+
+    // Phase 2: fresh checkpoint isolates an unaccepted follow-up (rolling back its provisional
+    // mark cleanly), yet preserves taint on that checkpoint once another call was accepted.
+    fixture.open_checkpoint().await;
+    assert!(!has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+    let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    manager.set_test_gate(Some(gate.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task_root = root_id.clone();
+    let fresh_call = fixture.next_call_id();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_agent_message(
+                &task_root,
+                "/root/resident",
+                AgentMessageMode::Queue,
+                "fresh-checkpoint".into(),
+                Some("turn-2"),
+                &fresh_call,
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .expect("fresh hold");
+    assert!(has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+    cancel.cancel();
+    gate.release.notify_waiters();
+    manager.set_test_gate(None);
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("fresh cancel")
+        .unwrap();
+    assert_eq!(error, Err(SubagentError::Cancelled));
+    assert!(!has_subagent_taint(
+        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
+    ));
+    assert!(!child_text(&fixture).contains("fresh-checkpoint"));
+
+    // Once turn-2 accepts an actual follow-up, cancelling another follow-up before accept must
+    // preserve turn-2's taint.
+    manager
+        .send_agent_message(
+            &root_id,
+            "/root/resident",
+            AgentMessageMode::Queue,
+            "accepted-in-turn-2".into(),
+            Some("turn-2"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("accepted follow-up on turn-2");
+    wait_status(&manager, "/root/resident", AgentStatus::Completed).await;
+    let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    manager.set_test_gate(Some(gate.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task_root = root_id.clone();
+    let second_call = fixture.next_call_id();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_agent_message(
+                &task_root,
+                "/root/resident",
+                AgentMessageMode::Queue,
+                "cancelled-after-accepted".into(),
+                Some("turn-2"),
+                &second_call,
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), gate.entered.notified())
+        .await
+        .expect("held after accepted effect");
+    cancel.cancel();
+    gate.release.notify_waiters();
+    manager.set_test_gate(None);
+    assert_eq!(
+        timeout(Duration::from_secs(3), task)
+            .await
+            .expect("second cancel")
+            .unwrap(),
+        Err(SubagentError::Cancelled)
+    );
+    assert!(
+        has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default()),
+        "accepted effect on this checkpoint preserves taint after an unaccepted follow-up cancels"
+    );
+    assert!(!child_text(&fixture).contains("cancelled-after-accepted"));
     let _ = manager.shutdown_descendants().await;
+    fixture.release_turn.notify_waiters();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_followup_generation_rollback_lets_spawn_commit() {
-    let fixture = ParentFixture::boot_with_turns(2).await;
+    let fixture = ParentFixture::boot_with_scripts(
+        2,
+        vec![vec![completed("first-ok")], vec![completed("second-ok")]],
+    )
+    .await;
     fixture.open_checkpoint().await;
     let manager = manager_with_template(&fixture).await;
     let root_id = fixture.handle.session_id();
@@ -439,6 +551,7 @@ async fn subagent_followup_generation_rollback_lets_spawn_commit() {
     wait_status(&manager, "/root/first", AgentStatus::Completed).await;
     fixture.finish_turn().await;
     fixture.open_checkpoint().await;
+
     let pause = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
     manager.set_test_gate(Some(pause.clone()));
     let manager_b = manager.clone();
@@ -463,14 +576,56 @@ async fn subagent_followup_generation_rollback_lets_spawn_commit() {
     timeout(Duration::from_secs(3), pause.entered.notified())
         .await
         .expect("spawn b parked");
-    pause.release.notify_waiters();
+
+    let follow_pause = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    manager.set_test_gate(Some(follow_pause.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task_root = root_id.clone();
+    let call_follow = fixture.next_call_id();
+    let task = tokio::spawn(async move {
+        task_manager
+            .send_agent_message(
+                &task_root,
+                "/root/first",
+                AgentMessageMode::Steer,
+                "bumps-generation".into(),
+                Some("turn-2"),
+                &call_follow,
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), follow_pause.entered.notified())
+        .await
+        .expect("follow-up held before submit");
+    cancel.cancel();
+    follow_pause.release.notify_waiters();
     manager.set_test_gate(None);
+    assert_eq!(
+        timeout(Duration::from_secs(3), task)
+            .await
+            .expect("follow-up join")
+            .unwrap(),
+        Err(SubagentError::Cancelled)
+    );
+    let first_snap = lookup_by_path(&manager, "/root/first").await;
+    assert_eq!(first_snap.status, AgentStatus::Completed);
+    assert_eq!(first_snap.task_line.as_deref(), Some("first"));
+    let first_transcript =
+        std::fs::read_to_string(first_snap.session_path.clone().expect("first transcript"))
+            .unwrap_or_default();
+    assert!(!first_transcript.contains("bumps-generation"));
+
+    pause.release.notify_waiters();
     let second = timeout(Duration::from_secs(3), task_b)
         .await
         .expect("spawn b")
         .expect("join")
-        .expect("spawn b committed");
+        .expect("rolled-back follow-up must let spawn b commit");
     assert_eq!(second.task_name, "/root/second");
+    wait_status(&manager, "/root/second", AgentStatus::Completed).await;
     let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
@@ -709,6 +864,56 @@ async fn subagent_wait_reports_summary_without_bodies() {
     assert!(backlog.message.contains("/root/waiter"), "{backlog:?}");
     let encoded = serde_json::to_string(&backlog).unwrap();
     assert!(!encoded.contains("child-ok"), "{encoded}");
+
+    let waiter_sid = manager.resolve_target(&root_id, "/root/waiter").unwrap();
+    for _ in 0..550 {
+        manager
+            .send_agent_message(
+                &waiter_sid,
+                "/root",
+                AgentMessageMode::Note,
+                "body-should-not-leak".into(),
+                None,
+                &fixture.next_call_id(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("push high backlog note");
+    }
+    let tool = WaitAgentTool::new(
+        manager.root_control(),
+        WaitBounds {
+            min_ms: 1,
+            default_ms: 1_000,
+            max_ms: 60_000,
+        },
+    );
+    let mut ctx = ToolContext::new(fixture.handle.session_path(), CancellationToken::new());
+    ctx.call_id = Some("wait-backlog".into());
+    let args = serde_json::from_value(serde_json::json!({ "timeout_ms": 1 })).unwrap();
+    let run = tool.run(&ctx, args).await;
+    assert!(run.ok, "{}", run.prompt_text);
+    assert!(
+        run.prompt_text.len() <= MAX_DISPLAY_BYTES,
+        "wait JSON exceeded 16 KiB cap: {}",
+        run.prompt_text.len()
+    );
+    let parsed: AgentWaitResult =
+        serde_json::from_str(&run.prompt_text).expect("valid bounded wait JSON");
+    assert!(!parsed.timed_out);
+    assert!(parsed.message.ends_with("..."), "{parsed:?}");
+    assert!(
+        !run.prompt_text.contains("body-should-not-leak"),
+        "{}",
+        run.prompt_text
+    );
+
+    let drained = manager
+        .wait_agent(&root_id, Some(1), &CancellationToken::new())
+        .await
+        .expect("post-drain wait");
+    assert!(drained.timed_out, "high backlog must be consumed: {drained:?}");
+
     let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
@@ -749,6 +954,7 @@ async fn subagent_wait_consumes_existing_activity() {
     let after = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
     manager.set_wait_hooks(WaitTestHooks {
         after_subscribe_before_recheck: Some(after.clone()),
+        timeout_fire: Some(Arc::new(Notify::new())),
         ..WaitTestHooks::default()
     });
     let task_manager = manager.clone();
@@ -782,10 +988,54 @@ async fn subagent_wait_consumes_existing_activity() {
         .unwrap();
     assert!(!caught.timed_out, "{caught:?}");
 
-    manager.set_wait_hooks(WaitTestHooks::default());
+    let on_timeout = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    let timeout_fire = Arc::new(Notify::new());
+    let parked_timeout = Arc::new(Notify::new());
+    manager.set_wait_hooks(WaitTestHooks {
+        timeout_fire: Some(Arc::clone(&timeout_fire)),
+        parked: Some(Arc::clone(&parked_timeout)),
+        on_timeout_before_recheck: Some(on_timeout.clone()),
+        ..WaitTestHooks::default()
+    });
+    let task_manager = manager.clone();
+    let task_root = root_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .wait_agent(&task_root, Some(10_000), &CancellationToken::new())
+            .await
+    });
+    timeout(Duration::from_secs(3), parked_timeout.notified())
+        .await
+        .expect("parked before timeout fire");
+    timeout_fire.notify_one();
+    timeout(Duration::from_secs(3), on_timeout.entered.notified())
+        .await
+        .expect("timeout gate");
+    manager
+        .send_agent_message(
+            &consumer_sid,
+            "/root",
+            AgentMessageMode::Note,
+            "beats-timeout".into(),
+            None,
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    on_timeout.release.notify_waiters();
+    let beat = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("join")
+        .unwrap()
+        .unwrap();
+    assert!(!beat.timed_out, "{beat:?}");
+    assert!(beat.message.contains("/root/consumer"), "{beat:?}");
+
     let parked = Arc::new(Notify::new());
     manager.set_wait_hooks(WaitTestHooks {
         parked: Some(Arc::clone(&parked)),
+        timeout_fire: Some(Arc::new(Notify::new())),
         ..WaitTestHooks::default()
     });
     let task_manager = manager.clone();
@@ -826,7 +1076,59 @@ async fn subagent_wait_consumes_existing_activity() {
         matches!(outcome, shell::TurnOutcome::Completed { .. }),
         "{outcome:?}"
     );
+
     manager.set_wait_hooks(WaitTestHooks::default());
+    let immediate = manager
+        .wait_agent(&root_id, Some(1), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(immediate.timed_out);
+
+    let before = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    manager.set_wait_hooks(WaitTestHooks {
+        before_claim: Some(before.clone()),
+        timeout_fire: Some(Arc::new(Notify::new())),
+        ..WaitTestHooks::default()
+    });
+    manager
+        .send_agent_message(
+            &consumer_sid,
+            "/root",
+            AgentMessageMode::Note,
+            "unclaimed".into(),
+            None,
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_manager = manager.clone();
+    let task_root = root_id.clone();
+    let task = tokio::spawn(async move {
+        task_manager
+            .wait_agent(&task_root, Some(10_000), &task_cancel)
+            .await
+    });
+    timeout(Duration::from_secs(3), before.entered.notified())
+        .await
+        .expect("before claim");
+    cancel.cancel();
+    before.release.notify_waiters();
+    let error = timeout(Duration::from_secs(3), task)
+        .await
+        .expect("join")
+        .unwrap();
+    assert_eq!(error, Err(SubagentError::Cancelled));
+    manager.set_wait_hooks(WaitTestHooks::default());
+    let still = manager
+        .wait_agent(&root_id, Some(1), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!still.timed_out, "{still:?}");
+    assert!(still.message.contains("/root/consumer"), "{still:?}");
+
     let _ = manager.shutdown_descendants().await;
 }
 
@@ -1808,7 +2110,7 @@ async fn subagent_aborted_reload_shuts_the_child_down() {
         .expect("spawn");
     wait_status(&manager, "/root/initial", AgentStatus::Completed).await;
     manager.shutdown_descendants().await.expect("unload");
-    let pause = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    let pause = SpawnTestGate::new(SpawnPause::AfterActorCreated);
     manager.set_test_gate(Some(pause.clone()));
     let task_m = manager.clone();
     let task_root = root_id.clone();
@@ -1834,11 +2136,9 @@ async fn subagent_aborted_reload_shuts_the_child_down() {
     let _ = task.await;
     pause.release.notify_waiters();
     manager.set_test_gate(None);
-    wait_status(&manager, "/root/initial", AgentStatus::Completed).await;
-    let snap = lookup_by_path(&manager, "/root/initial").await;
-    assert!(snap.resident);
-    manager.shutdown_descendants().await.expect("shutdown");
     wait_until(|| probe.exited()).await;
+    let snap = lookup_by_path(&manager, "/root/initial").await;
+    assert!(!snap.resident, "aborted uncommitted reload must not stay resident: {snap:?}");
     fixture.release_turn.notify_waiters();
 }
 
@@ -2037,6 +2337,303 @@ async fn subagent_steer_after_last_inject_keeps_its_own_id() {
     assert!(msgs.iter().any(|m| m.body == "follow-answer"));
     let _ = late;
     let _ = manager.shutdown_descendants().await;
+    fixture.release_turn.notify_waiters();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_delayed_notice_keeps_the_newer_segment_running() {
+    let a_start = Arc::new(Notify::new());
+    let a_release = Arc::new(Notify::new());
+    let b_start = Arc::new(Notify::new());
+    let b_release = Arc::new(Notify::new());
+    let c_start = Arc::new(Notify::new());
+    let c_release = Arc::new(Notify::new());
+    let fixture = ParentFixture::boot_with(
+        1,
+        vec![
+            gated(Arc::clone(&a_start), Arc::clone(&a_release), "seg-a"),
+            gated(Arc::clone(&b_start), Arc::clone(&b_release), "seg-b"),
+            gated(Arc::clone(&c_start), Arc::clone(&c_release), "seg-c"),
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let manager = manager_with_template(&fixture).await;
+    let root_id = fixture.handle.session_id();
+    manager
+        .spawn_agent(
+            &root_id,
+            "worker",
+            "a".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("turn-1"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("spawn");
+    timeout(Duration::from_secs(3), a_start.notified())
+        .await
+        .expect("a started");
+
+    let hold = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    manager.set_terminal_route_gate(Some(hold.clone()));
+    manager
+        .send_agent_message(
+            &root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "b".into(),
+            Some("turn-1"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("queue b");
+    a_release.notify_one();
+    timeout(Duration::from_secs(3), b_start.notified())
+        .await
+        .expect("b started");
+
+    manager
+        .send_agent_message(
+            &root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "c".into(),
+            Some("turn-1"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("queue c");
+    b_release.notify_one();
+    timeout(Duration::from_secs(3), c_start.notified())
+        .await
+        .expect("c started");
+
+    // Wait until delayed terminal delivery tasks for segments a and b are parked on `hold`
+    // while segment c is actively running, then release them before letting segment c finish.
+    timeout(Duration::from_secs(3), async {
+        while hold.entered_count.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("earlier segments parked in terminal route");
+    manager.set_terminal_route_gate(None);
+    hold.release.notify_waiters();
+
+    let mut combined_wait = String::new();
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let waited = manager
+                .wait_agent(&root_id, Some(200), &CancellationToken::new())
+                .await
+                .expect("wait");
+            if !waited.timed_out {
+                combined_wait.push_str(&waited.message);
+                combined_wait.push('\n');
+            }
+            if combined_wait.matches("turn_result").count() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("delayed TurnResults delivered to parent");
+
+    let snap = lookup_by_path(&manager, "/root/worker").await;
+    assert_eq!(snap.status, AgentStatus::Running);
+    assert_eq!(snap.task_line.as_deref(), Some("c"));
+    assert_ne!(snap.message.as_deref(), Some("seg-a"));
+    assert_ne!(snap.message.as_deref(), Some("seg-b"));
+    let listed = manager
+        .list_agents(&root_id, None)
+        .await
+        .expect("list");
+    let row = listed
+        .agents
+        .iter()
+        .find(|row| row.agent_name == "/root/worker")
+        .expect("listed");
+    assert_eq!(row.agent_status, AgentStatus::Running);
+
+    c_release.notify_one();
+    let done = timeout(Duration::from_secs(3), async {
+        loop {
+            let row = lookup_by_path(&manager, "/root/worker").await;
+            if row.status == AgentStatus::Completed && row.message.as_deref() == Some("seg-c") {
+                return row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("final segment completed");
+    assert_eq!(done.message.as_deref(), Some("seg-c"));
+    let _ = manager.shutdown_descendants().await;
+    fixture.release_turn.notify_waiters();
+}
+
+struct ToggleFailResolver {
+    inner: KeepTemplateResolver,
+    fail: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl ChildConfigResolver for ToggleFailResolver {
+    async fn resolve(
+        &self,
+        saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(ReloadConfigError::ConfigChanged);
+        }
+        self.inner.resolve(saved).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subagent_cancelled_reload_becomes_a_tombstone() {
+    let fixture = ParentFixture::boot_with_scripts(
+        1,
+        vec![
+            vec![completed("first")],
+            vec![ScriptedResponse::HangUntilCancel],
+        ],
+    )
+    .await;
+    fixture.open_checkpoint().await;
+    let template = fixture.handle.snapshot_for_subagent().await.unwrap();
+    let fail_reload = Arc::new(AtomicBool::new(false));
+    let resolver: Arc<dyn ChildConfigResolver> = Arc::new(ToggleFailResolver {
+        inner: KeepTemplateResolver(template),
+        fail: Arc::clone(&fail_reload),
+    });
+    let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+    let manager = fixture.manager_with_boot(SubagentBootV2::empty(store.clone()), resolver);
+    let root_id = fixture.handle.session_id();
+
+    // Part 1: cancelling an accepted V2 reload at BeforeAcceptObserve returns Cancelled while
+    // keeping the accepted turn durable once on disk without creating a false tombstone.
+    manager
+        .spawn_agent(
+            &root_id,
+            "worker",
+            "first".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("turn-1"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("spawn");
+    wait_status(&manager, "/root/worker", AgentStatus::Completed).await;
+    manager.shutdown_descendants().await.expect("unload");
+
+    let observe = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    manager.set_test_gate(Some(observe.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let task_m = manager.clone();
+    let task_root = root_id.clone();
+    let waiter = tokio::spawn(async move {
+        task_m
+            .send_agent_message(
+                &task_root,
+                "/root/worker",
+                AgentMessageMode::Queue,
+                "accepted-reload".into(),
+                Some("turn-1"),
+                "call-accept-then-cancel",
+                &task_cancel,
+            )
+            .await
+    });
+    timeout(Duration::from_secs(3), observe.entered.notified())
+        .await
+        .expect("parked before accept observe");
+    let worker_path = lookup_by_path(&manager, "/root/worker")
+        .await
+        .session_path
+        .expect("worker path");
+    wait_until(|| {
+        std::fs::read_to_string(&worker_path)
+            .unwrap_or_default()
+            .contains("accepted-reload")
+    })
+    .await;
+    cancel.cancel();
+    observe.release.notify_waiters();
+    manager.set_test_gate(None);
+    assert_eq!(
+        timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("join")
+            .unwrap(),
+        Err(SubagentError::Cancelled)
+    );
+    let transcript = std::fs::read_to_string(&worker_path).expect("transcript");
+    assert_eq!(transcript.matches("accepted-reload").count(), 1);
+    assert!(lookup_by_path(&manager, "/root/worker").await.resident);
+    manager.shutdown_descendants().await.expect("settle accepted reload");
+
+    // Part 2: when a reload fails config resolution, V2 persists a non-resumable tombstone
+    // (`reload_failure`), survives subsequent shutdown sweeps, and rejects further wakes.
+    fail_reload.store(true, Ordering::SeqCst);
+    let err = manager
+        .send_agent_message(
+            &root_id,
+            "/root/worker",
+            AgentMessageMode::Steer,
+            "fail-reload".into(),
+            Some("turn-1"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("config_changed reload must fail");
+    assert_eq!(err, SubagentError::NotResumable("config_changed".into()));
+
+    let tomb = lookup_by_path(&manager, "/root/worker").await;
+    assert!(!tomb.resident);
+    assert!(!tomb.resumable);
+    assert_eq!(tomb.reload_failure.as_deref(), Some("config_changed"));
+
+    manager
+        .shutdown_descendants()
+        .await
+        .expect("shutdown retains tombstone");
+    let after_shutdown = lookup_by_path(&manager, "/root/worker").await;
+    assert!(!after_shutdown.resumable);
+    assert_eq!(
+        after_shutdown.reload_failure.as_deref(),
+        Some("config_changed")
+    );
+    let persisted = store.read_record_v2(&tomb.session_id).expect("persisted record");
+    assert!(!persisted.resumable);
+    assert_eq!(persisted.reload_failure, Some(ReloadConfigError::ConfigChanged));
+
+    let retry = manager
+        .send_agent_message(
+            &root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "still-tombstone".into(),
+            Some("turn-1"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(retry, Err(SubagentError::NotResumable("config_changed".into())));
     fixture.release_turn.notify_waiters();
 }
 

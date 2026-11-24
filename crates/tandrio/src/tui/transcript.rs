@@ -1991,10 +1991,14 @@ fn wait_phase_from_preview(preview: &str) -> SubagentWaitPhase {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(preview) else {
         return SubagentWaitPhase::Finished;
     };
-    if value.get("interrupted").and_then(|flag| flag.as_bool()) == Some(true) {
-        SubagentWaitPhase::Interrupted
-    } else if value.get("timed_out").and_then(|flag| flag.as_bool()) == Some(true) {
+    if value.get("timed_out").and_then(|flag| flag.as_bool()) == Some(true) {
         SubagentWaitPhase::TimedOut
+    } else if value
+        .get("message")
+        .and_then(|msg| msg.as_str())
+        .is_some_and(|msg| msg.contains("Wait interrupted by new input."))
+    {
+        SubagentWaitPhase::Interrupted
     } else {
         SubagentWaitPhase::Finished
     }

@@ -6563,4 +6563,265 @@ mod v2_tests {
         }
         f.root_handle.delete().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn queue_keeps_active_task_line_until_claimed_and_steer_commits_and_emits() {
+        let seg1_started = Arc::new(Notify::new());
+        let seg1_release = Arc::new(Notify::new());
+        let seg2_started = Arc::new(Notify::new());
+        let seg2_release = Arc::new(Notify::new());
+        let h = V2Harness::new_with_actor_batches(
+            4,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "default",
+                vec![vec![
+                    ScriptedResponse::Gated {
+                        started: Arc::clone(&seg1_started),
+                        release: Arc::clone(&seg1_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("seg1-done", vec![]),
+                            ]),
+                        }],
+                    },
+                    ScriptedResponse::Gated {
+                        started: Arc::clone(&seg2_started),
+                        release: Arc::clone(&seg2_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("seg2-done", vec![]),
+                            ]),
+                        }],
+                    },
+                ]],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+
+        let spawned = h
+            .manager
+            .spawn_agent(
+                &h.root_id,
+                "worker",
+                "initial-task-line".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-spawn-task-line",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let child_sid = h.manager.resolve_target(&h.root_id, &spawned.task_name).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), seg1_started.notified())
+            .await
+            .unwrap();
+
+        let mut events = h.root_handle.subscribe().unwrap();
+        while events.try_recv().is_ok() {}
+
+        let queued = h
+            .manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/worker",
+                AgentMessageMode::Queue,
+                "queued-task-line".into(),
+                None,
+                "call-queue-task-line",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(queued.accepted);
+
+        assert_eq!(
+            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+            Some("initial-task-line")
+        );
+        assert_eq!(
+            h.manager
+                .store()
+                .read_record_v2(&child_sid)
+                .unwrap()
+                .snapshot
+                .task_line
+                .as_deref(),
+            Some("initial-task-line")
+        );
+        while let Ok(ev) = events.try_recv() {
+            if let crate::SessionEvent::SubagentUpdated { snapshot } = ev {
+                assert_ne!(snapshot.task_line.as_deref(), Some("queued-task-line"));
+            }
+        }
+
+        seg1_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), seg2_started.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+            Some("queued-task-line")
+        );
+        assert_eq!(
+            h.manager
+                .store()
+                .read_record_v2(&child_sid)
+                .unwrap()
+                .snapshot
+                .task_line
+                .as_deref(),
+            Some("queued-task-line")
+        );
+        async fn wait_task_line_event(
+            events: &mut crate::session::SessionEventReceiver,
+            sid: &str,
+            expected: &str,
+        ) -> bool {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match events.recv().await {
+                        Some(crate::SessionEvent::SubagentUpdated { snapshot })
+                            if snapshot.session_id == sid
+                                && snapshot.task_line.as_deref() == Some(expected) =>
+                        {
+                            return true;
+                        }
+                        Some(_) => continue,
+                        None => return false,
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for SubagentUpdated")
+        }
+
+        let saw_queued_update =
+            wait_task_line_event(&mut events, &child_sid, "queued-task-line").await;
+        assert!(saw_queued_update);
+
+        while events.try_recv().is_ok() {}
+        let commit_gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+        h.manager.set_test_gate(Some(commit_gate.clone()));
+        let mgr = h.manager.clone();
+        let root_id = h.root_id.clone();
+        let steer_task = tokio::spawn(async move {
+            mgr.send_agent_message(
+                &root_id,
+                "/root/worker",
+                AgentMessageMode::Steer,
+                "steered-task-line".into(),
+                None,
+                "call-steer-task-line",
+                &CancellationToken::new(),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), commit_gate.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+            Some("queued-task-line"),
+            "steer must not mutate task_line before commit"
+        );
+        commit_gate.release.notify_waiters();
+        h.manager.set_test_gate(None);
+        assert!(steer_task.await.unwrap().unwrap().accepted);
+
+        assert_eq!(
+            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+            Some("steered-task-line")
+        );
+        assert_eq!(
+            h.manager
+                .store()
+                .read_record_v2(&child_sid)
+                .unwrap()
+                .snapshot
+                .task_line
+                .as_deref(),
+            Some("steered-task-line")
+        );
+        let saw_steered_update =
+            wait_task_line_event(&mut events, &child_sid, "steered-task-line").await;
+        assert!(saw_steered_update);
+
+        seg2_release.notify_one();
+        h.manager.shutdown_descendants().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wake_idle_pre_accept_rollback_restores_prev_task_line() {
+        let h = V2Harness::new(
+            4,
+            WaitBounds::default(),
+            vec![],
+            vec![("default", vec![completed_text_response("first-done")])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "worker",
+                "initial-task-line".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-spawn-wake-rb",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let child_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if h.manager.snapshot(&child_sid).unwrap().status == AgentStatus::Completed {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::task::yield_now().await;
+        }
+
+        let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+        h.manager.set_test_gate(Some(gate.clone()));
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let mgr = h.manager.clone();
+        let root_id = h.root_id.clone();
+        let wake_task = tokio::spawn(async move {
+            mgr.send_agent_message(
+                &root_id,
+                "/root/worker",
+                AgentMessageMode::Steer,
+                "cancelled-wake-line".into(),
+                None,
+                "call-wake-rb",
+                &task_cancel,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+            .await
+            .unwrap();
+        cancel.cancel();
+        gate.release.notify_waiters();
+        h.manager.set_test_gate(None);
+        assert_eq!(wake_task.await.unwrap(), Err(SubagentError::Cancelled));
+
+        let snap = h.manager.snapshot(&child_sid).unwrap();
+        assert_eq!(snap.status, AgentStatus::Completed);
+        assert_eq!(snap.task_line.as_deref(), Some("initial-task-line"));
+        h.manager.shutdown_descendants().await.unwrap();
+    }
 }

@@ -1457,13 +1457,11 @@ fn subagent_row_wait_does_not_open() {
         "wait-1",
         "wait_agent",
         true,
-        &serde_json::json!({
-            "updated": [],
-            "timed_out": false,
-            "interrupted": false,
-            "truncated": false
+        &serde_json::to_string(&tools::AgentWaitResult {
+            message: "[/root/aa11 turn_result] turn t1 (completed)".into(),
+            timed_out: false,
         })
-        .to_string(),
+        .unwrap(),
     ));
     v.draw().expect("draw");
     let done = row_text(&v, "wait finished");
@@ -1475,13 +1473,11 @@ fn subagent_row_wait_does_not_open() {
         "wait-2",
         "wait_agent",
         true,
-        &serde_json::json!({
-            "updated": [],
-            "timed_out": true,
-            "interrupted": false,
-            "truncated": false
+        &serde_json::to_string(&tools::AgentWaitResult {
+            message: "Timed out after 10000 ms with no new agent activity.".into(),
+            timed_out: true,
         })
-        .to_string(),
+        .unwrap(),
     ));
     v.draw().expect("draw");
     assert!(buffer_has(&v, "wait timed out"), "{}", buffer_text(&v));
@@ -1491,16 +1487,33 @@ fn subagent_row_wait_does_not_open() {
         "wait-3",
         "wait_agent",
         true,
-        &serde_json::json!({
-            "updated": [],
-            "timed_out": true,
-            "interrupted": true,
-            "truncated": false
+        &serde_json::to_string(&tools::AgentWaitResult {
+            message: "Wait interrupted by new input.".into(),
+            timed_out: false,
         })
-        .to_string(),
+        .unwrap(),
     ));
     v.draw().expect("draw");
     assert!(buffer_has(&v, "wait interrupted"), "{}", buffer_text(&v));
+
+    v.apply_event(&prepared("wait-4", "wait_agent", "{}"));
+    v.apply_event(&finished(
+        "wait-4",
+        "wait_agent",
+        true,
+        &serde_json::to_string(&tools::AgentWaitResult {
+            message: "Wait timeout clamped to minimum 10000 ms. Wait interrupted by new input."
+                .into(),
+            timed_out: false,
+        })
+        .unwrap(),
+    ));
+    v.draw().expect("draw");
+    assert!(
+        buffer_text(&v).matches("wait interrupted").count() >= 2,
+        "{}",
+        buffer_text(&v)
+    );
 }
 
 #[test]
