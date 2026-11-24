@@ -759,6 +759,7 @@ struct AdmittedTurn {
     runtime_gen: u64,
     initiator_session_id: Option<String>,
     turn_finished: bool,
+    claim_next_handled: bool,
     result_delivered: bool,
 }
 
@@ -1073,6 +1074,7 @@ impl TreeState {
                 runtime_gen,
                 initiator_session_id,
                 turn_finished: false,
+                claim_next_handled: false,
                 result_delivered: false,
             },
         );
@@ -1164,22 +1166,38 @@ impl TreeState {
         outcome: &TurnOutcome,
         allow_chain: bool,
     ) -> Option<NextAgentTurn> {
-        let (runtime_gen, stopping) = {
+        let (runtime_gen, stopping, active_turn_id) = {
             let rt = self.runtimes_by_session.get(session_id)?;
-            if rt.active_turn_id.as_deref() != Some(finished_turn_id) {
-                return None;
-            }
-            (rt.runtime_gen, rt.stopping)
+            (rt.runtime_gen, rt.stopping, rt.active_turn_id.clone())
         };
 
-        if let Some(admitted) = self
-            .admitted_turns
-            .get_mut(&(session_id.to_string(), finished_turn_id.to_string()))
-        {
-            if admitted.runtime_gen == runtime_gen {
-                admitted.turn_finished = true;
-            }
+        let is_active_turn = active_turn_id.as_deref() == Some(finished_turn_id);
+        let turn_key = (session_id.to_string(), finished_turn_id.to_string());
+        let already_terminal_on_same_runtime = active_turn_id.is_none()
+            && self
+                .admitted_turns
+                .get(&turn_key)
+                .is_some_and(|admitted| {
+                    admitted.runtime_gen == runtime_gen && admitted.result_delivered
+                })
+            && self.nodes_by_session.get(session_id).is_some_and(|node| {
+                node.last_turn_id.as_deref() == Some(finished_turn_id)
+                    && node.status != AgentStatus::Shutdown
+            });
+
+        if !is_active_turn && !already_terminal_on_same_runtime {
+            return None;
         }
+
+        let was_result_delivered = {
+            let admitted = self.admitted_turns.get_mut(&turn_key)?;
+            if admitted.runtime_gen != runtime_gen || admitted.claim_next_handled {
+                return None;
+            }
+            admitted.claim_next_handled = true;
+            admitted.turn_finished = true;
+            admitted.result_delivered
+        };
 
         let followup_meta = self.nodes_by_session.get(session_id).and_then(|node| {
             node.inbox
@@ -1213,6 +1231,7 @@ impl TreeState {
                         runtime_gen,
                         initiator_session_id: Some(initiator_session_id),
                         turn_finished: false,
+                        claim_next_handled: false,
                         result_delivered: false,
                     },
                 );
@@ -1230,10 +1249,14 @@ impl TreeState {
             rt.active_turn_id = None;
         }
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-            node.status = agent_status_from_turn_outcome(outcome);
+            if !was_result_delivered {
+                node.status = agent_status_from_turn_outcome(outcome);
+            }
             node.last_turn_id = Some(finished_turn_id.to_string());
         }
-        self.touch_lru(session_id);
+        if is_active_turn {
+            self.touch_lru(session_id);
+        }
         None
     }
 
@@ -1965,5 +1988,105 @@ mod tests {
             TreeState::begin_op(&tree, key2, fp2).unwrap(),
             OpAdmission::Owner(_)
         ));
+    }
+
+    #[test]
+    fn early_record_turn_terminal_does_not_block_queue_chaining() {
+        let mut tree = TreeState::new("root-1", 1);
+        let slot = tree.try_reserve_residency_slot().unwrap();
+        let gen1 = tree.allocate_runtime_gen();
+        let mut node = TreeNode::new_child(
+            "root-1".to_string(),
+            "child-1".to_string(),
+            "root-1".to_string(),
+            "/root/build".to_string(),
+            "build".to_string(),
+            "default".to_string(),
+            ForkTurns::All,
+            ToolScope::All,
+        );
+        node.status = AgentStatus::PendingInit;
+        tree.path_to_session.insert(
+            "/root/build".to_string(),
+            PathEntry::Committed("child-1".to_string()),
+        );
+        tree.nodes_by_session.insert("child-1".to_string(), node);
+        slot.commit(&mut tree, "child-1".to_string(), ResidentRuntime::new(gen1))
+            .unwrap();
+
+        let permit_a = tree.acquire_execution_permit().unwrap();
+        tree.record_turn_started(
+            "child-1",
+            gen1,
+            "turn-a",
+            Some("root-1".to_string()),
+            Some(&permit_a),
+        )
+        .unwrap();
+
+        // Enqueue a Queue followup while turn A is running.
+        tree.nodes_by_session
+            .get_mut("child-1")
+            .unwrap()
+            .inbox
+            .enqueue(
+                msg_draft("m-queue", AgentMessageKind::Followup, "child-1"),
+                DeliveryTiming::Queue,
+            );
+
+        // Observer reacts to TurnEnded and calls record_turn_terminal BEFORE finish_turn_and_claim_next.
+        let disp = tree.record_turn_terminal(
+            "child-1",
+            gen1,
+            "turn-a",
+            AgentTurnStatus::Completed,
+            Some("result A".to_string()),
+            false,
+        );
+        assert!(matches!(
+            disp,
+            TerminalDisposition::Deliver {
+                superseded_or_retired: false,
+                ..
+            }
+        ));
+
+        // Now SessionActor calls finish_turn_and_claim_next for turn-a: MUST still claim NextAgentTurn once!
+        let next = tree
+            .finish_turn_and_claim_next(
+                "child-1",
+                "turn-a",
+                &TurnOutcome::Completed {
+                    final_text: "a done".to_string(),
+                },
+                true,
+            )
+            .expect("must still chain queued followup after early record_turn_terminal");
+        assert_eq!(next.origin_message_id.as_deref(), Some("m-queue"));
+        assert_eq!(
+            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            Some(next.turn_id.as_str())
+        );
+        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Running);
+        assert_eq!(tree.active_turn_count(), 1);
+        drop(permit_a);
+        assert_eq!(tree.active_turn_count(), 1);
+
+        // A duplicate finish_turn_and_claim_next for turn-a MUST be rejected.
+        assert!(tree
+            .finish_turn_and_claim_next(
+                "child-1",
+                "turn-a",
+                &TurnOutcome::Completed {
+                    final_text: "a done".to_string(),
+                },
+                true,
+            )
+            .is_none());
+        assert_eq!(
+            tree.runtimes_by_session["child-1"].active_turn_id.as_deref(),
+            Some(next.turn_id.as_str())
+        );
+        assert_eq!(tree.active_turn_count(), 1);
     }
 }

@@ -201,8 +201,9 @@ impl NodeActivityLog {
 
     /// Resolves `delivered_message_ids` via recorded `message_id -> inbox_seq` (strictly
     /// independent of `ChatActor` `notice_seq`) and advances `cursor` only through the
-    /// contiguous unobserved prefix whose `inbox_seq` is present and `<= max_seen_inbox_seq`.
-    /// Never skips `inbox_seq == None` (sibling summaries) or newer undelivered mail.
+    /// contiguous unobserved prefix whose `inbox_seq` is present and `<= max_seen_inbox_seq`
+    /// AND whose `message_id` was actually in `delivered_message_ids`.
+    /// Never skips held `Queue` items, `inbox_seq == None` (sibling summaries), or newer undelivered mail.
     pub fn mark_delivered_seen_for_messages(&mut self, delivered_message_ids: &[String]) {
         if delivered_message_ids.is_empty() {
             return;
@@ -226,7 +227,12 @@ impl NodeActivityLog {
             if ev.activity_seq <= self.cursor {
                 continue;
             }
-            if ev.inbox_seq.is_some_and(|seq| seq <= max_seen_inbox_seq) {
+            let sampled_inbox_event = ev.inbox_seq.is_some_and(|seq| seq <= max_seen_inbox_seq)
+                && ev
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|id| seen_ids.contains(id));
+            if sampled_inbox_event {
                 self.cursor = ev.activity_seq;
             } else {
                 break;
@@ -487,5 +493,66 @@ mod tests {
         let events = log.claim_new();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].message_id.as_deref(), Some("msg-wake"));
+    }
+
+    #[test]
+    fn mark_delivered_seen_stops_before_held_queue_when_interleaved_note_queue_steer_drain() {
+        let mut inbox = NodeInbox::default();
+        let mut log = NodeActivityLog::default();
+
+        let s1 = inbox.enqueue(draft("m1", AgentMessageKind::Message), DeliveryTiming::Note);
+        let s2 = inbox.enqueue(draft("m2", AgentMessageKind::Followup), DeliveryTiming::Queue);
+        let s3 = inbox.enqueue(draft("m3", AgentMessageKind::Followup), DeliveryTiming::Steer);
+
+        let a1 = log.push(
+            Some(s1),
+            Some("m1".to_string()),
+            "/root",
+            AgentMessageKind::Message,
+            None,
+            "note m1",
+        );
+        let _a2 = log.push(
+            Some(s2),
+            Some("m2".to_string()),
+            "/root",
+            AgentMessageKind::Followup,
+            None,
+            "queue m2",
+        );
+        let a3 = log.push(
+            Some(s3),
+            Some("m3".to_string()),
+            "/root",
+            AgentMessageKind::Followup,
+            None,
+            "steer m3",
+        );
+
+        // Mid-turn safe point drains Note(1) and Steer(3), leaving Queue(2) held in inbox.
+        let mid_turn: Vec<u64> = inbox
+            .pending_for_drain(true, false)
+            .into_iter()
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(mid_turn, vec![s1, s3]);
+        inbox.commit_delivered(&mid_turn);
+
+        // Sampling submits m1 and m3. Cursor advances past a1, but MUST stop before held Queue(m2)!
+        log.mark_delivered_seen_for_messages(&["m1".to_string(), "m3".to_string()]);
+        assert_eq!(log.cursor(), a1);
+        assert!(log.has_unobserved());
+
+        // Subsequent idle turn drains m2 and submits m2 (+ m3); cursor now reaches a3.
+        let next_turn: Vec<u64> = inbox
+            .pending_for_drain(false, false)
+            .into_iter()
+            .map(|e| e.seq)
+            .collect();
+        assert_eq!(next_turn, vec![s2]);
+        inbox.commit_delivered(&next_turn);
+        log.mark_delivered_seen_for_messages(&["m2".to_string(), "m3".to_string()]);
+        assert_eq!(log.cursor(), a3);
+        assert!(!log.has_unobserved());
     }
 }
