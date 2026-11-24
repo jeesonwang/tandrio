@@ -344,7 +344,7 @@ impl TuiView {
             }
             return;
         }
-        if self.subagent_view.is_some() {
+        if !self.subagent_view_stack.is_empty() {
             self.scroll_subagent_view(dir.saturating_mul(3));
             return;
         }
@@ -490,8 +490,13 @@ impl TuiView {
             .iter()
             .find(|(_, rect)| rect.contains(pos))
         {
+            let active_selection = if self.subagent_view_stack.is_empty() {
+                self.selection
+            } else {
+                self.active_subagent_selection()
+            };
             self.header_toggle_arm = (self.focus == Focus::Scrollback
-                && self.selection == Some(target))
+                && active_selection == Some(target))
             .then_some(target);
             self.select_transcript_target(target);
             return None;
@@ -509,8 +514,12 @@ impl TuiView {
 
     pub(super) fn select_transcript_target(&mut self, target: InteractionTarget) {
         self.focus = Focus::Scrollback;
-        self.selection = Some(target);
-        self.leave_follow_for_selection();
+        if self.subagent_view_stack.is_empty() {
+            self.selection = Some(target);
+            self.leave_follow_for_selection();
+        } else {
+            self.select_child_target(target);
+        }
         self.dirty = true;
     }
 
@@ -534,11 +543,19 @@ impl TuiView {
             return;
         };
         self.focus = Focus::Scrollback;
-        self.selection = Some(target);
+        if self.subagent_view_stack.is_empty() {
+            self.selection = Some(target);
+        } else {
+            self.set_child_selection(Some(target));
+        }
         if armed == Some(target) {
             self.toggle_selected_collapsed();
         } else {
-            self.leave_follow_for_selection();
+            if self.subagent_view_stack.is_empty() {
+                self.leave_follow_for_selection();
+            } else {
+                self.leave_child_follow_for_selection();
+            }
             self.dirty = true;
         }
     }

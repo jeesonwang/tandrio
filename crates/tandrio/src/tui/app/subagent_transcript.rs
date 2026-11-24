@@ -4,9 +4,10 @@ use super::*;
 
 /// One resident child's display events. Dropped when that child unloads
 /// unless its transcript is currently on screen.
-pub(super) struct SubagentTranscriptView {
-    agent_id: String,
-    transcript: TranscriptModel,
+pub(crate) struct SubagentTranscriptView {
+    pub(crate) session_id: String,
+    pub(crate) agent_path: String,
+    pub(crate) transcript: TranscriptModel,
     /// Still accepts `SubagentTranscript`. File replay and an unload while
     /// open both clear this.
     live: bool,
@@ -16,45 +17,215 @@ pub(super) struct SubagentTranscriptView {
     /// Source position of `scroll`. `None` while following the tail.
     anchor: Option<ScrollAnchor>,
     scrollback: ScrollbackCache,
+    selection: Option<InteractionTarget>,
 }
 
 const ID_SUFFIX_CHARS: usize = 8;
 
+impl SubagentTranscriptView {
+    fn mirror_key(&self) -> &str {
+        if !self.session_id.is_empty() {
+            &self.session_id
+        } else {
+            &self.agent_path
+        }
+    }
+
+    fn matches_correlation(&self, correlation: &shell::AgentEventCorrelation) -> bool {
+        if !self.session_id.is_empty() && !correlation.session_id.is_empty() {
+            self.session_id == correlation.session_id
+        } else {
+            self.agent_path == correlation.agent_path
+        }
+    }
+
+    fn matches_key_or_path(&self, key: &str, agent_path: &str) -> bool {
+        if !self.session_id.is_empty() && !key.is_empty() {
+            self.session_id == key
+        } else {
+            self.agent_path == agent_path
+        }
+    }
+
+    fn matches_snapshot(&self, snapshot: &tools::AgentSnapshotV2) -> bool {
+        if !self.session_id.is_empty() && !snapshot.session_id.is_empty() {
+            self.session_id == snapshot.session_id
+        } else {
+            self.agent_path == snapshot.canonical_path
+        }
+    }
+
+    fn same_target(&self, session_id: &str, agent_path: &str) -> bool {
+        if !self.session_id.is_empty() && !session_id.is_empty() {
+            self.session_id == session_id
+        } else {
+            self.agent_path == agent_path
+        }
+    }
+
+    fn has_subagent_rows(&self) -> bool {
+        self.transcript
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, TranscriptEntry::SubagentRow { .. }))
+    }
+
+    pub(super) fn tool_animation_active(&self, page: usize) -> bool {
+        if self.missing {
+            return false;
+        }
+        let page = page.max(1);
+        let visible_start = if self.follow {
+            self.scrollback.follow_offset(page)
+        } else {
+            self.scroll
+        };
+        self.scrollback.running_tool_in_view(visible_start, page)
+            || self.scrollback.live_thought_in_view(visible_start, page)
+    }
+}
+
+fn correlation_mirror_key(correlation: &shell::AgentEventCorrelation) -> &str {
+    if !correlation.session_id.is_empty() {
+        &correlation.session_id
+    } else {
+        &correlation.agent_path
+    }
+}
+
+fn snapshot_mirror_key(snapshot: &tools::AgentSnapshotV2) -> &str {
+    if !snapshot.session_id.is_empty() {
+        &snapshot.session_id
+    } else {
+        &snapshot.canonical_path
+    }
+}
+
+fn is_ancestor_path(ancestor: &str, descendant: &str) -> bool {
+    if ancestor == "/" {
+        return descendant.starts_with('/') && descendant.len() > 1;
+    }
+    descendant.len() > ancestor.len()
+        && descendant.starts_with(ancestor)
+        && descendant.as_bytes()[ancestor.len()] == b'/'
+}
+
 impl TuiView {
-    pub(super) fn note_subagent_transcript(&mut self, agent_id: &str, event: &SessionEvent) {
-        if !self.accepts_subagent_mirror(agent_id) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn active_subagent_path(&self) -> Option<&str> {
+        self.subagent_view_stack
+            .last()
+            .map(|view| view.agent_path.as_str())
+    }
+
+    pub(super) fn active_subagent_selection(&self) -> Option<InteractionTarget> {
+        self.subagent_view_stack.last().and_then(|v| v.selection)
+    }
+
+    pub(super) fn set_child_selection(&mut self, target: Option<InteractionTarget>) {
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            view.selection = target;
+        }
+    }
+
+    pub(super) fn select_child_target(&mut self, target: InteractionTarget) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let body_rows = self.subagent_body_rows();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
             return;
-        }
-        self.subagent_mirrors
-            .entry(agent_id.to_string())
-            .or_default()
-            .push(event.clone());
-        let paints = self
-            .subagent_view
-            .as_ref()
-            .is_some_and(|view| view.agent_id == agent_id && view.live);
-        if !paints {
-            return;
-        }
-        if let Some(view) = self.subagent_view.as_mut() {
-            apply_child_event(&mut view.transcript, event);
-        }
+        };
+        view.selection = Some(target);
+        Self::leave_child_follow(view, body_rows);
+        Self::reveal_in_child(view, target, body_rows);
         self.dirty = true;
     }
 
+    pub(super) fn leave_child_follow_for_selection(&mut self) {
+        let body_rows = self.subagent_body_rows();
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            Self::leave_child_follow(view, body_rows);
+        }
+    }
+
+    fn leave_child_follow(view: &mut SubagentTranscriptView, body_rows: usize) {
+        let visible = if view.follow {
+            view.scrollback.follow_offset(body_rows)
+        } else {
+            view.scroll
+        };
+        view.follow = false;
+        let max = view.scrollback.total_lines().saturating_sub(body_rows);
+        view.scroll = visible.min(max);
+        view.anchor = view.scrollback.anchor_at(view.scroll);
+    }
+
+    fn reveal_in_child(
+        view: &mut SubagentTranscriptView,
+        target: InteractionTarget,
+        body_rows: usize,
+    ) {
+        let Some((start, len)) = view.scrollback.target_span(target) else {
+            return;
+        };
+        let visible = if view.follow {
+            view.scrollback.follow_offset(body_rows)
+        } else {
+            view.scroll
+        };
+        let visible_end = visible.saturating_add(body_rows);
+        let end = start.saturating_add(len);
+        let max = view.scrollback.total_lines().saturating_sub(body_rows);
+        let next = if start >= visible && end <= visible_end {
+            return;
+        } else if start < visible {
+            start.min(max)
+        } else {
+            end.saturating_sub(body_rows).min(max)
+        };
+        view.follow = false;
+        view.scroll = next;
+        view.anchor = view.scrollback.anchor_at(view.scroll);
+    }
+
+    pub(super) fn note_subagent_transcript(
+        &mut self,
+        correlation: &shell::AgentEventCorrelation,
+        event: &SessionEvent,
+    ) {
+        let key = correlation_mirror_key(correlation);
+        if !self.accepts_subagent_mirror(key, &correlation.agent_path) {
+            return;
+        }
+        self.subagent_mirrors
+            .entry(key.to_string())
+            .or_default()
+            .push(event.clone());
+        let mut painted = false;
+        for view in &mut self.subagent_view_stack {
+            if view.matches_correlation(correlation) && view.live {
+                apply_child_event(&mut view.transcript, event);
+                painted = true;
+            }
+        }
+        if painted {
+            self.dirty = true;
+        }
+    }
+
     pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::AgentSnapshotV2) {
+        let key = snapshot_mirror_key(snapshot).to_string();
         if snapshot.resident {
-            self.subagent_seen_resident
-                .insert(snapshot.canonical_path.clone());
+            self.subagent_seen_resident.insert(key);
             return;
         }
         // `record_accept` publishes this row before commit, while `resident`
         // is still false. That is not an unload until a resident snapshot
         // has already been seen; the following `PromptStarted` must land.
-        if !self.subagent_seen_resident.contains(&snapshot.canonical_path) {
+        if !self.subagent_seen_resident.contains(&key) {
             return;
         }
-        self.freeze_or_drop_mirror(&snapshot.canonical_path);
+        self.freeze_or_drop_mirror(&key, &snapshot.canonical_path);
     }
 
     pub(super) fn reconcile_subagent_mirrors(&mut self) {
@@ -63,46 +234,51 @@ impl TuiView {
             let known = self
                 .subagents
                 .iter()
-                .any(|row| row.canonical_path == request);
+                .any(|row| row.canonical_path == request || row.session_id == request);
             if !known {
                 self.subagent_open_request = None;
             }
         }
-        if let Some(id) = self
-            .subagent_view
-            .as_ref()
-            .map(|view| view.agent_id.clone())
-        {
-            let known = self.subagents.iter().any(|row| row.canonical_path == id);
-            if !known {
-                // A replaced session's snapshot list no longer contains this child.
-                self.subagent_view = None;
-                self.subagent_mirrors.remove(&id);
-            } else {
-                let resident = self
-                    .subagents
-                    .iter()
-                    .any(|row| row.canonical_path == id && row.resident);
-                // Only a fall from resident freezes an open view. The first
-                // non-resident snapshot still accepts the child stream.
-                if !resident && self.subagent_seen_resident.contains(&id) {
-                    if let Some(view) = self.subagent_view.as_mut() {
-                        view.live = false;
-                    }
-                }
+        // If an ancestor on the stack vanished (e.g. session replacement), pop it and descendants.
+        if let Some(bad_idx) = self.subagent_view_stack.iter().position(|view| {
+            !self
+                .subagents
+                .iter()
+                .any(|row| view.matches_snapshot(row))
+        }) {
+            let removed = self.subagent_view_stack.split_off(bad_idx);
+            for view in removed {
+                self.subagent_mirrors.remove(view.mirror_key());
             }
         }
-        let open = self
-            .subagent_view
-            .as_ref()
-            .map(|view| view.agent_id.clone());
-        self.subagent_mirrors.retain(|id, _| {
-            if open.as_deref() == Some(id.as_str()) {
+        for view in &mut self.subagent_view_stack {
+            let key = view.mirror_key().to_string();
+            let resident = self
+                .subagents
+                .iter()
+                .any(|row| view.matches_snapshot(row) && row.resident);
+            // Only a fall from resident freezes an open view. The first
+            // non-resident snapshot still accepts the child stream.
+            if !resident && self.subagent_seen_resident.contains(&key) {
+                view.live = false;
+            }
+        }
+        let open_keys: HashSet<String> = self
+            .subagent_view_stack
+            .iter()
+            .map(|view| view.mirror_key().to_string())
+            .collect();
+        self.subagent_mirrors.retain(|key, _| {
+            if open_keys.contains(key) {
                 return true;
             }
-            match self.subagents.iter().find(|row| row.canonical_path == *id) {
+            match self
+                .subagents
+                .iter()
+                .find(|row| snapshot_mirror_key(row) == key)
+            {
                 Some(row) if row.resident => true,
-                Some(_) => !self.subagent_seen_resident.contains(id),
+                Some(_) => !self.subagent_seen_resident.contains(key),
                 None => false,
             }
         });
@@ -112,12 +288,14 @@ impl TuiView {
         let listed: HashSet<String> = self
             .subagents
             .iter()
-            .map(|row| row.canonical_path.clone())
+            .map(|row| snapshot_mirror_key(row).to_string())
             .collect();
-        self.subagent_seen_resident.retain(|id| listed.contains(id));
+        self.subagent_seen_resident
+            .retain(|key| listed.contains(key));
         for row in &self.subagents {
             if row.resident {
-                self.subagent_seen_resident.insert(row.canonical_path.clone());
+                self.subagent_seen_resident
+                    .insert(snapshot_mirror_key(row).to_string());
             }
         }
     }
@@ -126,7 +304,7 @@ impl TuiView {
         let show = self.transcript.show_timestamps();
         let cwd = self.cwd.clone();
         let cards = self.run_edit;
-        if let Some(view) = self.subagent_view.as_mut() {
+        for view in &mut self.subagent_view_stack {
             view.transcript.set_cwd(&cwd);
             view.transcript.set_show_timestamps(show);
             view.transcript.set_run_edit_cards(cards);
@@ -134,35 +312,123 @@ impl TuiView {
     }
 
     pub(super) fn consume_subagent_open_request(&mut self) {
-        let Some(agent_id) = self.subagent_open_request.clone() else {
+        let Some(request) = self.subagent_open_request.clone() else {
             return;
         };
         self.subagent_open_request = None;
-        let resident = self
+        let snap = self
             .subagents
             .iter()
-            .any(|row| row.canonical_path == agent_id && row.resident);
+            .find(|row| {
+                row.canonical_path == request
+                    || (!row.session_id.is_empty() && row.session_id == request)
+            })
+            .cloned();
+        let (session_id, agent_path, resident) = match snap {
+            Some(row) => (row.session_id, row.canonical_path, row.resident),
+            None => (String::new(), request, false),
+        };
         if resident {
-            self.open_live_subagent(agent_id);
+            self.open_live_subagent_entry(session_id, agent_path);
             return;
         }
         let loaded = self
             .subagent_reader
             .as_ref()
-            .and_then(|reader| reader.read_transcript(&agent_id).ok());
+            .and_then(|reader| reader.read_transcript(&agent_path).ok());
         match loaded {
-            Some(items) => self.open_replayed_subagent(agent_id, items),
-            None => self.open_missing_subagent(agent_id),
+            Some(items) => self.open_replayed_subagent_entry(session_id, agent_path, items),
+            None => self.open_missing_subagent_entry(session_id, agent_path),
         }
     }
 
+    fn enter_child_scrollback(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        self.focus = Focus::Scrollback;
+        let body_rows = self.subagent_body_rows();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        if !view.has_subagent_rows() {
+            return;
+        }
+        let start = if view.follow {
+            view.scrollback.follow_offset(body_rows)
+        } else {
+            view.scroll
+        };
+        let ids = view.scrollback.interactive_in_view(start, body_rows);
+        if let Some(target) = ids.last().copied() {
+            view.selection = Some(target);
+            Self::leave_child_follow(view, body_rows);
+            Self::reveal_in_child(view, target, body_rows);
+        }
+        self.dirty = true;
+    }
+
+    fn move_subagent_selection(&mut self, dir: i32) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let body_rows = self.subagent_body_rows();
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        let ids = view.scrollback.interactive_targets();
+        if ids.is_empty() {
+            view.selection = None;
+            return;
+        }
+        let next = match view
+            .selection
+            .and_then(|id| ids.iter().position(|item| *item == id))
+        {
+            Some(idx) => {
+                let n = ids.len() as i32;
+                ids[(idx as i32 + dir).clamp(0, n - 1) as usize]
+            }
+            None if dir >= 0 => ids[0],
+            None => ids[ids.len() - 1],
+        };
+        view.selection = Some(next);
+        Self::leave_child_follow(view, body_rows);
+        Self::reveal_in_child(view, next, body_rows);
+        self.dirty = true;
+    }
+
+    pub(super) fn activate_selected_in_subagent_view(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let Some(view) = self.subagent_view_stack.last_mut() else {
+            return;
+        };
+        let Some(InteractionTarget::Member(id)) = view.selection else {
+            return;
+        };
+        let open_agent = match view.transcript.entry(id) {
+            Some(TranscriptEntry::SubagentRow { agent_id, .. }) => Some(agent_id.clone()),
+            Some(TranscriptEntry::SubagentWait { .. }) => return,
+            _ => None,
+        };
+        if let Some(agent_path) = open_agent {
+            self.subagent_open_request = Some(agent_path);
+            self.dirty = true;
+            return;
+        }
+        view.transcript.toggle_collapsed(id);
+        self.dirty = true;
+    }
+
     pub(super) fn handle_subagent_view_key(&mut self, key: &KeyEvent) -> bool {
-        if self.subagent_view.is_none() || !key.modifiers.is_empty() {
+        if self.subagent_view_stack.is_empty() || !key.modifiers.is_empty() {
             return false;
         }
         // The composer, slash card, and mention card keep their own keys.
         let parent_nav =
             self.focus == Focus::Input || self.slash_card_open() || self.mention_card_open();
+        let has_interactive_child = self.subagent_view_stack.last().is_some_and(|view| {
+            !view.missing && (view.has_subagent_rows() || view.selection.is_some())
+        });
         match key.code {
             KeyCode::Esc => {
                 self.close_subagent_view();
@@ -177,7 +443,23 @@ impl TuiView {
             | KeyCode::Tab
                 if parent_nav =>
             {
+                if key.code == KeyCode::Tab
+                    && self.focus == Focus::Input
+                    && !self.slash_card_open()
+                    && !self.mention_card_open()
+                {
+                    self.enter_child_scrollback();
+                    return true;
+                }
                 false
+            }
+            KeyCode::Up if has_interactive_child => {
+                self.move_subagent_selection(-1);
+                true
+            }
+            KeyCode::Down if has_interactive_child => {
+                self.move_subagent_selection(1);
+                true
             }
             KeyCode::Up => {
                 self.scroll_subagent_view(-1);
@@ -203,11 +485,18 @@ impl TuiView {
                 self.subagent_view_end();
                 true
             }
-            KeyCode::Enter if self.focus != Focus::Input => true,
+            KeyCode::Enter if self.focus != Focus::Input => {
+                self.activate_selected_in_subagent_view();
+                true
+            }
             // Left/Right would collapse a hidden parent row. A letter, including
             // `[` and `]`, goes to the parent composer.
             KeyCode::Left | KeyCode::Right if self.focus != Focus::Input => true,
-            KeyCode::Tab => true,
+            KeyCode::Tab => {
+                self.focus = Focus::Input;
+                self.dirty = true;
+                true
+            }
             KeyCode::Char(c) if !c.is_control() && self.focus != Focus::Input => {
                 self.focus = Focus::Input;
                 let _ = self.handle_input_key(*key);
@@ -218,15 +507,18 @@ impl TuiView {
     }
 
     pub(super) fn scroll_subagent_view(&mut self, delta: i32) {
-        if self.subagent_view.is_none()
-            || self.subagent_view.as_ref().is_some_and(|view| view.missing)
+        if self.subagent_view_stack.is_empty()
+            || self
+                .subagent_view_stack
+                .last()
+                .is_some_and(|view| view.missing)
         {
             return;
         }
         let width = self.transcript_column_width();
         self.sync_child_scrollback(width);
         let page = self.subagent_body_rows();
-        let Some(view) = self.subagent_view.as_mut() else {
+        let Some(view) = self.subagent_view_stack.last_mut() else {
             return;
         };
         let max = view.scrollback.total_lines().saturating_sub(page);
@@ -261,7 +553,7 @@ impl TuiView {
         height: usize,
         width: usize,
     ) -> Vec<Line<'static>> {
-        if height == 0 || self.subagent_view.is_none() {
+        if height == 0 || self.subagent_view_stack.is_empty() {
             return Vec::new();
         }
         let header = pad_line_to_width(self.subagent_header_line(width), width);
@@ -270,7 +562,11 @@ impl TuiView {
         if body_rows == 0 {
             return lines;
         }
-        if self.subagent_view.as_ref().is_some_and(|view| view.missing) {
+        if self
+            .subagent_view_stack
+            .last()
+            .is_some_and(|view| view.missing)
+        {
             lines.push(pad_line_to_width(Line::from("No transcript"), width));
             while lines.len() < height {
                 lines.push(pad_line_to_width(Line::default(), width));
@@ -278,8 +574,9 @@ impl TuiView {
             return lines;
         }
         self.sync_child_scrollback(width);
+        let selection = self.active_subagent_selection();
         let painted = {
-            let view = self.subagent_view.as_mut().expect("child view");
+            let view = self.subagent_view_stack.last_mut().expect("child view");
             let total = view.scrollback.total_lines();
             let max_off = total.saturating_sub(body_rows);
             let offset = if view.follow {
@@ -294,22 +591,30 @@ impl TuiView {
             view.scrollback
                 .visible_painted(offset, body_rows)
                 .into_iter()
-                .cloned()
+                .enumerate()
+                .map(|(row, line)| {
+                    let selected = self.focus == Focus::Scrollback
+                        && selection.is_some_and(|sel| {
+                            view.scrollback
+                                .line_hit(offset + row)
+                                .is_some_and(|hit| hit.target == sel && hit.interactive_header)
+                        });
+                    (line.clone(), selected)
+                })
                 .collect::<Vec<_>>()
         };
         let tick = self.animation_tick;
         let status_tick = self.turn_status.animation_tick();
         let theme = self.theme;
-        for line in painted {
-            lines.push(paint_entry_line(
-                line,
-                width,
-                tick,
-                status_tick,
-                false,
-                false,
-                theme,
-            ));
+        let mut highlighted = false;
+        for (line, selected) in painted {
+            let rendered = paint_entry_line(line, width, tick, status_tick, false, selected, theme);
+            if selected && !highlighted {
+                highlighted = true;
+                lines.push(highlight_selected_line(rendered, width));
+            } else {
+                lines.push(rendered);
+            }
         }
         while lines.len() < height {
             lines.push(pad_line_to_width(Line::default(), width));
@@ -317,71 +622,177 @@ impl TuiView {
         lines
     }
 
-    fn accepts_subagent_mirror(&self, agent_id: &str) -> bool {
+    pub(super) fn rebuild_child_hits(&mut self, height: usize) {
+        self.geometry.header_hits.clear();
+        self.geometry.body_hits.clear();
+        let body_rows = height.saturating_sub(1);
+        if body_rows == 0 {
+            return;
+        }
+        let area = self.geometry.transcript_area;
+        let width = self.width.max(1);
+        let raw_hits: Vec<(bool, InteractionTarget, Rect)> = {
+            let Some(view) = self.subagent_view_stack.last() else {
+                return;
+            };
+            if view.missing {
+                return;
+            }
+            let max_off = view.scrollback.total_lines().saturating_sub(body_rows);
+            let offset = if view.follow {
+                view.scrollback.follow_offset(body_rows)
+            } else {
+                view.scroll.min(max_off)
+            };
+            (0..body_rows)
+                .filter_map(|row| {
+                    let index = offset + row;
+                    let hit = view.scrollback.line_hit(index)?;
+                    if !hit.interactive {
+                        return None;
+                    }
+                    Some((
+                        hit.interactive_header,
+                        hit.target,
+                        Rect {
+                            x: 0,
+                            y: area.y.saturating_add(1 + row as u16),
+                            width,
+                            height: 1,
+                        },
+                    ))
+                })
+                .collect()
+        };
+        for (is_header, target, raw_rect) in raw_hits {
+            let Some(rect) = self.clip_rail_hit(raw_rect) else {
+                continue;
+            };
+            if is_header {
+                self.geometry.header_hits.push((target, rect));
+            } else {
+                self.geometry.body_hits.push((target, rect));
+            }
+        }
+    }
+
+    fn accepts_subagent_mirror(&self, key: &str, agent_path: &str) -> bool {
         // An open view that already unloaded stays frozen: no live events,
         // and no file reread. A closed view, and any agent not yet seen
         // resident, still takes the stream (including `PromptStarted`).
         !self
-            .subagent_view
-            .as_ref()
-            .is_some_and(|view| view.agent_id == agent_id && !view.live)
+            .subagent_view_stack
+            .iter()
+            .any(|view| view.matches_key_or_path(key, agent_path) && !view.live)
     }
 
-    fn freeze_or_drop_mirror(&mut self, agent_id: &str) {
-        let open = self
-            .subagent_view
-            .as_ref()
-            .is_some_and(|view| view.agent_id == agent_id);
-        if open {
-            if let Some(view) = self.subagent_view.as_mut() {
+    fn freeze_or_drop_mirror(&mut self, key: &str, agent_path: &str) {
+        let mut open = false;
+        for view in &mut self.subagent_view_stack {
+            if view.matches_key_or_path(key, agent_path) {
                 view.live = false;
+                open = true;
             }
-            return;
         }
-        self.subagent_mirrors.remove(agent_id);
+        if !open {
+            self.subagent_mirrors.remove(key);
+            self.subagent_mirrors.remove(agent_path);
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn open_live_subagent(&mut self, agent_id: String) {
-        let events = self
-            .subagent_mirrors
-            .get(&agent_id)
-            .cloned()
-            .unwrap_or_default();
-        let mut transcript = self.fresh_child_transcript();
+        let snap = self
+            .subagents
+            .iter()
+            .find(|row| {
+                row.canonical_path == agent_id
+                    || (!row.session_id.is_empty() && row.session_id == agent_id)
+            })
+            .cloned();
+        let (session_id, agent_path) = match snap {
+            Some(row) => (row.session_id, row.canonical_path),
+            None => (String::new(), agent_id),
+        };
+        self.open_live_subagent_entry(session_id, agent_path);
+    }
+
+    fn open_live_subagent_entry(&mut self, session_id: String, agent_path: String) {
+        let events = if !session_id.is_empty() {
+            self.subagent_mirrors
+                .get(&session_id)
+                .or_else(|| self.subagent_mirrors.get(&agent_path))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.subagent_mirrors
+                .get(&agent_path)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut transcript = self.fresh_child_transcript(&agent_path);
         for event in &events {
             apply_child_event(&mut transcript, event);
         }
-        self.install_subagent_view(agent_id, transcript, true, false);
+        transcript.sync_subagent_rows(&self.subagents);
+        self.install_subagent_view(session_id, agent_path, transcript, true, false);
     }
 
-    fn open_replayed_subagent(&mut self, agent_id: String, items: Vec<ConversationItem>) {
-        self.subagent_mirrors.remove(&agent_id);
-        let mut transcript = self.fresh_child_transcript();
-        transcript.replace_items(&items);
-        self.install_subagent_view(agent_id, transcript, false, false);
+    fn open_replayed_subagent_entry(
+        &mut self,
+        session_id: String,
+        agent_path: String,
+        items: Vec<ConversationItem>,
+    ) {
+        if !session_id.is_empty() {
+            self.subagent_mirrors.remove(&session_id);
+        }
+        self.subagent_mirrors.remove(&agent_path);
+        let mut transcript = self.fresh_child_transcript(&agent_path);
+        transcript.replace_items_with_subagents(&items, &self.subagents);
+        self.install_subagent_view(session_id, agent_path, transcript, false, false);
     }
 
-    fn open_missing_subagent(&mut self, agent_id: String) {
-        self.subagent_mirrors.remove(&agent_id);
-        let transcript = self.fresh_child_transcript();
-        self.install_subagent_view(agent_id, transcript, false, true);
+    fn open_missing_subagent_entry(&mut self, session_id: String, agent_path: String) {
+        if !session_id.is_empty() {
+            self.subagent_mirrors.remove(&session_id);
+        }
+        self.subagent_mirrors.remove(&agent_path);
+        let transcript = self.fresh_child_transcript(&agent_path);
+        self.install_subagent_view(session_id, agent_path, transcript, false, true);
     }
 
     fn install_subagent_view(
         &mut self,
-        agent_id: String,
+        session_id: String,
+        agent_path: String,
         transcript: TranscriptModel,
         live: bool,
         missing: bool,
     ) {
-        if let Some(previous) = self.subagent_view.take() {
-            if previous.agent_id != agent_id {
-                self.drop_mirror_if_unresident(&previous.agent_id);
+        // Keep only strict tree ancestors of `agent_path` on the stack so
+        // drilling down preserves parent frames while opening a sibling or
+        // ancestor cleanly unwinds back to the shared tree branch.
+        let keep_len = self
+            .subagent_view_stack
+            .iter()
+            .take_while(|view| {
+                !view.same_target(&session_id, &agent_path)
+                    && is_ancestor_path(&view.agent_path, &agent_path)
+            })
+            .count();
+        if keep_len < self.subagent_view_stack.len() {
+            let removed = self.subagent_view_stack.split_off(keep_len);
+            for previous in removed {
+                if !previous.same_target(&session_id, &agent_path) {
+                    self.drop_mirror_if_unresident(&previous);
+                }
             }
         }
         self.text_selection = None;
-        self.subagent_view = Some(SubagentTranscriptView {
-            agent_id,
+        self.subagent_view_stack.push(SubagentTranscriptView {
+            session_id,
+            agent_path,
             transcript,
             live,
             missing,
@@ -389,26 +800,53 @@ impl TuiView {
             scroll: 0,
             anchor: None,
             scrollback: ScrollbackCache::new(),
+            selection: None,
         });
         self.dirty = true;
     }
 
-    fn fresh_child_transcript(&self) -> TranscriptModel {
+    fn fresh_child_transcript(&self, owner_path: &str) -> TranscriptModel {
         let mut transcript = TranscriptModel::default();
         transcript.set_cwd(&self.cwd);
         transcript.set_show_timestamps(self.transcript.show_timestamps());
         transcript.set_run_edit_cards(self.run_edit);
+        transcript.set_owner_agent_path(owner_path);
+        transcript.sync_subagent_rows(&self.subagents);
         transcript
     }
 
     pub(crate) fn close_subagent_view(&mut self) {
-        let Some(view) = self.subagent_view.take() else {
+        let Some(view) = self.subagent_view_stack.pop() else {
             return;
         };
-        let agent_id = view.agent_id;
-        self.drop_mirror_if_unresident(&agent_id);
+        let agent_path = view.agent_path.clone();
+        self.drop_mirror_if_unresident(&view);
         self.text_selection = None;
         self.dirty = true;
+
+        if !self.subagent_view_stack.is_empty() {
+            let width = self.transcript_column_width();
+            self.sync_child_scrollback(width);
+            let target = self
+                .subagent_view_stack
+                .last()
+                .and_then(|parent| {
+                    parent.transcript.entries().iter().find_map(|entry| match entry {
+                        TranscriptEntry::SubagentRow {
+                            id,
+                            agent_id: row_id,
+                            ..
+                        } if row_id == &agent_path => Some(InteractionTarget::Member(*id)),
+                        _ => None,
+                    })
+                });
+            if let Some(target) = target {
+                self.focus = Focus::Scrollback;
+                self.select_child_target(target);
+            }
+            return;
+        }
+
         let target = self
             .transcript
             .entries()
@@ -418,7 +856,7 @@ impl TuiView {
                     id,
                     agent_id: row_id,
                     ..
-                } if row_id == &agent_id => Some(InteractionTarget::Member(*id)),
+                } if row_id == &agent_path => Some(InteractionTarget::Member(*id)),
                 _ => None,
             });
         if let Some(target) = target {
@@ -427,15 +865,24 @@ impl TuiView {
         }
     }
 
-    fn drop_mirror_if_unresident(&mut self, agent_id: &str) {
+    fn drop_mirror_if_unresident(&mut self, view: &SubagentTranscriptView) {
+        let still_on_stack = self
+            .subagent_view_stack
+            .iter()
+            .any(|other| other.same_target(&view.session_id, &view.agent_path));
+        if still_on_stack {
+            return;
+        }
         let resident = self
             .subagents
             .iter()
-            .any(|row| row.canonical_path == agent_id && row.resident);
-        if resident || !self.subagent_seen_resident.contains(agent_id) {
+            .any(|row| view.matches_snapshot(row) && row.resident);
+        let key = view.mirror_key();
+        if resident || !self.subagent_seen_resident.contains(key) {
             return;
         }
-        self.subagent_mirrors.remove(agent_id);
+        self.subagent_mirrors.remove(key);
+        self.subagent_mirrors.remove(&view.agent_path);
     }
 
     fn subagent_body_rows(&self) -> usize {
@@ -443,12 +890,16 @@ impl TuiView {
     }
 
     fn subagent_view_home(&mut self) {
-        if self.subagent_view.as_ref().is_some_and(|view| view.missing) {
+        if self
+            .subagent_view_stack
+            .last()
+            .is_some_and(|view| view.missing)
+        {
             return;
         }
         let width = self.transcript_column_width();
         self.sync_child_scrollback(width);
-        if let Some(view) = self.subagent_view.as_mut() {
+        if let Some(view) = self.subagent_view_stack.last_mut() {
             view.follow = false;
             view.scroll = 0;
             view.anchor = view.scrollback.anchor_at(0);
@@ -457,7 +908,7 @@ impl TuiView {
     }
 
     fn subagent_view_end(&mut self) {
-        if let Some(view) = self.subagent_view.as_mut() {
+        if let Some(view) = self.subagent_view_stack.last_mut() {
             view.follow = true;
             view.anchor = None;
             self.dirty = true;
@@ -466,7 +917,7 @@ impl TuiView {
 
     fn sync_child_scrollback(&mut self, width: usize) {
         let cwd = self.cwd.clone();
-        let Some(view) = self.subagent_view.as_mut() else {
+        let Some(view) = self.subagent_view_stack.last_mut() else {
             return;
         };
         if view.missing {
@@ -496,13 +947,13 @@ impl TuiView {
     }
 
     fn subagent_header_line(&self, width: usize) -> Line<'static> {
-        let Some(view) = self.subagent_view.as_ref() else {
+        let Some(view) = self.subagent_view_stack.last() else {
             return Line::default();
         };
         let snap = self
             .subagents
             .iter()
-            .find(|row| row.canonical_path == view.agent_id);
+            .find(|row| view.matches_snapshot(row));
         let task = snap.and_then(|row| row.task_line.as_deref()).unwrap_or("");
         let status = snap
             .map(|row| row.status)
@@ -510,7 +961,7 @@ impl TuiView {
         header_line(
             task,
             status_word(status),
-            &view.agent_id,
+            &view.agent_path,
             width,
             palette(self.theme).dim,
         )
@@ -542,7 +993,7 @@ fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {
 #[cfg(test)]
 impl TuiView {
     pub(super) fn child_anchor_source_offset(&self) -> Option<u64> {
-        let view = self.subagent_view.as_ref()?;
+        let view = self.subagent_view_stack.last()?;
         match view.anchor?.point {
             AnchorPoint::Content { source_offset, .. } => Some(source_offset),
             _ => None,
@@ -550,7 +1001,7 @@ impl TuiView {
     }
 
     pub(super) fn child_top_covers(&self, offset: u64) -> bool {
-        let Some(view) = self.subagent_view.as_ref() else {
+        let Some(view) = self.subagent_view_stack.last() else {
             return false;
         };
         view.scrollback
@@ -566,7 +1017,9 @@ impl TuiView {
     }
 
     pub(super) fn child_is_following(&self) -> bool {
-        self.subagent_view.as_ref().is_some_and(|view| view.follow)
+        self.subagent_view_stack
+            .last()
+            .is_some_and(|view| view.follow)
     }
 }
 

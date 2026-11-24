@@ -226,7 +226,7 @@ fn assemble(content: &RailContent<'_>, layout: &RailLayout) -> RailFrame {
 }
 
 fn subagent_lines(snaps: &[AgentSnapshotV2], now: DateTime<Utc>) -> Option<Vec<String>> {
-    let alive: Vec<&AgentSnapshotV2> = snaps
+    let mut alive: Vec<&AgentSnapshotV2> = snaps
         .iter()
         .filter(|snap| {
             snap.canonical_path != "/root"
@@ -239,6 +239,12 @@ fn subagent_lines(snaps: &[AgentSnapshotV2], now: DateTime<Utc>) -> Option<Vec<S
     if alive.is_empty() {
         return None;
     }
+    alive.sort_by(|a, b| {
+        a.canonical_path
+            .split('/')
+            .cmp(b.canonical_path.split('/'))
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
     let mut lines = vec![clip(&format!("Subagents {}", alive.len()))];
     for snap in alive {
         if let Some(task) = snap.task_line.as_deref() {

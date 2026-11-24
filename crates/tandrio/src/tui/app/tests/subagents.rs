@@ -327,10 +327,10 @@ fn subagent_view_segment_notice_keeps_running_list() {
     let lines = render_lines(std::slice::from_ref(&running), 80);
     assert_eq!(lines.len(), 1, "{lines:?}");
     let blob = lines.join("\n");
+    assert!(blob.contains("/root/aa11"), "{blob}");
     assert!(blob.contains("running"), "{blob}");
     assert!(blob.contains("“Segment task”"), "{blob}");
     assert!(blob.contains("resident"), "{blob}");
-    assert!(!blob.contains("aa11"), "{blob}");
     assert!(!blob.contains("turn-b"), "{blob}");
     assert!(!blob.contains("segment A summary"), "{blob}");
     assert!(!blob.contains("resumable"), "{blob}");
@@ -346,9 +346,9 @@ fn subagent_view_segment_notice_keeps_running_list() {
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
+    assert!(painted.contains("/root/aa11"), "{painted}");
     assert!(painted.contains("running"), "{painted}");
     assert!(painted.contains("“Segment task”"), "{painted}");
-    assert!(!painted.contains("aa11"), "{painted}");
     assert!(!painted.contains("segment A summary"), "{painted}");
     assert!(!painted.contains("completed"), "{painted}");
 }
@@ -371,6 +371,9 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
     let lines = render_lines(&[changed.clone(), secret.clone()], 100);
     assert_eq!(lines.len(), 2, "{lines:?}");
     let blob = lines.join("\n");
+    assert!(blob.contains("/root/aa11"), "{blob}");
+    assert!(blob.contains("/root/bb22"), "{blob}");
+    assert!(blob.contains("unloaded"), "{blob}");
     assert!(blob.contains("config changed"), "{blob}");
     assert!(blob.contains("config reload failed"), "{blob}");
     assert!(!blob.contains("previous summary"), "{blob}");
@@ -380,8 +383,6 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
     assert!(!blob.contains("config_changed"), "{blob}");
     assert!(!blob.contains("/tmp/"), "{blob}");
     assert!(!blob.contains("resident"), "{blob}");
-    assert!(!blob.contains("aa11"), "{blob}");
-    assert!(!blob.contains("bb22"), "{blob}");
 
     let mut v = TuiView::headless_for_test(100, 24);
     v.set_subagents(&[changed, secret]);
@@ -779,44 +780,44 @@ fn subagent_agents_list_is_one_row() {
     assert_eq!(
         lines,
         vec![
-            "running  “Inspect auth middleware”  · Read src/auth.rs".to_string(),
-            "running  “Wait for the review”".to_string(),
-            "running  · Run".to_string(),
-            "completed  “Add the missing tests”  resident".to_string(),
-            "failed  “Check the config”  config changed".to_string(),
-            "shutdown  credential missing".to_string(),
-            "interrupted".to_string(),
+            "/root/agent-cancel  [default]  shutdown  unloaded  credential missing".to_string(),
+            "/root/agent-done  [default]  completed  “Add the missing tests”  resident".to_string(),
+            "/root/agent-fail  [default]  errored  “Check the config”  resident  config changed"
+                .to_string(),
+            "/root/agent-label  [default]  running  · Run  resident".to_string(),
+            "/root/agent-pending  [default]  pending_init  “Wait for the review”  unloaded  resumable"
+                .to_string(),
+            "/root/agent-run  [default]  running  “Inspect auth middleware”  · Read src/auth.rs  resident"
+                .to_string(),
+            "/root/agent-stop  [default]  interrupted  unloaded  resumable".to_string(),
         ]
     );
     let blob = lines.join("\n");
     assert!(!blob.contains("/tmp/"), "{blob}");
-    assert!(!blob.contains("agent-run"), "{blob}");
-    assert!(!blob.contains("agent-pending"), "{blob}");
     assert!(!blob.contains("turn-run"), "{blob}");
     assert!(!blob.contains("turn-pending"), "{blob}");
     assert!(!blob.contains("turn-1"), "{blob}");
     assert!(!blob.contains("should not show"), "{blob}");
     assert!(!blob.contains("steer"), "{blob}");
     assert!(!blob.contains("queue"), "{blob}");
-    assert!(!blob.contains("resumable"), "{blob}");
     assert!(!blob.contains("source_missing"), "{blob}");
     assert!(!blob.contains("second line"), "{blob}");
     assert!(!blob.contains("Pending"), "{blob}");
     assert_eq!(render_lines(&[], 40), vec!["No subagents".to_string()]);
     assert!(render_lines(&rows, 0).is_empty());
 
-    let mut v = TuiView::headless_for_test(100, 24);
+    let mut v = TuiView::headless_for_test(120, 24);
     v.set_subagents(&rows);
     v.input.insert_str("parent next");
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(painted.contains("Subagents"), "{painted}");
+    assert!(painted.contains("/root/agent-run"), "{painted}");
     assert!(painted.contains("“Inspect auth middleware”"), "{painted}");
     assert!(painted.contains("· Read src/auth.rs"), "{painted}");
     assert!(painted.contains("resident"), "{painted}");
     assert!(!painted.contains("/tmp/"), "{painted}");
-    assert!(!painted.contains("agent-run"), "{painted}");
     assert!(!painted.contains("steer"), "{painted}");
     assert!(!painted.contains("queue"), "{painted}");
     assert_eq!(v.subagent_open_request(), None);
@@ -828,7 +829,7 @@ fn subagent_agents_list_is_one_row() {
         "enter submitted the parent composer: {event:?}"
     );
     assert!(v.overlays.agents.is_none(), "enter left the card open");
-    assert_eq!(v.subagent_open_request(), Some("/root/agent-pending"));
+    assert_eq!(v.subagent_open_request(), Some("/root/agent-done"));
     assert_eq!(v.input.buffer(), "parent next");
 }
 
@@ -1344,7 +1345,10 @@ fn subagent_row_activity_summary_uses_the_first_line() {
     let lines = render_lines(std::slice::from_ref(&child), 100);
     assert_eq!(
         lines,
-        vec!["running  “Inspect auth middleware”  · Run list files".to_string()]
+        vec![
+            "/root/aa11  [default]  running  “Inspect auth middleware”  · Run list files  resident"
+                .to_string()
+        ]
     );
     assert!(!lines[0].contains('\n'));
     assert!(!lines[0].contains("$ ls"));
@@ -1359,7 +1363,9 @@ fn subagent_row_activity_summary_uses_the_first_line() {
     let blank = render_lines(std::slice::from_ref(&command_only), 100);
     assert_eq!(
         blank,
-        vec!["running  “Inspect auth middleware”  · Run".to_string()],
+        vec![
+            "/root/aa11  [default]  running  “Inspect auth middleware”  · Run  resident".to_string()
+        ],
         "{blank:?}"
     );
 
@@ -2602,4 +2608,462 @@ async fn subagent_transcript_replays_file() {
     assert_ne!(selected_subagent(&v), Some("/root/bb22"));
     assert!(closed.contains("“Inspect auth middleware”"), "{closed}");
     handle.shutdown().await.expect("shutdown");
+}
+
+fn completed_snap(session_id: &str, canonical_path: &str) -> AgentSnapshotV2 {
+    let mut snap = snapshot(canonical_path, AgentStatus::Completed);
+    snap.session_id = session_id.to_string();
+    snap.task_line = Some("Run build checks".into());
+    snap.resident = true;
+    snap
+}
+
+#[test]
+fn tui_note_message_does_not_mark_idle_agent_running() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: completed_snap("sess-build", "/root/build"),
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "c1".into(),
+        name: "send_agent_message".into(),
+        ok: true,
+        outcome: protocol::InvocationOutcome::Succeeded,
+        summary: r#"send_agent_message /root/build note"#.into(),
+        preview: String::new(),
+        preview_truncated: false,
+        display: None,
+    });
+    assert_eq!(v.subagent_row_status_label("/root/build"), Some("completed"));
+
+    // Also verify when a SubagentRow already exists in transcript and note is sent live and on restore.
+    let mut row_view = TuiView::headless_for_test(100, 24);
+    row_view.apply_event(&prepared("spawn-b", "spawn_agent", "spawn_agent"));
+    row_view.apply_event(&finished(
+        "spawn-b",
+        "spawn_agent",
+        true,
+        &serde_json::json!({ "task_name": "/root/build" }).to_string(),
+    ));
+    row_view.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: completed_snap("sess-build", "/root/build"),
+    });
+    row_view.apply_event(&prepared(
+        "send-note",
+        "send_agent_message",
+        "send_agent_message /root/build note",
+    ));
+    row_view.apply_event(&finished(
+        "send-note",
+        "send_agent_message",
+        true,
+        &serde_json::json!({ "accepted": true, "message_id": "msg-note-1" }).to_string(),
+    ));
+    assert_eq!(
+        row_view.subagent_row_status_label("/root/build"),
+        Some("completed")
+    );
+    row_view.draw().expect("draw");
+    let painted = buffer_text(&row_view);
+    assert!(painted.contains("completed"), "{painted}");
+    assert!(!painted.contains("running"), "{painted}");
+
+    // History restore: spawn_agent -> TurnResult(Completed) -> send_agent_message(mode="note")
+    let mut restored = TuiView::headless_for_test(100, 24);
+    restored.replace_items(&[
+        ConversationItem::user("check build"),
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "spawn-1".into(),
+                name: "spawn_agent".into(),
+                arguments: serde_json::json!({
+                    "task_name": "build",
+                    "message": "Run build checks"
+                })
+                .to_string(),
+            }],
+        ),
+        ConversationItem::tool_result(
+            "spawn-1",
+            serde_json::json!({ "task_name": "/root/build" }).to_string(),
+        ),
+        agent_message("/root/build", AgentTurnStatus::Completed, "build ok"),
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "send-n1".into(),
+                name: "send_agent_message".into(),
+                arguments: serde_json::json!({
+                    "target": "/root/build",
+                    "mode": "note",
+                    "message": "Also watch recovery tests"
+                })
+                .to_string(),
+            }],
+        ),
+        ConversationItem::tool_result(
+            "send-n1",
+            serde_json::json!({ "accepted": true, "message_id": "msg-note-2" }).to_string(),
+        ),
+    ]);
+    assert_eq!(
+        restored.subagent_row_status_label("/root/build"),
+        Some("completed")
+    );
+    restored.draw().expect("draw restored");
+    let restored_buf = buffer_text(&restored);
+    assert!(restored_buf.contains("completed"), "{restored_buf}");
+    assert!(!restored_buf.contains("running"), "{restored_buf}");
+    assert!(
+        !restored_buf.contains("Also watch recovery tests"),
+        "{restored_buf}"
+    );
+}
+
+#[test]
+fn tui_multilevel_transcript_stack_drills_to_grandchild_and_returns_to_child_with_root_input() {
+    let mut v = TuiView::headless_for_test(100, 24);
+
+    // Parent spawns /root/build (sess-build)
+    v.apply_event(&prepared("spawn-build", "spawn_agent", "spawn_agent"));
+    v.apply_event(&finished(
+        "spawn-build",
+        "spawn_agent",
+        true,
+        &serde_json::json!({ "task_name": "/root/build" }).to_string(),
+    ));
+    let mut build_snap = snapshot("/root/build", AgentStatus::Running);
+    build_snap.session_id = "sess-build".into();
+    build_snap.task_line = Some("Build and test".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: build_snap.clone(),
+    });
+
+    // /root/build spawns /root/build/recovery (sess-rec)
+    let build_corr = AgentEventCorrelation {
+        root_session_id: "root-1".into(),
+        parent_session_id: Some("root-1".into()),
+        session_id: "sess-build".into(),
+        agent_path: "/root/build".into(),
+        turn_id: Some("t-build".into()),
+        tool_call_id: None,
+    };
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: build_corr.clone(),
+        event: Box::new(SessionEvent::TextDelta {
+            text: "BUILD-ANALYZING".into(),
+        }),
+    });
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: build_corr.clone(),
+        event: Box::new(prepared("spawn-rec", "spawn_agent", "spawn_agent")),
+    });
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: build_corr.clone(),
+        event: Box::new(finished(
+            "spawn-rec",
+            "spawn_agent",
+            true,
+            &serde_json::json!({ "task_name": "/root/build/recovery" }).to_string(),
+        )),
+    });
+    let mut rec_snap = snapshot("/root/build/recovery", AgentStatus::Running);
+    rec_snap.session_id = "sess-rec".into();
+    rec_snap.parent_session_id = "sess-build".into();
+    rec_snap.task_line = Some("Investigate crash recovery".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: rec_snap.clone(),
+    });
+
+    // /root/build/recovery emits its own transcript stream routed by correlation.session_id
+    let rec_corr = AgentEventCorrelation {
+        root_session_id: "root-1".into(),
+        parent_session_id: Some("sess-build".into()),
+        session_id: "sess-rec".into(),
+        agent_path: "/root/build/recovery".into(),
+        turn_id: Some("t-rec".into()),
+        tool_call_id: None,
+    };
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: rec_corr.clone(),
+        event: Box::new(SessionEvent::TextDelta {
+            text: "GRANDCHILD-RECOVERY-STREAM".into(),
+        }),
+    });
+
+    v.draw().expect("draw root");
+    // Open /root/build from /root scrollback
+    open_selected_row(&mut v, "/root/build");
+    assert_eq!(v.subagent_view_stack.len(), 1);
+    assert_eq!(v.active_subagent_path(), Some("/root/build"));
+    let child_buf = buffer_text(&v);
+    assert!(child_buf.contains("BUILD-ANALYZING"), "{child_buf}");
+    assert!(
+        child_buf.contains("Investigate crash recovery"),
+        "{child_buf}"
+    );
+    assert!(
+        !child_buf.contains("GRANDCHILD-RECOVERY-STREAM"),
+        "{child_buf}"
+    );
+
+    // Drill down from /root/build into nested /root/build/recovery row using Up/Enter
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw grandchild");
+    assert_eq!(v.subagent_view_stack.len(), 2);
+    assert_eq!(v.active_subagent_path(), Some("/root/build/recovery"));
+    let grand_buf = buffer_text(&v);
+    assert!(
+        grand_buf.contains("GRANDCHILD-RECOVERY-STREAM"),
+        "{grand_buf}"
+    );
+    assert!(!grand_buf.contains("BUILD-ANALYZING"), "{grand_buf}");
+
+    // While viewing grandchild, live events for /root/build (stack[0]) AND /root/build/recovery (stack[1]) still route!
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: build_corr,
+        event: Box::new(SessionEvent::TextDelta {
+            text: "\nBUILD-UPDATED-WHILE-DRILLED".into(),
+        }),
+    });
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: rec_corr,
+        event: Box::new(SessionEvent::TextDelta {
+            text: "\nGRANDCHILD-LIVE-2".into(),
+        }),
+    });
+    v.draw().expect("draw updated grandchild");
+    assert!(buffer_has(&v, "GRANDCHILD-LIVE-2"), "{}", buffer_text(&v));
+
+    // Typing text & Enter while at depth 2 submits to /root!
+    assert!(v.handle_crossterm(key_code(KeyCode::Char('h'))).is_none());
+    assert_eq!(v.focus, Focus::Input);
+    v.input.insert_str("i root");
+    let submit = v.handle_crossterm(key_code(KeyCode::Enter));
+    assert_eq!(submit, Some(crate::ui::InputEvent::Line("hi root".into())));
+    assert_eq!(v.subagent_view_stack.len(), 2);
+
+    // Ctrl+C while at depth 2 routes to /root and preserves stack!
+    let ctrl_c = v.handle_crossterm(crate::tui::test_support::key_mod(
+        KeyCode::Char('c'),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert!(matches!(ctrl_c, Some(crate::ui::InputEvent::CtrlC { .. })));
+    assert_eq!(v.subagent_view_stack.len(), 2);
+
+    // Esc pops back to /root/build (len == 1) and shows updates received while drilled down
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw popped child");
+    assert_eq!(v.subagent_view_stack.len(), 1);
+    assert_eq!(v.active_subagent_path(), Some("/root/build"));
+    let popped_buf = buffer_text(&v);
+    assert!(
+        popped_buf.contains("BUILD-UPDATED-WHILE-DRILLED"),
+        "{popped_buf}"
+    );
+    assert!(
+        !popped_buf.contains("GRANDCHILD-RECOVERY-STREAM"),
+        "{popped_buf}"
+    );
+
+    // Esc pops back to /root (stack empty) with /root/build selected
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw root again");
+    assert!(v.subagent_view_stack.is_empty());
+    assert_eq!(v.active_subagent_path(), None);
+    assert_eq!(selected_subagent(&v), Some("/root/build"));
+}
+
+#[test]
+fn tui_agents_overlay_renders_tree_indentation_and_6_states() {
+    let mut zeta = snapshot("/root/zeta", AgentStatus::Interrupted);
+    zeta.role_name = "reviewer".into();
+    zeta.resident = false;
+    zeta.resumable = true;
+
+    let mut leaf = snapshot("/root/build/recovery/leaf", AgentStatus::PendingInit);
+    leaf.role_name = "explorer".into();
+    leaf.resident = true;
+    leaf.task_line = Some("Inspect leaf logs".into());
+
+    let mut recovery = snapshot("/root/build/recovery", AgentStatus::Completed);
+    recovery.role_name = "default".into();
+    recovery.resident = false;
+    recovery.resumable = true;
+    recovery.task_line = Some("Recover failing fixture".into());
+
+    let mut build = snapshot("/root/build", AgentStatus::Running);
+    build.role_name = "builder".into();
+    build.resident = true;
+    build.task_line = Some("Build workspace".into());
+    build.activity_name = Some("bash".into());
+    build.activity_summary = Some("cargo test\nsecret line".into());
+
+    let mut alpha_err = snapshot("/root/alpha_err", AgentStatus::Errored);
+    alpha_err.role_name = "default".into();
+    alpha_err.resident = false;
+    alpha_err.resumable = false;
+    alpha_err.reload_failure = Some("config_changed".into());
+    alpha_err.session_path = Some("/tmp/alpha_err.jsonl".into());
+
+    let mut alpha_shut = snapshot("/root/alpha_shut", AgentStatus::Shutdown);
+    alpha_shut.role_name = "default".into();
+    alpha_shut.resident = false;
+    alpha_shut.resumable = false;
+    alpha_shut.reload_failure = Some("credential_missing".into());
+
+    // Intentionally unsorted input
+    let unsorted = vec![zeta, leaf, recovery, build, alpha_err, alpha_shut];
+    let lines = render_lines(&unsorted, 140);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+
+    // DFS canonical order: alpha_err, alpha_shut, build, build/recovery, build/recovery/leaf, zeta
+    assert!(lines[0].contains("/root/alpha_err"), "{}", lines[0]);
+    assert!(lines[1].contains("/root/alpha_shut"), "{}", lines[1]);
+    assert!(lines[2].contains("/root/build "), "{}", lines[2]);
+    assert!(lines[3].contains("/root/build/recovery "), "{}", lines[3]);
+    assert!(
+        lines[4].contains("/root/build/recovery/leaf"),
+        "{}",
+        lines[4]
+    );
+    assert!(lines[5].contains("/root/zeta"), "{}", lines[5]);
+
+    // Depth-based visual indentation
+    let indent_of = |line: &str| line.chars().take_while(|c| *c == ' ').count();
+    assert_eq!(indent_of(&lines[2]), 0, "{:?}", lines[2]);
+    assert!(
+        indent_of(&lines[3]) > indent_of(&lines[2]),
+        "child indent {} <= parent indent {}",
+        indent_of(&lines[3]),
+        indent_of(&lines[2])
+    );
+    assert!(
+        indent_of(&lines[4]) > indent_of(&lines[3]),
+        "grandchild indent {} <= child indent {}",
+        indent_of(&lines[4]),
+        indent_of(&lines[3])
+    );
+
+    // All 6 AgentStatus labels, roles, residency, resumability / reload_failure, activity
+    assert!(lines[0].contains("errored"), "{}", lines[0]);
+    assert!(lines[0].contains("unloaded"), "{}", lines[0]);
+    assert!(lines[0].contains("config changed"), "{}", lines[0]);
+    assert!(lines[1].contains("shutdown"), "{}", lines[1]);
+    assert!(lines[1].contains("unloaded"), "{}", lines[1]);
+    assert!(lines[1].contains("credential missing"), "{}", lines[1]);
+    assert!(lines[2].contains("running"), "{}", lines[2]);
+    assert!(lines[2].contains("builder"), "{}", lines[2]);
+    assert!(lines[2].contains("resident"), "{}", lines[2]);
+    assert!(lines[2].contains("· Run cargo test"), "{}", lines[2]);
+    assert!(lines[3].contains("completed"), "{}", lines[3]);
+    assert!(lines[3].contains("unloaded"), "{}", lines[3]);
+    assert!(lines[3].contains("resumable"), "{}", lines[3]);
+    assert!(lines[4].contains("pending_init"), "{}", lines[4]);
+    assert!(lines[4].contains("explorer"), "{}", lines[4]);
+    assert!(lines[4].contains("resident"), "{}", lines[4]);
+    assert!(lines[5].contains("interrupted"), "{}", lines[5]);
+    assert!(lines[5].contains("reviewer"), "{}", lines[5]);
+    assert!(lines[5].contains("unloaded"), "{}", lines[5]);
+    assert!(lines[5].contains("resumable"), "{}", lines[5]);
+
+    let blob = lines.join("\n");
+    assert!(!blob.contains("/tmp/"), "{blob}");
+    assert!(!blob.contains("secret line"), "{blob}");
+
+    // Opening /agents selects in the same DFS sorted order
+    let mut v = TuiView::headless_for_test(120, 24);
+    v.set_subagents(&unsorted);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    v.draw().expect("draw agents");
+    // Index 3 is /root/build/recovery
+    for _ in 0..3 {
+        assert!(v.handle_crossterm(key_code(KeyCode::Down)).is_none());
+    }
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    assert_eq!(v.subagent_open_request(), Some("/root/build/recovery"));
+}
+
+#[test]
+fn tui_v2_history_restore_renders_agent_message_and_turn_aborted_without_duplicates() {
+    let mut parent = TuiView::headless_for_test(100, 24);
+    let items = vec![
+        ConversationItem::user("deploy checks"),
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "spawn-1".into(),
+                name: "spawn_agent".into(),
+                arguments: serde_json::json!({
+                    "task_name": "build",
+                    "message": "Run tests"
+                })
+                .to_string(),
+            }],
+        ),
+        ConversationItem::tool_result(
+            "spawn-1",
+            serde_json::json!({ "task_name": "/root/build" }).to_string(),
+        ),
+        agent_message("/root/build", AgentTurnStatus::Completed, "HIDDEN-BODY-1"),
+        // Duplicate message_id / second TurnResult for same agent must not add a second SubagentRow
+        agent_message("/root/build", AgentTurnStatus::Completed, "HIDDEN-BODY-2"),
+        ConversationItem::AgentMessage(AgentMessageItem {
+            notice_seq: 3,
+            message_id: "note-to-root".into(),
+            sender_session_id: deterministic_uuid("/root/build"),
+            sender_path: "/root/build".into(),
+            recipient_session_id: "root-1".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::Message,
+            turn_id: None,
+            status: None,
+            body: "NOTE-TO-ROOT".into(),
+            truncated: false,
+        }),
+        ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+            reason: "interrupted".into(),
+        }),
+    ];
+
+    parent.replace_items(&items);
+    // Calling replace_items again (UI reconnect) must never duplicate rows
+    parent.replace_items(&items);
+    parent.draw().expect("draw parent");
+
+    let row_count = parent
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::SubagentRow { agent_id, .. } if agent_id == "/root/build"))
+        .count();
+    assert_eq!(row_count, 1, "must render exactly one row per child");
+    assert_eq!(
+        parent.subagent_row_status_label("/root/build"),
+        Some("completed")
+    );
+
+    let note_count = parent
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::System { text, .. } if text.contains("NOTE-TO-ROOT")))
+        .count();
+    assert_eq!(note_count, 1);
+
+    let aborted_count = parent
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::System { text, .. } if text.contains("Turn interrupted")))
+        .count();
+    assert_eq!(aborted_count, 1);
+
+    let painted = buffer_text(&parent);
+    assert!(!painted.contains("HIDDEN-BODY-1"), "{painted}");
+    assert!(!painted.contains("HIDDEN-BODY-2"), "{painted}");
+    assert!(painted.contains("NOTE-TO-ROOT"), "{painted}");
+    assert!(painted.contains("Turn interrupted"), "{painted}");
 }

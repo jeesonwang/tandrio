@@ -79,7 +79,11 @@ impl TuiView {
             .filter(|row| row.canonical_path != "/root")
             .cloned()
             .collect();
+        subagents_overlay::sort_snapshots_owned(&mut self.subagents);
         self.transcript.sync_subagent_rows(&self.subagents);
+        for view in &mut self.subagent_view_stack {
+            view.transcript.sync_subagent_rows(&self.subagents);
+        }
         self.reconcile_subagent_mirrors();
         self.sync_agents_row_count();
         self.dirty = true;
@@ -112,6 +116,13 @@ impl TuiView {
         self.subagent_open_request.as_deref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn subagent_row_status_label(&self, agent_path: &str) -> Option<&'static str> {
+        self.transcript
+            .subagent_status(agent_path)
+            .map(subagents_overlay::status_word)
+    }
+
     pub(super) fn record_selected_subagent_open(&mut self) {
         if self.overlays.agents.is_none() {
             return;
@@ -121,7 +132,8 @@ impl TuiView {
             Some(state) => state.selected,
             None => return,
         };
-        let agent_id = match self.subagents.get(selected) {
+        let ordered = subagents_overlay::sort_snapshots(&self.subagents);
+        let agent_id = match ordered.get(selected) {
             Some(snap) => snap.canonical_path.clone(),
             None => return,
         };
@@ -171,6 +183,7 @@ fn upsert_subagent(rows: &mut Vec<tools::AgentSnapshotV2>, snapshot: tools::Agen
     } else {
         rows.push(snapshot);
     }
+    subagents_overlay::sort_snapshots_owned(rows);
 }
 
 impl SessionView for TuiView {
@@ -197,7 +210,7 @@ impl SessionView for TuiView {
     fn apply_event(&mut self, event: &SessionEvent) {
         // The wrapper is the child stream. Keep it off the parent transcript.
         if let SessionEvent::SubagentTranscript { correlation, event } = event {
-            self.note_subagent_transcript(&correlation.agent_path, event);
+            self.note_subagent_transcript(correlation, event);
             return;
         }
         if let SessionEvent::Notice { text } = event {
@@ -222,6 +235,13 @@ impl SessionView for TuiView {
             if snapshot.canonical_path != "/root" {
                 upsert_subagent(&mut self.subagents, snapshot.clone());
                 self.note_subagent_unloaded(snapshot);
+                let now_local = Local::now();
+                let now_instant = Instant::now();
+                for view in &mut self.subagent_view_stack {
+                    view.transcript.apply_event(event, now_local, now_instant);
+                }
+                self.sync_agents_row_count();
+                self.dirty = true;
             }
         }
         if let SessionEvent::ForegroundBashSpawned { call_id } = event {
@@ -555,6 +575,10 @@ impl SessionView for TuiView {
 
     fn reset_for_session(&mut self) {
         self.active_spawned_foreground_bashes.clear();
+        self.subagent_view_stack.clear();
+        self.subagent_mirrors.clear();
+        self.subagent_seen_resident.clear();
+        self.subagent_open_request = None;
         self.dirty = true;
     }
 

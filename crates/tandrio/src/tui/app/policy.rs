@@ -164,7 +164,7 @@ impl TuiView {
         if !self.input.is_empty() {
             return false;
         }
-        if self.subagent_view.is_some() {
+        if !self.subagent_view_stack.is_empty() {
             return false;
         }
         if self.active_spawned_foreground_bashes.len() != 1 {

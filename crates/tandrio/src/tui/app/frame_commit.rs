@@ -70,9 +70,8 @@ impl TuiView {
             Rect::default()
         };
         self.geometry.card_layout = card_layout;
-        if self.subagent_view.is_some() {
-            self.geometry.header_hits.clear();
-            self.geometry.body_hits.clear();
+        if !self.subagent_view_stack.is_empty() {
+            self.rebuild_child_hits(page as usize);
         } else {
             self.rebuild_hits(offset, page as usize);
         }

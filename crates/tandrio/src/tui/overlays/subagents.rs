@@ -1,7 +1,9 @@
+use std::cmp::Ordering;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use tools::{AgentSnapshotV2, AgentStatus};
+use tools::{sanitize_display_text, AgentPath, AgentSnapshotV2, AgentStatus};
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
@@ -13,6 +15,36 @@ use crate::ui::InputEvent;
 pub struct AgentsState {
     pub selected: usize,
     pub rows: usize,
+}
+
+pub(crate) fn compare_tree_snapshots(a: &AgentSnapshotV2, b: &AgentSnapshotV2) -> Ordering {
+    a.canonical_path
+        .split('/')
+        .cmp(b.canonical_path.split('/'))
+        .then_with(|| a.session_id.cmp(&b.session_id))
+}
+
+pub(crate) fn sort_snapshots(snaps: &[AgentSnapshotV2]) -> Vec<&AgentSnapshotV2> {
+    let mut sorted: Vec<&AgentSnapshotV2> = snaps.iter().collect();
+    sorted.sort_by(|a, b| compare_tree_snapshots(a, b));
+    sorted
+}
+
+pub(crate) fn sort_snapshots_owned(snaps: &mut [AgentSnapshotV2]) {
+    snaps.sort_by(compare_tree_snapshots);
+}
+
+fn path_depth(canonical_path: &str) -> usize {
+    if let Ok(path) = AgentPath::parse_absolute(canonical_path) {
+        return path.depth();
+    }
+    if canonical_path == AgentPath::ROOT_STR {
+        return 0;
+    }
+    canonical_path
+        .strip_prefix("/root/")
+        .map(|rest| rest.split('/').filter(|s| !s.is_empty()).count())
+        .unwrap_or_else(|| canonical_path.split('/').filter(|s| !s.is_empty()).count())
 }
 
 pub(crate) fn handle_key(
@@ -83,31 +115,99 @@ pub(crate) fn render_rows(snaps: &[AgentSnapshotV2], width: usize) -> Vec<Line<'
     if snaps.is_empty() {
         return vec![plain_line(&truncate_ellipsis("No subagents", width))];
     }
-    snaps.iter().map(|snap| paint_row(snap, width)).collect()
+    let sorted = sort_snapshots(snaps);
+    let base_depth = if sorted
+        .iter()
+        .any(|snap| snap.canonical_path == AgentPath::ROOT_STR)
+    {
+        0
+    } else {
+        1
+    };
+    sorted
+        .into_iter()
+        .map(|snap| paint_row(snap, width, base_depth))
+        .collect()
 }
 
-fn paint_row(snap: &AgentSnapshotV2, width: usize) -> Line<'static> {
+fn paint_row(snap: &AgentSnapshotV2, width: usize, base_depth: usize) -> Line<'static> {
+    let indent = "  ".repeat(path_depth(&snap.canonical_path).saturating_sub(base_depth));
+    let path = sanitize_display_text(&snap.canonical_path);
+    let prefix = format!("{indent}{path}");
+    let role = sanitize_display_text(snap.role_name.trim());
+    let role_tag = if role.is_empty() {
+        String::new()
+    } else {
+        format!("  [{role}]")
+    };
     let status = status_word(snap.status);
     let status_cols = UnicodeWidthStr::width(status);
     let status_style = Style::default().fg(rgb(status_color(snap.status)));
-    if status_cols >= width {
-        return Line::from(Span::styled(truncate_ellipsis(status, width), status_style));
-    }
+    let fg_style = Style::default().fg(rgb(FG));
+    let dim_style = Style::default().fg(rgb(DIM));
+
     let rest = row_rest(snap);
-    if rest.is_empty() {
-        return Line::from(Span::styled(status.to_string(), status_style));
-    }
-    let rest_text = format!("  {rest}");
-    let rest_budget = width - status_cols;
-    let fitted = if UnicodeWidthStr::width(rest_text.as_str()) <= rest_budget {
-        rest_text
+    let rest_text = if rest.is_empty() {
+        String::new()
     } else {
-        truncate_ellipsis(&rest_text, rest_budget)
+        format!("  {rest}")
     };
-    Line::from(vec![
-        Span::styled(status.to_string(), status_style),
-        Span::styled(fitted, Style::default().fg(rgb(FG))),
-    ])
+
+    let min_task_cols = task_quote(snap.task_line.as_deref())
+        .as_deref()
+        .map_or(0, |quote| 2 + UnicodeWidthStr::width(quote));
+    let head_with_role_cols = UnicodeWidthStr::width(prefix.as_str())
+        + UnicodeWidthStr::width(role_tag.as_str())
+        + 2
+        + status_cols;
+    if !role_tag.is_empty() && head_with_role_cols + min_task_cols <= width {
+        let mut spans = vec![
+            Span::styled(prefix, fg_style),
+            Span::styled(role_tag, dim_style),
+            Span::styled("  ".to_string(), fg_style),
+            Span::styled(status.to_string(), status_style),
+        ];
+        let remaining = width - head_with_role_cols;
+        if !rest_text.is_empty() && remaining > 2 {
+            let fitted = if UnicodeWidthStr::width(rest_text.as_str()) <= remaining {
+                rest_text
+            } else {
+                truncate_ellipsis(&rest_text, remaining)
+            };
+            spans.push(Span::styled(fitted, fg_style));
+        }
+        return Line::from(spans);
+    }
+
+    let prefix_status_cols = UnicodeWidthStr::width(prefix.as_str()) + 2 + status_cols;
+    if prefix_status_cols <= width {
+        let mut spans = vec![
+            Span::styled(prefix, fg_style),
+            Span::styled("  ".to_string(), fg_style),
+            Span::styled(status.to_string(), status_style),
+        ];
+        let remaining = width - prefix_status_cols;
+        if !rest_text.is_empty() && remaining > 2 {
+            let fitted = if UnicodeWidthStr::width(rest_text.as_str()) <= remaining {
+                rest_text
+            } else {
+                truncate_ellipsis(&rest_text, remaining)
+            };
+            spans.push(Span::styled(fitted, fg_style));
+        }
+        return Line::from(spans);
+    }
+
+    if width >= status_cols + 4 {
+        let path_budget = width - status_cols - 2;
+        return Line::from(vec![
+            Span::styled(truncate_ellipsis(&prefix, path_budget), fg_style),
+            Span::styled("  ".to_string(), fg_style),
+            Span::styled(status.to_string(), status_style),
+        ]);
+    }
+
+    Line::from(Span::styled(truncate_ellipsis(status, width), status_style))
 }
 
 fn plain_line(text: &str) -> Line<'static> {
@@ -119,34 +219,38 @@ fn row_rest(snap: &AgentSnapshotV2) -> String {
     if let Some(quote) = task_quote(snap.task_line.as_deref()) {
         parts.push(quote);
     }
-    if let Some(tail) = row_tail(snap) {
-        parts.push(tail);
+    if let Some(activity) = activity_tail(snap) {
+        parts.push(activity);
+    }
+    parts.push(if snap.resident {
+        "resident".to_string()
+    } else {
+        "unloaded".to_string()
+    });
+    let active = matches!(snap.status, AgentStatus::PendingInit | AgentStatus::Running);
+    if let Some(failure) = snap
+        .reload_failure
+        .as_deref()
+        .filter(|_| !active || !snap.resident)
+    {
+        parts.push(reload_reason_label(failure));
+    } else if !snap.resident || !snap.resumable {
+        parts.push(if snap.resumable {
+            "resumable".to_string()
+        } else {
+            "not resumable".to_string()
+        });
     }
     parts.join("  ")
 }
 
 fn task_quote(task_line: Option<&str>) -> Option<String> {
     let first = task_line.and_then(|text| text.lines().next()).unwrap_or("");
-    let trimmed = first.trim();
+    let trimmed = sanitize_display_text(first.trim());
     if trimmed.is_empty() {
         None
     } else {
         Some(format!("“{trimmed}”"))
-    }
-}
-
-// One tail: the latest activity, else the stable reload label, else resident.
-fn row_tail(snap: &AgentSnapshotV2) -> Option<String> {
-    if let Some(activity) = activity_tail(snap) {
-        return Some(activity);
-    }
-    if let Some(failure) = snap.reload_failure.as_deref() {
-        return Some(reload_reason_label(failure));
-    }
-    if snap.resident {
-        Some("resident".to_string())
-    } else {
-        None
     }
 }
 
@@ -157,7 +261,7 @@ fn activity_tail(snap: &AgentSnapshotV2) -> Option<String> {
         .filter(|name| !name.is_empty())?;
     let summary = snap.activity_summary.as_deref()?;
     let label = tool_label(name);
-    let summary = first_summary_line(summary);
+    let summary = sanitize_display_text(first_summary_line(summary));
     if summary.is_empty() {
         Some(format!("· {label}"))
     } else {
@@ -169,13 +273,14 @@ fn first_summary_line(summary: &str) -> &str {
     summary.lines().next().unwrap_or("").trim()
 }
 
-fn status_word(status: AgentStatus) -> &'static str {
+pub(crate) fn status_word(status: AgentStatus) -> &'static str {
     match status {
-        AgentStatus::PendingInit | AgentStatus::Running => "running",
+        AgentStatus::PendingInit => "pending_init",
+        AgentStatus::Running => "running",
         AgentStatus::Completed => "completed",
-        AgentStatus::Errored => "failed",
-        AgentStatus::Shutdown => "shutdown",
+        AgentStatus::Errored => "errored",
         AgentStatus::Interrupted => "interrupted",
+        AgentStatus::Shutdown => "shutdown",
     }
 }
 

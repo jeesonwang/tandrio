@@ -370,7 +370,7 @@ impl TuiView {
 
     /// Transcript hits must not extend into the rail. Rows outside the rail
     /// keep the full terminal width, including the message-box corners.
-    fn clip_rail_hit(&self, rect: Rect) -> Option<Rect> {
+    pub(super) fn clip_rail_hit(&self, rect: Rect) -> Option<Rect> {
         let rail = self.geometry.rail_area;
         if rail.width == 0 || rail.height == 0 || rect.y < rail.y || rect.y >= rail.bottom() {
             return Some(rect);

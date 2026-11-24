@@ -128,7 +128,7 @@ impl TuiView {
         }
         // Only the accepted width may decide the cue. A candidate uses neither
         // the old wrapped line count nor the previous frame's cue allocation.
-        let cue_active = self.subagent_view.is_none()
+        let cue_active = self.subagent_view_stack.is_empty()
             && !self.follow
             && (self.new_output
                 || self.scrollback.last_content_end()
@@ -239,7 +239,7 @@ impl TuiView {
         } else {
             scroll.min(max_off)
         };
-        let child_open = self.subagent_view.is_some();
+        let child_open = !self.subagent_view_stack.is_empty();
         let slots = if child_open {
             Vec::new()
         } else {

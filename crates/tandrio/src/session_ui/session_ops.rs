@@ -437,6 +437,7 @@ pub(crate) async fn install_prepared_session(
     *after_cancel = AfterCancel::None;
     while asks_rx.try_recv().is_ok() {}
     apply_replaced_session_to_view(view, queue, &prepared.items);
+    view.bind_subagent_reader(handle.agent_control());
     match handle.agent_snapshots().await {
         Ok(mut rows) => {
             rows.retain(|row| row.canonical_path != "/root");
@@ -595,9 +596,14 @@ pub async fn handle_exit(handle: &SessionHandle, turn_running: bool) {
     }
     if session_is_empty(handle).await {
         let _ = handle.delete().await;
-        if let Ok(report) = handle.shutdown_tree_with_report().await {
-            for warning in format_tree_cleanup_warnings(&report) {
-                eprintln!("{warning}");
+        match handle.shutdown_tree_with_report().await {
+            Ok(report) => {
+                for warning in format_tree_cleanup_warnings(&report) {
+                    eprintln!("{warning}");
+                }
+            }
+            Err(err) => {
+                eprintln!("session shutdown failed: {err}");
             }
         }
         return;

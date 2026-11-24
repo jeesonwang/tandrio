@@ -3,6 +3,10 @@ use super::*;
 
 impl TuiView {
     pub(super) fn toggle_selected_collapsed(&mut self) {
+        if !self.subagent_view_stack.is_empty() {
+            self.activate_selected_in_subagent_view();
+            return;
+        }
         self.sync_scrollback();
         let Some(target) = self.selection else {
             return;

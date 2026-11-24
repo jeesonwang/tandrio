@@ -2755,14 +2755,14 @@ fn ctrl_b_transfers_only_when_all_7_preconditions_hold_and_falls_back_to_cursor_
 
     // 8. Subagent transcript view open
     v.open_live_subagent("child-agent".into());
-    assert!(v.subagent_view.is_some());
+    assert!(!v.subagent_view_stack.is_empty());
     assert!(!v.can_ctrl_b_background());
     assert_eq!(
         v.handle_crossterm(key_mod(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
     );
     v.close_subagent_view();
-    assert!(v.subagent_view.is_none());
+    assert!(v.subagent_view_stack.is_empty());
 
     // Extra modifier keys: Ctrl+Alt+B, Super+B, Ctrl+Shift+B must NOT trigger transfer
     assert_eq!(

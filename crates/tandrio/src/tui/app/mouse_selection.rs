@@ -3,7 +3,7 @@ use super::*;
 
 impl TuiView {
     pub(super) fn begin_text_selection(&mut self, column: u16, row: u16) {
-        if self.subagent_view.is_some() && self.permission.is_none() {
+        if !self.subagent_view_stack.is_empty() && self.permission.is_none() {
             return;
         }
         if self.permission.is_some()

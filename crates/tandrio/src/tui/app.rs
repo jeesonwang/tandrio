@@ -348,7 +348,7 @@ pub struct TuiView {
     /// Agents this view has already observed as resident. A `resident: false`
     /// snapshot before that is the pre-commit row, not an unload.
     subagent_seen_resident: HashSet<String>,
-    subagent_view: Option<subagent_transcript::SubagentTranscriptView>,
+    pub(crate) subagent_view_stack: Vec<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
     modal_pointer_capture: bool,
     pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
@@ -490,7 +490,7 @@ impl TuiView {
             subagent_open_request: None,
             subagent_mirrors: HashMap::new(),
             subagent_seen_resident: HashSet::new(),
-            subagent_view: None,
+            subagent_view_stack: Vec::new(),
             subagent_reader: None,
             modal_pointer_capture: false,
             active_spawned_foreground_bashes: BTreeSet::new(),
@@ -646,6 +646,9 @@ impl TuiView {
             return false;
         }
         let page = self.page.max(1) as usize;
+        if let Some(view) = self.subagent_view_stack.last() {
+            return view.tool_animation_active(page);
+        }
         let visible_start = if self.follow {
             self.scrollback.follow_offset(page)
         } else {

@@ -1117,11 +1117,11 @@ fn rail_resize_keeps_the_reading_anchor() {
     agents.draw().expect("row select");
     resize_view(&mut agents, 77, 24);
     assert_eq!(agents.selection, Some(row_target));
-    assert!(agents.subagent_view.is_none());
+    assert!(agents.subagent_view_stack.is_empty());
     assert_eq!(agents.subagent_open_request(), None);
     resize_view(&mut agents, 80, 24);
     assert_eq!(agents.selection, Some(row_target));
-    assert!(agents.subagent_view.is_none());
+    assert!(agents.subagent_view_stack.is_empty());
 
     let mut child = TuiView::headless_for_test(80, 24);
     spawn_child_agent(&mut child, "spawn-a", "agent-a", "alpha task");
@@ -1136,7 +1136,7 @@ fn rail_resize_keeps_the_reading_anchor() {
     child.apply_event(&child_text("agent-b", "CHILD-B-ONLY"));
     child.subagent_open_request = Some("/root/agent-a".into());
     child.draw().expect("open child");
-    assert!(child.subagent_view.is_some());
+    assert!(!child.subagent_view_stack.is_empty());
     assert!(
         transcript_has(&child, "CHILDTAIL"),
         "open child should follow its own tail\n{}",
@@ -1186,7 +1186,7 @@ fn rail_resize_keeps_the_reading_anchor() {
         child.test_backend()
     );
     assert!(!transcript_has(&child, "CHILD-B-ONLY"));
-    assert!(child.subagent_view.is_some());
+    assert!(!child.subagent_view_stack.is_empty());
     resize_view(&mut child, 78, 24);
     let child_top = transcript_row(&child, 1);
     let child_next = transcript_row(&child, 2);
@@ -1246,7 +1246,7 @@ async fn rail_resize_drops_a_stale_text_selection_without_copying() {
         clipboard.texts()
     );
     assert_eq!(v.subagent_open_request(), None);
-    assert!(v.subagent_view.is_none(), "mouse-up opened a subagent");
+    assert!(v.subagent_view_stack.is_empty(), "mouse-up opened a subagent");
     assert!(v.text_selection.is_none());
 
     v.draw().expect("settled layout");
@@ -1258,7 +1258,7 @@ async fn rail_resize_drops_a_stale_text_selection_without_copying() {
     assert!(v.handle_crossterm(mouse_up(end, row)).is_none());
     wait_clipboard(&mut v, &clipboard, 1).await;
     assert_eq!(clipboard.texts(), vec!["alpha".to_string()]);
-    assert!(v.subagent_view.is_none());
+    assert!(v.subagent_view_stack.is_empty());
     assert_eq!(v.subagent_open_request(), None);
 }
 
@@ -1307,7 +1307,7 @@ fn rail_resize_keeps_a_near_tail_child_anchor() {
     child.apply_event(&child_text("agent-a", &body));
     child.subagent_open_request = Some("/root/agent-a".into());
     child.draw().expect("open child");
-    assert!(child.subagent_view.is_some());
+    assert!(!child.subagent_view_stack.is_empty());
     assert_eq!(child.geometry.transcript_area.height, tall);
 
     child.focus = Focus::Scrollback;
@@ -1449,7 +1449,7 @@ fn rail_wheel_over_subagents_scrolls_the_transcript() {
     v.apply_event(&child_text("agent-1", &"child line\n".repeat(80)));
     v.subagent_open_request = Some("/root/agent-1".into());
     v.draw().expect("child");
-    assert!(v.subagent_view.is_some());
+    assert!(!v.subagent_view_stack.is_empty());
     assert!(v.child_is_following());
     let title_y = find_row(&v, "Subagents").expect("subagent title beside the child");
     let title_x = rail_column(&v, title_y, "Subagents");
@@ -1502,7 +1502,7 @@ fn rail_press_never_selects_even_if_the_rail_closes() {
     assert!(v.text_selection.is_none());
     assert_eq!(v.copy_in_flight, 0);
     assert_eq!(v.subagent_open_request(), None);
-    assert!(v.subagent_view.is_none());
+    assert!(v.subagent_view_stack.is_empty());
 
     assert!(v.handle_crossterm(mouse_down(rail_x, row_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(rail_x, row_y)).is_none());
@@ -1519,7 +1519,7 @@ fn rail_press_never_selects_even_if_the_rail_closes() {
         None,
         "a rail press opened a subagent"
     );
-    assert!(v.subagent_view.is_none());
+    assert!(v.subagent_view_stack.is_empty());
 
     let generation = v.scrollback.generation();
     v.text_selection = Some(TextSelectionState {
@@ -1562,7 +1562,7 @@ fn rail_press_never_selects_even_if_the_rail_closes() {
     assert!(v.text_selection.is_none());
     assert_eq!(v.copy_in_flight, 0);
     assert_eq!(v.subagent_open_request(), None);
-    assert!(v.subagent_view.is_none());
+    assert!(v.subagent_view_stack.is_empty());
 }
 
 #[tokio::test]
@@ -1601,7 +1601,7 @@ async fn rail_drag_from_the_transcript_clamps_at_the_rail() {
     );
     assert!(!clipboard.texts()[1].contains("Subagents"));
     assert_eq!(v.subagent_open_request(), None);
-    assert!(v.subagent_view.is_none());
+    assert!(v.subagent_view_stack.is_empty());
 
     let end = start + "alpha beta gamma".len() as u16 - 1;
     let copies = clipboard.texts().len();
@@ -1625,7 +1625,7 @@ async fn rail_drag_from_the_transcript_clamps_at_the_rail() {
     assert!(v.handle_crossterm(mouse_up(rail_x, agent_y)).is_none());
     v.tick(Instant::now());
     assert_eq!(v.subagent_open_request(), None);
-    assert!(v.subagent_view.is_none());
+    assert!(v.subagent_view_stack.is_empty());
     if clipboard.texts().len() > copies {
         assert!(
             !clipboard.texts().last().unwrap().contains("Subagents"),
@@ -1976,7 +1976,7 @@ fn rail_child_view_keeps_the_parent_column() {
     view.apply_event(&child_text("agent-1", &body));
     view.subagent_open_request = Some("/root/agent-1".into());
     view.draw().expect("open child");
-    assert!(view.subagent_view.is_some());
+    assert!(!view.subagent_view_stack.is_empty());
     assert!(view.child_is_following());
     assert!(
         transcript_has(&view, "CHILDTAIL"),
@@ -2298,4 +2298,44 @@ fn rail_presentation_gutters_do_not_scroll_todos_or_transcript() {
     assert_eq!((v.scroll, v.follow), (old.1, old.2));
     v.draw().unwrap();
     assert_rail_presentation_gutters(&v);
+}
+
+#[test]
+fn rail_note_on_idle_agent_keeps_rail_closed_and_nested_running_agent_renders() {
+    let mut v = TuiView::headless_for_test(80, 24);
+    let mut idle_build = running_agent("Idle build");
+    idle_build.canonical_path = "/root/build".into();
+    idle_build.session_id = "sess-build".into();
+    idle_build.status = AgentStatus::Completed;
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: idle_build,
+    });
+    v.apply_event(&SessionEvent::ToolFinished {
+        call_id: "c-note".into(),
+        name: "send_agent_message".into(),
+        ok: true,
+        outcome: InvocationOutcome::Succeeded,
+        summary: "send_agent_message /root/build note".into(),
+        preview: serde_json::json!({ "accepted": true, "message_id": "m-note" }).to_string(),
+        preview_truncated: false,
+        display: None,
+    });
+    v.draw().expect("draw idle after note");
+    assert!(!rail_is_open(&v), "{}", v.test_backend());
+    assert!(!buffer_has(&v, "Subagents"), "{}", v.test_backend());
+
+    let mut nested = running_agent("Investigate crash recovery");
+    nested.canonical_path = "/root/build/recovery".into();
+    nested.session_id = "sess-rec".into();
+    nested.parent_session_id = "sess-build".into();
+    nested.status = AgentStatus::Running;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: nested });
+    v.draw().expect("draw nested running");
+    assert!(rail_is_open(&v), "{}", v.test_backend());
+    assert!(buffer_has(&v, "Subagents 1"), "{}", v.test_backend());
+    assert!(
+        buffer_has(&v, "Investigate crash"),
+        "{}",
+        v.test_backend()
+    );
 }

@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use protocol::{
-    ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay, ToolResultItem,
+    AgentMessageKind, AgentTurnStatus, ConversationItem, InvocationOutcome, InvocationPhase,
+    SkillInvocationDisplay, ToolResultItem,
 };
 use shell::{SessionEvent, TurnOutcome};
 use tools::{
@@ -175,6 +176,7 @@ pub struct TranscriptModel {
     running_prompt_id: Option<String>,
     run_edit_cards: RunEditCards,
     show_timestamps: bool,
+    owner_agent_path: tools::AgentPath,
     subagent_snapshots: HashMap<String, tools::AgentSnapshotV2>,
 }
 
@@ -192,6 +194,7 @@ impl Default for TranscriptModel {
             running_prompt_id: None,
             run_edit_cards: RunEditCards::Expanded,
             show_timestamps: true,
+            owner_agent_path: tools::AgentPath::root(),
             subagent_snapshots: HashMap::new(),
         }
     }
@@ -200,6 +203,26 @@ impl Default for TranscriptModel {
 impl TranscriptModel {
     pub fn set_cwd(&mut self, cwd: &Path) {
         self.cwd = cwd.to_path_buf();
+    }
+
+    pub(crate) fn set_owner_agent_path(&mut self, path: &str) {
+        if let Ok(parsed) = tools::AgentPath::parse_absolute(path) {
+            self.owner_agent_path = parsed;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subagent_status(&self, agent_path: &str) -> Option<tools::AgentStatus> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                TranscriptEntry::SubagentRow {
+                    agent_id, status, ..
+                } if agent_id == agent_path => Some(*status),
+                _ => None,
+            })
+            .or_else(|| self.subagent_snapshots.get(agent_path).map(|s| s.status))
     }
 
     pub fn set_run_edit_cards(&mut self, cards: RunEditCards) {
@@ -620,7 +643,7 @@ impl TranscriptModel {
         let Some(kind) = subagent_tool(name) else {
             return;
         };
-        let parsed = parse_subagent_args(name, summary);
+        let parsed = parse_subagent_args(&self.owner_agent_path, name, summary);
         let id = self.alloc_id();
         if kind == SubagentToolKind::Wait {
             self.push_entry(TranscriptEntry::SubagentWait {
@@ -702,10 +725,9 @@ impl TranscriptModel {
         let agent_id = parsed.as_ref().and_then(|value| {
             value
                 .get("task_name")
-                .or_else(|| value.get("agent_id"))
                 .and_then(|value| value.as_str())
+                .map(|raw| resolve_agent_target(&self.owner_agent_path, raw))
                 .filter(|id| !id.is_empty())
-                .map(str::to_string)
         });
         let Some(agent_id) = agent_id else {
             self.replace_subagent_failure(index, call_id, "failed");
@@ -714,7 +736,6 @@ impl TranscriptModel {
         let submission_id = parsed.as_ref().and_then(|value| {
             value
                 .get("message_id")
-                .or_else(|| value.get("submission_id"))
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
         });
@@ -838,6 +859,7 @@ impl TranscriptModel {
             .collect();
         let now_local = Local::now();
         let mut agents: HashMap<String, AgentHist> = HashMap::new();
+        let mut seen_agent_msg_ids: HashSet<&str> = HashSet::new();
 
         let mut results = HashMap::new();
         for item in items {
@@ -854,9 +876,85 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_)
-                | ConversationItem::AgentMessage(_)
-                | ConversationItem::TurnAborted(_) => {}
+                | ConversationItem::Route(_) => {}
+                ConversationItem::AgentMessage(msg) => {
+                    if !msg.message_id.is_empty()
+                        && !seen_agent_msg_ids.insert(msg.message_id.as_str())
+                    {
+                        continue;
+                    }
+                    match msg.kind {
+                        AgentMessageKind::TurnResult => {
+                            let recipient =
+                                resolve_agent_target(&self.owner_agent_path, &msg.recipient_path);
+                            if msg.recipient_path.is_empty()
+                                || recipient == self.owner_agent_path.as_str()
+                            {
+                                let sender =
+                                    resolve_agent_target(&self.owner_agent_path, &msg.sender_path);
+                                if sender.is_empty() || sender == self.owner_agent_path.as_str() {
+                                    continue;
+                                }
+                                let turn_status = agent_turn_status_to_agent_status(msg.status);
+                                let hist =
+                                    agents.entry(sender.clone()).or_insert_with(AgentHist::new);
+                                if !hist.placed {
+                                    hist.notice_index = Some(entries.len());
+                                    hist.status = turn_status;
+                                } else if !hist.saw_explicit_spawn_status {
+                                    hist.status = turn_status;
+                                    hist.follow_up = None;
+                                    if let Some(TranscriptEntry::SubagentRow {
+                                        status,
+                                        follow_up,
+                                        ..
+                                    }) = row_entry_mut(&mut entries, &sender)
+                                    {
+                                        *status = turn_status;
+                                        *follow_up = None;
+                                    }
+                                }
+                            }
+                        }
+                        AgentMessageKind::Message | AgentMessageKind::Followup => {
+                            let recipient =
+                                resolve_agent_target(&self.owner_agent_path, &msg.recipient_path);
+                            if recipient == self.owner_agent_path.as_str() {
+                                let kind_tag = match msg.kind {
+                                    AgentMessageKind::Message => "note",
+                                    AgentMessageKind::Followup => "task",
+                                    AgentMessageKind::TurnResult => unreachable!(),
+                                };
+                                let sender = sanitize_user_visible(&msg.sender_path);
+                                let body = sanitize_user_visible(&msg.body);
+                                let text = if body.is_empty() {
+                                    format!("[{kind_tag} from {sender}]")
+                                } else {
+                                    format!("[{kind_tag} from {sender}] {body}")
+                                };
+                                entries.push(TranscriptEntry::System {
+                                    id: self.alloc_id(),
+                                    text,
+                                    kind: SystemKind::Info,
+                                });
+                            }
+                        }
+                    }
+                }
+                ConversationItem::TurnAborted(aborted) => {
+                    let text = format_turn_aborted(&aborted.reason);
+                    let duplicate_last = matches!(
+                        entries.last(),
+                        Some(TranscriptEntry::System { text: prev, .. }) if prev == &text
+                    );
+                    if !duplicate_last {
+                        entries.push(TranscriptEntry::System {
+                            id: self.alloc_id(),
+                            text,
+                            kind: SystemKind::Info,
+                        });
+                    }
+                }
                 ConversationItem::BackgroundTaskNotice(notice) => {
                     let summary = if !notice.summary.trim().is_empty() {
                         notice.summary.trim().to_string()
@@ -1014,6 +1112,21 @@ impl TranscriptModel {
                 }
             }
         }
+        let mut late = Vec::new();
+        for (agent_id, hist) in agents {
+            if hist.placed {
+                continue;
+            }
+            let Some(index) = hist.notice_index else {
+                continue;
+            };
+            late.push((index, self.history_row(agent_id, &hist, now_local)));
+        }
+        late.sort_by(|left, right| right.0.cmp(&left.0));
+        for (index, entry) in late {
+            let index = index.min(entries.len());
+            entries.insert(index, entry);
+        }
         for entry in &mut entries {
             let Some(agent_id) = entry_agent_id(entry) else {
                 continue;
@@ -1051,7 +1164,7 @@ impl TranscriptModel {
             ));
             return;
         }
-        let parsed = parse_subagent_args(&call.name, &call.arguments);
+        let parsed = parse_subagent_args(&self.owner_agent_path, &call.name, &call.arguments);
         match kind {
             SubagentToolKind::List | SubagentToolKind::Interrupt => {}
             SubagentToolKind::Wait => {
@@ -1083,10 +1196,9 @@ impl TranscriptModel {
         let agent_id = value.as_ref().and_then(|value| {
             value
                 .get("task_name")
-                .or_else(|| value.get("agent_id"))
                 .and_then(|value| value.as_str())
+                .map(|raw| resolve_agent_target(&self.owner_agent_path, raw))
                 .filter(|id| !id.is_empty())
-                .map(str::to_string)
         });
         let Some(agent_id) = agent_id else {
             entries.push(subagent_failure_entry(self.alloc_id(), call_id, "failed"));
@@ -1095,14 +1207,13 @@ impl TranscriptModel {
         let submission_id = value.as_ref().and_then(|value| {
             value
                 .get("message_id")
-                .or_else(|| value.get("submission_id"))
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
         });
-        let status = value
+        let explicit_status = value
             .as_ref()
-            .and_then(|value| parse_subagent_status(value.get("status")))
-            .unwrap_or(tools::AgentStatus::Running);
+            .and_then(|value| parse_subagent_status(value.get("status")));
+        let status = explicit_status.unwrap_or(tools::AgentStatus::Running);
         let hist = agents
             .entry(agent_id.clone())
             .or_insert_with(AgentHist::new);
@@ -1111,6 +1222,8 @@ impl TranscriptModel {
         }
         hist.status = status;
         hist.submission_id = submission_id.clone();
+        hist.placed = true;
+        hist.saw_explicit_spawn_status = explicit_status.is_some();
         let task_line = hist.task_line.clone();
         if row_index_in(entries, &agent_id).is_some() {
             return;
@@ -1136,6 +1249,12 @@ impl TranscriptModel {
         parsed: &ParsedSubagentArgs,
         preview: &str,
     ) {
+        if !matches!(
+            parsed.delivery,
+            Some(tools::AgentMessageMode::Steer | tools::AgentMessageMode::Queue)
+        ) {
+            return;
+        }
         let Some(agent_id) = parsed.agent_id.clone() else {
             return;
         };
@@ -1144,7 +1263,6 @@ impl TranscriptModel {
             .and_then(|value| {
                 value
                     .get("message_id")
-                    .or_else(|| value.get("submission_id"))
                     .and_then(|value| value.as_str())
                     .map(str::to_string)
             });
@@ -1172,7 +1290,7 @@ impl TranscriptModel {
         let task_line = hist.task_line.clone();
         let stored_submission = hist.submission_id.clone();
         // A surviving send can fill the quote. Only a spawn call, or the latest
-        // notice when that call was compacted away, chooses the row position.
+        // turn result when that call was compacted away, chooses the row position.
         let Some(entry) = row_entry_mut(entries, &agent_id) else {
             return;
         };
@@ -1199,6 +1317,27 @@ impl TranscriptModel {
                 *elapsed = None;
             }
         }
+    }
+
+    fn history_row(
+        &mut self,
+        agent_id: String,
+        hist: &AgentHist,
+        now: DateTime<Local>,
+    ) -> TranscriptEntry {
+        subagent_row_entry(
+            self.alloc_id(),
+            None,
+            agent_id,
+            SubagentRowState {
+                submission_id: hist.submission_id.clone(),
+                status: hist.status,
+                task_line: hist.task_line.clone(),
+                follow_up: hist.follow_up,
+                segment_started_at: None,
+            },
+            now,
+        )
     }
 
     pub fn begin_turn(&mut self, at: Instant) {
@@ -1858,6 +1997,9 @@ struct AgentHist {
     status: tools::AgentStatus,
     submission_id: Option<String>,
     follow_up: Option<tools::AgentMessageMode>,
+    notice_index: Option<usize>,
+    placed: bool,
+    saw_explicit_spawn_status: bool,
 }
 
 impl AgentHist {
@@ -1867,7 +2009,42 @@ impl AgentHist {
             status: tools::AgentStatus::Running,
             submission_id: None,
             follow_up: None,
+            notice_index: None,
+            placed: false,
+            saw_explicit_spawn_status: false,
         }
+    }
+}
+
+fn agent_turn_status_to_agent_status(status: Option<AgentTurnStatus>) -> tools::AgentStatus {
+    match status {
+        Some(AgentTurnStatus::Completed) | None => tools::AgentStatus::Completed,
+        Some(AgentTurnStatus::Errored) => tools::AgentStatus::Errored,
+        Some(AgentTurnStatus::Interrupted) => tools::AgentStatus::Interrupted,
+    }
+}
+
+fn format_turn_aborted(reason: &str) -> String {
+    let clean = sanitize_user_visible(reason.trim());
+    if clean.is_empty() || clean == "interrupted" {
+        "Turn interrupted".to_string()
+    } else {
+        format!("Turn interrupted ({clean})")
+    }
+}
+
+fn resolve_agent_target(owner: &tools::AgentPath, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(resolved) = owner.resolve(trimmed) {
+        return resolved.as_str().to_string();
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("{}/{}", owner.as_str().trim_end_matches('/'), trimmed)
     }
 }
 
@@ -1892,7 +2069,7 @@ fn first_task_line(text: &str) -> String {
     text.lines().next().unwrap_or("").trim().to_string()
 }
 
-fn parse_subagent_args(name: &str, raw: &str) -> ParsedSubagentArgs {
+fn parse_subagent_args(owner: &tools::AgentPath, name: &str, raw: &str) -> ParsedSubagentArgs {
     let value = serde_json::from_str::<serde_json::Value>(raw).ok();
     let task_from_json = value.as_ref().and_then(|value| {
         value
@@ -1913,27 +2090,40 @@ fn parse_subagent_args(name: &str, raw: &str) -> ParsedSubagentArgs {
             None
         }
     });
-    let agent_id = value.as_ref().and_then(|value| {
+    let mut agent_id = value.as_ref().and_then(|value| {
         value
             .get("target")
             .or_else(|| value.get("task_name"))
-            .or_else(|| value.get("id"))
             .and_then(|id| id.as_str())
+            .map(|raw_id| resolve_agent_target(owner, raw_id))
             .filter(|id| !id.is_empty())
-            .map(str::to_string)
     });
-    let delivery = value.as_ref().and_then(|value| {
+    let mut delivery = value.as_ref().and_then(|value| {
         value
             .get("mode")
-            .or_else(|| value.get("delivery"))
             .and_then(|delivery| delivery.as_str())
             .and_then(parse_delivery)
     });
-    let delivery = if name == "send_agent_message" && value.is_some() && delivery.is_none() {
-        Some(tools::AgentMessageMode::Steer)
-    } else {
-        delivery
-    };
+    if value.is_none() && name == "send_agent_message" {
+        let mut tokens = raw.split_whitespace().peekable();
+        if tokens.peek().copied() == Some("send_agent_message") {
+            tokens.next();
+        }
+        for token in tokens {
+            if delivery.is_none() {
+                if let Some(parsed_mode) = parse_delivery(token) {
+                    delivery = Some(parsed_mode);
+                    continue;
+                }
+            }
+            if agent_id.is_none() {
+                let resolved = resolve_agent_target(owner, token);
+                if !resolved.is_empty() {
+                    agent_id = Some(resolved);
+                }
+            }
+        }
+    }
     ParsedSubagentArgs {
         agent_id,
         task_line,
@@ -1952,11 +2142,11 @@ fn parse_delivery(raw: &str) -> Option<tools::AgentMessageMode> {
 
 fn parse_subagent_status(value: Option<&serde_json::Value>) -> Option<tools::AgentStatus> {
     match value.and_then(|value| value.as_str()) {
-        Some("pending_init" | "pending") => Some(tools::AgentStatus::PendingInit),
+        Some("pending_init") => Some(tools::AgentStatus::PendingInit),
         Some("running") => Some(tools::AgentStatus::Running),
         Some("completed") => Some(tools::AgentStatus::Completed),
-        Some("errored" | "failed") => Some(tools::AgentStatus::Errored),
-        Some("shutdown" | "cancelled") => Some(tools::AgentStatus::Shutdown),
+        Some("errored") => Some(tools::AgentStatus::Errored),
+        Some("shutdown") => Some(tools::AgentStatus::Shutdown),
         Some("interrupted") => Some(tools::AgentStatus::Interrupted),
         _ => None,
     }
