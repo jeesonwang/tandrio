@@ -7341,7 +7341,7 @@ mod v2_tests {
             }
         );
 
-        // Follow-up shutdown_tree_with_report reuses cached descendant confirmations cleanly and stops /root.
+        // Follow-up shutdown_tree_with_report stops /root cleanly after DescendantsOnly kept it open.
         let tree_report = root_handle.shutdown_tree_with_report().await.unwrap();
         assert!(tree_report.is_clean(), "{tree_report:?}");
         assert!(root_handle.actor_exit_probe().exited());
@@ -7866,6 +7866,159 @@ mod v2_tests {
             if snaps
                 .iter()
                 .any(|s| s.canonical_path == "/root/post_rewind" && s.status == AgentStatus::Completed)
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < d);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        f.root_handle.delete().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_subagents_or_rewind() {
+        let f = HostV2TreeFixture::new(
+            vec![
+                completed_text_response("turn-1-ok"),
+                v2_calls_response(vec![v2_tool_call(
+                    "after-early-rw",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "fresh_child",
+                        "message": "alive after early rewind + shutdown_subagents",
+                        "fork_turns": "none"
+                    }),
+                )]),
+                completed_text_response("after-ok"),
+            ],
+            vec![("default", vec![vec![completed_text_response("child-ok")]])],
+            |w, _| w,
+        )
+        .await;
+
+        assert_eq!(
+            prompt_outcome(&f.root_handle, "p1", "seed checkpoint 1").await,
+            crate::TurnOutcome::Completed {
+                final_text: "turn-1-ok".into()
+            }
+        );
+
+        // 1. Park an uncommitted spawn holding (Token, T1) at BeforeTaint.
+        let gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
+        f.manager.set_test_gate(Some(gate.clone()));
+        let root_sid = f.root_handle.session_id();
+        let mgr = f.manager.clone();
+        let spawn_cancel = CancellationToken::new();
+        let sc = spawn_cancel.clone();
+        let paused_spawn = tokio::spawn(async move {
+            mgr.spawn_agent(
+                &root_sid,
+                "orphaned_candidate",
+                "must still cancel on later barrier".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "early-abort-orphan-call",
+                &sc,
+            )
+            .await
+        });
+        gate.entered.notified().await;
+
+        // 2. Start a /rewind that enters (hooks.close)() barrier, pauses at recheck_hold, then
+        // fails at load_points BEFORE calling (hooks.cancel_uncommitted)(), dropping ReopenAdmission.
+        let recheck_started = Arc::new(tokio::sync::Notify::new());
+        let recheck_release = Arc::new(tokio::sync::Notify::new());
+        f.root_handle
+            .set_rewind_recheck_hold(Some(crate::session::RewindRecheckHold {
+                started: Arc::clone(&recheck_started),
+                release: Arc::clone(&recheck_release),
+            }));
+        let (rw1_tx, rw1_rx) = tokio::sync::oneshot::channel();
+        f.root_handle.send(SessionCommand::Rewind {
+            target: Some(1),
+            respond_to: rw1_tx,
+        });
+        recheck_started.notified().await;
+
+        let points_path = f.root_handle.rewind_state().unwrap().points_path();
+        let original_points_bytes = tokio::fs::read(&points_path).await.unwrap();
+        tokio::fs::write(&points_path, b"{corrupt\n").await.unwrap();
+        recheck_release.notify_one();
+
+        let rw1 = rw1_rx.await.unwrap();
+        assert!(
+            rw1.message.contains("rewind history is unavailable"),
+            "expected early rewind abort before cancel_uncommitted: {rw1:?}"
+        );
+        tokio::fs::write(&points_path, &original_points_bytes)
+            .await
+            .unwrap();
+        f.root_handle.set_rewind_recheck_hold(None);
+        f.manager.set_test_gate(None);
+
+        // Spawn must still be suspended on T1 (not cancelled by early-aborted rewind).
+        tokio::task::yield_now().await;
+        assert!(!paused_spawn.is_finished());
+
+        // 3. Subsequent shutdown_subagents() MUST wake & cancel T1 promptly instead of hanging.
+        tokio::time::timeout(Duration::from_secs(2), f.root_handle.shutdown_subagents())
+            .await
+            .expect("shutdown_subagents must not hang on orphaned T1")
+            .expect("shutdown_subagents clean after cancelling orphaned spawn");
+        assert_eq!(paused_spawn.await.unwrap(), Err(SubagentError::ShuttingDown));
+
+        // 4. Also verify a second parked spawn + successful /rewind works without deadlock.
+        let gate2 = SpawnTestGate::new(SpawnPause::BeforeTaint);
+        f.manager.set_test_gate(Some(gate2.clone()));
+        let root_sid2 = f.root_handle.session_id();
+        let mgr2 = f.manager.clone();
+        let sc2 = CancellationToken::new();
+        let paused_spawn2 = tokio::spawn({
+            let c = sc2.clone();
+            async move {
+                mgr2.spawn_agent(
+                    &root_sid2,
+                    "second_candidate",
+                    "must cancel on second rewind".into(),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    None,
+                    "second-rw-call",
+                    &c,
+                )
+                .await
+            }
+        });
+        gate2.entered.notified().await;
+        let rw2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            rewind_outcome(&f.root_handle, Some(1)),
+        )
+        .await
+        .expect("second rewind must not hit 5s Barrier deadlock");
+        assert_eq!(rw2.message, "rewound", "{rw2:?}");
+        assert_eq!(paused_spawn2.await.unwrap(), Err(SubagentError::ShuttingDown));
+        f.manager.set_test_gate(None);
+        assert!(!f.manager.has_open_agents());
+
+        // /root stays open & usable afterward.
+        assert_eq!(
+            prompt_outcome(&f.root_handle, "p2", "spawn after recovery").await,
+            crate::TurnOutcome::Completed {
+                final_text: "after-ok".into()
+            }
+        );
+        let d = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let snaps = f.root_handle.agent_snapshots().await.unwrap();
+            if snaps
+                .iter()
+                .any(|s| s.canonical_path == "/root/fresh_child" && s.status == AgentStatus::Completed)
             {
                 break;
             }

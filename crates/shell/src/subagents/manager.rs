@@ -8000,10 +8000,7 @@ mod v2 {
             if cancel.is_cancelled() {
                 return Err(SubagentError::Cancelled);
             }
-            if self.shared.fence.is_closed() {
-                return Err(SubagentError::ShuttingDown);
-            }
-            let barrier_cancel = self.shared.fence.barrier_token();
+            let barrier_cancel = self.shared.fence.check_open_and_barrier_token()?;
 
             let (activity_notify, is_root) = {
                 let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -9011,7 +9008,7 @@ mod v2 {
             cancel: &CancellationToken,
         ) -> Result<bool, SubagentError> {
             let mut excluded = excluded_session_ids.clone();
-            let barrier_cancel = self.shared.fence.barrier_token();
+            let (_fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
             try_evict_one_resident(&self.shared, &mut excluded, cancel, &barrier_cancel).await
         }
 

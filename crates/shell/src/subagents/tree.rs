@@ -738,6 +738,7 @@ struct FenceState {
     barriers: usize,
     permanently_closed: bool,
     barrier_cancel: CancellationToken,
+    prior_barrier_cancels: Vec<CancellationToken>,
 }
 
 impl Default for FenceState {
@@ -746,6 +747,7 @@ impl Default for FenceState {
             barriers: 0,
             permanently_closed: false,
             barrier_cancel: CancellationToken::new(),
+            prior_barrier_cancels: Vec::new(),
         }
     }
 }
@@ -781,7 +783,17 @@ impl TreeAdmissionFence {
 
     /// Double-checks `is_closed()` before and after minting `TaskTrackerToken`.
     pub fn admit_start(&self) -> Result<TaskTrackerToken, SubagentError> {
-        if self.tracker.is_closed() {
+        self.admit_start_with_barrier().map(|(token, _)| token)
+    }
+
+    /// Atomically checks open state, mints `TaskTrackerToken`, and clones the scoped barrier
+    /// cancellation token under `self.state` so concurrent `enter_barrier`/`exit_barrier`
+    /// transitions cannot orphan tokens.
+    pub fn admit_start_with_barrier(
+        &self,
+    ) -> Result<(TaskTrackerToken, CancellationToken), SubagentError> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.permanently_closed || guard.barriers > 0 || self.tracker.is_closed() {
             return Err(SubagentError::ShuttingDown);
         }
         let token = self.tracker.token();
@@ -789,24 +801,17 @@ impl TreeAdmissionFence {
             drop(token);
             return Err(SubagentError::ShuttingDown);
         }
-        Ok(token)
+        Ok((token, guard.barrier_cancel.clone()))
     }
 
-    /// Admits an operation and returns the current scoped barrier cancellation token.
-    pub fn admit_start_with_barrier(
-        &self,
-    ) -> Result<(TaskTrackerToken, CancellationToken), SubagentError> {
-        let token = self.admit_start()?;
-        let cancel = self.barrier_token();
-        Ok((token, cancel))
-    }
-
-    pub fn barrier_token(&self) -> CancellationToken {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .barrier_cancel
-            .clone()
+    /// Atomically verifies the fence is open and returns the active barrier cancellation token
+    /// for callers that do not hold a `TaskTrackerToken` (e.g. `wait_agent`).
+    pub fn check_open_and_barrier_token(&self) -> Result<CancellationToken, SubagentError> {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.permanently_closed || guard.barriers > 0 || self.tracker.is_closed() {
+            return Err(SubagentError::ShuttingDown);
+        }
+        Ok(guard.barrier_cancel.clone())
     }
 
     /// Enters a reversible admission barrier, closing new starts until all active
@@ -820,18 +825,39 @@ impl TreeAdmissionFence {
         }
     }
 
-    /// Cancels all operations holding the current scoped barrier token.
+    /// Cancels all operations holding the active or any retained prior barrier tokens.
     pub fn cancel_barriers(&self) {
-        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.barrier_cancel.cancel();
+        for tok in &guard.prior_barrier_cancels {
+            tok.cancel();
+        }
+        if self.tracker.is_empty() {
+            guard.prior_barrier_cancels.clear();
+        }
     }
 
     fn exit_barrier(&self) {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.barriers = guard.barriers.saturating_sub(1);
         if guard.barriers == 0 && !guard.permanently_closed {
-            // Swap a fresh uncancelled token BEFORE reopening tracker admissions.
-            guard.barrier_cancel = CancellationToken::new();
+            if self.tracker.is_empty() {
+                guard.prior_barrier_cancels.retain(|tok| !tok.is_cancelled());
+            }
+            // Only rotate barrier_cancel when it was actually cancelled during this barrier.
+            // If a barrier exited early before cancel_barriers(), keep the active token so
+            // any pre-barrier admitted operations or waiters are never orphaned.
+            if guard.barrier_cancel.is_cancelled() {
+                if !self.tracker.is_empty() {
+                    let prev = std::mem::replace(
+                        &mut guard.barrier_cancel,
+                        CancellationToken::new(),
+                    );
+                    guard.prior_barrier_cancels.push(prev);
+                } else {
+                    guard.barrier_cancel = CancellationToken::new();
+                }
+            }
             self.tracker.reopen();
         }
     }
@@ -841,6 +867,9 @@ impl TreeAdmissionFence {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.permanently_closed = true;
         guard.barrier_cancel.cancel();
+        for tok in guard.prior_barrier_cancels.drain(..) {
+            tok.cancel();
+        }
         self.tracker.close()
     }
 
@@ -2188,6 +2217,54 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(token);
         waiter.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn barrier_early_drop_retains_admitted_token_until_settled_and_cancels_on_subsequent_barrier(
+    ) {
+        let fence = Arc::new(TreeAdmissionFence::new());
+        let (tok1, cancel1) = fence.admit_start_with_barrier().unwrap();
+        let wait_token = fence.check_open_and_barrier_token().unwrap();
+
+        // Early barrier exit (before cancel_barriers(), simulating rewind refusal after hooks.close)
+        // must NOT orphan tok1/cancel1 or wait_token.
+        let early_barrier = fence.enter_barrier();
+        assert!(matches!(
+            fence.admit_start_with_barrier(),
+            Err(SubagentError::ShuttingDown)
+        ));
+        assert!(matches!(
+            fence.check_open_and_barrier_token(),
+            Err(SubagentError::ShuttingDown)
+        ));
+        drop(early_barrier);
+
+        let (tok2, cancel2) = fence.admit_start_with_barrier().unwrap();
+        assert!(!cancel1.is_cancelled());
+        assert!(!cancel2.is_cancelled());
+        assert!(!wait_token.is_cancelled());
+
+        // Subsequent barrier cancelling operations must cancel both prior and new tokens.
+        let second_barrier = fence.enter_barrier();
+        fence.cancel_barriers();
+        assert!(cancel1.is_cancelled());
+        assert!(cancel2.is_cancelled());
+        assert!(wait_token.is_cancelled());
+
+        // Even if the barrier drops before tok1 finishes releasing, once another barrier runs
+        // later and cancels, any newly admitted token is also cancelled and prior tokens stay
+        // cancelled.
+        drop(second_barrier);
+        let (tok3, cancel3) = fence.admit_start_with_barrier().unwrap();
+        assert!(!cancel3.is_cancelled());
+        let third_barrier = fence.enter_barrier();
+        fence.cancel_barriers();
+        assert!(cancel3.is_cancelled());
+        drop(tok1);
+        drop(tok2);
+        drop(tok3);
+        fence.wait().await;
+        drop(third_barrier);
     }
 
     #[tokio::test]
