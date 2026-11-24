@@ -2557,6 +2557,8 @@ mod tests {
             "search_replace",
             &tools::PermissionPreview {
                 source_agent_id: None,
+                source_agent_path: None,
+                source_session_id: None,
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
@@ -2654,6 +2656,8 @@ mod tests {
             "search_replace",
             &tools::PermissionPreview {
                 source_agent_id: None,
+                source_agent_path: None,
+                source_session_id: None,
                 call_id: "edit-1".into(),
                 summary: "docs/CHANGELOG.md".into(),
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {

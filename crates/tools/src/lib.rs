@@ -1,3 +1,4 @@
+mod agent_path;
 mod agents_md;
 mod anchored;
 mod bridge;
@@ -20,6 +21,7 @@ pub mod task_logs;
 mod tasks;
 mod tool;
 
+pub use agent_path::{AgentPath, PathError};
 pub use agents_md::{
     build_gitignore, format_agents_md_discovery_reminder, git_root,
     parse_agents_md_discovery_reminder, startup_dir_chain, AgentsMdTracker, AGENTS_MD_FILENAME,
@@ -38,7 +40,7 @@ pub use changes::{
 };
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{FileOpLock, FileOpLockGuard, FileOpLockReleaser, PendingFileOpLock};
-pub use implementations::bash::truncate_head_tail;
+pub use implementations::bash::{truncate_head_tail, BashTool};
 pub use implementations::load_skill::LoadSkillTool;
 pub use implementations::todo::{TodoItem, TodoListSnapshot, TodoStatus};
 pub use paths::{
@@ -80,9 +82,12 @@ pub use schema::{generate_schema, IntegerSchema};
 pub use shell_state::{private_state_file, ShellState};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
-    SubagentControl, SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult,
-    SubagentListRow, SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate,
-    SubagentWaitResult,
+    AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
+    AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
+    InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool, SubagentControl,
+    SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult, SubagentListRow,
+    SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate, SubagentWaitResult,
+    ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds, V2_AGENT_COORDINATION_TOOLS,
 };
 pub use task_logs::{
     remove_task_sidecar_dir, task_dir_for, tasks_meta_path_for, TaskLogConfig, TaskLogError,

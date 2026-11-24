@@ -24,6 +24,7 @@ fn fg_tool() -> BashTool {
         tasks: Arc::new(TaskRegistry::new()),
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
     }
 }
 
@@ -59,6 +60,7 @@ async fn run(command: &str, timeout: Option<u64>) -> ToolRunResult {
         tasks: Arc::new(TaskRegistry::new()),
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
     };
     tool.run(
         &ctx(&cwd),
@@ -101,6 +103,7 @@ async fn cancel_kills_process_group() {
         tasks,
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
     });
     let bridge = Arc::new(bridge);
 
@@ -218,6 +221,7 @@ async fn second_call_sees_cd_and_exported_var() {
         tasks: Arc::new(TaskRegistry::new()),
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
     };
     let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
     let first = tool
@@ -1570,6 +1574,7 @@ async fn bash_descendant_holding_pipes_respects_timeout_and_2s_drain_cap_foregro
         tasks: tasks.clone(),
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: Duration::from_millis(100),
+        can_background_bash: true,
     };
 
     let out_drain = tool
@@ -1687,6 +1692,7 @@ async fn task_output_pagination_respects_offset_length_and_rejects_multi_id_with
         tasks: tasks.clone(),
         background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
         pipe_drain_timeout: tools::DEFAULT_PIPE_DRAIN,
+        can_background_bash: true,
     });
     bridge.register(tools::implementations::task_output::TaskOutputTool {
         tasks: tasks.clone(),

@@ -861,7 +861,7 @@ async fn reload_failure_emits_when_cache_is_full() {
         .await
         .expect_err("resolver failure");
     assert!(
-        matches!(failed, SubagentError::NotResumable),
+        matches!(failed, SubagentError::NotResumable(_)),
         "resolver failure aborted with {failed:?}"
     );
     let snaps = control.snapshots().await.expect("snapshots");
@@ -1818,17 +1818,8 @@ impl PermissionHandle for ScriptedPermission {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        self.request_preview(
-            name,
-            &PermissionPreview {
-                call_id: String::new(),
-                summary: summary.to_string(),
-                display: None,
-                source_agent_id: None,
-            },
-            grant,
-        )
-        .await
+        self.request_preview(name, &PermissionPreview::new("", summary), grant)
+            .await
     }
 
     async fn request_preview(

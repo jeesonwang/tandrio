@@ -297,7 +297,7 @@ async fn authorize_skill_read(
                 decision = ctx.permission.request("load_skill", &summary, None) => decision,
             };
             match decision {
-                PermissionDecision::Allow => Ok(()),
+                PermissionDecision::Allow | PermissionDecision::AllowSession => Ok(()),
                 PermissionDecision::Deny => {
                     let message = "permission denied".to_string();
                     emit_skill_update(

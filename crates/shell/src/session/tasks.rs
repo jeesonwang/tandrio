@@ -691,6 +691,7 @@ mod tests {
             description: Some(format!("task {id}")),
             cwd: None,
             owner_session_id: None,
+            owner_agent_path: None,
             tool_call_id: None,
             started_at_ms: 1000,
             finished_at_ms: Some(1500),

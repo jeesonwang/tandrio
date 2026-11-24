@@ -86,6 +86,7 @@ pub struct ToolContext {
     pub changes: Option<Arc<dyn FileChangeObserver>>,
     pub change_call: Option<crate::changes::FileChangeCall>,
     pub call_id: Option<String>,
+    pub turn_id: Option<String>,
     pub output_pump_slot: Option<Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
 }
 
@@ -99,6 +100,7 @@ impl std::fmt::Debug for ToolContext {
             .field("has_snapshot", &self.snapshot.is_some())
             .field("has_changes", &self.changes.is_some())
             .field("call_id", &self.call_id)
+            .field("turn_id", &self.turn_id)
             .field("has_output_pump_slot", &self.output_pump_slot.is_some())
             .finish_non_exhaustive()
     }
@@ -118,6 +120,7 @@ impl ToolContext {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         }
     }
@@ -172,6 +175,11 @@ impl ToolContext {
 
     pub fn with_opt_call_id(mut self, call_id: Option<String>) -> Self {
         self.call_id = call_id;
+        self
+    }
+
+    pub fn with_turn_id(mut self, turn_id: Option<String>) -> Self {
+        self.turn_id = turn_id;
         self
     }
 
@@ -321,6 +329,9 @@ pub trait Tool: Send + Sync + 'static {
     type Output: Into<ToolRunResult> + Send;
     fn id(&self) -> &'static str;
     fn description(&self) -> &'static str;
+    fn parameters_schema(&self) -> serde_json::Value {
+        crate::schema::generate_schema::<Self::Args>()
+    }
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output;
 }
 

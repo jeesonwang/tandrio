@@ -330,6 +330,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let read = ReadFileTool
@@ -382,6 +383,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let preview_read = ReadFileTool
@@ -480,6 +482,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let allowed = ReadFileTool
@@ -512,6 +515,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let blocked = ReadFileTool
@@ -579,6 +583,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let result = GrepTool
@@ -638,6 +643,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let result = ReadFileTool
@@ -684,6 +690,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let swap_target = target.clone();
@@ -735,6 +742,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let result = ReadFileTool

@@ -801,6 +801,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let result = grep
@@ -852,6 +853,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let result = GrepTool
@@ -938,6 +940,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let swap_target = target.clone();
@@ -984,6 +987,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let result = GrepTool
@@ -1030,6 +1034,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
 
@@ -1078,6 +1083,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
 
@@ -1144,6 +1150,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let walked = GrepTool

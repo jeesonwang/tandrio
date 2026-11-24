@@ -40,6 +40,8 @@ pub async fn permission_preview(
         summary,
         display,
         source_agent_id: None,
+        source_agent_path: None,
+        source_session_id: None,
     }
 }
 
@@ -59,6 +61,8 @@ pub async fn permission_preview_for(
             summary: mcp_header_summary(&server, &tool, MCP_STATUS_RUNNING),
             display: Some(display),
             source_agent_id: None,
+            source_agent_path: None,
+            source_session_id: None,
         };
     }
     permission_preview(ctx, call_id, registered.tool.id(), args).await
@@ -176,6 +180,8 @@ async fn search_replace_summary(ctx: &ToolContext, args: &Value) -> String {
         summary,
         display,
         source_agent_id: None,
+        source_agent_path: None,
+        source_session_id: None,
     })
 }
 
@@ -288,6 +294,7 @@ mod permission_preview_tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         }
     }

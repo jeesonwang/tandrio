@@ -39,12 +39,7 @@ impl PermissionHandle for ChildPermissionHandle {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        let preview = PermissionPreview {
-            call_id: String::new(),
-            summary: summary.to_string(),
-            display: None,
-            source_agent_id: None,
-        };
+        let preview = PermissionPreview::new("", summary);
         self.request_preview(name, &preview, grant).await
     }
 

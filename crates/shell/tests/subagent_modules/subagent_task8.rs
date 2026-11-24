@@ -717,17 +717,8 @@ impl PermissionHandle for ScriptedPermission {
         summary: &str,
         grant: Option<PermissionGrant>,
     ) -> PermissionDecision {
-        self.request_preview(
-            name,
-            &PermissionPreview {
-                call_id: String::new(),
-                summary: summary.to_string(),
-                display: None,
-                source_agent_id: None,
-            },
-            grant,
-        )
-        .await
+        self.request_preview(name, &PermissionPreview::new("", summary), grant)
+            .await
     }
 
     async fn request_preview(

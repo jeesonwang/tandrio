@@ -22,6 +22,11 @@ pub const AUTO_ALLOW_TOOLS: &[&str] = &[
     "wait_subagent",
     "interrupt_subagent",
     "list_subagents",
+    "spawn_agent",
+    "send_agent_message",
+    "interrupt_agent",
+    "list_agents",
+    "wait_agent",
 ];
 
 pub fn is_auto_allow(name: &str) -> bool {
@@ -158,6 +163,7 @@ fn path_grant(cwd: &Path, tool: &str, raw: &str) -> PermissionGrant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionDecision {
     Allow,
+    AllowSession,
     Deny,
     Cancelled,
 }
@@ -169,6 +175,23 @@ pub struct PermissionPreview {
     pub display: Option<crate::ToolDisplayData>,
     /// Child agent that asked, when the request is delegated.
     pub source_agent_id: Option<String>,
+    /// Canonical agent path that asked, when the request is delegated.
+    pub source_agent_path: Option<String>,
+    /// Originating session ID that asked, when the request is delegated.
+    pub source_session_id: Option<String>,
+}
+
+impl PermissionPreview {
+    pub fn new(call_id: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            call_id: call_id.into(),
+            summary: summary.into(),
+            display: None,
+            source_agent_id: None,
+            source_agent_path: None,
+            source_session_id: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -314,6 +337,8 @@ mod preview_compatibility_tests {
         );
         let preview = PermissionPreview {
             source_agent_id: None,
+            source_agent_path: None,
+            source_session_id: None,
             call_id: "bash-1".into(),
             summary: "Run command".into(),
             display: Some(crate::ToolDisplayData::Execute(crate::ExecuteDisplay {
@@ -332,6 +357,8 @@ mod preview_compatibility_tests {
 
         let preview = PermissionPreview {
             source_agent_id: None,
+            source_agent_path: None,
+            source_session_id: None,
             call_id: "edit-1".into(),
             summary: "a.txt".into(),
             display: Some(crate::ToolDisplayData::Edit(crate::EditDisplay {

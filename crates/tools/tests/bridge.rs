@@ -576,3 +576,37 @@ async fn foreground_bash_timeout_and_cancel_emit_foreground_cleared() {
     assert!(saw_cleared, "timeout bash must emit ForegroundCleared");
     assert_eq!(bridge.bash.transfer().await, Err(tools::TransferError::NoActiveSpawnedBash));
 }
+
+#[tokio::test]
+async fn foreground_only_bash_runs_foreground_and_rejects_background_transfer() {
+    let bridge = ToolBridge::mvp().with_can_background_bash(false);
+    assert!(!bridge.can_background_bash());
+    let out = bridge
+        .call(
+            test_ctx(),
+            "bash",
+            serde_json::json!({"command": "echo fg_ok"}),
+            "c-fg-only",
+        )
+        .await;
+    assert!(out.ok, "{}", out.prompt_text);
+    assert!(out.prompt_text.contains("fg_ok"), "{}", out.prompt_text);
+
+    let bg = bridge
+        .call(
+            test_ctx(),
+            "bash",
+            serde_json::json!({"command": "echo no_bg", "block_until_ms": 50}),
+            "c-fg-no-bg",
+        )
+        .await;
+    assert!(!bg.ok);
+    assert!(bg.prompt_text.contains("disabled"), "{}", bg.prompt_text);
+
+    assert_eq!(
+        bridge.bash.transfer().await,
+        Err(tools::TransferError::Other(
+            "background bash is disabled for this role".into()
+        ))
+    );
+}

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use protocol::ToolSpec;
@@ -17,8 +18,9 @@ use crate::registry::{
 };
 use crate::shell_state::ShellState;
 use crate::subagents::{
-    InterruptSubagentTool, ListSubagentsTool, SendSubagentMessageTool, SpawnSubagentTool,
-    SubagentControl, SubagentError, WaitSubagentTool,
+    AgentControl, InterruptAgentTool, InterruptSubagentTool, ListAgentsTool, ListSubagentsTool,
+    SendAgentMessageTool, SendSubagentMessageTool, SpawnAgentTool, SpawnSubagentTool,
+    SubagentControl, SubagentError, ToolScope, WaitAgentTool, WaitBounds, WaitSubagentTool,
 };
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
@@ -107,10 +109,17 @@ impl Drop for ForegroundBashGuard {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct BashRegistry {
     state: Arc<Mutex<ActiveBashCallState>>,
     event_sink: Arc<Mutex<Option<crate::tasks::TaskEventSink>>>,
+    can_background_bash: Arc<AtomicBool>,
+}
+
+impl Default for BashRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl BashRegistry {
@@ -118,7 +127,16 @@ impl BashRegistry {
         Self {
             state: Arc::new(Mutex::new(ActiveBashCallState::Idle)),
             event_sink: Arc::new(Mutex::new(None)),
+            can_background_bash: Arc::new(AtomicBool::new(true)),
         }
+    }
+
+    pub fn set_can_background_bash(&self, enabled: bool) {
+        self.can_background_bash.store(enabled, Ordering::Release);
+    }
+
+    pub fn can_background_bash(&self) -> bool {
+        self.can_background_bash.load(Ordering::Acquire)
     }
 
     pub fn set_event_sink(&self, sink: crate::tasks::TaskEventSink) {
@@ -322,6 +340,11 @@ impl BashRegistry {
     }
 
     pub async fn transfer(&self) -> Result<String, TransferError> {
+        if !self.can_background_bash() {
+            return Err(TransferError::Other(
+                "background bash is disabled for this role".into(),
+            ));
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         {
             let mut state = self.state.lock().expect("bash registry");
@@ -374,6 +397,8 @@ pub struct ToolBridge {
     agents_md: Arc<Mutex<AgentsMdTracker>>,
     file_op_lock: FileOpLock,
     subagents: Option<Arc<dyn SubagentControl>>,
+    agents: Option<Arc<dyn AgentControl>>,
+    can_background_bash: bool,
 }
 
 impl ToolBridge {
@@ -387,7 +412,83 @@ impl ToolBridge {
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
             file_op_lock: FileOpLock::new(),
             subagents: None,
+            agents: None,
+            can_background_bash: true,
         }
+    }
+
+    pub fn with_tool_scope(self, scope: ToolScope) -> Self {
+        {
+            let mut registry = self.registry.write().expect("tool registry");
+            let next_scope = registry.scope().intersect(&scope);
+            *registry = registry.with_scope(next_scope);
+        }
+        self
+    }
+
+    pub fn tool_scope(&self) -> ToolScope {
+        self.registry.read().expect("tool registry").scope().clone()
+    }
+
+    pub fn can_background_bash(&self) -> bool {
+        self.can_background_bash
+    }
+
+    pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
+        self.can_background_bash = enabled;
+        self.bash.set_can_background_bash(enabled);
+        {
+            let mut registry = self.registry.write().expect("tool registry");
+            let mut next = registry.clone();
+            if next.has_registered("bash") {
+                let bash = RegisteredTool {
+                    tool: Arc::new(ToolAdapter(crate::implementations::bash::BashTool {
+                        registry: Arc::clone(&self.bash),
+                        state: self.shell_state(),
+                        tasks: Arc::clone(&self.tasks),
+                        background_max_runtime:
+                            crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
+                        pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
+                        can_background_bash: enabled,
+                    })),
+                    origin: ToolOrigin::Builtin,
+                    access: RegistrationAccess::Builtin,
+                };
+                next = next.replace_host(bash).expect("replace bash tool");
+            }
+            if !enabled {
+                next = next.remove_host("get_task_output").remove_host("kill_task");
+            } else if next.has_registered("bash") {
+                if !next.has_registered("get_task_output") {
+                    next = next
+                        .insert_host(RegisteredTool {
+                            tool: Arc::new(ToolAdapter(
+                                crate::implementations::task_output::TaskOutputTool {
+                                    tasks: Arc::clone(&self.tasks),
+                                },
+                            )),
+                            origin: ToolOrigin::Builtin,
+                            access: RegistrationAccess::Builtin,
+                        })
+                        .expect("restore get_task_output");
+                }
+                if !next.has_registered("kill_task") {
+                    next = next
+                        .insert_host(RegisteredTool {
+                            tool: Arc::new(ToolAdapter(
+                                crate::implementations::kill_task::KillTaskTool {
+                                    tasks: Arc::clone(&self.tasks),
+                                },
+                            )),
+                            origin: ToolOrigin::Builtin,
+                            access: RegistrationAccess::Builtin,
+                        })
+                        .expect("restore kill_task");
+                }
+            }
+            *registry = next;
+        }
+        self
     }
 
     pub fn file_op_lock(&self) -> &FileOpLock {
@@ -490,6 +591,7 @@ impl ToolBridge {
             tasks: tasks.clone(),
             background_max_runtime: crate::implementations::bash::DEFAULT_BACKGROUND_MAX_RUNTIME,
             pipe_drain_timeout: crate::tasks::DEFAULT_PIPE_DRAIN,
+            can_background_bash: true,
         });
         b.register(crate::implementations::task_output::TaskOutputTool {
             tasks: tasks.clone(),
@@ -538,6 +640,19 @@ impl ToolBridge {
             .is_some_and(|control| control.has_open_agents())
     }
 
+    pub fn register_agents(&mut self, control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) {
+        self.agents = Some(Arc::clone(&control));
+        self.register(SpawnAgentTool::new(Arc::clone(&control)));
+        self.register(SendAgentMessageTool::new(Arc::clone(&control)));
+        self.register(InterruptAgentTool::new(Arc::clone(&control)));
+        self.register(ListAgentsTool::new(Arc::clone(&control)));
+        self.register(WaitAgentTool::new(control, wait_bounds));
+    }
+
+    pub fn agent_control(&self) -> Option<Arc<dyn AgentControl>> {
+        self.agents.clone()
+    }
+
     pub fn subagent_control(&self) -> Option<Arc<dyn SubagentControl>> {
         self.subagents.clone()
     }
@@ -572,7 +687,7 @@ impl ToolBridge {
         let next = match catalog {
             Some(catalog) => {
                 let registered = skill_loader_registration(catalog);
-                if registry.contains("load_skill") {
+                if registry.has_registered("load_skill") {
                     registry.replace_skill_loader(registered)
                 } else {
                     registry.insert_host(registered)

@@ -1219,7 +1219,7 @@ async fn preflight_one(
                 });
                 tokio::select! {
                     _ = cancel.cancelled() => PermissionDecision::Cancelled,
-                    decision = ctx.permission.request_preview(&call.name, &preview, grant) => decision,
+                    decision = ctx.permission.request_preview(&call.name, &preview, grant.clone()) => decision,
                 }
             }
         }
@@ -1236,6 +1236,21 @@ async fn preflight_one(
             origin: registered.origin.clone(),
             invocation,
         })),
+        PermissionDecision::AllowSession => {
+            if let Some(g) = grant {
+                ctx.permission.grant(g);
+            }
+            Preflight::Run(Box::new(PreparedCall {
+                lock_key: mutation_lock_key(&registered, &ctx.cwd, &args),
+                call: call.clone(),
+                args,
+                accesses,
+                summary,
+                evaluated,
+                origin: registered.origin.clone(),
+                invocation,
+            }))
+        }
         PermissionDecision::Deny => Preflight::Rejected {
             tool_name: call.name.clone(),
         },

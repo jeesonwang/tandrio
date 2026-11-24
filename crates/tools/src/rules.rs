@@ -532,6 +532,77 @@ impl SessionPolicy {
             None
         }
     }
+
+    pub fn tighten_with(&self, live: &SessionPolicy) -> SessionPolicy {
+        let bash_enforcement = match (self.bash_enforcement, live.bash_enforcement) {
+            (BashEnforcement::RequireSandbox, _) | (_, BashEnforcement::RequireSandbox) => {
+                BashEnforcement::RequireSandbox
+            }
+            (BashEnforcement::Unrestricted, BashEnforcement::Unrestricted) => {
+                BashEnforcement::Unrestricted
+            }
+        };
+        let sandbox_available = self.sandbox_available && live.sandbox_available;
+        let enforce_workspace_boundary =
+            self.enforce_workspace_boundary || live.enforce_workspace_boundary;
+
+        let canonicalize_roots = |roots: &[PathBuf]| -> Vec<PathBuf> {
+            roots
+                .iter()
+                .map(|root| {
+                    canonicalize_nearest_existing(root)
+                        .unwrap_or_else(|_| normalize_lexically(root))
+                })
+                .collect()
+        };
+        let self_canon = canonicalize_roots(&self.writable_roots);
+        let live_canon = canonicalize_roots(&live.writable_roots);
+        let mut candidates = Vec::new();
+        for s in &self_canon {
+            for l in &live_canon {
+                let candidate = if s == l || s.starts_with(l) {
+                    Some(s.clone())
+                } else if l.starts_with(s) {
+                    Some(l.clone())
+                } else {
+                    None
+                };
+                if let Some(c) = candidate {
+                    if !candidates.contains(&c) {
+                        candidates.push(c);
+                    }
+                }
+            }
+        }
+        let writable_roots = candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                !candidates
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| *i != j && c.starts_with(other))
+            })
+            .map(|(_, c)| c.clone())
+            .collect();
+
+        let mut merged_rules = self.policy.source_rules();
+        for rule in live.policy.source_rules() {
+            if matches!(rule.action, RuleAction::Deny | RuleAction::Ask) {
+                merged_rules.push(rule);
+            }
+        }
+        let policy = PermissionPolicy::compile(&merged_rules)
+            .unwrap_or_else(|_| self.policy.clone());
+
+        SessionPolicy {
+            policy,
+            writable_roots,
+            enforce_workspace_boundary,
+            bash_enforcement,
+            sandbox_available,
+        }
+    }
 }
 
 fn compile_rule(index: usize, rule: &PermissionRule) -> Result<CompiledRule, PolicyCompileError> {
@@ -1093,5 +1164,114 @@ mod tests {
         assert_eq!(accesses.len(), 2);
         assert!(matches!(accesses[0], ToolAccess::Read(Some(_))));
         assert!(matches!(accesses[1], ToolAccess::Edit(_)));
+    }
+
+    #[test]
+    fn tighten_with_merges_strictly_and_ignores_live_allow_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("a");
+        let root_b = dir.path().join("b");
+        let root_b_sub = root_b.join("sub");
+        let root_c = dir.path().join("c");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b_sub).unwrap();
+        std::fs::create_dir_all(&root_c).unwrap();
+        let link_b = dir.path().join("link_b");
+        std::os::unix::fs::symlink(&root_b, &link_b).unwrap();
+
+        let saved = SessionPolicy {
+            policy: PermissionPolicy::compile(&[
+                PermissionRule {
+                    action: RuleAction::Allow,
+                    tool: RuleTool::Edit,
+                    pattern: Some("src/**".into()),
+                },
+                PermissionRule {
+                    action: RuleAction::Ask,
+                    tool: RuleTool::Bash,
+                    pattern: Some("git *".into()),
+                },
+            ])
+            .unwrap(),
+            writable_roots: vec![root_a.clone(), link_b],
+            enforce_workspace_boundary: false,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+
+        let live = SessionPolicy {
+            policy: PermissionPolicy::compile(&[
+                // Looser Allow must NOT be copied onto saved.
+                PermissionRule {
+                    action: RuleAction::Allow,
+                    tool: RuleTool::Bash,
+                    pattern: Some("git *".into()),
+                },
+                PermissionRule {
+                    action: RuleAction::Allow,
+                    tool: RuleTool::Read,
+                    pattern: Some("**/*.secret".into()),
+                },
+                // Stricter Ask and Deny MUST be appended.
+                PermissionRule {
+                    action: RuleAction::Deny,
+                    tool: RuleTool::Edit,
+                    pattern: Some("src/locked.rs".into()),
+                },
+                PermissionRule {
+                    action: RuleAction::Ask,
+                    tool: RuleTool::Edit,
+                    pattern: Some("src/main.rs".into()),
+                },
+            ])
+            .unwrap(),
+            writable_roots: vec![root_b_sub.clone(), root_c],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        };
+
+        let tightened = saved.tighten_with(&live);
+        assert_eq!(tightened.bash_enforcement, BashEnforcement::RequireSandbox);
+        assert!(!tightened.sandbox_available);
+        assert!(tightened.enforce_workspace_boundary);
+        assert!(matches!(
+            tightened.bash_verdict(),
+            Some(PolicyVerdict::Deny(_))
+        ));
+        assert_eq!(
+            tightened.writable_roots,
+            vec![canonicalize_nearest_existing(&root_b_sub).unwrap()]
+        );
+
+        let cwd = dir.path();
+        assert!(matches!(
+            tightened
+                .policy
+                .evaluate(&ToolAccess::Bash("git status".into()), cwd),
+            Some(PolicyVerdict::Ask(_))
+        ));
+        assert!(tightened
+            .policy
+            .evaluate(&ToolAccess::Read(Some(cwd.join("x.secret"))), cwd)
+            .is_none());
+        assert!(matches!(
+            tightened
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/locked.rs")), cwd),
+            Some(PolicyVerdict::Deny(_))
+        ));
+        assert!(matches!(
+            tightened
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/main.rs")), cwd),
+            Some(PolicyVerdict::Ask(_))
+        ));
+        assert!(matches!(
+            tightened
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd),
+            Some(PolicyVerdict::Allow)
+        ));
     }
 }

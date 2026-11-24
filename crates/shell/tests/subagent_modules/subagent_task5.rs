@@ -170,7 +170,7 @@ async fn subagent_pending_recovery_is_idempotent() {
             )
             .await
             .expect_err("uncommitted tombstone");
-        assert_eq!(send, SubagentError::NotResumable);
+        assert!(matches!(send, SubagentError::NotResumable(_)), "{send:?}");
         manager.shutdown().await.expect("empty recovered manager");
     }
     assert_eq!(fixture.factory.create_count(), 0);
@@ -442,7 +442,7 @@ async fn unloaded_cancelled_send_is_not_resumable() {
         )
         .await
         .expect_err("unloaded cancelled");
-    assert_eq!(error, SubagentError::NotResumable);
+    assert!(matches!(error, SubagentError::NotResumable(_)), "{error:?}");
     fixture.release_turn.notify_waiters();
 }
 
@@ -495,7 +495,7 @@ async fn subagent_internal_stop_of_running_turn_is_not_reloadable() {
     assert_eq!(snapshot.status, SubagentStatus::Interrupted);
     assert!(!snapshot.resident);
     assert!(!snapshot.reloadable);
-    assert_eq!(send, SubagentError::NotResumable);
+    assert!(matches!(send, SubagentError::NotResumable(_)), "{send:?}");
     fixture.release_turn.notify_waiters();
 }
 
@@ -546,7 +546,7 @@ async fn subagent_internal_stop_cancelled_crash_is_not_reloadable() {
             )
             .await
             .expect_err("recovered cancelled");
-        assert_eq!(send, SubagentError::NotResumable);
+        assert!(matches!(send, SubagentError::NotResumable(_)), "{send:?}");
         manager.shutdown().await.expect("recovered manager");
     }
     assert_eq!(fixture.factory.create_count(), 0);
@@ -1451,7 +1451,10 @@ async fn subagent_store_recovery_and_reload() {
         )
         .await
         .expect_err("cancelled");
-    assert_eq!(cancelled_send, SubagentError::NotResumable);
+    assert!(
+        matches!(cancelled_send, SubagentError::NotResumable(_)),
+        "{cancelled_send:?}"
+    );
     let wait = manager
         .wait(0, &CancellationToken::new())
         .await
@@ -1520,7 +1523,10 @@ async fn subagent_store_recovery_and_reload() {
         )
         .await
         .expect_err("second resolve");
-    assert_eq!(flipped, SubagentError::NotResumable);
+    assert!(
+        matches!(flipped, SubagentError::NotResumable(_)),
+        "{flipped:?}"
+    );
     assert!(resolver.calls.load(Ordering::SeqCst) > calls_before_flip);
     assert_eq!(
         fixture
@@ -1568,7 +1574,7 @@ async fn assert_failure(manager: &SubagentManager, id: &str, reason: &str) {
         )
         .await
         .expect_err("not resumable");
-    assert_eq!(error, SubagentError::NotResumable);
+    assert!(matches!(error, SubagentError::NotResumable(_)), "{error:?}");
 }
 
 fn spec_with(

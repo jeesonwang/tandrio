@@ -22,7 +22,7 @@ impl<T: Tool> ErasedTool for ToolAdapter<T> {
         ToolSpec {
             name: self.0.id().to_string(),
             description: self.0.description().to_string(),
-            parameters: crate::schema::generate_schema::<T::Args>(),
+            parameters: self.0.parameters_schema(),
         }
     }
 

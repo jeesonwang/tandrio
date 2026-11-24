@@ -912,7 +912,9 @@ impl SubagentManager {
             if record.reloadable {
                 return Ok(SendRoute::Reload);
             }
-            return Err(SubagentError::NotResumable);
+            return Err(SubagentError::NotResumable(
+                "subagent is not reloadable".into(),
+            ));
         }
         drop(state);
         let record = self.shared.store.read_record(id)?;
@@ -920,7 +922,9 @@ impl SubagentManager {
             return Err(SubagentError::NotFound);
         }
         if !record.reloadable {
-            return Err(SubagentError::NotResumable);
+            return Err(SubagentError::NotResumable(
+                "subagent is not reloadable".into(),
+            ));
         }
         Ok(SendRoute::Reload)
     }
@@ -941,7 +945,9 @@ impl SubagentManager {
             if state.stopping.contains(id) {
                 return Err(SubagentError::Runtime("subagent is stopping".into()));
             }
-            let resident = state.runtimes.get(id).ok_or(SubagentError::NotResumable)?;
+            let resident = state.runtimes.get(id).ok_or_else(|| {
+                SubagentError::NotResumable("subagent runtime is not resident".into())
+            })?;
             (
                 resident.cmd.clone(),
                 Arc::clone(&resident.view.admission),
@@ -1795,7 +1801,7 @@ impl Attempt {
                 .snapshot
                 .session_path
                 .clone()
-                .ok_or(SubagentError::NotResumable)?;
+                .ok_or_else(|| SubagentError::NotResumable("missing session path".into()))?;
             let creation = record.creation_config.clone();
             let memory = state.configs.get(&id).cloned();
             (memory, session_path, creation)
@@ -1814,8 +1820,9 @@ impl Attempt {
             match resolved {
                 Ok(config) => config,
                 Err(error) => {
+                    let reason = error.to_string();
                     note_reload_failure(&self.shared, &id, error);
-                    return Err(SubagentError::NotResumable);
+                    return Err(SubagentError::NotResumable(reason));
                 }
             }
         };
@@ -1825,8 +1832,9 @@ impl Attempt {
             .config_resolver
             .preflight_runtime(&config)
         {
+            let reason = error.to_string();
             note_reload_failure(&self.shared, &id, error);
-            return Err(SubagentError::NotResumable);
+            return Err(SubagentError::NotResumable(reason));
         }
         self.config = Some(config.clone());
         let spawned = self
@@ -1849,7 +1857,9 @@ impl Attempt {
                     return Err(SubagentError::NotFound);
                 }
                 if !record.reloadable {
-                    return Err(SubagentError::NotResumable);
+                    return Err(SubagentError::NotResumable(
+                        "subagent is not reloadable".into(),
+                    ));
                 }
                 state.loading.insert(id);
                 return Ok(());
@@ -1860,7 +1870,9 @@ impl Attempt {
             return Err(SubagentError::NotFound);
         }
         if !record.reloadable {
-            return Err(SubagentError::NotResumable);
+            return Err(SubagentError::NotResumable(
+                "subagent is not reloadable".into(),
+            ));
         }
         let mut state = self.lock_state();
         if let Some(existing) = state.records.get(&id) {
@@ -1868,7 +1880,9 @@ impl Attempt {
                 return Err(SubagentError::NotFound);
             }
             if !existing.reloadable {
-                return Err(SubagentError::NotResumable);
+                return Err(SubagentError::NotResumable(
+                    "subagent is not reloadable".into(),
+                ));
             }
         } else {
             state.records.insert(id.clone(), record);

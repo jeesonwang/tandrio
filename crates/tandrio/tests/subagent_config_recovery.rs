@@ -434,7 +434,10 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(result, Err(SubagentError::NotResumable));
+        assert!(
+            matches!(result, Err(SubagentError::NotResumable(_))),
+            "{result:?}"
+        );
         assert!(
             !issued_mark,
             "rejected append must not request a new taint mark"
@@ -611,10 +614,9 @@ fn mcp_reload_environment_probe() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            result,
-            Err(SubagentError::NotResumable),
-            "warm={warm}: runtime environment preflight must precede acceptance"
+        assert!(
+            matches!(result, Err(SubagentError::NotResumable(_))),
+            "warm={warm}: runtime environment preflight must precede acceptance: {result:?}",
         );
         assert!(
             !issued_mark,

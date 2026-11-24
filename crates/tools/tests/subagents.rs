@@ -116,7 +116,7 @@ impl SubagentControl for FakeControl {
         });
         match id {
             "missing" => Err(SubagentError::NotFound),
-            "frozen" => Err(SubagentError::NotResumable),
+            "frozen" => Err(SubagentError::NotResumable("frozen".into())),
             _ => Ok(format!("submission-{id}")),
         }
     }
@@ -140,7 +140,7 @@ impl SubagentControl for FakeControl {
             .push(Call::Interrupt { id: id.to_string() });
         match id {
             "missing" => Err(SubagentError::NotFound),
-            "frozen" => Err(SubagentError::NotResumable),
+            "frozen" => Err(SubagentError::NotResumable("frozen".into())),
             "cancel-me" => Err(SubagentError::Cancelled),
             _ => Ok(SubagentInterruptResult {
                 agent_id: id.to_string(),
@@ -1112,3 +1112,600 @@ async fn subagent_tool_contracts() {
     assert_eq!(calls[before], Call::CloseAll);
     assert_eq!(calls[before + 1], Call::Shutdown);
 }
+
+#[test]
+fn agent_path_resolves_arbitrary_depth_and_rejects_traversal_and_raw_ids() {
+    use tools::{AgentPath, PathError};
+
+    assert_eq!(AgentPath::root().as_str(), "/root");
+    assert_eq!(AgentPath::root().depth(), 0);
+    assert_eq!(AgentPath::root().parent(), None);
+    assert_eq!(
+        AgentPath::root().resolve("build").unwrap().as_str(),
+        "/root/build"
+    );
+    let build = AgentPath::parse_absolute("/root/build").unwrap();
+    assert_eq!(build.depth(), 1);
+    assert_eq!(build.parent(), Some(AgentPath::root()));
+    assert_eq!(
+        build.child("recovery").unwrap().as_str(),
+        "/root/build/recovery"
+    );
+    assert_eq!(
+        build.resolve("recovery").unwrap().as_str(),
+        "/root/build/recovery"
+    );
+    assert_eq!(
+        build.resolve("/root/review").unwrap().as_str(),
+        "/root/review"
+    );
+    // Depth > 4 is structurally valid (Spec §2: no hardcoded depth limit; only capacity limits depth).
+    let deep = AgentPath::parse_absolute("/root/a/b/c/d/e").unwrap();
+    assert_eq!(deep.depth(), 5);
+    for bad in ["", "/root/build/", ".", "..", "Build", "root", "/root/a//b"] {
+        assert!(
+            matches!(build.resolve(bad), Err(PathError::InvalidPath(_))),
+            "{bad}"
+        );
+    }
+    assert!(matches!(
+        AgentPath::validate_task_name("root"),
+        Err(PathError::InvalidPath(_))
+    ));
+    assert!(matches!(
+        build.resolve("0193a2b4-1234-7000-8000-000000000001"),
+        Err(PathError::NonPathId)
+    ));
+    assert!(AgentPath::parse_absolute("/root/build/recovery")
+        .unwrap()
+        .matches_prefix(&build));
+    assert!(!AgentPath::parse_absolute("/root/builder")
+        .unwrap()
+        .matches_prefix(&build));
+}
+
+#[tokio::test]
+async fn v2_tools_validate_args_and_wait_bounds() {
+    use tools::{
+        AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
+        AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentStatus, AgentWaitResult,
+        ForkTurns, KillOutcome, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport, WaitBounds,
+        V2_AGENT_COORDINATION_TOOLS,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum V2Call {
+        Spawn {
+            task_name: String,
+            message: String,
+            agent_type: Option<String>,
+            fork_turns: ForkTurns,
+            model: Option<String>,
+            reasoning_effort: Option<String>,
+            caller_turn_id: Option<String>,
+            caller_call_id: String,
+        },
+        Send {
+            target: String,
+            message: String,
+            mode: AgentMessageMode,
+            caller_turn_id: Option<String>,
+            caller_call_id: String,
+        },
+        Interrupt {
+            target: String,
+            caller_turn_id: Option<String>,
+            caller_call_id: String,
+        },
+        List {
+            path_prefix: Option<String>,
+        },
+        Wait {
+            timeout_ms: u64,
+        },
+    }
+
+    struct FakeAgentControl {
+        calls: Mutex<Vec<V2Call>>,
+        list: Mutex<AgentListResult>,
+        wait: Mutex<AgentWaitResult>,
+    }
+
+    impl FakeAgentControl {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                list: Mutex::new(AgentListResult {
+                    agents: vec![AgentListRow {
+                        agent_name: "/root/build".into(),
+                        agent_status: AgentStatus::Completed,
+                    }],
+                }),
+                wait: Mutex::new(AgentWaitResult {
+                    message: "child finished".into(),
+                    timed_out: false,
+                }),
+            }
+        }
+
+        fn calls(&self) -> Vec<V2Call> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AgentControl for FakeAgentControl {
+        async fn spawn_agent(
+            &self,
+            task_name: &str,
+            message: String,
+            agent_type: Option<&str>,
+            fork_turns: ForkTurns,
+            model: Option<&str>,
+            reasoning_effort: Option<&str>,
+            caller_turn_id: Option<&str>,
+            caller_call_id: &str,
+            _cancel: &CancellationToken,
+        ) -> Result<AgentSpawnResult, SubagentError> {
+            self.calls.lock().unwrap().push(V2Call::Spawn {
+                task_name: task_name.to_string(),
+                message,
+                agent_type: agent_type.map(str::to_string),
+                fork_turns,
+                model: model.map(str::to_string),
+                reasoning_effort: reasoning_effort.map(str::to_string),
+                caller_turn_id: caller_turn_id.map(str::to_string),
+                caller_call_id: caller_call_id.to_string(),
+            });
+            if task_name == "conflict" {
+                return Err(SubagentError::NameConflict("name already taken".into()));
+            }
+            Ok(AgentSpawnResult {
+                task_name: format!("/root/{task_name}"),
+            })
+        }
+
+        async fn send_agent_message(
+            &self,
+            target: &str,
+            message: String,
+            mode: AgentMessageMode,
+            caller_turn_id: Option<&str>,
+            caller_call_id: &str,
+            _cancel: &CancellationToken,
+        ) -> Result<AgentSendResult, SubagentError> {
+            self.calls.lock().unwrap().push(V2Call::Send {
+                target: target.to_string(),
+                message,
+                mode,
+                caller_turn_id: caller_turn_id.map(str::to_string),
+                caller_call_id: caller_call_id.to_string(),
+            });
+            if target == "/root/no_creds" || target == "no_creds" {
+                return Err(SubagentError::NotResumable("credential_missing".into()));
+            }
+            Ok(AgentSendResult {
+                accepted: true,
+                message_id: "msg-1".into(),
+            })
+        }
+
+        async fn interrupt_agent(
+            &self,
+            target: &str,
+            caller_turn_id: Option<&str>,
+            caller_call_id: &str,
+        ) -> Result<AgentInterruptResult, SubagentError> {
+            self.calls.lock().unwrap().push(V2Call::Interrupt {
+                target: target.to_string(),
+                caller_turn_id: caller_turn_id.map(str::to_string),
+                caller_call_id: caller_call_id.to_string(),
+            });
+            Ok(AgentInterruptResult {
+                previous_status: AgentStatus::Running,
+            })
+        }
+
+        async fn list_agents(
+            &self,
+            path_prefix: Option<&str>,
+        ) -> Result<AgentListResult, SubagentError> {
+            self.calls.lock().unwrap().push(V2Call::List {
+                path_prefix: path_prefix.map(str::to_string),
+            });
+            Ok(self.list.lock().unwrap().clone())
+        }
+
+        async fn wait_agent(
+            &self,
+            timeout_ms: u64,
+            _cancel: &CancellationToken,
+        ) -> Result<AgentWaitResult, SubagentError> {
+            self.calls.lock().unwrap().push(V2Call::Wait { timeout_ms });
+            Ok(self.wait.lock().unwrap().clone())
+        }
+
+        async fn terminate_agent(&self, _target_path: &str) -> Result<TreeCleanupReport, SubagentError> {
+            Ok(TreeCleanupReport::default())
+        }
+
+        async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError> {
+            Ok(TreeCleanupReport::default())
+        }
+
+        async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        fn has_open_agents(&self) -> bool {
+            false
+        }
+
+        fn read_transcript(
+            &self,
+            _target_path: &str,
+        ) -> Result<Vec<protocol::ConversationItem>, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
+            Ok(Vec::new())
+        }
+
+        async fn read_tree_task_log_page(
+            &self,
+            _owner_session_id: Option<&str>,
+            _task_id: &str,
+            _offset: u64,
+            _length: usize,
+        ) -> Result<TaskLogPage, SubagentError> {
+            Err(SubagentError::NotFound)
+        }
+
+        async fn kill_tree_task(
+            &self,
+            _owner_session_id: Option<&str>,
+            _task_id: &str,
+        ) -> Result<KillOutcome, SubagentError> {
+            Ok(KillOutcome::NotFound)
+        }
+    }
+
+    for name in V2_AGENT_COORDINATION_TOOLS {
+        assert!(is_auto_allow(name), "{name} should be auto-allowed");
+    }
+
+    let fake = Arc::new(FakeAgentControl::new());
+    let mut bridge = ToolBridge::mvp();
+    bridge.register_agents(
+        Arc::clone(&fake) as Arc<dyn AgentControl>,
+        WaitBounds::DEFAULT,
+    );
+    assert!(bridge.agent_control().is_some());
+
+    // send_agent_message omitting mode fails deserialization (invalid_arguments).
+    let defs = bridge.tool_definitions();
+    let send_spec = defs
+        .iter()
+        .find(|s| s.name == "send_agent_message")
+        .expect("send_agent_message");
+    assert!(required_names(&send_spec.parameters).contains(&"mode".to_string()));
+    assert!(properties(&send_spec.parameters)["mode"].get("default").is_none());
+
+    let before = fake.calls().len();
+    let missing_mode = bridge
+        .call(
+            ctx(),
+            "send_agent_message",
+            json!({"target": "build", "message": "hello"}),
+            "c-1",
+        )
+        .await;
+    assert!(!missing_mode.ok);
+    assert!(missing_mode.summary.contains("invalid"));
+    assert_eq!(fake.calls().len(), before);
+
+    // Non-path UUID target returns not_found.
+    let non_path = bridge
+        .call(
+            ctx(),
+            "send_agent_message",
+            json!({
+                "target": "0193a2b4-1234-7000-8000-000000000001",
+                "message": "hello",
+                "mode": "note"
+            }),
+            "c-2",
+        )
+        .await;
+    assert!(!non_path.ok);
+    assert_eq!(non_path.summary, "not_found");
+    assert_eq!(fake.calls().len(), before);
+
+    // Missing call_id is rejected before mutation.
+    let no_call_id = bridge
+        .call(
+            ctx(),
+            "spawn_agent",
+            json!({"task_name": "build", "message": "run tests"}),
+            "",
+        )
+        .await;
+    assert!(!no_call_id.ok);
+    assert_eq!(fake.calls().len(), before);
+
+    // spawn_agent trims agent_type & fork_turns; whitespace-only normalizes to None / All.
+    let spawn_res = parse_success(
+        &bridge
+            .call(
+                ctx().with_turn_id(Some("turn-7".into())),
+                "spawn_agent",
+                json!({
+                    "task_name": "build",
+                    "message": "run tests",
+                    "agent_type": "   ",
+                    "fork_turns": " \t ",
+                    "model": "  ",
+                    "reasoning_effort": " "
+                }),
+                "c-spawn-1",
+            )
+            .await,
+    );
+    assert_eq!(spawn_res, json!({"task_name": "/root/build"}));
+    assert_eq!(
+        fake.calls().last(),
+        Some(&V2Call::Spawn {
+            task_name: "build".into(),
+            message: "run tests".into(),
+            agent_type: None,
+            fork_turns: ForkTurns::All,
+            model: None,
+            reasoning_effort: None,
+            caller_turn_id: Some("turn-7".into()),
+            caller_call_id: "c-spawn-1".into(),
+        })
+    );
+
+    let spawn_trimmed = parse_success(
+        &bridge
+            .call(
+                ctx(),
+                "spawn_agent",
+                json!({
+                    "task_name": "review",
+                    "message": "inspect",
+                    "agent_type": " explorer ",
+                    "fork_turns": " none "
+                }),
+                "c-spawn-2",
+            )
+            .await,
+    );
+    assert_eq!(spawn_trimmed, json!({"task_name": "/root/review"}));
+    assert_eq!(
+        fake.calls().last(),
+        Some(&V2Call::Spawn {
+            task_name: "review".into(),
+            message: "inspect".into(),
+            agent_type: Some("explorer".into()),
+            fork_turns: ForkTurns::None,
+            model: None,
+            reasoning_effort: None,
+            caller_turn_id: None,
+            caller_call_id: "c-spawn-2".into(),
+        })
+    );
+
+    // send_agent_message returns AgentSendResult without body.
+    let send_res = parse_success(
+        &bridge
+            .call(
+                ctx(),
+                "send_agent_message",
+                json!({"target": "build", "message": "secret body", "mode": "steer"}),
+                "c-send-1",
+            )
+            .await,
+    );
+    assert_eq!(object_keys(&send_res), vec!["accepted", "message_id"]);
+    assert_eq!(send_res["accepted"], true);
+    assert_no_message(&send_res);
+
+    // list_agents exact shape.
+    let list_res = parse_success(
+        &bridge
+            .call(ctx(), "list_agents", json!({}), "c-list-1")
+            .await,
+    );
+    assert_eq!(
+        list_res,
+        json!({"agents": [{"agent_name": "/root/build", "agent_status": "completed"}]})
+    );
+
+    // interrupt_agent exact shape.
+    let int_res = parse_success(
+        &bridge
+            .call(
+                ctx(),
+                "interrupt_agent",
+                json!({"target": "/root/build"}),
+                "c-int-1",
+            )
+            .await,
+    );
+    assert_eq!(int_res, json!({"previous_status": "running"}));
+
+    // wait_agent clamps < min_ms (500 -> 10_000) and rejects out of bounds.
+    let wait_res = parse_success(
+        &bridge
+            .call(ctx(), "wait_agent", json!({"timeout_ms": 500}), "c-wait-1")
+            .await,
+    );
+    assert_eq!(fake.calls().last(), Some(&V2Call::Wait { timeout_ms: 10_000 }));
+    assert_eq!(wait_res["timed_out"], false);
+    assert!(
+        wait_res["message"].as_str().unwrap().contains("10000"),
+        "{wait_res}"
+    );
+
+    for bad_ms in [-1_i64, 3_600_001] {
+        let bad_wait = bridge
+            .call(
+                ctx(),
+                "wait_agent",
+                json!({"timeout_ms": bad_ms}),
+                "c-wait-bad",
+            )
+            .await;
+        assert!(!bad_wait.ok);
+        let body: Value = serde_json::from_str(&bad_wait.prompt_text).unwrap();
+        assert_eq!(body["error"], "invalid_arguments");
+    }
+
+    // list_agents exceeding MAX_DISPLAY_BYTES returns result_too_large with narrower path_prefix hint.
+    let huge_rows: Vec<AgentListRow> = (0..10)
+        .map(|i| AgentListRow {
+            agent_name: format!("/root/n{i}_{}", "x".repeat(2000)),
+            agent_status: AgentStatus::Completed,
+        })
+        .collect();
+    *fake.list.lock().unwrap() = AgentListResult { agents: huge_rows };
+    let too_large = bridge
+        .call(ctx(), "list_agents", json!({}), "c-list-big")
+        .await;
+    assert!(!too_large.ok);
+    assert_eq!(too_large.summary, "result_too_large");
+    let too_large_body: Value = serde_json::from_str(&too_large.prompt_text).unwrap();
+    assert_eq!(too_large_body["error"], "result_too_large");
+    assert!(
+        too_large_body["message"]
+            .as_str()
+            .unwrap()
+            .contains("path_prefix"),
+        "{too_large_body}"
+    );
+
+    // NotResumable(reason) surfaces specific cause.
+    let no_creds = bridge
+        .call(
+            ctx(),
+            "send_agent_message",
+            json!({"target": "no_creds", "message": "wake", "mode": "steer"}),
+            "c-send-nocreds",
+        )
+        .await;
+    assert!(!no_creds.ok);
+    assert_eq!(no_creds.summary, "not_resumable");
+    let no_creds_body: Value = serde_json::from_str(&no_creds.prompt_text).unwrap();
+    assert_eq!(no_creds_body["error"], "not_resumable");
+    assert!(
+        no_creds_body["message"]
+            .as_str()
+            .unwrap()
+            .contains("credential_missing"),
+        "{no_creds_body}"
+    );
+
+    // NameConflict surfaces name_conflict.
+    let conflict = bridge
+        .call(
+            ctx(),
+            "spawn_agent",
+            json!({"task_name": "conflict", "message": "dup"}),
+            "c-spawn-conflict",
+        )
+        .await;
+    assert!(!conflict.ok);
+    assert_eq!(conflict.summary, "name_conflict");
+}
+
+#[tokio::test]
+async fn tool_scope_intersection_restricts_definitions_and_calls() {
+    use std::collections::BTreeSet;
+    use tools::{ToolScope, TransferError, V2_AGENT_COORDINATION_TOOLS};
+
+    let scoped = ToolBridge::mvp()
+        .with_tool_scope(ToolScope::AllowSet(BTreeSet::from(["read_file".into()])));
+    let names: Vec<String> = scoped
+        .tool_definitions()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, vec!["read_file".to_string()]);
+    assert!(scoped.snapshot().get("bash").is_none());
+    let blocked = scoped
+        .call(ctx(), "bash", json!({"command": "echo hi"}), "c-scoped")
+        .await;
+    assert!(!blocked.ok);
+    assert!(
+        blocked.prompt_text.contains("unknown") || blocked.prompt_text.contains("not allowed"),
+        "{}",
+        blocked.prompt_text
+    );
+
+    let no_coord = ToolScope::All.without_coordination();
+    for name in V2_AGENT_COORDINATION_TOOLS {
+        assert!(!no_coord.allows(name), "{name} must be excluded");
+    }
+    assert!(no_coord.allows("read_file"));
+    let allow_no_coord = ToolScope::AllowSet(BTreeSet::from([
+        "read_file".into(),
+        "spawn_agent".into(),
+    ]))
+    .without_coordination();
+    assert!(allow_no_coord.allows("read_file"));
+    assert!(!allow_no_coord.allows("spawn_agent"));
+
+    // Foreground-only bash mode: no panic, strips block_until_ms, removes get_task_output/kill_task,
+    // rejects block_until_ms in run, and rejects transfer().
+    let fg_bridge = ToolBridge::mvp().with_can_background_bash(false);
+    let fg_defs = fg_bridge.tool_definitions();
+    let fg_names: Vec<&str> = fg_defs.iter().map(|s| s.name.as_str()).collect();
+    assert!(fg_names.contains(&"bash"));
+    assert!(!fg_names.contains(&"get_task_output"));
+    assert!(!fg_names.contains(&"kill_task"));
+    let bash_spec = fg_defs.iter().find(|s| s.name == "bash").unwrap();
+    let bash_props = properties(&bash_spec.parameters);
+    assert!(
+        !bash_props.contains_key("block_until_ms"),
+        "block_until_ms must be omitted: {bash_props:?}"
+    );
+    assert!(
+        !bash_spec.description.contains("block_until_ms"),
+        "description must omit background hints: {}",
+        bash_spec.description
+    );
+    assert!(
+        !bash_props["timeout"]["description"]
+            .as_str()
+            .unwrap_or("")
+            .contains("background"),
+        "{:?}",
+        bash_props["timeout"]
+    );
+    let get_out = fg_bridge
+        .call(ctx(), "get_task_output", json!({"task_ids": ["t1"]}), "c-out")
+        .await;
+    assert!(!get_out.ok);
+    let kill_res = fg_bridge
+        .call(ctx(), "kill_task", json!({"task_id": "t1"}), "c-kill")
+        .await;
+    assert!(!kill_res.ok);
+    let bg_arg = fg_bridge
+        .call(
+            ctx(),
+            "bash",
+            json!({"command": "echo hi", "block_until_ms": 0}),
+            "c-bg-arg",
+        )
+        .await;
+    assert!(!bg_arg.ok);
+    assert_eq!(
+        fg_bridge.bash.transfer().await,
+        Err(TransferError::Other(
+            "background bash is disabled for this role".into()
+        ))
+    );
+}
+

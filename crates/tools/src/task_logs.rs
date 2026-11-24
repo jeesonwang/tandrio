@@ -841,6 +841,7 @@ impl TaskLogStore {
                             id: task_id.clone(),
                             tool_call_id: None,
                             owner_session_id: None,
+                            owner_agent_path: None,
                             command: format!("task-{task_id}"),
                             description: None,
                             cwd: None,

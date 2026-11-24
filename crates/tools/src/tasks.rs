@@ -97,6 +97,8 @@ pub struct TaskRecordSnapshot {
     pub id: String,
     pub tool_call_id: Option<String>,
     pub owner_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_agent_path: Option<String>,
     pub command: String,
     pub description: Option<String>,
     pub cwd: Option<String>,
@@ -938,6 +940,7 @@ impl TaskRegistry {
             id: id.to_string(),
             tool_call_id: task.tool_call_id.clone(),
             owner_session_id: task.owner_session_id.clone(),
+            owner_agent_path: None,
             command: task.command.clone(),
             description: task.description.clone(),
             cwd: task.cwd.clone(),

@@ -66,6 +66,7 @@ pub struct BashTool {
     pub tasks: Arc<TaskRegistry>,
     pub pipe_drain_timeout: Duration,
     pub background_max_runtime: Duration,
+    pub can_background_bash: bool,
 }
 
 impl BashTool {
@@ -80,7 +81,13 @@ impl BashTool {
             tasks,
             pipe_drain_timeout: DEFAULT_PIPE_DRAIN,
             background_max_runtime: DEFAULT_BACKGROUND_MAX_RUNTIME,
+            can_background_bash: true,
         }
+    }
+
+    pub fn with_can_background_bash(mut self, enabled: bool) -> Self {
+        self.can_background_bash = enabled;
+        self
     }
 
     pub fn with_background_max_runtime(mut self, timeout: Duration) -> Self {
@@ -782,17 +789,63 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &'static str {
-        "Run a bash command and return its output.\n\n\
-         Usage notes:\n\
-         - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks default to a 10 hour total runtime limit; explicit positive timeout applies end-to-end.\n\
-         - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
-         - Output exceeding 32768 bytes is truncated in the middle.\n\
-         - `block_until_ms`: set to 0 to return task id immediately and manage lifetime in the background without '&', or a positive value to wait first then background if still running. Check with get_task_output.\n\
-         - Concurrency: background tasks release execution lock; subsequent tools run concurrently."
+        if self.can_background_bash {
+            "Run a bash command and return its output.\n\n\
+             Usage notes:\n\
+             - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms. Background tasks default to a 10 hour total runtime limit; explicit positive timeout applies end-to-end.\n\
+             - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
+             - Output exceeding 32768 bytes is truncated in the middle.\n\
+             - `block_until_ms`: set to 0 to return task id immediately and manage lifetime in the background without '&', or a positive value to wait first then background if still running. Check with get_task_output.\n\
+             - Concurrency: background tasks release execution lock; subsequent tools run concurrently."
+        } else {
+            "Run a bash command and return its output.\n\n\
+             Usage notes:\n\
+             - Optional timeout in milliseconds (up to 300000ms). Foreground defaults to 120000ms.\n\
+             - Process group termination on timeout: SIGTERM, escalated to SIGKILL after ~200ms grace period.\n\
+             - Output exceeding 32768 bytes is truncated in the middle."
+        }
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        let mut schema = crate::schema::generate_schema::<Self::Args>();
+        if !self.can_background_bash {
+            if let Some(props) = schema
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                props.remove("block_until_ms");
+                if let Some(timeout) = props
+                    .get_mut("timeout")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    timeout.insert(
+                        "description".to_string(),
+                        serde_json::Value::String(
+                            "Optional timeout in milliseconds (max 300000). Default: 120000 (2 min)."
+                                .to_string(),
+                        ),
+                    );
+                }
+            }
+            if let Some(required) = schema
+                .get_mut("required")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                required.retain(|item| item.as_str() != Some("block_until_ms"));
+            }
+        }
+        schema
     }
 
     async fn run(&self, ctx: &ToolContext, args: Self::Args) -> Self::Output {
         let summary = summary(&args);
+        if !self.can_background_bash && args.block_until_ms.is_some() {
+            return ToolRunResult::new(
+                false,
+                "background bash is disabled for this role",
+                summary,
+            );
+        }
         let immediate_bg = args.block_until_ms == Some(0);
         let has_wait = args.block_until_ms.is_some_and(|ms| ms > 0);
         let timeout_ms = match args.timeout {

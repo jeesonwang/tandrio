@@ -384,7 +384,10 @@ impl SessionRuntime {
                 _ => return None,
             };
             if let Some(ask) = self.active_ask.take() {
-                let allowed = decision != PermissionDecision::Deny;
+                let allowed = matches!(
+                    decision,
+                    PermissionDecision::Allow | PermissionDecision::AllowSession
+                );
                 let _ = ask.reply.send(decision);
                 view.permission_resolved(allowed);
                 super::session_ops::promote_permission_ask(self, view);

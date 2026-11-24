@@ -374,6 +374,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let result = SearchReplaceTool
@@ -435,6 +436,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let swap_target = target.clone();

@@ -546,6 +546,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
         let listed = ListDirTool
@@ -597,6 +598,7 @@ mod tests {
             changes: None,
             change_call: None,
             call_id: None,
+            turn_id: None,
             output_pump_slot: None,
         };
 
