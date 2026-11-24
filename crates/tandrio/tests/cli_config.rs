@@ -2412,12 +2412,25 @@ description = "Unrestricted tools"
         "[subagents.roles.\" padded \"]\ndescription = \"ws\"",
         "[subagents.roles.explorer]\ndescription = \"duplicate builtin\"",
         "[subagents.roles.bad_effort]\ndefault_reasoning_effort = \"x-high\"",
+        "[subagents.roles.padded_name]\nname = \" padded_name \"\ndescription = \"padded explicit name\"",
     ] {
         let toml = format!("api_key = \"test-key\"\n\n{invalid_role}\n");
         let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&toml)).unwrap_err();
         assert!(
             matches!(err, ConfigError::BadSubagentConfig(_)),
             "expected BadSubagentConfig for {invalid_role}, got {err:?}"
+        );
+    }
+
+    for unknown_key_toml in [
+        "api_key = \"test-key\"\n\n[subagents]\nunknown_setting = 1\n",
+        "api_key = \"test-key\"\n\n[subagents.roles.reviewer]\ndescription = \"ok\"\nunknown_role_field = true\n",
+    ] {
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(unknown_key_toml))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field error for {unknown_key_toml:?}, got {err:?}"
         );
     }
 }

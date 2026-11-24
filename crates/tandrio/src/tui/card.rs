@@ -143,10 +143,11 @@ impl PermissionCardState {
         match self
             .source_agent_path
             .as_deref()
-            .or(self.source_agent_id.as_deref())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.source_agent_id.as_deref().filter(|s| !s.is_empty()))
         {
-            Some(agent) if !agent.is_empty() => format!("{tool} · {agent}"),
-            _ => tool.to_string(),
+            Some(agent) => format!("{tool} · {agent}"),
+            None => tool.to_string(),
         }
     }
 
@@ -2623,5 +2624,20 @@ mod tests {
         assert!(screen.card.bottom() <= screen.transcript.bottom());
         assert!(screen.input.height >= 3);
         assert!(screen.transcript.height >= 1);
+    }
+
+    #[test]
+    fn permission_header_tool_line_filters_empty_source_agent_path_before_id_fallback() {
+        let mut state = PermissionCardState::new("bash", "echo hi");
+        state.source_agent_path = Some(String::new());
+        state.source_agent_id = Some("sess-child-1".to_string());
+        assert_eq!(state.header_tool_line(), "Run · sess-child-1");
+
+        state.source_agent_path = Some("/root/worker".to_string());
+        assert_eq!(state.header_tool_line(), "Run · /root/worker");
+
+        state.source_agent_path = Some(String::new());
+        state.source_agent_id = Some(String::new());
+        assert_eq!(state.header_tool_line(), "Run");
     }
 }

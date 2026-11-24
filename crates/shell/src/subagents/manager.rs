@@ -1170,9 +1170,8 @@ mod v2 {
                                 }
                                 _ => {
                                     drop(pin);
-                                    let mut state =
-                                        shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                                    state.rollback_unstarted_turn(
+                                    rollback_handoff_turn(
+                                        shared,
                                         &target_sid,
                                         runtime_gen,
                                         &next_turn.turn_id,
@@ -2268,6 +2267,78 @@ mod v2 {
             state.nodes_by_session.remove(sid);
             state.path_to_session.remove(path);
             state.runtimes_by_session.remove(sid);
+        }
+
+        #[cfg(test)]
+        pub fn purge_dead_child_runtime_for_test(&self, session_id: &str, expected_gen: u64) {
+            purge_dead_child_runtime(&self.shared, session_id, expected_gen);
+        }
+
+        #[cfg(test)]
+        pub fn runtime_gen_for_test(&self, session_id: &str) -> Option<u64> {
+            self.shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .runtimes_by_session
+                .get(session_id)
+                .map(|rt| rt.runtime_gen)
+        }
+
+        #[cfg(test)]
+        pub fn turn_settled_notify_for_test(&self) -> Arc<Notify> {
+            Arc::clone(&self.shared.turn_settled)
+        }
+
+        #[cfg(test)]
+        pub fn has_live_handle_for_test(&self, session_id: &str) -> bool {
+            self.shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(session_id)
+        }
+
+        #[cfg(test)]
+        pub fn remove_live_handle_for_test(&self, session_id: &str) -> Option<SessionHandle> {
+            let mut handles = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            handles.remove(session_id).and_then(|live| {
+                live.event_stop.cancel();
+                if let Some(task) = live.event_task {
+                    task.abort();
+                }
+                live.handle
+            })
+        }
+
+        #[cfg(test)]
+        pub async fn ensure_resident_and_pinned_for_test(
+            &self,
+            target_sid: &str,
+            cancel: &CancellationToken,
+        ) -> Result<(OwnedRwLockReadGuard<()>, u64), SubagentError> {
+            let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
+            let reload_lock = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state
+                    .nodes_by_session
+                    .get(target_sid)
+                    .map(|n| Arc::clone(&n.reload_lock))
+                    .ok_or(SubagentError::NotFound)?
+            };
+            self.ensure_resident_and_pinned(
+                None,
+                target_sid,
+                &reload_lock,
+                &fence_token,
+                cancel,
+                &barrier_cancel,
+            )
+            .await
         }
 
         pub fn resident_subagent_count(&self) -> usize {
@@ -4112,11 +4183,7 @@ mod v2 {
             loop {
                 let fast = {
                     let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    ensure_open(&state)?;
-                    let Some(node) = state.nodes_by_session.get(target_sid) else {
-                        return Err(SubagentError::NotFound);
-                    };
-                    validate_non_root_send_eligible(&state, node)?;
+                    ensure_open_non_root_send_eligible(&state, target_sid)?;
                     if let Some(rt) = state.runtimes_by_session.get(target_sid) {
                         if rt.stopping {
                             None
@@ -4143,11 +4210,7 @@ mod v2 {
                 // may have finished reloading this node while we waited.
                 let double_checked = {
                     let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    ensure_open(&state)?;
-                    let Some(node) = state.nodes_by_session.get(target_sid) else {
-                        return Err(SubagentError::NotFound);
-                    };
-                    validate_non_root_send_eligible(&state, node)?;
+                    ensure_open_non_root_send_eligible(&state, target_sid)?;
                     if let Some(rt) = state.runtimes_by_session.get(target_sid) {
                         if rt.stopping {
                             return Err(SubagentError::ShuttingDown);
@@ -4165,11 +4228,7 @@ mod v2 {
                 // any healthy resident child or reserving a residency slot.
                 let (saved_cfg, session_path, canonical_path, parent_session_id, reload_excluded) = {
                     let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    ensure_open(&state)?;
-                    let Some(node) = state.nodes_by_session.get(target_sid) else {
-                        return Err(SubagentError::NotFound);
-                    };
-                    validate_non_root_send_eligible(&state, node)?;
+                    let node = ensure_open_non_root_send_eligible(&state, target_sid)?;
                     let Some(cfg) = node.creation_config.clone() else {
                         return Err(SubagentError::NotResumable(
                             "missing creation configuration".into(),
@@ -4233,11 +4292,7 @@ mod v2 {
 
                 {
                     let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    ensure_open(&state)?;
-                    let Some(node) = state.nodes_by_session.get(target_sid) else {
-                        return Err(SubagentError::NotFound);
-                    };
-                    validate_non_root_send_eligible(&state, node)?;
+                    ensure_open_non_root_send_eligible(&state, target_sid)?;
                 }
 
                 let runtime_gen = self
@@ -4376,25 +4431,24 @@ mod v2 {
 
                 let rec_res: Result<Option<AgentRecordV2>, SubagentError> = {
                     let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    let slot_guard = reload_guard
-                        .take_slot_for_commit()
-                        .expect("slot guard present before commit");
-                    match slot_guard.commit(&mut state, target_sid.to_string(), runtime) {
-                        Ok(()) => {
-                            reload_guard.disarm();
-                            state.touch_lru(target_sid);
-                            Ok(state
-                                .nodes_by_session
-                                .get_mut(target_sid)
-                                .and_then(|node| {
-                                    node.reload_failure = None;
-                                    node.resumable = true;
-                                    node.updated_at = utc_now();
-                                    node_to_record_v2(node, true).ok()
-                                }))
-                        }
-                        Err(err) => Err(err),
-                    }
+                    (|| {
+                        ensure_open_non_root_send_eligible(&state, target_sid)?;
+                        let slot_guard = reload_guard
+                            .take_slot_for_commit()
+                            .expect("slot guard present before commit");
+                        slot_guard.commit(&mut state, target_sid.to_string(), runtime)?;
+                        reload_guard.disarm();
+                        state.touch_lru(target_sid);
+                        Ok(state
+                            .nodes_by_session
+                            .get_mut(target_sid)
+                            .and_then(|node| {
+                                node.reload_failure = None;
+                                node.resumable = true;
+                                node.updated_at = utc_now();
+                                node_to_record_v2(node, true).ok()
+                            }))
+                    })()
                 };
                 let rec = match rec_res {
                     Ok(rec) => rec,
@@ -4944,8 +4998,15 @@ mod v2 {
                 };
 
                 let mut matched = Vec::new();
+                let state = &mut *state;
                 for (sid, node) in &mut state.nodes_by_session {
                     if node.is_root() {
+                        continue;
+                    }
+                    if !matches!(
+                        state.path_to_session.get(&node.canonical_path),
+                        Some(PathEntry::Committed(committed_sid)) if committed_sid == sid
+                    ) {
                         continue;
                     }
                     let Ok(node_path) = AgentPath::parse_absolute(&node.canonical_path) else {
@@ -5179,13 +5240,8 @@ mod v2 {
         }
 
         pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
-            let nodes: Vec<(String, String, Option<String>, Option<SessionRef>)> = {
+            let node_metas: Vec<(String, String, Option<String>, bool)> = {
                 let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let handles = self
-                    .shared
-                    .live_handles
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
                 state
                     .nodes_by_session
                     .iter()
@@ -5197,17 +5253,30 @@ mod v2 {
                             )
                     })
                     .map(|(sid, node)| {
-                        let sref = if state.runtimes_by_session.contains_key(sid) {
-                            handles.get(sid).map(|live| live.session_ref.clone())
-                        } else {
-                            None
-                        };
                         (
                             sid.clone(),
                             node.canonical_path.clone(),
                             node.session_path.clone(),
-                            sref,
+                            state.runtimes_by_session.contains_key(sid),
                         )
+                    })
+                    .collect()
+            };
+            let nodes: Vec<(String, String, Option<String>, Option<SessionRef>)> = {
+                let handles = self
+                    .shared
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                node_metas
+                    .into_iter()
+                    .map(|(sid, canonical_path, session_path, is_resident)| {
+                        let sref = if is_resident {
+                            handles.get(&sid).map(|live| live.session_ref.clone())
+                        } else {
+                            None
+                        };
+                        (sid, canonical_path, session_path, sref)
                     })
                     .collect()
             };
@@ -5234,8 +5303,11 @@ mod v2 {
                 let mut tasks = match node_tasks {
                     Some(tasks) => tasks,
                     None => match session_path {
-                        Some(ref path) => TaskLogStore::recover_persisted_tasks(Path::new(path))
-                            .map_err(|err| SubagentError::Persistence(err.to_string()))?,
+                        Some(ref path) => {
+                            let checked = checked_node_session_path(&self.shared, &sid, path)?;
+                            TaskLogStore::recover_persisted_tasks(&checked)
+                                .map_err(|err| SubagentError::Persistence(err.to_string()))?
+                        }
                         None => Vec::new(),
                     },
                 };
@@ -5269,35 +5341,8 @@ mod v2 {
             length: usize,
         ) -> Result<TaskLogPage, SubagentError> {
             let target_sid = owner_session_id.unwrap_or(&self.shared.root_session_id);
-            let (session_path, reload_lock, live_ref) = {
-                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(node) = state.nodes_by_session.get(target_sid) else {
-                    return Err(SubagentError::NotFound);
-                };
-                let committed = node.is_root()
-                    || matches!(
-                        state.path_to_session.get(&node.canonical_path),
-                        Some(PathEntry::Committed(sid)) if sid == target_sid
-                    );
-                if !committed {
-                    return Err(SubagentError::NotFound);
-                }
-                let sref = if state.runtimes_by_session.contains_key(target_sid) {
-                    self.shared
-                        .live_handles
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(target_sid)
-                        .map(|live| live.session_ref.clone())
-                } else {
-                    None
-                };
-                (
-                    node.session_path.clone(),
-                    Arc::clone(&node.reload_lock),
-                    sref,
-                )
-            };
+            let (session_path, reload_lock, live_ref) =
+                lookup_committed_task_owner(&self.shared, target_sid)?;
 
             if let Some(ref sref) = live_ref {
                 if !sref.command_sender().is_closed() {
@@ -5337,7 +5382,7 @@ mod v2 {
                 return Err(SubagentError::NotFound);
             };
             let _reload_guard = reload_lock.lock().await;
-            let session_path = PathBuf::from(path);
+            let session_path = checked_node_session_path(&self.shared, target_sid, &path)?;
             let sidecar_dir = task_dir_for(&session_path);
             match std::fs::symlink_metadata(&sidecar_dir) {
                 Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
@@ -5378,31 +5423,8 @@ mod v2 {
             task_id: &str,
         ) -> Result<KillOutcome, SubagentError> {
             let target_sid = owner_session_id.unwrap_or(&self.shared.root_session_id);
-            let (session_path, live_ref) = {
-                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(node) = state.nodes_by_session.get(target_sid) else {
-                    return Err(SubagentError::NotFound);
-                };
-                let committed = node.is_root()
-                    || matches!(
-                        state.path_to_session.get(&node.canonical_path),
-                        Some(PathEntry::Committed(sid)) if sid == target_sid
-                    );
-                if !committed {
-                    return Err(SubagentError::NotFound);
-                }
-                let sref = if state.runtimes_by_session.contains_key(target_sid) {
-                    self.shared
-                        .live_handles
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(target_sid)
-                        .map(|live| live.session_ref.clone())
-                } else {
-                    None
-                };
-                (node.session_path.clone(), sref)
-            };
+            let (session_path, _reload_lock, live_ref) =
+                lookup_committed_task_owner(&self.shared, target_sid)?;
 
             if let Some(ref sref) = live_ref {
                 if !sref.command_sender().is_closed() {
@@ -5436,7 +5458,8 @@ mod v2 {
             let Some(path) = session_path else {
                 return Ok(KillOutcome::NotFound);
             };
-            let recovered = TaskLogStore::recover_persisted_tasks(Path::new(&path))
+            let checked = checked_node_session_path(&self.shared, target_sid, &path)?;
+            let recovered = TaskLogStore::recover_persisted_tasks(&checked)
                 .map_err(|err| SubagentError::Persistence(err.to_string()))?;
             if recovered.iter().any(|t| t.id == task_id) {
                 Ok(KillOutcome::AlreadyExited)
@@ -5996,6 +6019,15 @@ mod v2 {
         };
         if let Some(rec) = rec {
             if let Err(err) = shared.store.write_record_v2(&rec) {
+                if !report
+                    .unconfirmed_agent_paths
+                    .iter()
+                    .any(|p| p == canonical_path)
+                {
+                    report
+                        .unconfirmed_agent_paths
+                        .push(canonical_path.to_string());
+                }
                 report
                     .errors
                     .push((canonical_path.to_string(), err.to_string()));
@@ -6695,7 +6727,7 @@ mod v2 {
                 }
             }
         }
-        let rec = {
+        let (rec, should_emit) = {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let matches_gen = state
                 .runtimes_by_session
@@ -6705,20 +6737,27 @@ mod v2 {
                 state.unload_runtime(session_id);
             }
             if let Some(node) = state.nodes_by_session.get_mut(session_id) {
-                node.status = AgentStatus::Errored;
-                if node.reload_failure.is_none() {
-                    node.resumable = node.session_path.is_some();
+                if node.status != AgentStatus::Shutdown {
+                    node.status = AgentStatus::Errored;
+                    if node.reload_failure.is_none() {
+                        node.resumable = node.session_path.is_some();
+                    }
+                    node.updated_at = utc_now();
+                    (node_to_record_v2(node, false).ok(), true)
+                } else {
+                    (None, false)
                 }
-                node.updated_at = utc_now();
-                node_to_record_v2(node, false).ok()
             } else {
-                None
+                (None, false)
             }
         };
         if let Some(rec) = rec {
             let _ = shared.store.write_record_v2(&rec);
         }
-        emit_v2_subagent_updated(shared, session_id);
+        if should_emit {
+            emit_v2_subagent_updated(shared, session_id);
+        }
+        shared.turn_settled.notify_waiters();
     }
 
     fn mark_reload_failed(
@@ -6879,20 +6918,26 @@ mod v2 {
         message_id: &str,
         allow_handoff: bool,
     ) -> Option<NextAgentTurn> {
-        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
-            node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
-            node.sampled_before_push.remove(message_id);
-            node.inbox.commit_delivered(&[inbox_seq]);
+        let next = {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
+                node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
+                node.sampled_before_push.remove(message_id);
+                node.inbox.commit_delivered(&[inbox_seq]);
+            }
+            state.rollback_or_handoff_unstarted_turn(
+                target_sid,
+                runtime_gen,
+                turn_id,
+                prev_status,
+                prev_task_line,
+                allow_handoff,
+            )
+        };
+        if next.is_none() {
+            shared.turn_settled.notify_waiters();
         }
-        state.rollback_or_handoff_unstarted_turn(
-            target_sid,
-            runtime_gen,
-            turn_id,
-            prev_status,
-            prev_task_line,
-            allow_handoff,
-        )
+        next
     }
 
     fn rollback_handoff_turn(
@@ -6903,14 +6948,17 @@ mod v2 {
         prev_status: AgentStatus,
         prev_task_line: Option<String>,
     ) {
-        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        state.rollback_unstarted_turn(
-            target_sid,
-            runtime_gen,
-            turn_id,
-            prev_status,
-            prev_task_line,
-        );
+        {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state.rollback_unstarted_turn(
+                target_sid,
+                runtime_gen,
+                turn_id,
+                prev_status,
+                prev_task_line,
+            );
+        }
+        shared.turn_settled.notify_waiters();
     }
 
     async fn dispatch_handoff_wake(
@@ -6944,6 +6992,7 @@ mod v2 {
                 prev_task_line,
             );
             drop(pin);
+            emit_v2_subagent_updated(&shared, &target_sid);
             return;
         };
 
@@ -7052,6 +7101,77 @@ mod v2 {
             AdmissionMode::Open => Ok(()),
             AdmissionMode::Barrier | AdmissionMode::Closed => Err(SubagentError::ShuttingDown),
         }
+    }
+
+    fn ensure_open_non_root_send_eligible<'a>(
+        state: &'a TreeState,
+        target_sid: &str,
+    ) -> Result<&'a TreeNode, SubagentError> {
+        ensure_open(state)?;
+        let node = state
+            .nodes_by_session
+            .get(target_sid)
+            .ok_or(SubagentError::NotFound)?;
+        validate_non_root_send_eligible(state, node)?;
+        Ok(node)
+    }
+
+    fn checked_node_session_path(
+        shared: &SharedTree,
+        sid: &str,
+        path: &str,
+    ) -> Result<PathBuf, SubagentError> {
+        if sid == shared.root_session_id {
+            let candidate = Path::new(path);
+            if candidate != shared.root_ref.session_path() {
+                return Err(transcript_unavailable());
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                if meta.file_type().is_symlink() {
+                    return Err(transcript_unavailable());
+                }
+            }
+            Ok(candidate.to_path_buf())
+        } else {
+            shared.store.checked_transcript_path(Path::new(path))
+        }
+    }
+
+    fn lookup_committed_task_owner(
+        shared: &SharedTree,
+        target_sid: &str,
+    ) -> Result<(Option<String>, Arc<tokio::sync::Mutex<()>>, Option<SessionRef>), SubagentError>
+    {
+        let (session_path, reload_lock, is_resident) = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(node) = state.nodes_by_session.get(target_sid) else {
+                return Err(SubagentError::NotFound);
+            };
+            let committed = node.is_root()
+                || matches!(
+                    state.path_to_session.get(&node.canonical_path),
+                    Some(PathEntry::Committed(sid)) if sid == target_sid
+                );
+            if !committed {
+                return Err(SubagentError::NotFound);
+            }
+            (
+                node.session_path.clone(),
+                Arc::clone(&node.reload_lock),
+                state.runtimes_by_session.contains_key(target_sid),
+            )
+        };
+        let live_ref = if is_resident {
+            shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(target_sid)
+                .map(|live| live.session_ref.clone())
+        } else {
+            None
+        };
+        Ok((session_path, reload_lock, live_ref))
     }
 
     fn validate_message_text(message: &str) -> Result<(), SubagentError> {

@@ -464,6 +464,7 @@ struct FileConfig {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SubagentsFileConfig {
     max_resident: Option<usize>,
     wait_min_ms: Option<u64>,
@@ -474,6 +475,7 @@ struct SubagentsFileConfig {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SubagentRoleFileConfig {
     #[serde(default)]
     name: Option<String>,
@@ -2534,7 +2536,7 @@ fn parse_subagents_config(
     let mut role_catalog = RoleCatalog::builtin();
     for (key, role_cfg) in raw.roles {
         if let Some(explicit_name) = role_cfg.name.as_deref() {
-            if explicit_name.trim() != key {
+            if explicit_name != key {
                 return Err(ConfigError::BadSubagentConfig(format!(
                     "role '{key}' has mismatched name '{explicit_name}'"
                 )));

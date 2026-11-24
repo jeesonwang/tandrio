@@ -297,7 +297,7 @@ impl UserCheckpointLedger {
         self.checkpoints.entry(id).or_default().pending += 1;
     }
 
-    fn cancel_unassigned(&mut self) -> CheckpointRollback {
+    fn discard_unassigned(&mut self) -> CheckpointRollback {
         self.inflight_unassigned = self.inflight_unassigned.saturating_sub(1);
         if self.inflight_unassigned > 0 || self.deferred_clears.is_empty() {
             return CheckpointRollback::No;
@@ -435,6 +435,69 @@ impl Drop for ProvisionalTaintGuard {
     }
 }
 
+/// RAII guard tracking an in-flight `mark_provisional` call before a checkpoint id is assigned.
+struct UnassignedPreGuard {
+    ledger: Arc<Mutex<UserCheckpointLedger>>,
+    checkpoint: Arc<dyn UserCheckpointTaint>,
+    active: bool,
+}
+
+impl UnassignedPreGuard {
+    fn new(
+        ledger: Arc<Mutex<UserCheckpointLedger>>,
+        checkpoint: Arc<dyn UserCheckpointTaint>,
+    ) -> Self {
+        Self {
+            ledger,
+            checkpoint,
+            active: true,
+        }
+    }
+
+    fn into_provisional_guard(mut self, checkpoint_id: u64) -> ProvisionalTaintGuard {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bind_pending(checkpoint_id);
+        self.active = false;
+        ProvisionalTaintGuard {
+            target: Some(GuardTarget::UserCheckpoint {
+                checkpoint_id,
+                checkpoint: Arc::clone(&self.checkpoint),
+                ledger: Arc::clone(&self.ledger),
+            }),
+        }
+    }
+
+    fn release_unassigned(mut self) -> CheckpointRollback {
+        self.take_unassigned_rollback()
+    }
+
+    fn take_unassigned_rollback(&mut self) -> CheckpointRollback {
+        if !self.active {
+            return CheckpointRollback::No;
+        }
+        self.active = false;
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .discard_unassigned()
+    }
+}
+
+impl Drop for UnassignedPreGuard {
+    fn drop(&mut self) {
+        if let CheckpointRollback::Clear { preserve } = self.take_unassigned_rollback() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let checkpoint = Arc::clone(&self.checkpoint);
+                rt.spawn(async move {
+                    let _ = checkpoint.clear_unless(preserve).await;
+                });
+            }
+        }
+    }
+}
+
 /// Coordinates caller-bound taint persistence across user turns (checkpoint) and agent wakes
 /// (versioned `TurnEffectRecorder`).
 pub struct CallerTaintCoordinator {
@@ -471,26 +534,14 @@ impl CallerTaintCoordinator {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .begin_unassigned();
+                let pre_guard = UnassignedPreGuard::new(
+                    Arc::clone(&self.user_ledger),
+                    Arc::clone(&checkpoint),
+                );
                 match checkpoint.mark_provisional(V2_SUBAGENT_TAINT_REASON).await {
-                    Ok(checkpoint_id) => {
-                        self.user_ledger
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .bind_pending(checkpoint_id);
-                        Ok(ProvisionalTaintGuard {
-                            target: Some(GuardTarget::UserCheckpoint {
-                                checkpoint_id,
-                                checkpoint,
-                                ledger: Arc::clone(&self.user_ledger),
-                            }),
-                        })
-                    }
+                    Ok(checkpoint_id) => Ok(pre_guard.into_provisional_guard(checkpoint_id)),
                     Err(err) => {
-                        let rollback = self
-                            .user_ledger
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .cancel_unassigned();
+                        let rollback = pre_guard.release_unassigned();
                         if let CheckpointRollback::Clear { preserve } = rollback {
                             let _ = checkpoint.clear_unless(preserve).await;
                         }
@@ -974,5 +1025,117 @@ mod tests {
         assert!(!user_cp.is_tainted(12));
         assert!(user_cp.is_tainted(10));
         assert!(user_cp.is_tainted(11));
+    }
+
+    #[tokio::test]
+    async fn dropping_begin_effect_mid_mark_provisional_clears_inflight_unassigned_and_unblocks_discard_pending(
+    ) {
+        use tokio::sync::Notify;
+
+        struct BlockingCheckpoint {
+            open_id: u64,
+            tainted_points: Mutex<Vec<u64>>,
+            block_next: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+        }
+
+        #[async_trait]
+        impl UserCheckpointTaint for BlockingCheckpoint {
+            async fn mark_provisional(&self, _reason: &str) -> Result<u64, String> {
+                let gate = self.block_next.lock().unwrap().take();
+                if let Some((started, release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                let mut tainted = self.tainted_points.lock().unwrap();
+                if !tainted.contains(&self.open_id) {
+                    tainted.push(self.open_id);
+                }
+                Ok(self.open_id)
+            }
+
+            async fn clear_unless(&self, preserve: Option<u64>) -> Result<(), String> {
+                if preserve == Some(self.open_id) {
+                    return Ok(());
+                }
+                self.tainted_points.lock().unwrap().retain(|&p| p != self.open_id);
+                Ok(())
+            }
+        }
+
+        let recorder = Arc::new(InMemoryTurnEffectRecorder::new());
+        let user_cp = Arc::new(BlockingCheckpoint {
+            open_id: 42,
+            tainted_points: Mutex::new(Vec::new()),
+            block_next: Mutex::new(None),
+        });
+        let coord = Arc::new(CallerTaintCoordinator::new(
+            Some(user_cp.clone()),
+            recorder,
+        ));
+        let session = CallerTaintSession::new("sess-root".into());
+        session.note_turn_started("u-42", true);
+
+        // First call binds checkpoint 42 cleanly.
+        let o1 = session.bind_dispatch_origin(Some("u-42"), "c1", false);
+        let g1 = coord
+            .begin_effect(&o1, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
+
+        // Second call suspends mid-`mark_provisional(...).await`, then its Future is dropped!
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *user_cp.block_next.lock().unwrap() = Some((started.clone(), release.clone()));
+        let o2 = session.bind_dispatch_origin(Some("u-42"), "c2", false);
+        {
+            let mut fut = Box::pin(coord.begin_effect(&o2, TurnEffectKind::SendAgentMessage));
+            tokio::select! {
+                _ = &mut fut => panic!("blocked begin_effect should not complete before release"),
+                _ = started.notified() => {}
+            }
+            // Dropping `fut` here simulates cancellation/abort mid-`mark_provisional`.
+        }
+
+        assert_eq!(
+            coord.user_ledger.lock().unwrap().inflight_unassigned,
+            0,
+            "dropping begin_effect mid-mark_provisional must decrement inflight_unassigned"
+        );
+
+        // Rolling back sibling g1 must now unblock `discard_pending` and clear checkpoint 42.
+        g1.rollback_pre_accept().await.unwrap();
+        assert!(
+            !user_cp.tainted_points.lock().unwrap().contains(&42),
+            "sibling rollback_pre_accept must clear checkpoint 42 once dropped call released inflight_unassigned"
+        );
+
+        // Reverse order: sibling rolls back while another call is suspended, then suspended future drops.
+        let o3 = session.bind_dispatch_origin(Some("u-42"), "c3", false);
+        let g3 = coord
+            .begin_effect(&o3, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
+        let started2 = Arc::new(Notify::new());
+        let release2 = Arc::new(Notify::new());
+        *user_cp.block_next.lock().unwrap() = Some((started2.clone(), release2.clone()));
+        let o4 = session.bind_dispatch_origin(Some("u-42"), "c4", false);
+        {
+            let mut fut2 = Box::pin(coord.begin_effect(&o4, TurnEffectKind::SendAgentMessage));
+            tokio::select! {
+                _ = &mut fut2 => panic!("blocked begin_effect should not complete before release"),
+                _ = started2.notified() => {}
+            }
+            g3.rollback_pre_accept().await.unwrap();
+            assert!(
+                user_cp.tainted_points.lock().unwrap().contains(&42),
+                "while c4 is in flight, clear stays deferred"
+            );
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(coord.user_ledger.lock().unwrap().inflight_unassigned, 0);
+        assert!(
+            !user_cp.tainted_points.lock().unwrap().contains(&42),
+            "dropping c4 mid-mark_provisional must run the deferred clear"
+        );
     }
 }

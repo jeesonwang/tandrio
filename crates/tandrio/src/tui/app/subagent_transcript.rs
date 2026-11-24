@@ -117,7 +117,6 @@ fn is_ancestor_path(ancestor: &str, descendant: &str) -> bool {
 }
 
 impl TuiView {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active_subagent_view(&self) -> Option<&SubagentTranscriptView> {
         self.subagent_view_stack.last()
     }

@@ -194,6 +194,7 @@ fn validate_loaded_record(
         || record.snapshot.role_name != record.role_name
         || record.snapshot.status != record.status
         || record.snapshot.resumable != record.resumable
+        || record.snapshot.last_turn_id != record.last_turn_id
     {
         return Err(SubagentError::Persistence(format!(
             "subagent snapshot fields disagree with record '{}'",
@@ -729,6 +730,27 @@ mod tests {
             "test-model",
         );
         std::fs::write(&meta_a, serde_json::to_vec(&wrong_root).unwrap()).unwrap();
+        assert!(matches!(
+            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            Err(SubagentError::Persistence(_))
+        ));
+        std::fs::remove_file(&meta_a).unwrap();
+
+        // 3e. Snapshot last_turn_id mismatch -> Err(Persistence).
+        let mut turn_mismatch = make_record(
+            "root-1",
+            id_a,
+            "root-1",
+            "/root/build",
+            "build",
+            AgentStatus::Completed,
+            true,
+            Some(tx_a.clone()),
+            dir.path(),
+            "test-model",
+        );
+        turn_mismatch.snapshot.last_turn_id = Some("different-turn".to_string());
+        std::fs::write(&meta_a, serde_json::to_vec(&turn_mismatch).unwrap()).unwrap();
         assert!(matches!(
             SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
