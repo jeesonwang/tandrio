@@ -4261,6 +4261,8 @@ mod v2 {
         #[cfg(test)]
         pending_check_gate: Mutex<Option<SpawnTestGate>>,
         #[cfg(test)]
+        rollback_taint_gate: Mutex<Option<SpawnTestGate>>,
+        #[cfg(test)]
         inject_note_drain_error: Mutex<Option<String>>,
         wait_hooks: Mutex<WaitTestHooks>,
     }
@@ -4821,16 +4823,7 @@ mod v2 {
 
     impl PendingSendCleanup {
         async fn finish_rejected(mut self, err: SubagentError, purge_dead: bool) {
-            let mut token = self.fence_token.take();
-            let mut handoff_task_args: Option<(
-                Arc<SharedTree>,
-                TaskTrackerToken,
-                Option<OwnedRwLockReadGuard<()>>,
-                String,
-                u64,
-                AgentStatus,
-                NextAgentTurn,
-            )> = None;
+            let _token = self.fence_token.take();
             if let Some(ref shared) = self.shared {
                 match self.phase.take() {
                     Some(SendPhase::PreAcceptWakeIdle {
@@ -4858,26 +4851,36 @@ mod v2 {
                             drop(pin);
                             purge_dead_child_runtime(shared, &target_sid, runtime_gen);
                         } else if let Some(next_turn) = next_turn {
-                            if let Some(tok) = token.take() {
-                                handoff_task_args = Some((
-                                    Arc::clone(shared),
-                                    tok,
-                                    pin,
-                                    target_sid,
-                                    runtime_gen,
-                                    prev_status,
-                                    next_turn,
-                                ));
-                            } else {
-                                drop(pin);
-                                let mut state =
-                                    shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                                state.rollback_unstarted_turn(
-                                    &target_sid,
-                                    runtime_gen,
-                                    &next_turn.turn_id,
-                                    prev_status,
-                                );
+                            // Spawn `dispatch_handoff_wake` synchronously BEFORE any `.await`
+                            // (e.g. `taint.rollback_pre_accept().await`) so dropping the caller
+                            // Future mid-rollback can never strand `next_turn` in `Running`.
+                            match (_token.clone(), tokio::runtime::Handle::try_current()) {
+                                (Some(tok), Ok(rt)) => {
+                                    let shared_wake = Arc::clone(shared);
+                                    rt.spawn(async move {
+                                        let _fence = tok;
+                                        dispatch_handoff_wake(
+                                            shared_wake,
+                                            pin,
+                                            target_sid,
+                                            runtime_gen,
+                                            prev_status,
+                                            next_turn,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                _ => {
+                                    drop(pin);
+                                    let mut state =
+                                        shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                                    state.rollback_unstarted_turn(
+                                        &target_sid,
+                                        runtime_gen,
+                                        &next_turn.turn_id,
+                                        prev_status,
+                                    );
+                                }
                             }
                         } else {
                             drop(pin);
@@ -4909,39 +4912,15 @@ mod v2 {
                 drop(self.exec_permit.take());
             }
             if let Some(taint) = self.taint_guard.take() {
+                #[cfg(test)]
+                if let Some(ref shared) = self.shared {
+                    park_optional_gate(&shared.rollback_taint_gate).await;
+                }
                 let _ = taint.rollback_pre_accept().await;
             }
             if let Some(op_guard) = self.op_guard.take() {
                 op_guard.rollback(err);
             }
-            if let Some((shared, tok, pin, target_sid, runtime_gen, prev_status, next_turn)) =
-                handoff_task_args
-            {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    rt.spawn(async move {
-                        let _fence = tok;
-                        dispatch_handoff_wake(
-                            shared,
-                            pin,
-                            target_sid,
-                            runtime_gen,
-                            prev_status,
-                            next_turn,
-                        )
-                        .await;
-                    });
-                } else {
-                    drop(pin);
-                    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    state.rollback_unstarted_turn(
-                        &target_sid,
-                        runtime_gen,
-                        &next_turn.turn_id,
-                        prev_status,
-                    );
-                }
-            }
-            drop(token);
         }
 
         async fn finish_accepted(
@@ -5560,6 +5539,8 @@ mod v2 {
                     #[cfg(test)]
                     pending_check_gate: Mutex::new(None),
                     #[cfg(test)]
+                    rollback_taint_gate: Mutex::new(None),
+                    #[cfg(test)]
                     inject_note_drain_error: Mutex::new(None),
                     wait_hooks: Mutex::new(WaitTestHooks::default()),
                 }),
@@ -5620,6 +5601,15 @@ mod v2 {
             *self
                 .shared
                 .pending_check_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = gate;
+        }
+
+        #[cfg(test)]
+        pub fn set_rollback_taint_gate(&self, gate: Option<SpawnTestGate>) {
+            *self
+                .shared
+                .rollback_taint_gate
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = gate;
         }
@@ -6806,14 +6796,18 @@ mod v2 {
                                 }
                             }
                             Ok(Ok(Ok(Err(msg)))) => {
+                                let is_closed = msg.contains("session actor closed")
+                                    || msg.contains("shut down");
+                                let actor_closed =
+                                    is_closed && target_sid != self.shared.root_session_id;
                                 let err = SubagentError::Runtime(msg);
                                 pending.set_accept_state(AcceptRxState::ConsumedRejected {
                                     err: err.clone(),
-                                    actor_closed: false,
+                                    actor_closed,
                                 });
                                 WakeAcceptOutcome::Rejected {
                                     err,
-                                    purge_dead: false,
+                                    purge_dead: actor_closed,
                                 }
                             }
                             Ok(Ok(Err(_))) => {

@@ -4249,4 +4249,138 @@ mod v2_tests {
         h.manager.on_host_shutdown_flush().await.unwrap();
         h.root_handle.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake() {
+        let h = V2Harness::new_with_actor_batches(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "default",
+                vec![vec![
+                    completed_text_response("init-ok"),
+                    completed_text_response("handoff-survived-drop"),
+                    completed_text_response("retry-after-abort-ok"),
+                ]],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "build",
+                "init".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                "f-spawn-mid-taint",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+
+        let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+        h.manager.set_test_gate(Some(gate.clone()));
+
+        let cancel_first = CancellationToken::new();
+        let m_first = h.manager.clone();
+        let r_first = h.root_id.clone();
+        let c_first = cancel_first.clone();
+        let first_wake = tokio::spawn(async move {
+            m_first
+                .send_agent_message(
+                    &r_first,
+                    "/root/build",
+                    AgentMessageMode::Queue,
+                    "dropped-mid-taint-first".to_string(),
+                    Some("t1"),
+                    "d-drop-mid-taint-first",
+                    &c_first,
+                )
+                .await
+        });
+
+        gate.entered.notified().await;
+        h.manager.set_test_gate(None);
+
+        let second = h
+            .manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Queue,
+                "concurrent-followup-mid-taint".to_string(),
+                Some("t1"),
+                "d-drop-mid-taint-second",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(second.accepted);
+
+        // Suspend `finish_rejected` right before `taint.rollback_pre_accept().await`, then abort
+        // `first_wake` while it is paused there: `dispatch_handoff_wake` must ALREADY be spawned.
+        let taint_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+        h.manager.set_rollback_taint_gate(Some(taint_gate.clone()));
+        cancel_first.cancel();
+        gate.release.notify_waiters();
+
+        taint_gate.entered.notified().await;
+        h.manager.set_rollback_taint_gate(None);
+        first_wake.abort();
+        let _ = first_wake.await;
+
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        let snap = h.manager.snapshot(&build_sid).unwrap();
+        assert_eq!(snap.message.as_deref(), Some("handoff-survived-drop"));
+        assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+
+        let reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+        let all_bodies: Vec<String> = reqs
+            .iter()
+            .flat_map(|r| r.items.iter())
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(m) => Some(m.body.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(all_bodies.iter().any(|b| b == "concurrent-followup-mid-taint"));
+        assert!(
+            !all_bodies.iter().any(|b| b == "dropped-mid-taint-first"),
+            "aborted first WakeIdle must not execute: {all_bodies:?}"
+        );
+
+        // `OpGuard::drop` rolled back `d-drop-mid-taint-first`, so retrying it executes cleanly.
+        let retry = h
+            .manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Queue,
+                "dropped-mid-taint-first".to_string(),
+                Some("t1"),
+                "d-drop-mid-taint-first",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(retry.accepted);
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+        assert_eq!(
+            h.manager.snapshot(&build_sid).unwrap().message.as_deref(),
+            Some("retry-after-abort-ok")
+        );
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
 }
