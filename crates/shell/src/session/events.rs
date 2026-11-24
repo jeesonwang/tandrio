@@ -31,6 +31,16 @@ pub struct QueuedPromptView {
 const MAX_PENDING_TOOL_OUTPUT_COST: usize = 256 * 1024;
 const TOOL_OUTPUT_EVENT_OVERHEAD: usize = 64;
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentEventCorrelation {
+    pub root_session_id: String,
+    pub parent_session_id: Option<String>,
+    pub session_id: String,
+    pub agent_path: String,
+    pub turn_id: Option<String>,
+    pub tool_call_id: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionOperation {
     Compacting,
@@ -181,6 +191,7 @@ pub enum SessionEvent {
         description: Option<String>,
         cwd: Option<String>,
         started_at_ms: u64,
+        correlation: Option<AgentEventCorrelation>,
     },
     TaskCompleted {
         session_id: String,
@@ -193,6 +204,7 @@ pub enum SessionEvent {
         cleanup_unconfirmed: bool,
         log_availability: LogAvailability,
         summary: String,
+        correlation: Option<AgentEventCorrelation>,
     },
     BackgroundWakeStarted {
         turn_id: String,

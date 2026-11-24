@@ -93,6 +93,11 @@ async fn turn_ctx(cwd: PathBuf, bridge: Arc<ToolBridge>) -> (TurnCtx, ChatStateH
         change_turn: shell::TurnCtx::idle_change_turn(),
         background_task_auto_wake: true,
         tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+        inbox_drainer: None,
+        current_turn_id: TurnCtx::idle_current_turn_id(),
+        live_root_policy: None,
+        caller_taint: None,
+        event_correlation: None,
     };
     (ctx, chat)
 }

@@ -1,16 +1,34 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use agent::{AgentDefinition, PermissionMode, PromptMode};
+use agent::{AgentDefinition, AgentRole, PermissionMode, PromptMode};
 use async_trait::async_trait;
 use mcp::McpServerConfig;
-use protocol::{ApiBackend, AuthScheme, ThinkingLevel};
+use protocol::{ApiBackend, AuthScheme, ConversationItem, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skills::{DiscoveryRoots, SkillsConfig};
-use tools::{BashEnforcement, PermissionPolicy, PermissionRule, SessionPolicy};
+use tools::{
+    BashEnforcement, ForkTurns, PermissionPolicy, PermissionRule, SessionPolicy, ToolScope,
+    WaitBounds,
+};
 
 use crate::session::RouteSnapshot;
+
+pub const DEFAULT_MAX_RESIDENT_SUBAGENTS: usize = 4;
+
+pub fn default_child_role() -> AgentRole {
+    AgentRole {
+        name: "default".to_string(),
+        description: "Full-capability general coding agent.".to_string(),
+        instructions: String::new(),
+        allowed_tools: None,
+        default_model: None,
+        default_reasoning_effort: None,
+        can_delegate: true,
+        can_background_bash: true,
+    }
+}
 
 /// Lowercase hex SHA-256 of the exact unexpanded definition bytes.
 pub fn definition_fingerprint(unexpanded_definition: &str) -> String {
@@ -190,7 +208,7 @@ impl PersistedRouteSettings {
     }
 }
 
-/// Disk shape for a child. Version 1. Secrets stay out of this value.
+/// Disk shape for a child. Version 2. Secrets stay out of this value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedChildConfig {
     pub version: u32,
@@ -205,14 +223,42 @@ pub struct PersistedChildConfig {
     pub provider: ConfigRef,
     pub mcp: BTreeMap<String, ConfigRef>,
     pub credential_refs: Vec<CredentialRef>,
+    pub role_name: String,
+    pub role_instructions: String,
+    pub effective_tool_scope: ToolScope,
+    pub can_delegate: bool,
+    pub can_background_bash: bool,
+    pub fork_turns: ForkTurns,
+    pub wait_bounds: WaitBounds,
+    pub max_resident_subagents: usize,
+}
+
+impl PersistedChildConfig {
+    pub fn to_role(&self) -> AgentRole {
+        AgentRole {
+            name: self.role_name.clone(),
+            description: String::new(),
+            instructions: self.role_instructions.clone(),
+            allowed_tools: match &self.effective_tool_scope {
+                ToolScope::All | ToolScope::Exclude(_) => None,
+                ToolScope::AllowSet(set) => Some(set.iter().cloned().collect()),
+            },
+            default_model: Some(self.route.model_id.clone()),
+            default_reasoning_effort: self.route.thinking_level,
+            can_delegate: self.can_delegate,
+            can_background_bash: self.can_background_bash,
+        }
+    }
 }
 
 /// In-memory child configuration. Expanded secrets stay here and are not serialized.
+/// `initial_items` is runtime-only and must never be serialized into `PersistedChildConfig`.
 #[derive(Clone, Debug)]
 pub struct ChildSessionConfig {
     pub cwd: PathBuf,
     pub definition: AgentDefinition,
     pub route: RouteSnapshot,
+    pub routes: Vec<RouteSnapshot>,
     pub thinking_level: Option<ThinkingLevel>,
     pub policy: SessionPolicy,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
@@ -220,6 +266,10 @@ pub struct ChildSessionConfig {
     pub discovery_roots: DiscoveryRoots,
     pub auto_compact_threshold_percent: u8,
     pub max_turns: u32,
+    pub role: AgentRole,
+    pub effective_tool_scope: ToolScope,
+    pub can_background_bash: bool,
+    pub initial_items: Option<Vec<ConversationItem>>,
     pub reload_spec: PersistedChildConfig,
 }
 

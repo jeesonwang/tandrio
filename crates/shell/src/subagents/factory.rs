@@ -298,7 +298,9 @@ impl ChildSessionFactory {
         let permission = match agent_id {
             Some(agent_id) => Arc::new(ChildPermissionHandle::new(
                 Arc::clone(&self.permission),
+                agent_id.clone(),
                 agent_id,
+                None,
             )) as Arc<dyn PermissionHandle>,
             None => Arc::clone(&self.permission),
         };

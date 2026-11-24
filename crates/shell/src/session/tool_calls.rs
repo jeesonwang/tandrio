@@ -15,8 +15,9 @@ use tools::{
     within_write_boundary, ApprovedAccessSet, FileOpLockReleaser, LoadSkillTool,
     McpResultPreview, PendingFileOpLock, PermissionDecision,
     PolicyEvaluation, PolicyVerdict, PreparedInvocation, ReadGuardPhase, ReadPathGuard,
-    RegisteredTool, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData, ToolOrigin,
-    ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES, MCP_STATUS_RUNNING,
+    RegisteredTool, SessionPolicy, TaskRegistry, ToolAccess, ToolContext, ToolDisplayData,
+    ToolOrigin, ToolOutputDelta, ToolRunResult, WritePathGuard, MAX_DISPLAY_BYTES,
+    MCP_STATUS_RUNNING,
 };
 
 use super::turn::persistence_outcome;
@@ -306,7 +307,12 @@ fn mutation_lock_key(
             | "send_subagent_message"
             | "wait_subagent"
             | "interrupt_subagent"
-            | "list_subagents" => MutationLockKey::None,
+            | "list_subagents"
+            | "spawn_agent"
+            | "send_agent_message"
+            | "wait_agent"
+            | "interrupt_agent"
+            | "list_agents" => MutationLockKey::None,
             "bash" | _ => MutationLockKey::Exclusive,
         },
     }
@@ -1126,6 +1132,34 @@ fn parse_tool_arguments(arguments: &str) -> Result<serde_json::Value, String> {
     }
 }
 
+pub(crate) fn evaluate_effective_policy(
+    policy: &SessionPolicy,
+    tool_name: &str,
+    accesses: &[ToolAccess],
+    cwd: &std::path::Path,
+) -> (PolicyEvaluation, Option<String>) {
+    let enforceability = (tool_name == "bash")
+        .then(|| policy.bash_verdict())
+        .flatten();
+    let evaluated = policy.policy.evaluate_all(accesses, cwd);
+    let verdict = enforceability.or(evaluated.verdict.clone());
+    let outside_boundary = is_edit_tool(tool_name)
+        && policy.enforce_workspace_boundary
+        && accesses.iter().any(|a| {
+            matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, cwd, &policy.writable_roots))
+        });
+    if let Some(PolicyVerdict::Deny(reason)) = &verdict {
+        return (evaluated, Some(format!("permission denied: {reason}")));
+    }
+    if outside_boundary {
+        return (
+            evaluated,
+            Some("permission denied: path is outside configured writable roots".into()),
+        );
+    }
+    (evaluated, None)
+}
+
 async fn preflight_one(
     call: &ToolCall,
     ctx: &TurnCtx,
@@ -1165,38 +1199,24 @@ async fn preflight_one(
         PreparedInvocation::Skill(_) => args,
     };
     let accesses = prepared.accesses;
-    let enforceability = (call.name == "bash")
-        .then(|| ctx.policy.bash_verdict())
-        .flatten();
-    let evaluated = ctx.policy.policy.evaluate_all(&accesses, &ctx.cwd);
-    let verdict = enforceability.or(evaluated.verdict.clone());
-    let outside_boundary = is_edit_tool(&call.name)
-        && ctx.policy.enforce_workspace_boundary
-        && accesses.iter().any(|a| {
-            matches!(a, ToolAccess::Edit(p) if !within_write_boundary(p, &ctx.cwd, &ctx.policy.writable_roots))
-        });
-    if let Some(PolicyVerdict::Deny(reason)) = &verdict {
+    let effective_policy = ctx.effective_policy();
+    let (evaluated, denied) =
+        evaluate_effective_policy(&effective_policy, &call.name, &accesses, &ctx.cwd);
+    if let Some(reason) = denied {
         return Preflight::Ready(
-            ExecutedCall::terminal(
-                &call.name,
-                InvocationOutcome::Denied,
-                format!("permission denied: {reason}"),
-            )
-            .with_mcp_identity(&registered.origin, &args, false),
+            ExecutedCall::terminal(&call.name, InvocationOutcome::Denied, reason)
+                .with_mcp_identity(&registered.origin, &args, false),
         );
     }
-    if outside_boundary {
-        return Preflight::Ready(
-            ExecutedCall::terminal(
-                &call.name,
-                InvocationOutcome::Denied,
-                "permission denied: path is outside configured writable roots",
-            )
-            .with_mcp_identity(&registered.origin, &args, false),
-        );
-    }
+    let verdict = evaluated.verdict.clone();
 
-    let tool_ctx = guarded_context(ctx, cancel, None, ReadGuardPhase::Preview);
+    let tool_ctx = guarded_context(
+        ctx,
+        &effective_policy,
+        cancel,
+        None,
+        ReadGuardPhase::Preview,
+    );
     let preview = permission_preview_for(&tool_ctx, &call.id, &registered, &args).await;
     let summary = preview.summary.clone();
     let grant = grant_for_registered(&ctx.cwd, &registered, &args);
@@ -1287,6 +1307,14 @@ async fn execute_prepared(
         return cancelled_execution(&name, &prepared.origin, &prepared.args);
     }
 
+    let effective_policy = ctx.effective_policy();
+    let (_, denied) =
+        evaluate_effective_policy(&effective_policy, &name, &prepared.accesses, &ctx.cwd);
+    if let Some(reason) = denied {
+        return ExecutedCall::terminal(&name, InvocationOutcome::Denied, reason)
+            .with_mcp_identity(&prepared.origin, &prepared.args, false);
+    }
+
     let approved = ApprovedAccessSet::for_call(
         &prepared.call.id,
         &prepared.call.name,
@@ -1327,22 +1355,37 @@ async fn execute_prepared(
     let mut pump = UnattachedPump {
         slot: pump_slot.clone(),
     };
-    let turn_id = ctx
+    let change_turn_id = ctx
         .change_turn
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+    let current_turn_id = ctx
+        .current_turn_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .or_else(|| (!change_turn_id.is_empty()).then(|| change_turn_id.clone()));
+    if let Some(taint) = &ctx.caller_taint {
+        let _ = taint.bind_dispatch_origin(
+            current_turn_id.as_deref(),
+            &call_id,
+            !change_turn_id.is_empty(),
+        );
+    }
     let tool_ctx = guarded_context(
         &ctx,
+        &effective_policy,
         &cancel,
         Some(out_tx),
         ReadGuardPhase::Execute(approved),
     )
     .with_call_id(call_id.clone())
+    .with_turn_id(current_turn_id)
     .with_output_pump_slot(Some(pump_slot.clone()))
     .with_change_call(tools::FileChangeCall {
         executor_session_id: ctx.executor_session_id.clone(),
-        turn_id,
+        turn_id: change_turn_id,
         call_id: call_id.clone(),
     });
     let result = match prepared.invocation {
@@ -1446,6 +1489,7 @@ async fn persist_slots(mut slots: Vec<Slot>, ctx: &TurnCtx, cancelled: bool) -> 
 
 fn guarded_context(
     ctx: &TurnCtx,
+    effective_policy: &tools::SessionPolicy,
     cancel: &CancellationToken,
     output: Option<tokio::sync::mpsc::Sender<ToolOutputDelta>>,
     phase: ReadGuardPhase,
@@ -1454,8 +1498,8 @@ fn guarded_context(
         .with_output(output)
         .with_read_phase(phase)
         .with_guards(
-            Some(ReadPathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
-            Some(WritePathGuard::from_policy(&ctx.policy, ctx.cwd.clone())),
+            Some(ReadPathGuard::from_policy(effective_policy, ctx.cwd.clone())),
+            Some(WritePathGuard::from_policy(effective_policy, ctx.cwd.clone())),
         );
     if let Some(ledger) = &ctx.changes {
         context = context.with_changes(Arc::clone(ledger) as Arc<dyn tools::FileChangeObserver>);
@@ -1889,6 +1933,11 @@ mod tests {
             change_turn: crate::session::TurnCtx::idle_change_turn(),
             background_task_auto_wake: true,
             tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
         };
         (ctx, chat, rx)
     }
@@ -2991,5 +3040,258 @@ mod tests {
         );
 
         unblock_fifo(&fifo_path);
+    }
+
+    #[tokio::test]
+    async fn live_root_policy_tightening_and_allow_session_and_turn_id() {
+        use std::sync::RwLock;
+        use tools::ToolContext;
+
+        struct TurnProbeTool {
+            seen_turn_ids: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        struct TurnProbeArgs {}
+
+        #[async_trait]
+        impl tools::Tool for TurnProbeTool {
+            type Args = TurnProbeArgs;
+            type Output = ToolRunResult;
+
+            fn id(&self) -> &'static str {
+                "turn_probe"
+            }
+
+            fn description(&self) -> &'static str {
+                "records ToolContext::turn_id"
+            }
+
+            async fn run(&self, ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+                self.seen_turn_ids
+                    .lock()
+                    .unwrap()
+                    .push(ctx.turn_id.clone());
+                ToolRunResult::new(true, "probed", "probed")
+            }
+        }
+
+        struct NamedCoordTool(&'static str);
+
+        #[async_trait]
+        impl tools::Tool for NamedCoordTool {
+            type Args = TurnProbeArgs;
+            type Output = ToolRunResult;
+
+            fn id(&self) -> &'static str {
+                self.0
+            }
+
+            fn description(&self) -> &'static str {
+                "coord stub"
+            }
+
+            async fn run(&self, _ctx: &ToolContext, _args: Self::Args) -> Self::Output {
+                ToolRunResult::new(true, "ok", "ok")
+            }
+        }
+
+        struct TightenDuringWaitPermission {
+            live_policy: Arc<RwLock<SessionPolicy>>,
+            tightened: SessionPolicy,
+        }
+
+        #[async_trait]
+        impl PermissionHandle for TightenDuringWaitPermission {
+            async fn request(
+                &self,
+                _name: &str,
+                _summary: &str,
+                _grant: Option<PermissionGrant>,
+            ) -> PermissionDecision {
+                *self.live_policy.write().unwrap() = self.tightened.clone();
+                PermissionDecision::Allow
+            }
+
+            fn set_bypass(&self, _on: bool) {}
+            fn bypass(&self) -> bool {
+                false
+            }
+            fn set_accept_edits(&self, _on: bool) {}
+            fn accept_edits(&self) -> bool {
+                false
+            }
+            fn grant(&self, _grant: PermissionGrant) {}
+            fn is_granted(&self, _grant: &PermissionGrant) -> bool {
+                false
+            }
+        }
+
+        // 1. V2 coordination tools use MutationLockKey::None
+        for name in [
+            "spawn_agent",
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ] {
+            let mut b = ToolBridge::new();
+            b.register(NamedCoordTool(name));
+            let snap = b.snapshot();
+            let reg = snap.get(name).unwrap();
+            let empty = serde_json::json!({});
+            assert_eq!(
+                super::mutation_lock_key(&reg, std::path::Path::new("."), &empty),
+                super::MutationLockKey::None,
+                "{name} must use MutationLockKey::None"
+            );
+        }
+
+        // 2. AllowSession grants locally, live_root_policy Deny overrides local grant & bypass, and ToolContext.turn_id is set
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        std::fs::write(docs.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(docs.join("gated.txt"), "mid-wait-secret").unwrap();
+
+        let permission = Arc::new(ScriptedPermission::new([
+            PermissionDecision::AllowSession,
+            PermissionDecision::Allow,
+        ]));
+        let (mut ctx, chat) =
+            turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
+        let seen_turns = Arc::new(Mutex::new(Vec::new()));
+        let mut bridge = ToolBridge::mvp();
+        bridge.register(TurnProbeTool {
+            seen_turn_ids: Arc::clone(&seen_turns),
+        });
+        *bridge.shell_state().lock().expect("shell cwd") =
+            tools::ShellState::new(dir.path().to_path_buf());
+        ctx.bridge = Arc::new(bridge);
+        let live_policy = Arc::new(RwLock::new(empty_policy()));
+        ctx.live_root_policy = Some(Arc::clone(&live_policy));
+        *ctx.current_turn_id.lock().unwrap() = Some("agent-turn-42".into());
+
+        // First write_file gets AllowSession -> grants locally & succeeds; second uses grant without prompting; turn_probe reads turn_id.
+        run_tool_calls(
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"docs/secret.txt","content":"updated-1"}"#,
+            )],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        run_tool_calls(
+            vec![
+                tool_call(
+                    "c2",
+                    "write_file",
+                    r#"{"path":"docs/secret.txt","content":"updated-2"}"#,
+                ),
+                tool_call("c3", "turn_probe", "{}"),
+            ],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            permission.seen.lock().unwrap().len(),
+            2,
+            "write_file c2 must reuse AllowSession grant without re-prompting (only c1 and turn_probe c3 prompt)"
+        );
+        assert_eq!(
+            seen_turns.lock().unwrap().as_slice(),
+            &[Some("agent-turn-42".to_string())]
+        );
+        let r1 = tool_results(&chat.items().await.unwrap());
+        assert_eq!(std::fs::read_to_string(docs.join("secret.txt")).unwrap(), "updated-2");
+        assert_eq!(r1[2], "probed");
+
+        // Tighten live_root_policy with Deny for secret.txt and turn ON bypass -> still denied!
+        permission.set_bypass(true);
+        let denied_policy = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/secret.txt".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: tools::BashEnforcement::Unrestricted,
+            sandbox_available: false,
+        };
+        *live_policy.write().unwrap() = denied_policy;
+
+        run_tool_calls(
+            vec![tool_call("c4", "read_file", r#"{"target_file":"docs/secret.txt"}"#)],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        let r2 = tool_results(&chat.items().await.unwrap());
+        assert!(
+            r2[3].contains("permission denied"),
+            "live_root_policy Deny must override local grant and bypass: {}",
+            r2[3]
+        );
+
+        // 3. Tighten live_root_policy DURING permission approval wait -> execute_prepared must reject both bash (RequireSandbox) and read (Deny)
+        let mid_wait_live = Arc::new(RwLock::new(empty_policy()));
+        let tightened = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("**/gated.txt".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![],
+            enforce_workspace_boundary: true,
+            bash_enforcement: tools::BashEnforcement::RequireSandbox,
+            sandbox_available: false,
+        };
+        let wait_perm = Arc::new(TightenDuringWaitPermission {
+            live_policy: Arc::clone(&mid_wait_live),
+            tightened,
+        });
+        let (mut ctx_wait, chat_wait) = turn_ctx(
+            dir.path().to_path_buf(),
+            wait_perm,
+            SessionPolicy {
+                policy: PermissionPolicy::compile(&[
+                    PermissionRule {
+                        action: RuleAction::Ask,
+                        tool: RuleTool::Read,
+                        pattern: Some("**/gated.txt".into()),
+                    },
+                    PermissionRule {
+                        action: RuleAction::Ask,
+                        tool: RuleTool::Bash,
+                        pattern: None,
+                    },
+                ])
+                .unwrap(),
+                writable_roots: vec![],
+                enforce_workspace_boundary: true,
+                bash_enforcement: tools::BashEnforcement::Unrestricted,
+                sandbox_available: false,
+            },
+        )
+        .await;
+        ctx_wait.live_root_policy = Some(Arc::clone(&mid_wait_live));
+        run_tool_calls(
+            vec![
+                tool_call("w1", "read_file", r#"{"target_file":"docs/gated.txt"}"#),
+                tool_call("w2", "bash", r#"{"command":"echo should-not-run"}"#),
+            ],
+            &ctx_wait,
+            &CancellationToken::new(),
+        )
+        .await;
+        let r_wait = tool_results(&chat_wait.items().await.unwrap());
+        assert!(r_wait[0].contains("permission denied"), "w1: {}", r_wait[0]);
+        assert!(r_wait[1].contains("permission denied"), "w2: {}", r_wait[1]);
     }
 }

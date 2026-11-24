@@ -17,7 +17,7 @@ use tools::{
 use protocol::ThinkingLevel;
 
 use super::{
-    ExtensionOps, ExtensionSnapshot, FollowUpRoute, InjectTestPause, NoticeBoard,
+    ExtensionOps, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, InjectTestPause, NoticeBoard,
     NoticePublishHold, ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold,
     RouteCatalogOrigins, RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender,
     SessionHub, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError,
@@ -114,6 +114,7 @@ pub struct SessionHandle {
     /// `recv` ready forever and spin the session loop.
     changes_keepalive: Mutex<Vec<mpsc::UnboundedSender<tools::SessionChangesSnapshot>>>,
     tasks_coordinator: Arc<Mutex<super::SessionTaskCoordinator>>,
+    live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -162,6 +163,7 @@ impl SessionHandle {
             changes: None,
             changes_keepalive: Mutex::new(Vec::new()),
             tasks_coordinator: Arc::new(Mutex::new(super::SessionTaskCoordinator::new())),
+            live_root_policy: None,
         }
     }
 
@@ -573,6 +575,52 @@ impl SessionHandle {
             .send(SessionCommand::SnapshotForSubagent { respond_to: tx })
             .map_err(|_| "session actor closed".to_string())?;
         self.receipt(rx, "snapshot_for_subagent", false).await?
+    }
+
+    pub async fn snapshot_for_fork(&self) -> Result<ForkSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::SnapshotForFork { respond_to: tx })
+            .map_err(|_| "session actor closed".to_string())?;
+        self.receipt(rx, "snapshot_for_fork", false).await?
+    }
+
+    pub async fn drain_agent_inbox(
+        &self,
+        wake_if_idle: bool,
+        turn_id: Option<String>,
+        origin_message_id: Option<String>,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<String, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCommand::DrainAgentInbox {
+                wake_if_idle,
+                turn_id,
+                origin_message_id,
+                execution_permit,
+                accept: tx,
+            })
+            .map_err(|_| "session actor closed".to_string())?;
+        self.receipt(rx, "drain_agent_inbox", false).await?
+    }
+
+    pub fn update_live_policy(&self, policy: SessionPolicy) {
+        if let Some(live) = &self.live_root_policy {
+            *live.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+        }
+    }
+
+    pub fn live_root_policy(&self) -> Option<Arc<std::sync::RwLock<SessionPolicy>>> {
+        self.live_root_policy.clone()
+    }
+
+    pub(crate) fn with_live_root_policy(
+        mut self,
+        live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+    ) -> Self {
+        self.live_root_policy = live_root_policy;
+        self
     }
 
     pub(crate) fn with_session_policy(mut self, policy: SessionPolicy) -> Self {

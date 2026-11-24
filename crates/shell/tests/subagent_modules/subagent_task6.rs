@@ -1612,8 +1612,9 @@ fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfi
     let route = plain_route("seed", "seed-model", false);
     let definition = super::agent_definition(agent::PermissionMode::Default);
     let policy = tools::SessionPolicy::default();
+    let role = shell::default_child_role();
     PersistedChildConfig {
-        version: 1,
+        version: 2,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
@@ -1634,6 +1635,14 @@ fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfi
         },
         mcp: BTreeMap::new(),
         credential_refs: Vec::new(),
+        role_name: role.name,
+        role_instructions: role.instructions,
+        effective_tool_scope: tools::ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: tools::ForkTurns::None,
+        wait_bounds: tools::WaitBounds::default(),
+        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     }
 }
 
@@ -1718,7 +1727,8 @@ impl ChildConfigResolver for SpecResolver {
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition,
-            route,
+            route: route.clone(),
+            routes: vec![route],
             thinking_level: saved.route.thinking_level,
             policy: saved.policy.to_policy().expect("policy"),
             mcp_servers,
@@ -1726,6 +1736,10 @@ impl ChildConfigResolver for SpecResolver {
             discovery_roots: saved.discovery_roots.clone(),
             auto_compact_threshold_percent: saved.auto_compact_threshold_percent,
             max_turns: saved.max_turns,
+            role: saved.to_role(),
+            effective_tool_scope: saved.effective_tool_scope.clone(),
+            can_background_bash: saved.can_background_bash,
+            initial_items: None,
             reload_spec: saved.clone(),
         })
     }

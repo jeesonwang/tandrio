@@ -149,18 +149,20 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             .policy
             .to_policy()
             .map_err(|_| ReloadConfigError::ConfigChanged)?;
+        let route = route_from_parts(
+            &saved.route,
+            base_url,
+            api_key,
+            headers,
+            query_params,
+            models_url,
+            models_inherit_request_config,
+        );
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition,
-            route: route_from_parts(
-                &saved.route,
-                base_url,
-                api_key,
-                headers,
-                query_params,
-                models_url,
-                models_inherit_request_config,
-            ),
+            route: route.clone(),
+            routes: vec![route],
             thinking_level: saved.route.thinking_level,
             policy,
             mcp_servers,
@@ -168,6 +170,10 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             discovery_roots: saved.discovery_roots.clone(),
             auto_compact_threshold_percent: saved.auto_compact_threshold_percent,
             max_turns: saved.max_turns,
+            role: saved.to_role(),
+            effective_tool_scope: saved.effective_tool_scope.clone(),
+            can_background_bash: saved.can_background_bash,
+            initial_items: None,
             reload_spec: saved.clone(),
         })
     }

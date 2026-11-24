@@ -268,6 +268,7 @@ async fn turn_ctx(
                         description: start.description,
                         cwd: start.cwd,
                         started_at_ms: start.started_at_ms,
+                        correlation: None,
                     });
                 }
                 tools::TaskLifecycleEvent::Completed(complete) => {
@@ -300,6 +301,7 @@ async fn turn_ctx(
                         cleanup_unconfirmed: complete.snapshot.cleanup_unconfirmed,
                         log_availability: complete.snapshot.log_availability,
                         summary,
+                        correlation: None,
                     });
                 }
                 tools::TaskLifecycleEvent::ForegroundSpawned { call_id } => {
@@ -347,6 +349,11 @@ async fn turn_ctx(
         change_turn: shell::TurnCtx::idle_change_turn(),
         background_task_auto_wake: true,
         tasks_coordinator: shell::TurnCtx::idle_tasks_coordinator(),
+        inbox_drainer: None,
+        current_turn_id: shell::TurnCtx::idle_current_turn_id(),
+        live_root_policy: None,
+        caller_taint: None,
+        event_correlation: None,
     };
     (ctx, chat, rx)
 }

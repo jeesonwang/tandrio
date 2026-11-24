@@ -46,8 +46,9 @@ fn load_wiring(path: &Path, cwd: &Path) -> SessionWiring {
 fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
     let route = wiring.active_route.as_ref().unwrap();
     let origin = &wiring.subagent_origins().providers[&route.route_name];
+    let role = shell::default_child_role();
     let saved = PersistedChildConfig {
-        version: 1,
+        version: 2,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
         policy: PersistedSessionPolicy::from_policy(&wiring.policy),
@@ -62,6 +63,14 @@ fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
         provider: origin.config_ref.clone(),
         mcp: wiring.subagent_origins().mcp.clone(),
         credential_refs: origin.credential_refs.clone(),
+        role_name: role.name,
+        role_instructions: role.instructions,
+        effective_tool_scope: tools::ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: tools::ForkTurns::None,
+        wait_bounds: tools::WaitBounds::default(),
+        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
     let path = cwd.join("creation-config.json");
     std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();

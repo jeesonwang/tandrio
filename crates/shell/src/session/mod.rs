@@ -20,10 +20,11 @@ pub mod turn;
 
 pub use changes::{ChangesError, ChangesLedger};
 pub use commands::{
-    merge_pending_transition, ExtensionOperationKind, FollowUpRoute, LiveRouteConfig,
-    PendingTurnTransition, RestoredQueueItem, RewindReport, RouteCatalogOrigins,
-    RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot, SessionCommand, SteerLease,
-    SteerPayload, SteerResolveReason, TurnKey, TurnOutcome, TurnPreparation, TurnRequest,
+    merge_pending_transition, AgentInboxDrainer, ExtensionOperationKind, FollowUpRoute,
+    ForkSnapshot, LiveRouteConfig, NextAgentTurn, PendingTurnTransition, RestoredQueueItem,
+    RewindReport, RouteCatalogOrigins, RouteConfigSnapshot, RouteOriginBinding, RouteSnapshot,
+    SessionCommand, SteerLease, SteerPayload, SteerResolveReason, TurnKey, TurnOutcome,
+    TurnPreparation, TurnRequest,
 };
 pub use compact::{format_runtime_compaction_reminder, SUMMARY_BUDGET_RESERVE_TOKENS};
 pub use tools::ShutdownCleanupReport;
@@ -34,8 +35,8 @@ pub(crate) const SHUTDOWN_TURN_ERROR: &str = "session shut down";
 pub use compact_policy::CompactPolicy;
 pub(crate) use events::WeakSessionEventSender;
 pub use events::{
-    session_event_channel, QueuedKind, QueuedPromptView, SessionEvent, SessionEventReceiver,
-    SessionEventSender, SessionOperation, SubscribeError,
+    session_event_channel, AgentEventCorrelation, QueuedKind, QueuedPromptView, SessionEvent,
+    SessionEventReceiver, SessionEventSender, SessionOperation, SubscribeError,
 };
 pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
@@ -429,6 +430,16 @@ pub struct TurnCtx {
     pub background_task_auto_wake: bool,
     /// Shared background task delivery coordinator.
     pub tasks_coordinator: Arc<Mutex<SessionTaskCoordinator>>,
+    /// Optional V2 agent inbox drainer for safe-point draining & atomic turn chaining.
+    pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
+    /// Active V2 turn id (`AgentWake.turn_id` or user `prompt_id`), independent of `change_turn`.
+    pub current_turn_id: Arc<Mutex<Option<String>>>,
+    /// Shared live root policy for monotonic runtime policy tightening across child sessions.
+    pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
+    /// Dispatch-time caller-taint origin binder for user turns and agent wakes.
+    pub caller_taint: Option<Arc<crate::subagents::CallerTaintSession>>,
+    /// Optional base correlation metadata for `TaskStarted`/`TaskCompleted` events.
+    pub event_correlation: Option<AgentEventCorrelation>,
 }
 
 pub struct RunningTurn {
@@ -445,6 +456,7 @@ pub struct RunningTurn {
     pub pending: Option<PendingTurnTransition>,
     pub finished_outcome: Option<TurnOutcome>,
     pub is_synthetic_wake: bool,
+    pub execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl TurnCtx {
@@ -466,6 +478,19 @@ impl TurnCtx {
 
     pub fn idle_change_turn() -> Arc<Mutex<String>> {
         Arc::new(Mutex::new(String::new()))
+    }
+
+    pub fn idle_current_turn_id() -> Arc<Mutex<Option<String>>> {
+        Arc::new(Mutex::new(None))
+    }
+
+    pub fn effective_policy(&self) -> SessionPolicy {
+        match &self.live_root_policy {
+            Some(live) => self
+                .policy
+                .tighten_with(&live.read().unwrap_or_else(|poisoned| poisoned.into_inner())),
+            None => self.policy.clone(),
+        }
     }
 
     pub(crate) async fn emit_usage(&self) {

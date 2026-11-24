@@ -1329,7 +1329,7 @@ async fn child_reload_config_preserves_source() {
     assert!(stored.contains(&revision));
     assert!(stored.contains("switched.example"));
     let parsed: Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(parsed["version"], 1);
+    assert_eq!(parsed["version"], 2);
     assert_no_secret_revisions(&parsed, &secrets);
     assert!(!stored.contains("Bearer sk-test-secret"));
     assert!(!stored.contains("child-echo"));
@@ -1584,8 +1584,9 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
     };
     let mut mcp = BTreeMap::new();
     mcp.insert("docs".into(), mcp_ref);
+    let role = shell::default_child_role();
     let reload_spec = PersistedChildConfig {
-        version: 1,
+        version: 2,
         cwd: cwd.clone(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
@@ -1599,11 +1600,20 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
         credential_refs: vec![CredentialRef::Env {
             name: "SUBAGENT_TEST_TOKEN".into(),
         }],
+        role_name: role.name.clone(),
+        role_instructions: role.instructions.clone(),
+        effective_tool_scope: tools::ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: tools::ForkTurns::None,
+        wait_bounds: tools::WaitBounds::default(),
+        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
     ChildSessionConfig {
         cwd,
         definition,
-        route,
+        route: route.clone(),
+        routes: vec![route],
         thinking_level: Some(ThinkingLevel::High),
         policy,
         mcp_servers,
@@ -1611,6 +1621,10 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
         discovery_roots,
         auto_compact_threshold_percent: 42,
         max_turns: 100,
+        role: role.clone(),
+        effective_tool_scope: tools::ToolScope::All,
+        can_background_bash: role.can_background_bash,
+        initial_items: None,
         reload_spec,
     }
 }
@@ -1633,8 +1647,9 @@ fn plain_child_config(
         cwd: cwd.clone(),
         ..DiscoveryRoots::default()
     };
+    let role = shell::default_child_role();
     let reload_spec = PersistedChildConfig {
-        version: 1,
+        version: 2,
         cwd: cwd.clone(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
@@ -1650,11 +1665,20 @@ fn plain_child_config(
         },
         mcp: BTreeMap::new(),
         credential_refs: Vec::new(),
+        role_name: role.name.clone(),
+        role_instructions: role.instructions.clone(),
+        effective_tool_scope: tools::ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: tools::ForkTurns::None,
+        wait_bounds: tools::WaitBounds::default(),
+        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
     ChildSessionConfig {
         cwd,
         definition,
-        route,
+        route: route.clone(),
+        routes: vec![route],
         thinking_level: None,
         policy,
         mcp_servers,
@@ -1662,6 +1686,10 @@ fn plain_child_config(
         discovery_roots,
         auto_compact_threshold_percent: 85,
         max_turns: 100,
+        role: role.clone(),
+        effective_tool_scope: tools::ToolScope::All,
+        can_background_bash: role.can_background_bash,
+        initial_items: None,
         reload_spec,
     }
 }

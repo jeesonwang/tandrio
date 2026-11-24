@@ -426,6 +426,11 @@ fn finish_session(
         change_turn: TurnCtx::idle_change_turn(),
         background_task_auto_wake: wiring.background_task_auto_wake,
         tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+        inbox_drainer: None,
+        current_turn_id: TurnCtx::idle_current_turn_id(),
+        live_root_policy: None,
+        caller_taint: None,
+        event_correlation: None,
     };
     let origins = wiring.subagent_origins.clone();
     session::prepare_session(
@@ -558,6 +563,11 @@ pub(crate) fn finish_child_session(
         change_turn: TurnCtx::idle_change_turn(),
         background_task_auto_wake: false,
         tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+        inbox_drainer: None,
+        current_turn_id: TurnCtx::idle_current_turn_id(),
+        live_root_policy: None,
+        caller_taint: None,
+        event_correlation: None,
     };
     session::spawn(
         agent,

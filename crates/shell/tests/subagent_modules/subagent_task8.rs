@@ -671,7 +671,8 @@ impl ChildConfigResolver for RebuildResolver {
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition: super::agent_definition(agent::PermissionMode::Default),
-            route,
+            route: route.clone(),
+            routes: vec![route],
             thinking_level: saved.route.thinking_level,
             policy: saved
                 .policy
@@ -682,6 +683,10 @@ impl ChildConfigResolver for RebuildResolver {
             discovery_roots: saved.discovery_roots.clone(),
             auto_compact_threshold_percent: saved.auto_compact_threshold_percent,
             max_turns: saved.max_turns,
+            role: saved.to_role(),
+            effective_tool_scope: saved.effective_tool_scope.clone(),
+            can_background_bash: saved.can_background_bash,
+            initial_items: None,
             reload_spec: saved.clone(),
         })
     }

@@ -1948,8 +1948,9 @@ impl ChildConfigResolver for DenyResolver {
 fn seed_config(cwd: &Path) -> PersistedChildConfig {
     let definition = agent::AgentDefinition::builtin();
     let route = route();
+    let role = shell::default_child_role();
     PersistedChildConfig {
-        version: 1,
+        version: 2,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&tools::SessionPolicy::default()),
@@ -1970,6 +1971,14 @@ fn seed_config(cwd: &Path) -> PersistedChildConfig {
         },
         mcp: BTreeMap::new(),
         credential_refs: Vec::new(),
+        role_name: role.name,
+        role_instructions: role.instructions,
+        effective_tool_scope: tools::ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: tools::ForkTurns::None,
+        wait_bounds: tools::WaitBounds::default(),
+        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     }
 }
 

@@ -1151,8 +1151,9 @@ fn saved_child(
 ) -> PersistedChildConfig {
     let mut skills = tandrio::SkillsConfig::default();
     skills.disabled.push("kept-skill".into());
+    let role = shell::default_child_role();
     PersistedChildConfig {
-        version: 1,
+        version: 2,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
         policy: PersistedSessionPolicy::from_policy(&SessionPolicy::default()),
@@ -1167,6 +1168,14 @@ fn saved_child(
         provider,
         mcp,
         credential_refs,
+        role_name: role.name,
+        role_instructions: role.instructions,
+        effective_tool_scope: tools::ToolScope::All,
+        can_delegate: role.can_delegate,
+        can_background_bash: role.can_background_bash,
+        fork_turns: tools::ForkTurns::None,
+        wait_bounds: tools::WaitBounds::default(),
+        max_resident_subagents: shell::DEFAULT_MAX_RESIDENT_SUBAGENTS,
     }
 }
 

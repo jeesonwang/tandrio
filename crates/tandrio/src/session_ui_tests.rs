@@ -619,6 +619,12 @@ fn spawn_idle_handle_at(session_path: PathBuf) -> SessionHandle {
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -737,6 +743,12 @@ fn spawn_latched_handle_at(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
@@ -2194,6 +2206,12 @@ async fn ctrl_c_restore_turn_ended_before_ack_splices_once() {
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::GetItems { respond_to } => {
                     let _ = respond_to.send(Ok(Vec::new()));
@@ -2358,6 +2376,12 @@ async fn clear_during_idle_ctrl_c_wait_enters_creating_without_splice() {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
@@ -2551,6 +2575,12 @@ async fn ctrl_c_enter_during_wait_then_idle_clears_composer() {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
@@ -4608,6 +4638,12 @@ fn spawn_latched_compact_handle(
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Reconnect { respond_to, .. }
                 | SessionCommand::Reload { respond_to, .. }
@@ -4941,6 +4977,12 @@ fn spawn_latched_rewind_handle_at(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
@@ -5752,6 +5794,12 @@ fn spawn_live_handle() -> (SessionHandle, Arc<AtomicUsize>) {
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -5866,6 +5914,12 @@ fn spawn_latched_counted_handle(
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => {
@@ -5988,6 +6042,12 @@ fn spawn_gated_delete_handle(
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => {
                     shutdown_count.fetch_add(1, Ordering::SeqCst);
                     break;
@@ -6106,6 +6166,12 @@ fn spawn_failed_delete_handle(message: &'static str) -> SessionHandle {
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -6215,6 +6281,12 @@ fn spawn_shutdown_counting_handle(shutdown: Arc<AtomicUsize>) -> SessionHandle {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => {
@@ -6650,6 +6722,12 @@ fn spawn_injectable_live_handle() -> (SessionHandle, SessionEventSender) {
                 SessionCommand::BackgroundActiveBash { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
                 SessionCommand::Shutdown => break,
                 SessionCommand::Cancel { respond_to, .. } => {
                     let _ = respond_to.send(Vec::new());
@@ -6856,6 +6934,12 @@ fn spawn_hanging_reconnect_handle() -> (
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
@@ -7274,6 +7358,12 @@ fn spawn_hanging_skill_handle() -> (SessionHandle, Arc<AtomicUsize>, Arc<AtomicU
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::BackgroundActiveBash { respond_to } => {
+                    let _ = respond_to.send(Err("session shut down".into()));
+                }
+                SessionCommand::DrainAgentInbox { accept, .. } => {
+                    let _ = accept.send(Err("session shut down".into()));
+                }
+                SessionCommand::SnapshotForFork { respond_to } => {
                     let _ = respond_to.send(Err("session shut down".into()));
                 }
                 SessionCommand::Shutdown => break,
@@ -8453,6 +8543,7 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
         cleanup_unconfirmed: false,
         log_availability: tools::LogAvailability::Available,
         summary: "build: Exited(0)".into(),
+        correlation: None,
     };
 
     rt.apply_task_event(&event, &mut view);
@@ -8493,6 +8584,7 @@ async fn tui_emits_single_task_completion_line_per_task_across_replay_and_does_n
         cleanup_unconfirmed: false,
         log_availability: tools::LogAvailability::Available,
         summary: "test: Exited(0)".into(),
+        correlation: None,
     };
     rt.apply_task_event(&event_restored, &mut view);
     assert_eq!(view.systems.lock().unwrap().len(), 1, "restored task must not emit completion line again");
@@ -8622,6 +8714,7 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
         tool_call_id: None,
         cwd: None,
         started_at_ms: 1000,
+        correlation: None,
     };
     rt.apply_task_lifecycle_event(&start_event, &mut view).await;
     let count_refreshes = view.tasks_overlays.lock().unwrap().len();

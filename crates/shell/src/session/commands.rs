@@ -2,13 +2,46 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use chat::rewind::{CheckpointTaint, Conflict};
-use protocol::{ImageRef, ImageSpan, ThinkingLevel};
+use protocol::{ConversationItem, ImageRef, ImageSpan, ThinkingLevel};
 use sampler::EndpointUpdate;
 use tokio::sync::oneshot;
 
 use super::ExtensionServerStatus;
-use crate::subagents::{ProviderOrigin, SubagentOrigins};
+use crate::subagents::{ChildSessionConfig, ProviderOrigin, SubagentOrigins};
+
+#[derive(Clone, Debug)]
+pub struct NextAgentTurn {
+    pub turn_id: String,
+    pub origin_message_id: Option<String>,
+    pub execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+#[async_trait]
+pub trait AgentInboxDrainer: Send + Sync {
+    async fn drain_ready(
+        &self,
+        for_running_turn: bool,
+        close_if_empty: bool,
+        turn_id: &str,
+    ) -> Result<usize, String>;
+    fn on_sampling_submitted(&self, message_ids: &[String]);
+    fn on_turn_finished_and_claim_next(
+        &self,
+        finished_turn_id: &str,
+        outcome: &TurnOutcome,
+        allow_chain: bool,
+    ) -> Option<NextAgentTurn>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ForkSnapshot {
+    pub items: Vec<ConversationItem>,
+    pub is_mid_turn: bool,
+    pub session_path: PathBuf,
+    pub child_config: ChildSessionConfig,
+}
 
 pub(crate) fn image_refs_in_span_order(spans: &[ImageSpan]) -> Vec<ImageRef> {
     let mut images = Vec::with_capacity(spans.len());
@@ -44,6 +77,11 @@ pub enum TurnRequest {
         image_spans: Vec<ImageSpan>,
     },
     BackgroundWake,
+    AgentWake {
+        turn_id: String,
+        origin_message_id: Option<String>,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,6 +389,16 @@ pub enum SessionCommand {
     },
     BackgroundActiveBash {
         respond_to: oneshot::Sender<Result<String, tools::TransferError>>,
+    },
+    DrainAgentInbox {
+        wake_if_idle: bool,
+        turn_id: Option<String>,
+        origin_message_id: Option<String>,
+        execution_permit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+        accept: oneshot::Sender<Result<String, String>>,
+    },
+    SnapshotForFork {
+        respond_to: oneshot::Sender<Result<ForkSnapshot, String>>,
     },
     Shutdown,
 }
