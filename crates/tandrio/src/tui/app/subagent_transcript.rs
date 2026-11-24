@@ -16,8 +16,10 @@ pub(crate) struct SubagentTranscriptView {
     scroll: usize,
     /// Source position of `scroll`. `None` while following the tail.
     anchor: Option<ScrollAnchor>,
-    scrollback: ScrollbackCache,
-    selection: Option<InteractionTarget>,
+    pub(super) scrollback: ScrollbackCache,
+    pub(super) selection: Option<InteractionTarget>,
+    pub(super) activity_units: Vec<ActivityUnit>,
+    pub(super) activity_state: ActivityState,
 }
 
 const ID_SUFFIX_CHARS: usize = 8;
@@ -63,11 +65,15 @@ impl SubagentTranscriptView {
         }
     }
 
-    fn has_subagent_rows(&self) -> bool {
-        self.transcript
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry, TranscriptEntry::SubagentRow { .. }))
+    fn has_navigable_rows(&self) -> bool {
+        self.transcript.entries().iter().any(|entry| {
+            matches!(
+                entry,
+                TranscriptEntry::SubagentRow { .. }
+                    | TranscriptEntry::Tool { .. }
+                    | TranscriptEntry::Thought { .. }
+            )
+        })
     }
 
     pub(super) fn tool_animation_active(&self, page: usize) -> bool {
@@ -111,6 +117,11 @@ fn is_ancestor_path(ancestor: &str, descendant: &str) -> bool {
 }
 
 impl TuiView {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn active_subagent_view(&self) -> Option<&SubagentTranscriptView> {
+        self.subagent_view_stack.last()
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active_subagent_path(&self) -> Option<&str> {
         self.subagent_view_stack
@@ -346,13 +357,11 @@ impl TuiView {
         let width = self.transcript_column_width();
         self.sync_child_scrollback(width);
         self.focus = Focus::Scrollback;
+        self.dirty = true;
         let body_rows = self.subagent_body_rows();
         let Some(view) = self.subagent_view_stack.last_mut() else {
             return;
         };
-        if !view.has_subagent_rows() {
-            return;
-        }
         let start = if view.follow {
             view.scrollback.follow_offset(body_rows)
         } else {
@@ -363,8 +372,9 @@ impl TuiView {
             view.selection = Some(target);
             Self::leave_child_follow(view, body_rows);
             Self::reveal_in_child(view, target, body_rows);
+        } else {
+            view.selection = None;
         }
-        self.dirty = true;
     }
 
     fn move_subagent_selection(&mut self, dir: i32) {
@@ -396,27 +406,162 @@ impl TuiView {
         self.dirty = true;
     }
 
+    fn with_child_header_anchor(
+        &mut self,
+        target: InteractionTarget,
+        action: impl FnOnce(&mut SubagentTranscriptView),
+    ) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let body_rows = self.subagent_body_rows();
+        let screen_row = self.subagent_view_stack.last().and_then(|view| {
+            let visible = if view.follow {
+                view.scrollback.follow_offset(body_rows)
+            } else {
+                view.scroll
+            };
+            view.scrollback.target_span(target).and_then(|(start, _)| {
+                (start >= visible && start < visible.saturating_add(body_rows))
+                    .then(|| start - visible)
+            })
+        });
+        let visible_before = self.subagent_view_stack.last().map_or(0, |view| {
+            if view.follow {
+                view.scrollback.follow_offset(body_rows)
+            } else {
+                view.scroll
+            }
+        });
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            action(view);
+        }
+        self.dirty = true;
+        self.sync_child_scrollback(width);
+        if let Some(view) = self.subagent_view_stack.last_mut() {
+            let restore = view.selection.unwrap_or(target);
+            let scroll = match (screen_row, view.scrollback.target_span(restore)) {
+                (Some(row), Some((start, _))) => start.saturating_sub(row),
+                (_, Some((start, _))) => start.min(visible_before),
+                _ => visible_before,
+            };
+            Self::leave_child_follow(view, body_rows);
+            let max = view.scrollback.total_lines().saturating_sub(body_rows);
+            view.scroll = scroll.min(max);
+            view.anchor = view.scrollback.anchor_at(view.scroll);
+        }
+    }
+
     pub(super) fn activate_selected_in_subagent_view(&mut self) {
         let width = self.transcript_column_width();
         self.sync_child_scrollback(width);
-        let Some(view) = self.subagent_view_stack.last_mut() else {
+        let Some(target) = self.subagent_view_stack.last().and_then(|v| v.selection) else {
             return;
         };
-        let Some(InteractionTarget::Member(id)) = view.selection else {
-            return;
-        };
-        let open_agent = match view.transcript.entry(id) {
-            Some(TranscriptEntry::SubagentRow { agent_id, .. }) => Some(agent_id.clone()),
-            Some(TranscriptEntry::SubagentWait { .. }) => return,
-            _ => None,
-        };
-        if let Some(agent_path) = open_agent {
-            self.subagent_open_request = Some(agent_path);
-            self.dirty = true;
-            return;
+        if let InteractionTarget::Member(id) = target {
+            let open_agent = {
+                let view = self.subagent_view_stack.last().expect("child view");
+                match view.transcript.entry(id) {
+                    Some(TranscriptEntry::SubagentRow { agent_id, .. }) => Some(agent_id.clone()),
+                    Some(TranscriptEntry::SubagentWait { .. }) => return,
+                    _ => None,
+                }
+            };
+            if let Some(agent_path) = open_agent {
+                self.subagent_open_request = Some(agent_path);
+                self.dirty = true;
+                return;
+            }
         }
-        view.transcript.toggle_collapsed(id);
-        self.dirty = true;
+        self.with_child_header_anchor(target, |view| match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                let expanded = view.activity_state.expanded(group_id);
+                view.activity_state.set_expanded(group_id, !expanded);
+            }
+            InteractionTarget::Member(id) => view.transcript.toggle_collapsed(id),
+        });
+    }
+
+    fn handle_child_selected_right(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let Some(target) = self.subagent_view_stack.last().and_then(|v| v.selection) else {
+            return;
+        };
+        match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                let expanded_first = self.subagent_view_stack.last().and_then(|view| {
+                    view.activity_state
+                        .expanded(group_id)
+                        .then(|| first_member_of(&view.activity_units, group_id))
+                        .flatten()
+                });
+                if let Some(first) = expanded_first {
+                    self.select_child_target(InteractionTarget::Member(first));
+                } else if self
+                    .subagent_view_stack
+                    .last()
+                    .is_some_and(|view| !view.activity_state.expanded(group_id))
+                {
+                    self.with_child_header_anchor(target, |view| {
+                        view.activity_state.set_expanded(group_id, true);
+                    });
+                }
+            }
+            InteractionTarget::Member(id) => {
+                let collapsed = self.subagent_view_stack.last().and_then(|view| {
+                    super::navigation::entry_member_collapsed(&view.transcript, id)
+                });
+                if collapsed == Some(true) {
+                    self.with_child_header_anchor(target, |view| {
+                        view.transcript.set_collapsed(id, false);
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_child_selected_left(&mut self) {
+        let width = self.transcript_column_width();
+        self.sync_child_scrollback(width);
+        let Some(target) = self.subagent_view_stack.last().and_then(|v| v.selection) else {
+            return;
+        };
+        match target {
+            InteractionTarget::GroupHeader(group_id) => {
+                if self
+                    .subagent_view_stack
+                    .last()
+                    .is_some_and(|view| view.activity_state.expanded(group_id))
+                {
+                    self.with_child_header_anchor(target, |view| {
+                        view.activity_state.set_expanded(group_id, false);
+                    });
+                }
+            }
+            InteractionTarget::Member(id) => {
+                let (collapsed, parent_group) = self
+                    .subagent_view_stack
+                    .last()
+                    .map(|view| {
+                        (
+                            super::navigation::entry_member_collapsed(&view.transcript, id),
+                            group_id_of(&view.activity_units, id),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                if collapsed == Some(false) {
+                    self.with_child_header_anchor(target, |view| {
+                        view.transcript.set_collapsed(id, true);
+                    });
+                } else if let Some(group_id) = parent_group {
+                    let header = InteractionTarget::GroupHeader(group_id);
+                    self.with_child_header_anchor(header, |view| {
+                        view.activity_state.set_expanded(group_id, false);
+                        view.selection = Some(header);
+                    });
+                }
+            }
+        }
     }
 
     pub(super) fn handle_subagent_view_key(&mut self, key: &KeyEvent) -> bool {
@@ -427,7 +572,7 @@ impl TuiView {
         let parent_nav =
             self.focus == Focus::Input || self.slash_card_open() || self.mention_card_open();
         let has_interactive_child = self.subagent_view_stack.last().is_some_and(|view| {
-            !view.missing && (view.has_subagent_rows() || view.selection.is_some())
+            !view.missing && (view.has_navigable_rows() || view.selection.is_some())
         });
         match key.code {
             KeyCode::Esc => {
@@ -489,9 +634,14 @@ impl TuiView {
                 self.activate_selected_in_subagent_view();
                 true
             }
-            // Left/Right would collapse a hidden parent row. A letter, including
-            // `[` and `]`, goes to the parent composer.
-            KeyCode::Left | KeyCode::Right if self.focus != Focus::Input => true,
+            KeyCode::Right if self.focus != Focus::Input => {
+                self.handle_child_selected_right();
+                true
+            }
+            KeyCode::Left if self.focus != Focus::Input => {
+                self.handle_child_selected_left();
+                true
+            }
             KeyCode::Tab => {
                 self.focus = Focus::Input;
                 self.dirty = true;
@@ -801,6 +951,8 @@ impl TuiView {
             anchor: None,
             scrollback: ScrollbackCache::new(),
             selection: None,
+            activity_units: Vec::new(),
+            activity_state: ActivityState::default(),
         });
         self.dirty = true;
     }
@@ -923,15 +1075,49 @@ impl TuiView {
         if view.missing {
             return;
         }
+        let keep_visible = view
+            .scrollback
+            .keep_visible_members(view.selection, view.anchor.as_ref());
+        let old_targets = view.scrollback.interactive_targets();
         let units = scan_activity(view.transcript.entries());
-        let state = ActivityState::default();
+        let mapping = view.activity_state.reconcile(
+            &view.activity_units,
+            &units,
+            view.transcript.entries(),
+            &keep_visible,
+        );
+        view.activity_units = units;
+        if let Some(selected) = view.selection {
+            view.selection = Some(mapping.get(&selected).copied().unwrap_or(selected));
+        }
+        if let Some(anchor) = &mut view.anchor {
+            if let Some(mapped) = mapping.get(&anchor.target) {
+                anchor.target = *mapped;
+                anchor.visual = None;
+            } else if let InteractionTarget::Member(id) = anchor.target {
+                if let Some(group_id) = group_id_of(&view.activity_units, id) {
+                    if !view.activity_state.expanded(group_id) {
+                        anchor.target = InteractionTarget::GroupHeader(group_id);
+                        anchor.point = AnchorPoint::Header;
+                        anchor.visual = None;
+                    }
+                }
+            }
+        }
         view.scrollback.sync_activity(
             &view.transcript,
             width.max(1),
             Some(&cwd),
-            &units,
-            &state,
+            &view.activity_units,
+            &view.activity_state,
             0,
+        );
+        let new_targets = view.scrollback.interactive_targets();
+        view.selection = resolved_selection(
+            view.selection,
+            &view.activity_units,
+            &old_targets,
+            &new_targets,
         );
         if view.follow {
             view.anchor = None;

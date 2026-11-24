@@ -1,6 +1,14 @@
 use super::super::sticky::{header_rows, scroll_to_uncover, viewport_slots, ViewportSlot};
 use super::*;
 
+pub(super) fn entry_member_collapsed(transcript: &TranscriptModel, id: EntryId) -> Option<bool> {
+    match transcript.entry(id) {
+        Some(TranscriptEntry::Thought { collapsed, .. })
+        | Some(TranscriptEntry::Tool { collapsed, .. }) => Some(*collapsed),
+        _ => None,
+    }
+}
+
 impl TuiView {
     pub(super) fn toggle_selected_collapsed(&mut self) {
         if !self.subagent_view_stack.is_empty() {
@@ -90,11 +98,7 @@ impl TuiView {
     }
 
     pub(super) fn member_collapsed(&self, id: EntryId) -> Option<bool> {
-        match self.transcript.entry(id) {
-            Some(TranscriptEntry::Thought { collapsed, .. })
-            | Some(TranscriptEntry::Tool { collapsed, .. }) => Some(*collapsed),
-            _ => None,
-        }
+        entry_member_collapsed(&self.transcript, id)
     }
 
     pub(super) fn with_header_anchor(

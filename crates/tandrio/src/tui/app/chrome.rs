@@ -58,6 +58,65 @@ impl ActionHints {
     }
 }
 
+fn build_scrollback_action_hints(
+    has_targets: bool,
+    selection: Option<InteractionTarget>,
+    activity_state: &ActivityState,
+    activity_units: &[ActivityUnit],
+    member_collapsed: impl Fn(EntryId) -> Option<bool>,
+    extra_esc: Option<&'static str>,
+) -> ActionHints {
+    let mut full = Vec::new();
+    // Names the direction `toggle_selected_collapsed` will take.
+    let mut compact_enter: Option<&str> = None;
+    if has_targets {
+        full.push("↑/↓ select");
+    }
+    match selection {
+        Some(InteractionTarget::GroupHeader(id)) => {
+            if activity_state.expanded(id) {
+                compact_enter = Some("Enter fold");
+                full.push("← collapse");
+            } else {
+                compact_enter = Some("Enter expand");
+                full.push("→ expand");
+            }
+        }
+        Some(InteractionTarget::Member(id)) => match member_collapsed(id) {
+            Some(false) => {
+                compact_enter = Some("Enter fold");
+                full.push("← collapse");
+            }
+            Some(true) => {
+                compact_enter = Some("Enter expand");
+                full.push("→ expand");
+                if group_id_of(activity_units, id).is_some() {
+                    full.push("← collapse group");
+                }
+            }
+            None => {
+                if group_id_of(activity_units, id).is_some() {
+                    full.push("← collapse group");
+                }
+            }
+        },
+        None => {}
+    }
+    full.push("Tab to input");
+    if let Some(esc) = extra_esc {
+        full.push(esc);
+    }
+    let mut compact = Vec::new();
+    if let Some(enter) = compact_enter {
+        compact.push(enter);
+    }
+    compact.push("Tab to input");
+    if let Some(esc) = extra_esc {
+        compact.push(esc);
+    }
+    ActionHints::parts(full, compact)
+}
+
 fn list_action_hints(has_rows: bool, action: Option<&str>, exit: &str) -> ActionHints {
     let mut full = Vec::new();
     let mut compact = Vec::new();
@@ -156,49 +215,24 @@ impl TuiView {
     }
 
     fn scrollback_action_hints(&self) -> ActionHints {
-        let mut full = Vec::new();
-        // Names the direction `toggle_selected_collapsed` will take.
-        let mut compact_enter: Option<&str> = None;
-        if !self.scrollback.interactive_targets().is_empty() {
-            full.push("↑/↓ select");
+        if let Some(view) = self.active_subagent_view() {
+            return build_scrollback_action_hints(
+                !view.scrollback.interactive_targets().is_empty(),
+                view.selection,
+                &view.activity_state,
+                &view.activity_units,
+                |id| super::navigation::entry_member_collapsed(&view.transcript, id),
+                Some("Esc back"),
+            );
         }
-        match self.selection {
-            Some(InteractionTarget::GroupHeader(id)) => {
-                if self.activity_state.expanded(id) {
-                    compact_enter = Some("Enter fold");
-                    full.push("← collapse");
-                } else {
-                    compact_enter = Some("Enter expand");
-                    full.push("→ expand");
-                }
-            }
-            Some(InteractionTarget::Member(id)) => match self.member_collapsed(id) {
-                Some(false) => {
-                    compact_enter = Some("Enter fold");
-                    full.push("← collapse");
-                }
-                Some(true) => {
-                    compact_enter = Some("Enter expand");
-                    full.push("→ expand");
-                    if group_id_of(&self.activity_units, id).is_some() {
-                        full.push("← collapse group");
-                    }
-                }
-                None => {
-                    if group_id_of(&self.activity_units, id).is_some() {
-                        full.push("← collapse group");
-                    }
-                }
-            },
-            None => {}
-        }
-        full.push("Tab to input");
-        let mut compact = Vec::new();
-        if let Some(enter) = compact_enter {
-            compact.push(enter);
-        }
-        compact.push("Tab to input");
-        ActionHints::parts(full, compact)
+        build_scrollback_action_hints(
+            !self.scrollback.interactive_targets().is_empty(),
+            self.selection,
+            &self.activity_state,
+            &self.activity_units,
+            |id| self.member_collapsed(id),
+            None,
+        )
     }
 
     fn queue_action_hints(&self) -> ActionHints {

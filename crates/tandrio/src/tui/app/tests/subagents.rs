@@ -3067,3 +3067,130 @@ fn tui_v2_history_restore_renders_agent_message_and_turn_aborted_without_duplica
     assert!(painted.contains("NOTE-TO-ROOT"), "{painted}");
     assert!(painted.contains("Turn interrupted"), "{painted}");
 }
+
+#[test]
+fn tui_agents_overlay_keeps_role_at_80_cols_with_long_task_line() {
+    let mut build = snapshot("/root/build", AgentStatus::Running);
+    build.role_name = "builder".into();
+    build.task_line = Some("Build workspace".into());
+
+    let mut recovery = snapshot("/root/build/recovery", AgentStatus::Running);
+    recovery.role_name = "explorer".into();
+    recovery.task_line =
+        Some("Investigate persistent recovery failures across multi-agent child spawns".into());
+
+    let lines = render_lines(&[build, recovery], 80);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let rec_line = &lines[1];
+    assert!(rec_line.contains("/root/build/recovery"), "{rec_line}");
+    assert!(rec_line.contains("[explorer]"), "{rec_line}");
+    assert!(rec_line.contains("running"), "{rec_line}");
+    assert!(rec_line.contains('…'), "{rec_line}");
+    assert!(!rec_line.contains("child spawns"), "{rec_line}");
+}
+
+#[test]
+fn tui_leaf_subagent_tab_selects_activity_group_toggles_and_renders_child_hints() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.apply_event(&prepared("spawn-leaf", "spawn_agent", "spawn_agent"));
+    v.apply_event(&finished(
+        "spawn-leaf",
+        "spawn_agent",
+        true,
+        &serde_json::json!({ "task_name": "/root/leaf" }).to_string(),
+    ));
+    let mut leaf_snap = snapshot("/root/leaf", AgentStatus::Running);
+    leaf_snap.session_id = "sess-leaf".into();
+    leaf_snap.task_line = Some("Inspect leaf files".into());
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: leaf_snap,
+    });
+
+    let corr = AgentEventCorrelation {
+        root_session_id: "root-1".into(),
+        parent_session_id: Some("root-1".into()),
+        session_id: "sess-leaf".into(),
+        agent_path: "/root/leaf".into(),
+        turn_id: Some("t-leaf".into()),
+        tool_call_id: None,
+    };
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: corr.clone(),
+        event: Box::new(SessionEvent::tool_finished(
+            "r1",
+            "read_file",
+            protocol::InvocationOutcome::Succeeded,
+            "src/alpha.rs",
+            "alpha content",
+            false,
+            None,
+        )),
+    });
+    v.apply_event(&SessionEvent::SubagentTranscript {
+        correlation: corr,
+        event: Box::new(SessionEvent::tool_finished(
+            "r2",
+            "read_file",
+            protocol::InvocationOutcome::Succeeded,
+            "src/beta.rs",
+            "beta content",
+            false,
+            None,
+        )),
+    });
+
+    v.subagent_open_request = Some("/root/leaf".into());
+    v.draw().expect("draw leaf");
+    assert_eq!(v.active_subagent_path(), Some("/root/leaf"));
+    assert_eq!(v.focus, Focus::Input);
+    assert!(!v.dirty, "draw should clear dirty before Tab");
+
+    // Tab enters child scrollback, sets dirty, and selects the grouped activity header.
+    assert!(v.handle_subagent_view_key(&crossterm::event::KeyEvent::new(
+        KeyCode::Tab,
+        crossterm::event::KeyModifiers::NONE
+    )));
+    assert_eq!(v.focus, Focus::Scrollback);
+    assert!(v.dirty, "Tab into leaf child scrollback must mark view dirty");
+    assert!(
+        matches!(
+            v.active_subagent_selection(),
+            Some(InteractionTarget::GroupHeader(_))
+        ),
+        "expected GroupHeader selection, got {:?}",
+        v.active_subagent_selection()
+    );
+
+    v.draw().expect("draw leaf scrollback");
+    let collapsed_buf = buffer_text(&v);
+    assert!(
+        collapsed_buf.contains("→ expand"),
+        "expected child expand hint in footer:\n{collapsed_buf}"
+    );
+    assert!(
+        collapsed_buf.contains("Esc back"),
+        "expected child Esc back hint in footer:\n{collapsed_buf}"
+    );
+    assert!(!collapsed_buf.contains("alpha.rs"), "{collapsed_buf}");
+
+    // Enter expands the ActivityGroup inside the leaf child view.
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw expanded child group");
+    let expanded_buf = buffer_text(&v);
+    assert!(
+        expanded_buf.contains("alpha.rs") && expanded_buf.contains("beta.rs"),
+        "Enter should expand child ActivityGroup:\n{expanded_buf}"
+    );
+    assert!(
+        expanded_buf.contains("← collapse"),
+        "footer hint should reflect expanded group:\n{expanded_buf}"
+    );
+    assert!(expanded_buf.contains("Esc back"), "{expanded_buf}");
+
+    // Left collapses the ActivityGroup back cleanly.
+    assert!(v.handle_crossterm(key_code(KeyCode::Left)).is_none());
+    v.draw().expect("draw re-collapsed child group");
+    let recollapsed_buf = buffer_text(&v);
+    assert!(!recollapsed_buf.contains("alpha.rs"), "{recollapsed_buf}");
+    assert!(recollapsed_buf.contains("→ expand"), "{recollapsed_buf}");
+}

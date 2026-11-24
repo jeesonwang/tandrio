@@ -130,6 +130,8 @@ pub(crate) fn render_rows(snaps: &[AgentSnapshotV2], width: usize) -> Vec<Line<'
         .collect()
 }
 
+const MIN_TASK_TAIL_WITH_ROLE_COLS: usize = 16;
+
 fn paint_row(snap: &AgentSnapshotV2, width: usize, base_depth: usize) -> Line<'static> {
     let indent = "  ".repeat(path_depth(&snap.canonical_path).saturating_sub(base_depth));
     let path = sanitize_display_text(&snap.canonical_path);
@@ -160,41 +162,25 @@ fn paint_row(snap: &AgentSnapshotV2, width: usize, base_depth: usize) -> Line<'s
         + UnicodeWidthStr::width(role_tag.as_str())
         + 2
         + status_cols;
-    if !role_tag.is_empty() && head_with_role_cols + min_task_cols <= width {
-        let mut spans = vec![
-            Span::styled(prefix, fg_style),
-            Span::styled(role_tag, dim_style),
-            Span::styled("  ".to_string(), fg_style),
-            Span::styled(status.to_string(), status_style),
-        ];
-        let remaining = width - head_with_role_cols;
-        if !rest_text.is_empty() && remaining > 2 {
-            let fitted = if UnicodeWidthStr::width(rest_text.as_str()) <= remaining {
-                rest_text
-            } else {
-                truncate_ellipsis(&rest_text, remaining)
-            };
-            spans.push(Span::styled(fitted, fg_style));
-        }
-        return Line::from(spans);
-    }
-
     let prefix_status_cols = UnicodeWidthStr::width(prefix.as_str()) + 2 + status_cols;
-    if prefix_status_cols <= width {
-        let mut spans = vec![
-            Span::styled(prefix, fg_style),
-            Span::styled("  ".to_string(), fg_style),
-            Span::styled(status.to_string(), status_style),
-        ];
-        let remaining = width - prefix_status_cols;
-        if !rest_text.is_empty() && remaining > 2 {
-            let fitted = if UnicodeWidthStr::width(rest_text.as_str()) <= remaining {
-                rest_text
-            } else {
-                truncate_ellipsis(&rest_text, remaining)
-            };
-            spans.push(Span::styled(fitted, fg_style));
+    // Reserve only a short recognizable task snippet when width is very tight
+    // (such as 43-44 col rail-split popups) instead of requiring the full
+    // untruncated `task_line`, so normal 80-100 col terminals keep `[role]`.
+    let min_tail_cols = min_task_cols.min(MIN_TASK_TAIL_WITH_ROLE_COLS);
+    let (show_role, head_cols) =
+        if !role_tag.is_empty() && head_with_role_cols + min_tail_cols <= width {
+            (true, head_with_role_cols)
+        } else {
+            (false, prefix_status_cols)
+        };
+    if head_cols <= width {
+        let mut spans = vec![Span::styled(prefix, fg_style)];
+        if show_role {
+            spans.push(Span::styled(role_tag, dim_style));
         }
+        spans.push(Span::styled("  ".to_string(), fg_style));
+        spans.push(Span::styled(status.to_string(), status_style));
+        push_fitted_rest(&mut spans, rest_text, width, head_cols, fg_style);
         return Line::from(spans);
     }
 
@@ -208,6 +194,25 @@ fn paint_row(snap: &AgentSnapshotV2, width: usize, base_depth: usize) -> Line<'s
     }
 
     Line::from(Span::styled(truncate_ellipsis(status, width), status_style))
+}
+
+fn push_fitted_rest(
+    spans: &mut Vec<Span<'static>>,
+    rest_text: String,
+    width: usize,
+    head_cols: usize,
+    fg_style: Style,
+) {
+    let remaining = width.saturating_sub(head_cols);
+    if rest_text.is_empty() || remaining <= 2 {
+        return;
+    }
+    let fitted = if UnicodeWidthStr::width(rest_text.as_str()) <= remaining {
+        rest_text
+    } else {
+        truncate_ellipsis(&rest_text, remaining)
+    };
+    spans.push(Span::styled(fitted, fg_style));
 }
 
 fn plain_line(text: &str) -> Line<'static> {
