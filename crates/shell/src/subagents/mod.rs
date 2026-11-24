@@ -1,3 +1,4 @@
+mod boot;
 mod config;
 mod control_slot;
 mod factory;
@@ -6,6 +7,8 @@ mod permission;
 mod store;
 mod taint;
 
+#[allow(unused_imports)]
+pub use boot::SubagentBootV2;
 pub use config::{
     default_child_role, definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ConfigRef,
     ConfigSourceRef, CredentialRef, PersistedAgentDefinition, PersistedChildConfig,
@@ -18,6 +21,8 @@ pub use factory::{ChildSessionFactory, SpawnPause, SpawnTestGate};
 pub(crate) use manager::SUBAGENT_TAINT_REASON;
 pub use manager::{SubagentBoot, SubagentManager, SubagentParent, WaitTestHooks};
 pub use permission::ChildPermissionHandle;
+#[allow(unused_imports)]
+pub use store::{AgentRecordV2, AGENT_RECORD_V2_VERSION};
 pub use store::{SubagentRecord, SubagentStore};
 pub use taint::{
     CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, InMemoryTurnEffectRecorder,
