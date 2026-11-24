@@ -516,7 +516,7 @@ fn finish_session(
         steer_note: INTERJECTION_NOTE,
         resume_queue_after_cancel: false,
         changes,
-        executor_session_id,
+        executor_session_id: executor_session_id.clone(),
         change_turn: TurnCtx::idle_change_turn(),
         background_task_auto_wake: wiring.background_task_auto_wake,
         tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
@@ -524,7 +524,14 @@ fn finish_session(
         current_turn_id: TurnCtx::idle_current_turn_id(),
         live_root_policy,
         caller_taint,
-        event_correlation: None,
+        event_correlation: Some(AgentEventCorrelation {
+            root_session_id: executor_session_id.clone(),
+            parent_session_id: None,
+            session_id: executor_session_id,
+            agent_path: "/root".to_string(),
+            turn_id: None,
+            tool_call_id: None,
+        }),
     };
     let origins = wiring.subagent_origins.clone();
     let mut prepared = session::prepare_session(

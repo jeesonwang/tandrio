@@ -10,10 +10,10 @@ use clap::Parser;
 use protocol::{ConversationResponse, ProviderScope, ToolCall};
 use sampler::derive_provider_scope;
 use sampler::{scripted_handle, SamplingError, SamplingEvent, ScriptedResponse};
-use shell::{AgentHost, SamplerConfig, SessionWiring};
+use shell::{AgentHost, SamplerConfig, SessionEvent, SessionWiring};
 use tandrio::{
-    merge_stdin_prompt, run, run_headless, ApiBackend, AuthScheme, Cli, EnvSnapshot,
-    HeadlessPermission,
+    merge_stdin_prompt, run, run_headless, run_headless_with_event_observer, ApiBackend,
+    AuthScheme, Cli, EnvSnapshot, HeadlessPermission,
 };
 
 fn test_wiring() -> SessionWiring {
@@ -558,5 +558,75 @@ async fn headless_e2e_background_bash_with_auto_wake_disabled_and_clean_stdout()
         2,
         "only 2 submits (prompt -> tool, tool result -> text); auto_wake=false must not start follow-up wake turns"
     );
+}
+
+#[tokio::test]
+async fn headless_root_task_events_carry_correlation_and_root_cleanup_failure_exits_1() {
+    let (handle, _) = spawn_headless(
+        vec![
+            completed_with_calls(
+                "",
+                vec![tool_call(
+                    "c-bg-1",
+                    "bash",
+                    r#"{"command":"printf 'bg-corr-ok\n'","block_until_ms":0}"#,
+                )],
+            ),
+            completed_text("root clean text"),
+        ],
+        Arc::new(HeadlessPermission::new(true)),
+    )
+    .await;
+    let root_session_id = handle.session_id();
+    let release = Arc::new(tokio::sync::Notify::new());
+    release.notify_one();
+    handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+        started: Arc::new(tokio::sync::Notify::new()),
+        release,
+        fail_with: Some("root local teardown failed".into()),
+    }));
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut events = Vec::new();
+    let code = run_headless_with_event_observer(
+        handle,
+        "run bg".into(),
+        &mut stdout,
+        &mut stderr,
+        CancellationToken::new(),
+        |ev| events.push(ev.clone()),
+    )
+    .await;
+
+    let out = String::from_utf8_lossy(&stdout);
+    let err = String::from_utf8_lossy(&stderr);
+    assert_eq!(code, 1, "root cleanup failure must exit 1; stderr:\n{err}");
+    assert_eq!(out, "root clean text\n");
+    assert!(
+        err.contains("root local teardown failed"),
+        "stderr must report root cleanup error:\n{err}"
+    );
+
+    let started_corr = events
+        .iter()
+        .find_map(|ev| match ev {
+            SessionEvent::TaskStarted {
+                tool_call_id,
+                correlation,
+                ..
+            } if tool_call_id.as_deref() == Some("c-bg-1") => correlation.clone(),
+            _ => None,
+        })
+        .expect("expected TaskStarted with AgentEventCorrelation");
+    assert_eq!(started_corr.root_session_id, root_session_id);
+    assert_eq!(started_corr.parent_session_id, None);
+    assert_eq!(started_corr.session_id, root_session_id);
+    assert_eq!(started_corr.agent_path, "/root");
+    assert!(started_corr
+        .turn_id
+        .as_deref()
+        .is_some_and(|id| !id.is_empty()));
+    assert_eq!(started_corr.tool_call_id.as_deref(), Some("c-bg-1"));
 }
 

@@ -39,7 +39,7 @@ pub use config::{
     ProcessEndpointInputs, ProviderCatalog, ProviderDefinition, ResolvedModel, RunEditCards,
     ShowTimestamps, SkillsDisabledError, ThemePreference,
 };
-pub use headless::{merge_stdin_prompt, run_headless};
+pub use headless::{merge_stdin_prompt, run_headless, run_headless_with_event_observer};
 pub use input::{parse_input, split_continuation, InputPolicy, ParsedInput, SlashCommand};
 pub use permission_headless::HeadlessPermission;
 pub use permission_ui::{InteractivePermission, PermissionAsk};

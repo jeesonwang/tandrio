@@ -73,7 +73,6 @@ pub(crate) use overlay_build::{
 pub use overlay_build::{rewind_picks_from_items, rewind_preview};
 #[allow(unused_imports)]
 pub(crate) use runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime, StatusSnapshot};
-pub(crate) use session_ops::subagent_failure_target;
 #[cfg(test)]
 pub(crate) use session_ops::drop_agent_permission_asks;
 #[allow(unused_imports)]

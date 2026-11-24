@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, Write};
 
 use shell::{
@@ -5,6 +6,7 @@ use shell::{
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tools::{AgentStatus, TreeCleanupReport};
 use uuid::Uuid;
 
 pub async fn run_headless(
@@ -13,6 +15,17 @@ pub async fn run_headless(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     interrupt: CancellationToken,
+) -> i32 {
+    run_headless_with_event_observer(handle, prompt, stdout, stderr, interrupt, |_| {}).await
+}
+
+pub async fn run_headless_with_event_observer(
+    handle: SessionHandle,
+    prompt: String,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    interrupt: CancellationToken,
+    mut on_event: impl FnMut(&SessionEvent),
 ) -> i32 {
     let mut events = handle.subscribe().expect("subscribe once");
     let (reply_tx, mut reply_rx) = oneshot::channel();
@@ -27,6 +40,7 @@ pub async fn run_headless(
     let mut outcome = None;
     let mut latest_todo_generation = 0u64;
     let mut images_omitted_noted = false;
+    let mut last_subagent_status: HashMap<String, AgentStatus> = HashMap::new();
     let mut saw_turn_end = false;
     let mut cancel_ack = None::<oneshot::Receiver<Vec<RestoredQueueItem>>>;
     let mut sent_cancel = false;
@@ -57,11 +71,13 @@ pub async fn run_headless(
             }
             event = events.recv(), if !saw_turn_end => match event {
                 Some(event) => {
+                    on_event(&event);
                     if write_headless_event(
                         stderr,
                         &event,
                         &mut latest_todo_generation,
                         &mut images_omitted_noted,
+                        &mut last_subagent_status,
                     )
                     .unwrap_or(false)
                     {
@@ -104,40 +120,38 @@ pub async fn run_headless(
             1
         }
     };
-    // TurnEnded stops the live read. A child update can still be queued, or
-    // not sent yet, when the parent turn ends. Drain, then name every current
-    // snapshot so an error or interrupt still reports the child id.
+
+    // Single unified post-order tree shutdown (descendants + /root local cleanup).
+    let tree_result = handle.shutdown_tree_with_report().await;
+
+    // Drain any buffered events (including child transitions emitted during shutdown)
+    // and sync with final agent snapshots without duplicating already-emitted status lines.
     while let Ok(event) = events.try_recv() {
+        on_event(&event);
         let _ = write_headless_event(
             stderr,
             &event,
             &mut latest_todo_generation,
             &mut images_omitted_noted,
+            &mut last_subagent_status,
         );
     }
     if let Ok(rows) = handle.agent_snapshots().await {
         for row in rows {
-            if row.canonical_path != "/root" {
-                let _ = writeln!(stderr, "subagent {} {:?}", row.canonical_path, row.status);
-            }
+            let _ = write_subagent_status(
+                stderr,
+                &mut last_subagent_status,
+                &row.canonical_path,
+                row.status,
+            );
         }
     }
+
     let mut exit_code = code;
-    if let Err(err) = handle.shutdown_subagents().await {
-        let target = crate::session_ui::subagent_failure_target(&err);
-        let _ = writeln!(stderr, "subagent cleanup failed: {target}");
-        if exit_code == 0 {
-            exit_code = 1;
-        }
-    }
-    match handle.shutdown_with_report().await {
+    match tree_result {
         Ok(report) => {
-            if !report.cleanup_unconfirmed_task_ids.is_empty() {
-                let _ = writeln!(
-                    stderr,
-                    "background task cleanup unconfirmed: {}",
-                    report.cleanup_unconfirmed_task_ids.join(", ")
-                );
+            if !report.is_clean() {
+                write_tree_cleanup_diagnostics(stderr, &report);
                 if exit_code == 0 {
                     exit_code = 1;
                 }
@@ -153,11 +167,63 @@ pub async fn run_headless(
     exit_code
 }
 
+fn write_subagent_status(
+    stderr: &mut impl Write,
+    last_status: &mut HashMap<String, AgentStatus>,
+    canonical_path: &str,
+    status: AgentStatus,
+) -> io::Result<()> {
+    if canonical_path == "/root" {
+        return Ok(());
+    }
+    if last_status.get(canonical_path) == Some(&status) {
+        return Ok(());
+    }
+    last_status.insert(canonical_path.to_string(), status);
+    writeln!(stderr, "subagent {canonical_path} {status:?}")
+}
+
+fn write_tree_cleanup_diagnostics(stderr: &mut impl Write, report: &TreeCleanupReport) {
+    if !report.unconfirmed_agent_paths.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "subagent cleanup failed (unconfirmed): {}",
+            report.unconfirmed_agent_paths.join(", ")
+        );
+    }
+    if !report.cleanup_unconfirmed_task_ids.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "background task cleanup unconfirmed: {}",
+            report.cleanup_unconfirmed_task_ids.join(", ")
+        );
+    }
+    if !report.errors.is_empty() {
+        if report.unconfirmed_agent_paths.is_empty() {
+            let detail = report
+                .errors
+                .iter()
+                .map(|(path, err)| format!("{path}: {err}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = writeln!(stderr, "session shutdown failed: {detail}");
+        } else {
+            for (path, err) in &report.errors {
+                let _ = writeln!(stderr, "subagent cleanup error ({path}): {err}");
+            }
+        }
+    }
+    if report.timed_out {
+        let _ = writeln!(stderr, "session shutdown timed out");
+    }
+}
+
 fn write_headless_event(
     stderr: &mut impl Write,
     event: &SessionEvent,
     latest_todo_generation: &mut u64,
     images_omitted_noted: &mut bool,
+    last_subagent_status: &mut HashMap<String, AgentStatus>,
 ) -> io::Result<bool> {
     match event {
         SessionEvent::ToolStarted { name, summary, .. } => {
@@ -202,13 +268,12 @@ fn write_headless_event(
         }
         SessionEvent::TurnEnded { .. } => return Ok(true),
         SessionEvent::SubagentUpdated { snapshot } => {
-            if snapshot.canonical_path != "/root" {
-                writeln!(
-                    stderr,
-                    "subagent {} {:?}",
-                    snapshot.canonical_path, snapshot.status
-                )?;
-            }
+            write_subagent_status(
+                stderr,
+                last_subagent_status,
+                &snapshot.canonical_path,
+                snapshot.status,
+            )?;
         }
         SessionEvent::TaskStarted { .. }
         | SessionEvent::TaskCompleted { .. }
@@ -257,6 +322,7 @@ mod tests {
         let mut out = Vec::new();
         let mut generation = 0;
         let mut noted = false;
+        let mut subagent_status = HashMap::new();
         write_headless_event(
             &mut out,
             &SessionEvent::ToolStarted {
@@ -267,6 +333,7 @@ mod tests {
             },
             &mut generation,
             &mut noted,
+            &mut subagent_status,
         )
         .unwrap();
         write_headless_event(
@@ -278,6 +345,7 @@ mod tests {
             },
             &mut generation,
             &mut noted,
+            &mut subagent_status,
         )
         .unwrap();
         write_headless_event(
@@ -294,6 +362,7 @@ mod tests {
             },
             &mut generation,
             &mut noted,
+            &mut subagent_status,
         )
         .unwrap();
         assert_eq!(
@@ -319,6 +388,7 @@ mod tests {
             },
             &mut failed_generation,
             &mut noted,
+            &mut subagent_status,
         )
         .unwrap();
         let text = String::from_utf8(failed).unwrap();
@@ -331,6 +401,7 @@ mod tests {
         let mut out = Vec::new();
         let mut generation = 0;
         let mut noted = false;
+        let mut subagent_status = HashMap::new();
         write_headless_event(
             &mut out,
             &SessionEvent::TodosUpdated {
@@ -340,6 +411,7 @@ mod tests {
             },
             &mut generation,
             &mut noted,
+            &mut subagent_status,
         )
         .unwrap();
         write_headless_event(
@@ -351,11 +423,79 @@ mod tests {
             },
             &mut generation,
             &mut noted,
+            &mut subagent_status,
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("- [pending] b: new\n"));
         assert!(!text.contains("old"));
+    }
+
+    #[test]
+    fn headless_subagent_updated_deduplicates_identical_status_and_skips_root() {
+        let mut out = Vec::new();
+        let mut generation = 0;
+        let mut noted = false;
+        let mut last_status = HashMap::new();
+
+        let make_snap = |path: &str, status: AgentStatus| tools::AgentSnapshotV2 {
+            root_session_id: "root-1".into(),
+            session_id: format!("sid-{path}"),
+            parent_session_id: "root-1".into(),
+            canonical_path: path.to_string(),
+            task_name: path.rsplit('/').next().unwrap_or("root").to_string(),
+            role_name: "default".into(),
+            status,
+            resident: true,
+            resumable: true,
+            last_turn_id: None,
+            message: None,
+            result_truncated: false,
+            session_path: None,
+            reload_failure: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
+        };
+
+        for snap in [
+            make_snap("/root", AgentStatus::Running),
+            make_snap("/root/build", AgentStatus::Running),
+            make_snap("/root/build", AgentStatus::Running),
+            make_snap("/root/build", AgentStatus::Completed),
+        ] {
+            write_headless_event(
+                &mut out,
+                &SessionEvent::SubagentUpdated { snapshot: snap },
+                &mut generation,
+                &mut noted,
+                &mut last_status,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "subagent /root/build Running\nsubagent /root/build Completed\n"
+        );
+    }
+
+    #[test]
+    fn write_tree_cleanup_diagnostics_prints_paths_tasks_errors_and_timeout() {
+        let mut stderr = Vec::new();
+        let report = TreeCleanupReport {
+            unconfirmed_agent_paths: vec!["/root/build/recovery".into(), "/root".into()],
+            cleanup_unconfirmed_task_ids: vec!["bg-9".into()],
+            timed_out: true,
+            errors: vec![("/root/build/recovery".into(), "stop failed".into())],
+        };
+        write_tree_cleanup_diagnostics(&mut stderr, &report);
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(text.contains("/root/build/recovery"), "{text}");
+        assert!(text.contains("/root"), "{text}");
+        assert!(text.contains("bg-9"), "{text}");
+        assert!(text.contains("stop failed"), "{text}");
+        assert!(text.contains("timed out"), "{text}");
     }
 
     fn assert_no_rail(label: &str, text: &str) {
