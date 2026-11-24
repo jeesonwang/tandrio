@@ -193,14 +193,21 @@ fn take_reasoning(pending: &mut Vec<&str>) -> Option<String> {
 }
 
 fn encodes_chat_message(item: &ConversationItem) -> bool {
-    !matches!(
-        item,
+    match item {
+        ConversationItem::System(_)
+        | ConversationItem::User(_)
+        | ConversationItem::SystemReminder(_)
+        | ConversationItem::Assistant(_)
+        | ConversationItem::SubagentNotice(_)
+        | ConversationItem::BackgroundTaskNotice(_)
+        | ConversationItem::AgentMessage(_)
+        | ConversationItem::TurnAborted(_) => true,
         ConversationItem::ToolResult(_)
-            | ConversationItem::Reasoning(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::SessionMeta(_)
-            | ConversationItem::Route(_)
-    )
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::BackendToolCall(_)
+        | ConversationItem::SessionMeta(_)
+        | ConversationItem::Route(_) => false,
+    }
 }
 
 fn push_non_tool(
@@ -261,6 +268,18 @@ fn push_non_tool(
             messages.push(json!({
                 "role": "user",
                 "content": super::notice::background_task_notice_fragment(notice),
+            }));
+        }
+        ConversationItem::AgentMessage(msg) => {
+            messages.push(json!({
+                "role": "user",
+                "content": super::notice::agent_message_fragment(msg),
+            }));
+        }
+        ConversationItem::TurnAborted(aborted) => {
+            messages.push(json!({
+                "role": "user",
+                "content": super::notice::turn_aborted_fragment(aborted),
             }));
         }
         ConversationItem::ToolResult(_)

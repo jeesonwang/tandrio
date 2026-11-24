@@ -123,6 +123,22 @@ pub fn encode_messages_with_options(
                     "content": super::notice::background_task_notice_fragment(notice),
                 }));
             }
+            ConversationItem::AgentMessage(msg) => {
+                flush_assistant(&mut pending_assistant, &mut messages);
+                flush_tools(&mut pending_tool_results, &mut messages);
+                messages.push(json!({
+                    "role": "user",
+                    "content": super::notice::agent_message_fragment(msg),
+                }));
+            }
+            ConversationItem::TurnAborted(aborted) => {
+                flush_assistant(&mut pending_assistant, &mut messages);
+                flush_tools(&mut pending_tool_results, &mut messages);
+                messages.push(json!({
+                    "role": "user",
+                    "content": super::notice::turn_aborted_fragment(aborted),
+                }));
+            }
         }
     }
     flush_assistant(&mut pending_assistant, &mut messages);

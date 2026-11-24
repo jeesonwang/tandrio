@@ -153,6 +153,12 @@ impl TokenEstimateBuilder {
             ConversationItem::BackgroundTaskNotice(item) => {
                 self.add_text(&protocol::background_task_notice_fragment(item));
             }
+            ConversationItem::AgentMessage(item) => {
+                self.add_text(&protocol::agent_message_fragment(item));
+            }
+            ConversationItem::TurnAborted(item) => {
+                self.add_text(&protocol::turn_aborted_fragment(item));
+            }
         }
     }
 
@@ -411,5 +417,47 @@ mod tests {
                 minimum: 16,
             })
         );
+    }
+
+    #[test]
+    fn agent_message_budget_counts_fragment() {
+        let scope = protocol::ProviderScope::new(
+            protocol::ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        );
+        let agent_msg = protocol::AgentMessageItem {
+            notice_seq: 7,
+            message_id: "msg-1".into(),
+            sender_session_id: "sess-build".into(),
+            sender_path: "/root/build".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("turn-9".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "line1\nline2".into(),
+            truncated: false,
+        };
+        let aborted = protocol::TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        };
+        let expected_agent_fragment = protocol::agent_message_fragment(&agent_msg);
+        let expected_aborted_fragment = protocol::turn_aborted_fragment(&aborted);
+        let req = ConversationRequest::new(
+            scope,
+            vec![
+                ConversationItem::AgentMessage(agent_msg),
+                ConversationItem::TurnAborted(aborted),
+            ],
+            vec![],
+        );
+        let total_bytes = expected_agent_fragment.len() + expected_aborted_fragment.len();
+        let estimate = estimate_request_token_budget(&req);
+        assert_eq!(
+            estimate.input_tokens(),
+            (total_bytes as u64).saturating_add(3) / 4
+        );
+        assert!(estimate.conservative_input_tokens() >= estimate.input_tokens());
     }
 }

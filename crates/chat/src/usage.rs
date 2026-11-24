@@ -187,6 +187,12 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
                     .len()
                     .max(notice.summary.len());
             }
+            ConversationItem::AgentMessage(msg) => {
+                bytes += protocol::agent_message_fragment(msg).len();
+            }
+            ConversationItem::TurnAborted(aborted) => {
+                bytes += protocol::turn_aborted_fragment(aborted).len();
+            }
         }
     }
     bytes.div_ceil(4) as u64

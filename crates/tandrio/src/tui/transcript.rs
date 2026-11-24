@@ -869,7 +869,9 @@ impl TranscriptModel {
                 | ConversationItem::BackendToolCall(_)
                 | ConversationItem::ToolResult(_)
                 | ConversationItem::SessionMeta(_)
-                | ConversationItem::Route(_) => {}
+                | ConversationItem::Route(_)
+                | ConversationItem::AgentMessage(_)
+                | ConversationItem::TurnAborted(_) => {}
                 ConversationItem::BackgroundTaskNotice(notice) => {
                     let summary = if !notice.summary.trim().is_empty() {
                         notice.summary.trim().to_string()

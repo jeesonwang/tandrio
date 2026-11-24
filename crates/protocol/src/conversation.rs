@@ -33,6 +33,72 @@ pub enum ConversationItem {
     SubagentNotice(SubagentNoticeItem),
     #[serde(rename = "background_task_notice")]
     BackgroundTaskNotice(BackgroundTaskNoticeItem),
+    #[serde(rename = "agent_message")]
+    AgentMessage(AgentMessageItem),
+    #[serde(rename = "turn_aborted")]
+    TurnAborted(TurnAbortedItem),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageKind {
+    Message,
+    Followup,
+    TurnResult,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnStatus {
+    Completed,
+    Errored,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMessageItem {
+    pub notice_seq: u64,
+    pub message_id: String,
+    pub sender_session_id: String,
+    pub sender_path: String,
+    pub recipient_session_id: String,
+    pub recipient_path: String,
+    pub kind: AgentMessageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentTurnStatus>,
+    pub body: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Agent message fields before the recipient chat actor assigns `notice_seq`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMessageDraft {
+    pub message_id: String,
+    pub sender_session_id: String,
+    pub sender_path: String,
+    pub recipient_session_id: String,
+    pub recipient_path: String,
+    pub kind: AgentMessageKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentTurnStatus>,
+    pub body: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMessageReceipt {
+    pub notice_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TurnAbortedItem {
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -613,7 +679,8 @@ impl fmt::Display for ProviderStateError {
 pub mod notice;
 
 pub use notice::{
-    background_task_notice_fragment, normalize_subagent_notices, subagent_notice_fragment,
+    agent_message_fragment, background_task_notice_fragment, normalize_subagent_notices,
+    subagent_notice_fragment, turn_aborted_fragment,
 };
 
 pub(crate) fn prepared_image(
@@ -964,12 +1031,16 @@ impl ConversationItem {
         match self {
             Self::SubagentNotice(notice) => Some(notice.notice_seq),
             Self::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
+            Self::AgentMessage(msg) => Some(msg.notice_seq),
             _ => None,
         }
     }
 
     pub fn is_notice(&self) -> bool {
-        matches!(self, Self::SubagentNotice(_) | Self::BackgroundTaskNotice(_))
+        matches!(
+            self,
+            Self::SubagentNotice(_) | Self::BackgroundTaskNotice(_) | Self::AgentMessage(_)
+        )
     }
 }
 
