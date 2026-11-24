@@ -73,8 +73,12 @@ impl TuiView {
         self.branch_cache.refresh_requested()
     }
 
-    pub(crate) fn set_subagents(&mut self, rows: &[tools::SubagentSnapshot]) {
-        self.subagents = rows.to_vec();
+    pub(crate) fn set_subagents(&mut self, rows: &[tools::AgentSnapshotV2]) {
+        self.subagents = rows
+            .iter()
+            .filter(|row| row.canonical_path != "/root")
+            .cloned()
+            .collect();
         self.transcript.sync_subagent_rows(&self.subagents);
         self.reconcile_subagent_mirrors();
         self.sync_agents_row_count();
@@ -99,7 +103,7 @@ impl TuiView {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn subagent_rows(&self) -> &[tools::SubagentSnapshot] {
+    pub(crate) fn subagent_rows(&self) -> &[tools::AgentSnapshotV2] {
         &self.subagents
     }
 
@@ -118,18 +122,11 @@ impl TuiView {
             None => return,
         };
         let agent_id = match self.subagents.get(selected) {
-            Some(snap) => snap.agent_id.clone(),
+            Some(snap) => snap.canonical_path.clone(),
             None => return,
         };
         self.overlays.agents = None;
         self.subagent_open_request = Some(agent_id);
-    }
-
-    pub(crate) fn sync_subagent_notices(&mut self, items: &[protocol::ConversationItem]) {
-        self.transcript
-            .sync_subagent_notices(items, &self.subagents);
-        self.note_new_output();
-        self.dirty = true;
     }
 
     fn live_subagent_rail_clock(&self) -> bool {
@@ -138,7 +135,7 @@ impl TuiView {
             && self.subagents.iter().any(|snap| {
                 matches!(
                     snap.status,
-                    tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+                    tools::AgentStatus::PendingInit | tools::AgentStatus::Running
                 )
             })
     }
@@ -162,10 +159,13 @@ impl TuiView {
     }
 }
 
-fn upsert_subagent(rows: &mut Vec<tools::SubagentSnapshot>, snapshot: tools::SubagentSnapshot) {
+fn upsert_subagent(rows: &mut Vec<tools::AgentSnapshotV2>, snapshot: tools::AgentSnapshotV2) {
+    if snapshot.canonical_path == "/root" {
+        return;
+    }
     if let Some(slot) = rows
         .iter_mut()
-        .find(|row| row.agent_id == snapshot.agent_id)
+        .find(|row| row.canonical_path == snapshot.canonical_path)
     {
         *slot = snapshot;
     } else {
@@ -196,8 +196,8 @@ impl SessionView for TuiView {
 
     fn apply_event(&mut self, event: &SessionEvent) {
         // The wrapper is the child stream. Keep it off the parent transcript.
-        if let SessionEvent::SubagentTranscript { agent_id, event } = event {
-            self.note_subagent_transcript(agent_id, event);
+        if let SessionEvent::SubagentTranscript { correlation, event } = event {
+            self.note_subagent_transcript(&correlation.agent_path, event);
             return;
         }
         if let SessionEvent::Notice { text } = event {
@@ -219,8 +219,10 @@ impl SessionView for TuiView {
             }
         }
         if let SessionEvent::SubagentUpdated { snapshot } = event {
-            upsert_subagent(&mut self.subagents, snapshot.clone());
-            self.note_subagent_unloaded(snapshot);
+            if snapshot.canonical_path != "/root" {
+                upsert_subagent(&mut self.subagents, snapshot.clone());
+                self.note_subagent_unloaded(snapshot);
+            }
         }
         if let SessionEvent::ForegroundBashSpawned { call_id } = event {
             self.foreground_bash_spawned(call_id);
@@ -302,13 +304,19 @@ impl SessionView for TuiView {
         self.overlays.rename = None;
         self.overlays.yield_queue();
         permission_overlay::clear_state(self);
+        let source_agent = preview
+            .source_agent_path
+            .as_ref()
+            .or(preview.source_session_id.as_ref())
+            .or(preview.source_agent_id.as_ref())
+            .cloned();
         // A child preview shares call ids with the parent transcript. Its tool
         // row lives on the child mirror; completion never reaches this scrollback.
-        if preview.source_agent_id.is_none() {
+        if source_agent.is_none() {
             self.transcript.set_permission_preview(name, preview);
         }
         let mut state = PermissionCardState::new(name, &preview.summary);
-        state.source_agent_id = preview.source_agent_id.clone();
+        state.source_agent_id = source_agent.clone();
         state.command = match &preview.display {
             Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
             Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {
@@ -327,7 +335,7 @@ impl SessionView for TuiView {
         self.note_new_output();
         // A child ask stays on screen after the parent turn ends. It must not
         // light the parent status line while the session is idle.
-        if preview.source_agent_id.is_none() {
+        if source_agent.is_none() {
             self.turn_status
                 .set_permission_waiting(true, Instant::now());
         }
@@ -490,7 +498,7 @@ impl SessionView for TuiView {
         TuiView::clear_todos(self);
     }
 
-    fn set_subagents(&mut self, snapshots: &[tools::SubagentSnapshot]) {
+    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshotV2]) {
         TuiView::set_subagents(self, snapshots);
     }
 
@@ -514,12 +522,8 @@ impl SessionView for TuiView {
         !self.running.is_empty()
     }
 
-    fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::SubagentControl>>) {
+    fn bind_subagent_reader(&mut self, reader: Option<Arc<dyn tools::AgentControl>>) {
         self.subagent_reader = reader;
-    }
-
-    fn sync_subagent_notices(&mut self, items: &[ConversationItem]) {
-        TuiView::sync_subagent_notices(self, items);
     }
 
     fn replace_items(&mut self, items: &[ConversationItem]) {

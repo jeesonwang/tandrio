@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use tools::{SubagentSnapshot, SubagentStatus};
+use tools::{AgentSnapshotV2, AgentStatus};
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
@@ -64,7 +64,7 @@ pub(crate) fn reload_reason_label(code: &str) -> String {
     }
 }
 
-pub(crate) fn render_lines(snaps: &[SubagentSnapshot], width: usize) -> Vec<String> {
+pub(crate) fn render_lines(snaps: &[AgentSnapshotV2], width: usize) -> Vec<String> {
     render_rows(snaps, width)
         .into_iter()
         .map(|line| {
@@ -76,7 +76,7 @@ pub(crate) fn render_lines(snaps: &[SubagentSnapshot], width: usize) -> Vec<Stri
         .collect()
 }
 
-pub(crate) fn render_rows(snaps: &[SubagentSnapshot], width: usize) -> Vec<Line<'static>> {
+pub(crate) fn render_rows(snaps: &[AgentSnapshotV2], width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
@@ -86,7 +86,7 @@ pub(crate) fn render_rows(snaps: &[SubagentSnapshot], width: usize) -> Vec<Line<
     snaps.iter().map(|snap| paint_row(snap, width)).collect()
 }
 
-fn paint_row(snap: &SubagentSnapshot, width: usize) -> Line<'static> {
+fn paint_row(snap: &AgentSnapshotV2, width: usize) -> Line<'static> {
     let status = status_word(snap.status);
     let status_cols = UnicodeWidthStr::width(status);
     let status_style = Style::default().fg(rgb(status_color(snap.status)));
@@ -114,7 +114,7 @@ fn plain_line(text: &str) -> Line<'static> {
     Line::from(Span::styled(text.to_string(), Style::default().fg(rgb(FG))))
 }
 
-fn row_rest(snap: &SubagentSnapshot) -> String {
+fn row_rest(snap: &AgentSnapshotV2) -> String {
     let mut parts = Vec::new();
     if let Some(quote) = task_quote(snap.task_line.as_deref()) {
         parts.push(quote);
@@ -136,7 +136,7 @@ fn task_quote(task_line: Option<&str>) -> Option<String> {
 }
 
 // One tail: the latest activity, else the stable reload label, else resident.
-fn row_tail(snap: &SubagentSnapshot) -> Option<String> {
+fn row_tail(snap: &AgentSnapshotV2) -> Option<String> {
     if let Some(activity) = activity_tail(snap) {
         return Some(activity);
     }
@@ -150,7 +150,7 @@ fn row_tail(snap: &SubagentSnapshot) -> Option<String> {
     }
 }
 
-fn activity_tail(snap: &SubagentSnapshot) -> Option<String> {
+fn activity_tail(snap: &AgentSnapshotV2) -> Option<String> {
     let name = snap
         .activity_name
         .as_deref()
@@ -169,22 +169,22 @@ fn first_summary_line(summary: &str) -> &str {
     summary.lines().next().unwrap_or("").trim()
 }
 
-fn status_word(status: SubagentStatus) -> &'static str {
+fn status_word(status: AgentStatus) -> &'static str {
     match status {
-        SubagentStatus::Pending | SubagentStatus::Running => "running",
-        SubagentStatus::Completed => "completed",
-        SubagentStatus::Failed => "failed",
-        SubagentStatus::Cancelled => "cancelled",
-        SubagentStatus::Interrupted => "interrupted",
+        AgentStatus::PendingInit | AgentStatus::Running => "running",
+        AgentStatus::Completed => "completed",
+        AgentStatus::Errored => "failed",
+        AgentStatus::Shutdown => "shutdown",
+        AgentStatus::Interrupted => "interrupted",
     }
 }
 
-fn status_color(status: SubagentStatus) -> (u8, u8, u8) {
+fn status_color(status: AgentStatus) -> (u8, u8, u8) {
     match status {
-        SubagentStatus::Pending | SubagentStatus::Running => RUNNING,
-        SubagentStatus::Completed => ACCENT_SUCCESS,
-        SubagentStatus::Failed | SubagentStatus::Cancelled => FAILED,
-        SubagentStatus::Interrupted => DIM,
+        AgentStatus::PendingInit | AgentStatus::Running => RUNNING,
+        AgentStatus::Completed => ACCENT_SUCCESS,
+        AgentStatus::Errored | AgentStatus::Shutdown => FAILED,
+        AgentStatus::Interrupted => DIM,
     }
 }
 

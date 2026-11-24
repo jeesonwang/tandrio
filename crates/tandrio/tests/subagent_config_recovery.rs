@@ -12,15 +12,17 @@ use protocol::{ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::session::SubagentTaintTestHold;
 use shell::{
-    AgentHost, PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
-    PersistedSessionPolicy, ReloadConfigError, SessionCommand, SessionHandle, SessionWiring,
-    SubagentRecord, SubagentStore,
+    AgentHost, AgentRecordV2, PersistedAgentDefinition, PersistedChildConfig,
+    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, SessionCommand,
+    SessionHandle, SessionWiring, SubagentStore, AGENT_RECORD_V2_VERSION,
 };
 use tandrio::{load_config_from_path, session_wiring_from_app_config, Cli, EnvSnapshot};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tools::{AtomicPermission, SubagentDelivery, SubagentError, SubagentSnapshot, SubagentStatus};
+use tools::{
+    AgentMessageMode, AgentSnapshotV2, AgentStatus, AtomicPermission, ForkTurns, SubagentError,
+};
 
 const PROVIDER: &str = r#"
 providers = [
@@ -143,25 +145,38 @@ fn seed_completed_record(
     let parent_path = cwd.join("parent.jsonl");
     std::fs::write(&parent_path, "").unwrap();
     let store = SubagentStore::open(&parent_path).unwrap();
-    let agent_id = "abcde12345";
-    let child_path = store.directory().join(format!("{agent_id}.jsonl"));
+    let session_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    let task_name = "abcde";
+    let canonical_path = "/root/abcde";
+    let role_name = shell::default_child_role().name;
+    let child_path = store.directory().join(format!("{session_id}.jsonl"));
     std::fs::write(&child_path, "").unwrap();
-    let record = SubagentRecord {
-        version: 1,
+    let record = AgentRecordV2 {
+        version: AGENT_RECORD_V2_VERSION,
+        root_session_id: "parent".into(),
+        session_id: session_id.into(),
         parent_session_id: "parent".into(),
-        depth: 1,
-        created_at: "2026-10-08T00:00:00Z".into(),
-        updated_at: "2026-10-08T00:00:00Z".into(),
-        resident: false,
-        reloadable: true,
-        creation_config: saved,
+        canonical_path: canonical_path.into(),
+        task_name: task_name.into(),
+        role_name: role_name.clone(),
+        fork_turns: ForkTurns::None,
+        last_turn_id: None,
+        turn_effects: Vec::new(),
+        status: AgentStatus::Completed,
+        resumable: true,
         reload_failure: None,
-        snapshot: SubagentSnapshot {
-            agent_id: agent_id.into(),
-            submission_id: None,
-            status: SubagentStatus::Completed,
+        creation_config: saved,
+        snapshot: AgentSnapshotV2 {
+            root_session_id: "parent".into(),
+            session_id: session_id.into(),
+            parent_session_id: "parent".into(),
+            canonical_path: canonical_path.into(),
+            task_name: task_name.into(),
+            role_name,
+            status: AgentStatus::Completed,
             resident: false,
-            reloadable: true,
+            resumable: true,
+            last_turn_id: None,
             message: None,
             result_truncated: false,
             session_path: Some(child_path.display().to_string()),
@@ -170,12 +185,14 @@ fn seed_completed_record(
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
-            follow_up: None,
         },
+        created_at: "2026-10-08T00:00:00Z".into(),
+        updated_at: "2026-10-08T00:00:00Z".into(),
+        last_used_seq: 0,
     };
-    let meta_path = store.directory().join(format!("{agent_id}.meta.json"));
+    let meta_path = store.directory().join(format!("{session_id}.meta.json"));
     std::fs::write(&meta_path, serde_json::to_vec(&record).unwrap()).unwrap();
-    (parent_path, meta_path, agent_id)
+    (parent_path, meta_path, canonical_path)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -342,7 +359,7 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
         let tmp = tempfile::tempdir().unwrap();
         let (wiring, _) = mcp_fixture(tmp.path(), http, true);
         let saved = disk_snapshot(&wiring, tmp.path());
-        let (parent_path, meta_path, agent_id) = seed_completed_record(tmp.path(), saved);
+        let (parent_path, meta_path, agent_path) = seed_completed_record(tmp.path(), saved);
         // Only the saved child has the failing MCP dependency; the real parent
         // remains usable and cannot accidentally connect to this fixture's server.
         let (handle, probe) = root(
@@ -359,21 +376,33 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
             .unwrap()
             .unwrap()
             .unwrap();
-        let control = handle.subagent_control().unwrap();
-        let mut resident_ids = Vec::new();
-        for _ in 0..4 {
+        let control = handle.agent_control().unwrap();
+        let mut resident_paths = Vec::new();
+        for idx in 0..4 {
             let created = control
-                .spawn("finish promptly".into(), &CancellationToken::new())
+                .spawn_agent(
+                    &format!("healthy_{idx}"),
+                    "finish promptly".into(),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    None,
+                    &format!("spawn-{idx}"),
+                    &CancellationToken::new(),
+                )
                 .await
                 .unwrap();
-            resident_ids.push(created.agent_id);
+            resident_paths.push(created.task_name);
         }
         timeout(Duration::from_secs(5), async {
             loop {
-                let snapshots = handle.subagents().await.unwrap();
-                if resident_ids.iter().all(|id| {
+                let snapshots = handle.agent_snapshots().await.unwrap();
+                if resident_paths.iter().all(|path| {
                     snapshots.iter().any(|s| {
-                        &s.agent_id == id && s.status == SubagentStatus::Completed && s.resident
+                        &s.canonical_path == path
+                            && s.status == AgentStatus::Completed
+                            && s.resident
                     })
                 }) {
                     break;
@@ -413,7 +442,7 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
         .await
         .expect("second parent turn must reach the sampler after automatic taint");
         let before_taints = handle.open_checkpoint_taints().unwrap();
-        let before_snapshots = handle.subagents().await.unwrap();
+        let before_snapshots = handle.agent_snapshots().await.unwrap();
         let mark_started = Arc::new(Notify::new());
         let mark_release = Arc::new(Notify::new());
         mark_release.notify_one();
@@ -423,21 +452,23 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
         }));
         let result = timeout(
             Duration::from_secs(5),
-            control.send_message(
-                agent_id,
+            control.send_agent_message(
+                agent_path,
                 "continued task".into(),
-                SubagentDelivery::Steer,
+                AgentMessageMode::Steer,
+                None,
+                "send-1",
                 &CancellationToken::new(),
             ),
         )
         .await
         .unwrap();
         let after_taints = handle.open_checkpoint_taints().unwrap();
-        let after_snapshots = handle.subagents().await.unwrap();
+        let after_snapshots = handle.agent_snapshots().await.unwrap();
         let issued_mark = timeout(Duration::ZERO, mark_started.notified())
             .await
             .is_ok();
-        let normalized: SubagentRecord =
+        let normalized: AgentRecordV2 =
             serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         timeout(Duration::from_secs(5), handle.shutdown())
             .await
@@ -460,17 +491,17 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
             "rejected append must not accept a submission or change residency"
         );
         assert!(
-            resident_ids.iter().all(|id| after_snapshots
+            resident_paths.iter().all(|path| after_snapshots
                 .iter()
-                .any(|s| &s.agent_id == id && s.resident)),
+                .any(|s| &s.canonical_path == path && s.resident)),
             "credential preflight must not unload any of the four resident children"
         );
         assert!(
             !before_snapshots
                 .iter()
-                .find(|s| s.agent_id == agent_id)
+                .find(|s| s.canonical_path == agent_path)
                 .unwrap()
-                .reloadable
+                .resumable
         );
         assert_eq!(
             normalized.reload_failure,
@@ -495,35 +526,37 @@ fn mcp_reload_environment_probe() {
     runtime.block_on(async {
         let wiring = load_wiring(&path, cwd);
         let saved = disk_snapshot(&wiring, cwd);
-        let (parent_path, meta_path, agent_id) = seed_completed_record(cwd, saved);
+        let (parent_path, meta_path, agent_path) = seed_completed_record(cwd, saved);
         let (handle, probe) =
             root(wiring.with_mcp_servers(BTreeMap::new()), cwd, parent_path).await;
         let first = handle
             .submit_prompt("prepare resident children".into())
             .unwrap();
         first.accepted.await.unwrap().unwrap();
-        let control = handle.subagent_control().unwrap();
+        let control = handle.agent_control().unwrap();
         assert!(handle
-            .subagents()
+            .agent_snapshots()
             .await
             .unwrap()
             .iter()
-            .any(|s| { s.agent_id == agent_id && s.reloadable && !s.resident }));
+            .any(|s| { s.canonical_path == agent_path && s.resumable && !s.resident }));
         if warm {
             control
-                .send_message(
-                    agent_id,
+                .send_agent_message(
+                    agent_path,
                     "load once with the valid environment".into(),
-                    SubagentDelivery::Steer,
+                    AgentMessageMode::Steer,
+                    None,
+                    "send-warm",
                     &CancellationToken::new(),
                 )
                 .await
                 .unwrap();
             timeout(Duration::from_secs(5), async {
                 loop {
-                    if handle.subagents().await.unwrap().iter().any(|s| {
-                        s.agent_id == agent_id
-                            && s.status == SubagentStatus::Completed
+                    if handle.agent_snapshots().await.unwrap().iter().any(|s| {
+                        s.canonical_path == agent_path
+                            && s.status == AgentStatus::Completed
                             && s.resident
                     }) {
                         break;
@@ -534,19 +567,31 @@ fn mcp_reload_environment_probe() {
             .await
             .expect("target must complete its first actual reload");
         }
-        let mut resident_ids = Vec::new();
-        for _ in 0..4 {
+        let mut resident_paths = Vec::new();
+        for idx in 0..4 {
             let child = control
-                .spawn("finish promptly".into(), &CancellationToken::new())
+                .spawn_agent(
+                    &format!("healthy_{idx}"),
+                    "finish promptly".into(),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    None,
+                    &format!("spawn-{idx}"),
+                    &CancellationToken::new(),
+                )
                 .await
                 .unwrap();
-            resident_ids.push(child.agent_id);
+            resident_paths.push(child.task_name);
             timeout(Duration::from_secs(5), async {
                 loop {
-                    let snapshots = handle.subagents().await.unwrap();
-                    if resident_ids.iter().all(|id| {
+                    let snapshots = handle.agent_snapshots().await.unwrap();
+                    if resident_paths.iter().all(|path| {
                         snapshots.iter().any(|s| {
-                            &s.agent_id == id && s.status == SubagentStatus::Completed && s.resident
+                            &s.canonical_path == path
+                                && s.status == AgentStatus::Completed
+                                && s.resident
                         })
                     }) {
                         break;
@@ -558,15 +603,15 @@ fn mcp_reload_environment_probe() {
             .expect("healthy children must complete before the next eviction");
         }
         let detached = handle
-            .subagents()
+            .agent_snapshots()
             .await
             .unwrap()
             .into_iter()
-            .find(|s| s.agent_id == agent_id)
+            .find(|s| s.canonical_path == agent_path)
             .unwrap();
-        assert!(!detached.resident && detached.reloadable);
+        assert!(!detached.resident && detached.resumable);
         assert_eq!(
-            detached.submission_id.is_some(),
+            detached.last_turn_id.is_some(),
             warm,
             "warm target must have actually accepted a prior submission"
         );
@@ -590,7 +635,7 @@ fn mcp_reload_environment_probe() {
         .await
         .expect("second parent turn must reach the sampler");
         let before_taints = handle.open_checkpoint_taints().unwrap();
-        let before_snapshots = handle.subagents().await.unwrap();
+        let before_snapshots = handle.agent_snapshots().await.unwrap();
         let mark_started = Arc::new(Notify::new());
         let mark_release = Arc::new(Notify::new());
         mark_release.notify_one();
@@ -603,21 +648,23 @@ fn mcp_reload_environment_probe() {
         std::env::remove_var(&key);
         let result = timeout(
             Duration::from_secs(5),
-            control.send_message(
-                agent_id,
+            control.send_agent_message(
+                agent_path,
                 "must be rejected before reserving a resident slot".into(),
-                SubagentDelivery::Steer,
+                AgentMessageMode::Steer,
+                None,
+                "send-reject",
                 &CancellationToken::new(),
             ),
         )
         .await
         .unwrap();
         let after_taints = handle.open_checkpoint_taints().unwrap();
-        let after_snapshots = handle.subagents().await.unwrap();
+        let after_snapshots = handle.agent_snapshots().await.unwrap();
         let issued_mark = timeout(Duration::ZERO, mark_started.notified())
             .await
             .is_ok();
-        let normalized: SubagentRecord =
+        let normalized: AgentRecordV2 =
             serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         timeout(Duration::from_secs(5), handle.shutdown())
             .await
@@ -632,19 +679,19 @@ fn mcp_reload_environment_probe() {
             "warm={warm}: rejected send must not request a taint mark"
         );
         assert_eq!(after_taints, before_taints);
-        for id in &resident_ids {
+        for path in &resident_paths {
             assert_eq!(
-                after_snapshots.iter().find(|s| &s.agent_id == id),
-                before_snapshots.iter().find(|s| &s.agent_id == id),
+                after_snapshots.iter().find(|s| &s.canonical_path == path),
+                before_snapshots.iter().find(|s| &s.canonical_path == path),
                 "warm={warm}: no healthy resident may be unloaded before credential rejection",
             );
         }
         let target = after_snapshots
             .iter()
-            .find(|s| s.agent_id == agent_id)
+            .find(|s| s.canonical_path == agent_path)
             .unwrap();
-        assert_eq!(target.submission_id, detached.submission_id);
-        assert!(!target.resident && !target.reloadable);
+        assert_eq!(target.last_turn_id, detached.last_turn_id);
+        assert!(!target.resident && !target.resumable);
         assert_eq!(
             normalized.reload_failure,
             Some(ReloadConfigError::CredentialMissing)

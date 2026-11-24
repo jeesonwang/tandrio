@@ -115,9 +115,11 @@ pub async fn run_headless(
             &mut images_omitted_noted,
         );
     }
-    if let Ok(rows) = handle.subagents().await {
+    if let Ok(rows) = handle.agent_snapshots().await {
         for row in rows {
-            let _ = writeln!(stderr, "subagent {} {:?}", row.agent_id, row.status);
+            if row.canonical_path != "/root" {
+                let _ = writeln!(stderr, "subagent {} {:?}", row.canonical_path, row.status);
+            }
         }
     }
     let mut exit_code = code;
@@ -200,11 +202,13 @@ fn write_headless_event(
         }
         SessionEvent::TurnEnded { .. } => return Ok(true),
         SessionEvent::SubagentUpdated { snapshot } => {
-            writeln!(
-                stderr,
-                "subagent {} {:?}",
-                snapshot.agent_id, snapshot.status
-            )?;
+            if snapshot.canonical_path != "/root" {
+                writeln!(
+                    stderr,
+                    "subagent {} {:?}",
+                    snapshot.canonical_path, snapshot.status
+                )?;
+            }
         }
         SessionEvent::TaskStarted { .. }
         | SessionEvent::TaskCompleted { .. }

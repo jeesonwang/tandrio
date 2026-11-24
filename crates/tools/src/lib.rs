@@ -84,9 +84,7 @@ pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog,
 pub use subagents::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
     AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
-    InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool, SubagentControl,
-    SubagentDelivery, SubagentError, SubagentInterruptResult, SubagentListResult, SubagentListRow,
-    SubagentSnapshot, SubagentSpawnResult, SubagentStatus, SubagentUpdate, SubagentWaitResult,
+    InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool, SubagentError,
     ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds, V2_AGENT_COORDINATION_TOOLS,
 };
 pub use task_logs::{

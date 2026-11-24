@@ -68,8 +68,7 @@ pub fn is_compactable(items: &[ConversationItem]) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
-        ConversationItem::SubagentNotice(_)
-        | ConversationItem::BackgroundTaskNotice(_)
+        ConversationItem::BackgroundTaskNotice(_)
         | ConversationItem::AgentMessage(_) => anchor.is_some_and(|index| i < index),
         ConversationItem::TurnAborted(_) => true,
         ConversationItem::System(_)
@@ -128,7 +127,6 @@ fn is_keepable_tail_item(item: &ConversationItem) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_)
-        | ConversationItem::SubagentNotice(_)
         | ConversationItem::BackgroundTaskNotice(_)
         | ConversationItem::AgentMessage(_)
         | ConversationItem::TurnAborted(_) => true,
@@ -1446,13 +1444,18 @@ mod tests {
             }],
         );
         let tool = ConversationItem::tool_result("cut", "kept-output");
-        let notice = ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
+        let notice = ConversationItem::AgentMessage(protocol::AgentMessageItem {
             notice_seq: 1,
-            agent_id: "agent".into(),
-            status: protocol::SubagentNoticeStatus::Completed,
-            submission_id: "sub".into(),
-            message: "still here".into(),
-            result_truncated: false,
+            message_id: "msg-cut".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("sub".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "still here".into(),
+            truncated: false,
         });
         let notice_tokens = estimate_items_tokens(std::slice::from_ref(&notice));
         let tool_tokens = estimate_items_tokens(std::slice::from_ref(&tool));
@@ -1840,13 +1843,18 @@ mod tests {
             remaining_pending: 0,
             summary: "summary".into(),
         });
-        let subagent_item = ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
+        let subagent_item = ConversationItem::AgentMessage(protocol::AgentMessageItem {
             notice_seq: 2,
-            agent_id: "a1".into(),
-            status: protocol::SubagentNoticeStatus::Completed,
-            submission_id: "s1".into(),
-            message: "subagent msg".into(),
-            result_truncated: false,
+            message_id: "msg-a1".into(),
+            sender_session_id: "sess-a1".into(),
+            sender_path: "/root/a1".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("s1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "subagent msg".into(),
+            truncated: false,
         });
 
         // 1. is_compactable: before last user is compactable, at tail is not
@@ -1864,11 +1872,11 @@ mod tests {
         ];
         assert!(!is_compactable(&items_at_tail));
 
-        // 2. is_keepable_tail_item: BackgroundTaskNotice and SubagentNotice are both keepable
+        // 2. is_keepable_tail_item: BackgroundTaskNotice and AgentMessage are both keepable
         assert!(is_keepable_tail_item(&bg_item));
         assert!(is_keepable_tail_item(&subagent_item));
 
-        // 3. skip_rewind_history_item: neither BackgroundTaskNotice nor SubagentNotice is skipped
+        // 3. skip_rewind_history_item: neither BackgroundTaskNotice nor AgentMessage is skipped
         assert!(!skip_rewind_history_item(&bg_item));
         assert!(!skip_rewind_history_item(&subagent_item));
 

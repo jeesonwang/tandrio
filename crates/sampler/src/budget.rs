@@ -149,7 +149,6 @@ impl TokenEstimateBuilder {
                 self.add_text(item.raw.as_json_str());
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
-            ConversationItem::SubagentNotice(item) => self.add_text(&item.message),
             ConversationItem::BackgroundTaskNotice(item) => {
                 self.add_text(&protocol::background_task_notice_fragment(item));
             }
@@ -246,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn subagent_notice_counts_in_budget() {
+    fn agent_message_counts_in_budget() {
         let scope = protocol::ProviderScope::new(
             protocol::ApiBackend::ChatCompletions,
             "test",
@@ -254,25 +253,29 @@ mod tests {
         );
         let base =
             ConversationRequest::new(scope.clone(), vec![ConversationItem::user("hi")], vec![]);
-        let message = "n".repeat(40);
+        let agent_msg = protocol::AgentMessageItem {
+            notice_seq: 1,
+            message_id: "msg-1".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("turn-1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "n".repeat(40),
+            truncated: false,
+        };
+        let expected_agent_fragment = protocol::agent_message_fragment(&agent_msg);
         let with_notice = ConversationRequest::new(
             scope.clone(),
-            vec![
-                ConversationItem::user("hi"),
-                ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
-                    notice_seq: 1,
-                    agent_id: "agent".into(),
-                    status: protocol::SubagentNoticeStatus::Completed,
-                    submission_id: "sub".into(),
-                    message: message.clone(),
-                    result_truncated: false,
-                }),
-            ],
+            vec![ConversationItem::AgentMessage(agent_msg)],
             vec![],
         );
-        let delta = estimate_request_token_budget(&with_notice).input_tokens()
-            - estimate_request_token_budget(&base).input_tokens();
-        assert_eq!(delta, (message.len() as u64).saturating_add(3) / 4);
+        assert_eq!(
+            estimate_request_token_budget(&with_notice).input_tokens(),
+            (expected_agent_fragment.len() as u64).saturating_add(3) / 4
+        );
 
         let bg_item = protocol::BackgroundTaskNoticeItem {
             notice_seq: 1,

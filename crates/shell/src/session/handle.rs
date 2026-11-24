@@ -12,18 +12,16 @@ use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot, watch};
 use tools::{
     AgentControl, AgentSnapshotV2, FileOpLock, KillOutcome, PermissionHandle, SessionPolicy,
-    SubagentControl, SubagentError, SubagentSnapshot, TaskLogPage, TaskRecordSnapshot, ToolBridge,
-    TreeCleanupReport,
+    SubagentError, TaskLogPage, TaskRecordSnapshot, ToolBridge, TreeCleanupReport,
 };
 
 use protocol::ThinkingLevel;
 
 use super::{
-    ExtensionOps, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, InjectTestPause, NoticeBoard,
-    NoticePublishHold, ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold,
-    RouteCatalogOrigins, RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender,
-    SessionHub, ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError,
-    TurnOutcome,
+    ExtensionOps, ExtensionSnapshot, FollowUpRoute, ForkSnapshot, InjectTestPause,
+    ParentInputWatch, RewindRecheckHold, RewindState, RewindTestHold, RouteCatalogOrigins,
+    RouteSnapshot, SessionCommand, SessionEventReceiver, SessionEventSender, SessionHub,
+    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, SubscribeError, TurnOutcome,
 };
 use crate::subagents::{AgentTreeManager, ChildSessionConfig};
 
@@ -39,7 +37,6 @@ enum CleanupMode {
 
 #[derive(Default)]
 struct CleanupTarget {
-    bridge: Option<Arc<ToolBridge>>,
     chat: Option<ChatStateHandle>,
     changes: Option<Arc<super::ChangesLedger>>,
     hub: Option<SessionHub>,
@@ -112,13 +109,6 @@ impl TreeCleanupCoordinator {
             .unwrap_or_else(|p| p.into_inner())
             .manager
             .clone()
-    }
-
-    fn set_bridge(&self, bridge: Arc<ToolBridge>) {
-        self.target
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .bridge = Some(bridge);
     }
 
     fn set_chat(&self, chat: ChatStateHandle) {
@@ -404,18 +394,12 @@ impl TreeCleanupCoordinator {
     }
 
     pub async fn shutdown_subagents(self: &Arc<Self>) -> Result<(), SubagentError> {
-        let (has_manager, v1_control) = {
+        let has_manager = {
             let t = self.target.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                t.manager.is_some(),
-                t.bridge.as_ref().and_then(|b| b.subagent_control()),
-            )
+            t.manager.is_some()
         };
         if !has_manager {
-            return match v1_control {
-                Some(control) => control.shutdown().await,
-                None => Ok(()),
-            };
+            return Ok(());
         }
         let timeout = self.cleanup_timeout();
         let deadline = tokio::time::Instant::now() + timeout;
@@ -644,6 +628,7 @@ pub(crate) struct SessionRef {
     session_path: PathBuf,
     bridge: Option<Arc<ToolBridge>>,
     chat: Option<ChatStateHandle>,
+    events: Option<super::WeakSessionEventSender>,
     hub: SessionHub,
     receipt_timeout: Duration,
     live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
@@ -661,6 +646,10 @@ impl SessionRef {
 
     pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
         self.cmd_tx.clone()
+    }
+
+    pub(crate) fn event_sender(&self) -> Option<super::WeakSessionEventSender> {
+        self.events.clone()
     }
 
     #[cfg(test)]
@@ -976,6 +965,13 @@ impl SessionHandle {
         self.rewind.clone()
     }
 
+    #[doc(hidden)]
+    pub fn begin_idle_checkpoint_for_test(&self, prompt_index: u64) {
+        if let Some(rewind) = &self.rewind {
+            rewind.begin_prompt(prompt_index);
+        }
+    }
+
     pub(crate) fn with_live_route(mut self, live_route: Option<Arc<Mutex<RouteSnapshot>>>) -> Self {
         self.live_route = live_route;
         self
@@ -1054,38 +1050,12 @@ impl SessionHandle {
         self.hub.clone()
     }
 
-    pub(crate) fn notice_board(&self) -> Arc<NoticeBoard> {
-        Arc::clone(&self.hub.notices)
-    }
-
-    pub(crate) fn parent_input(&self) -> Arc<ParentInputWatch> {
-        Arc::clone(&self.hub.parent_input)
-    }
-
-    pub fn set_notice_publish_hold(&self, hold: Option<NoticePublishHold>) {
-        *self
-            .hub
-            .notice_hold
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hold;
-    }
-
     pub(crate) fn command_sender(&self) -> mpsc::UnboundedSender<SessionCommand> {
         self.cmd_tx.clone()
     }
 
-    pub(crate) fn event_sender(&self) -> Option<super::WeakSessionEventSender> {
-        self.events.clone()
-    }
-
     pub fn subagents_enabled(&self) -> bool {
         self.subagents_enabled
-    }
-
-    pub fn subagent_control(&self) -> Option<Arc<dyn SubagentControl>> {
-        self.bridge
-            .as_ref()
-            .and_then(|bridge| bridge.subagent_control())
     }
 
     pub fn agent_control(&self) -> Option<Arc<dyn AgentControl>> {
@@ -1118,13 +1088,6 @@ impl SessionHandle {
 
     pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
         self.cleanup_coordinator.shutdown_subagents().await
-    }
-
-    pub async fn subagents(&self) -> Result<Vec<SubagentSnapshot>, SubagentError> {
-        match self.subagent_control() {
-            Some(control) => control.snapshots().await,
-            None => Ok(Vec::new()),
-        }
     }
 
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
@@ -1344,6 +1307,7 @@ impl SessionHandle {
             session_path: self.session_path.clone(),
             bridge: self.bridge.clone(),
             chat: self.chat.clone(),
+            events: self.events.clone(),
             hub: self.hub.clone(),
             receipt_timeout: self.receipt_timeout(),
             live_root_policy: self.live_root_policy.clone(),
@@ -1392,7 +1356,6 @@ impl SessionHandle {
     }
 
     pub(crate) fn with_bridge(mut self, bridge: Arc<ToolBridge>) -> Self {
-        self.cleanup_coordinator.set_bridge(Arc::clone(&bridge));
         self.bridge = Some(bridge);
         self
     }

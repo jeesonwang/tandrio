@@ -15,10 +15,7 @@ use super::fork::{
 };
 use super::permission::ChildPermissionHandle;
 use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy};
-use crate::host::{
-    finish_child_session, finish_child_session_v2, load_child_chat, load_child_chat_v2,
-    ChildSessionV2Wiring,
-};
+use crate::host::{finish_child_session_v2, load_child_chat_v2, ChildSessionV2Wiring};
 use crate::session::{AgentEventCorrelation, AgentInboxDrainer, SessionHandle};
 use crate::HostError;
 
@@ -293,7 +290,7 @@ impl ChildSessionFactory {
             .store(enabled, Ordering::SeqCst);
     }
 
-    pub(crate) fn set_return_gate(&self, gate: Option<SpawnTestGate>) {
+    pub fn set_return_gate(&self, gate: Option<SpawnTestGate>) {
         *self
             .hooks
             .return_gate
@@ -566,79 +563,6 @@ impl ChildSessionFactory {
         Ok(handle)
     }
 
-    pub async fn create(&self, config: ChildSessionConfig) -> Result<SessionHandle, HostError> {
-        let slot = Arc::new(Mutex::new(None));
-        self.create_tracked(config, Arc::clone(&slot)).await?;
-        let handle = slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        handle.ok_or_else(|| HostError::Resume("child session handle missing".into()))
-    }
-
-    /// Leaves the child handle in `slot` until the caller takes it.
-    ///
-    /// The handle is stored before the first await that follows actor startup, so dropping
-    /// this future cannot lose an actor that the supervisor has not yet observed.
-    pub(crate) async fn create_tracked(
-        &self,
-        config: ChildSessionConfig,
-        slot: Arc<Mutex<Option<SessionHandle>>>,
-    ) -> Result<(), HostError> {
-        self.create_tracked_with_id(config, slot, None).await
-    }
-
-    pub(crate) async fn create_tracked_with_id(
-        &self,
-        config: ChildSessionConfig,
-        slot: Arc<Mutex<Option<SessionHandle>>>,
-        agent_id: Option<String>,
-    ) -> Result<(), HostError> {
-        self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
-        if self.take_injected_failure() {
-            return Err(HostError::Resume("injected child create failure".into()));
-        }
-        chat::ensure_private_session_dir(&self.sessions_dir)?;
-        let (_id, path) = chat::create_session_file(&self.sessions_dir)?;
-        let handle = self.start(config, path, false, agent_id).await?;
-        {
-            *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
-        }
-        self.pause_before_return().await;
-        if self.hooks.shutdown_before_return.load(Ordering::SeqCst) {
-            let handle = slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            let parked = ReturnToSlot {
-                slot: Arc::clone(&slot),
-                handle,
-            };
-            if let Some(handle) = parked.handle.as_ref() {
-                handle.shutdown().await.map_err(HostError::Resume)?;
-            }
-            drop(parked);
-        }
-        Ok(())
-    }
-
-    pub async fn reload(
-        &self,
-        config: ChildSessionConfig,
-        session_path: PathBuf,
-    ) -> Result<SessionHandle, HostError> {
-        self.start(config, session_path, true, None).await
-    }
-
-    pub async fn reload_with_id(
-        &self,
-        config: ChildSessionConfig,
-        session_path: PathBuf,
-        agent_id: Option<String>,
-    ) -> Result<SessionHandle, HostError> {
-        self.start(config, session_path, true, agent_id).await
-    }
-
     fn take_injected_failure(&self) -> bool {
         loop {
             let current = self.hooks.fail_remaining.load(Ordering::SeqCst);
@@ -704,47 +628,6 @@ impl ChildSessionFactory {
         {
             hook(handle);
         }
-    }
-
-    async fn start(
-        &self,
-        config: ChildSessionConfig,
-        session_path: PathBuf,
-        reload: bool,
-        agent_id: Option<String>,
-    ) -> Result<SessionHandle, HostError> {
-        let endpoint = &config.route.endpoint;
-        let provider_scope = sampler::derive_provider_scope(
-            endpoint.api_backend,
-            None,
-            config.route.model_id.clone(),
-            &endpoint.base_url,
-        )
-        .map_err(|err| HostError::Resume(err.to_string()))?;
-        let permission = match agent_id {
-            Some(agent_id) => Arc::new(ChildPermissionHandle::new(
-                Arc::clone(&self.permission),
-                agent_id.clone(),
-                agent_id,
-                None,
-            )) as Arc<dyn PermissionHandle>,
-            None => Arc::clone(&self.permission),
-        };
-        // Cancel drops this future at the load await. The sampler is created on the
-        // synchronous path below, so that drop cannot leave its actor running.
-        let loaded =
-            load_child_chat(&config, session_path, FileOpLock::new(), reload).await?;
-        let sampler = self.spawn_child_sampler(&config)?;
-        let handle = finish_child_session(
-            config,
-            loaded,
-            sampler,
-            permission,
-            provider_scope,
-            self.changes.clone(),
-        );
-        self.notify_created(&handle);
-        Ok(handle)
     }
 }
 

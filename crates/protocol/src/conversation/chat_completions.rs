@@ -28,7 +28,7 @@ fn encode_chat_completions_inner(
     max_completion_tokens: Option<u32>,
     include_usage: bool,
 ) -> Result<Value, ProviderStateError> {
-    let normalized = super::normalize_subagent_notices(&req.items)?;
+    let normalized = super::normalize_notices(&req.items)?;
     let mut body = json!({
         "model": req.model,
         "stream": true,
@@ -198,7 +198,6 @@ fn encodes_chat_message(item: &ConversationItem) -> bool {
         | ConversationItem::User(_)
         | ConversationItem::SystemReminder(_)
         | ConversationItem::Assistant(_)
-        | ConversationItem::SubagentNotice(_)
         | ConversationItem::BackgroundTaskNotice(_)
         | ConversationItem::AgentMessage(_)
         | ConversationItem::TurnAborted(_) => true,
@@ -257,12 +256,6 @@ fn push_non_tool(
                 msg["reasoning_content"] = json!(reasoning);
             }
             messages.push(msg);
-        }
-        ConversationItem::SubagentNotice(notice) => {
-            messages.push(json!({
-                "role": "user",
-                "content": super::notice::subagent_notice_fragment(notice),
-            }));
         }
         ConversationItem::BackgroundTaskNotice(notice) => {
             messages.push(json!({

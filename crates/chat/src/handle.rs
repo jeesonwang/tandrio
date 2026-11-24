@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use protocol::{
     AgentMessageDraft, AgentMessageReceipt, AssistantItem, BackgroundTaskNoticeDraft,
-    BackgroundTaskNoticeReceipt, ConversationItem, ProviderScope, RouteItem, SubagentNoticeDraft,
-    SubagentNoticeReceipt, TokenUsage, ToolResultItem, ToolSpec,
+    BackgroundTaskNoticeReceipt, ConversationItem, ProviderScope, RouteItem, TokenUsage,
+    ToolResultItem, ToolSpec,
 };
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
@@ -402,17 +402,6 @@ impl ChatStateHandle {
                 usage: usage.unwrap_or_default(),
                 reply,
             })
-            .map_err(|_| ChatError::ActorClosed)?;
-        rx.await.map_err(|_| ChatError::ActorClosed)?
-    }
-
-    pub async fn append_subagent_notice(
-        &self,
-        notice: SubagentNoticeDraft,
-    ) -> ChatResult<SubagentNoticeReceipt> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(ChatCommand::AppendSubagentNotice { notice, reply })
             .map_err(|_| ChatError::ActorClosed)?;
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }

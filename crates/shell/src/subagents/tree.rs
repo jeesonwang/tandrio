@@ -65,6 +65,10 @@ pub struct TreeNode {
     pub sampled_before_push: HashSet<String>,
     pub reload_lock: Arc<tokio::sync::Mutex<()>>,
     pub undelivered_result_reason: Option<String>,
+    pub task_line: Option<String>,
+    pub activity_name: Option<String>,
+    pub activity_summary: Option<String>,
+    pub segment_started_at: Option<String>,
 }
 
 impl TreeNode {
@@ -96,6 +100,10 @@ impl TreeNode {
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
         }
     }
 
@@ -136,6 +144,10 @@ impl TreeNode {
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
+            task_line: None,
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: None,
         }
     }
 
@@ -166,6 +178,10 @@ impl TreeNode {
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
+            task_line: record.snapshot.task_line.clone(),
+            activity_name: None,
+            activity_summary: None,
+            segment_started_at: record.snapshot.segment_started_at.clone(),
         }
     }
 
@@ -192,10 +208,10 @@ impl TreeNode {
             result_truncated: self.last_turn_truncated,
             session_path: self.session_path.clone(),
             reload_failure: self.reload_failure.map(|err| err.as_str().to_string()),
-            task_line: None,
-            activity_name: None,
-            activity_summary: None,
-            segment_started_at: None,
+            task_line: self.task_line.clone(),
+            activity_name: self.activity_name.clone(),
+            activity_summary: self.activity_summary.clone(),
+            segment_started_at: self.segment_started_at.clone(),
         }
     }
 }

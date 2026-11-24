@@ -6,17 +6,13 @@ use tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
 
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
-use crate::prompt::{
-    render_delegation_prompt, render_environment_context, render_v2_system_prompt,
-    tandrio_user_dir, DelegationPromptMode,
-};
+use crate::prompt::{render_environment_context, render_v2_system_prompt, tandrio_user_dir};
 use crate::roles::AgentCapabilities;
 
 pub struct AgentBuilder {
     cwd: PathBuf,
     definition: AgentDefinition,
     tools: Option<Arc<ToolBridge>>,
-    delegation: DelegationPromptMode,
     capabilities: Option<AgentCapabilities>,
 }
 
@@ -26,18 +22,12 @@ impl AgentBuilder {
             cwd,
             definition,
             tools: None,
-            delegation: DelegationPromptMode::Disabled,
             capabilities: None,
         }
     }
 
     pub fn tools(mut self, tools: Arc<ToolBridge>) -> Self {
         self.tools = Some(tools);
-        self
-    }
-
-    pub fn delegation_prompt_mode(mut self, mode: DelegationPromptMode) -> Self {
-        self.delegation = mode;
         self
     }
 
@@ -68,7 +58,7 @@ impl AgentBuilder {
                 && caps.registered_tools.contains("bash");
             render_v2_system_prompt(&self.cwd, &self.definition, now, Some(&caps))
         } else {
-            render_delegation_prompt(&self.cwd, &self.definition, now, self.delegation)
+            render_v2_system_prompt(&self.cwd, &self.definition, now, None)
         };
         let environment_context = render_environment_context(&self.cwd, now);
         Agent {

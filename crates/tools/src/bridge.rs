@@ -18,9 +18,8 @@ use crate::registry::{
 };
 use crate::shell_state::ShellState;
 use crate::subagents::{
-    AgentControl, InterruptAgentTool, InterruptSubagentTool, ListAgentsTool, ListSubagentsTool,
-    SendAgentMessageTool, SendSubagentMessageTool, SpawnAgentTool, SpawnSubagentTool,
-    SubagentControl, SubagentError, ToolScope, WaitAgentTool, WaitBounds, WaitSubagentTool,
+    AgentControl, InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool,
+    ToolScope, WaitAgentTool, WaitBounds,
 };
 use crate::tasks::TaskRegistry;
 use crate::tool::{Tool, ToolContext, ToolRunResult};
@@ -396,7 +395,6 @@ pub struct ToolBridge {
     shell_state: Arc<Mutex<ShellState>>,
     agents_md: Arc<Mutex<AgentsMdTracker>>,
     file_op_lock: FileOpLock,
-    subagents: Option<Arc<dyn SubagentControl>>,
     agents: Option<Arc<dyn AgentControl>>,
     can_background_bash: bool,
 }
@@ -411,7 +409,6 @@ impl ToolBridge {
             shell_state: Arc::new(Mutex::new(ShellState::new(PathBuf::new()))),
             agents_md: Arc::new(Mutex::new(AgentsMdTracker::new())),
             file_op_lock: FileOpLock::new(),
-            subagents: None,
             agents: None,
             can_background_bash: true,
         }
@@ -603,43 +600,6 @@ impl ToolBridge {
         b
     }
 
-    pub fn register_subagents(&mut self, control: Arc<dyn SubagentControl>) {
-        self.subagents = Some(Arc::clone(&control));
-        self.register(SpawnSubagentTool {
-            control: Arc::clone(&control),
-        });
-        self.register(SendSubagentMessageTool {
-            control: Arc::clone(&control),
-        });
-        self.register(WaitSubagentTool {
-            control: Arc::clone(&control),
-        });
-        self.register(InterruptSubagentTool {
-            control: Arc::clone(&control),
-        });
-        self.register(ListSubagentsTool { control });
-    }
-
-    pub async fn close_all_subagents(&self) -> Result<(), SubagentError> {
-        match &self.subagents {
-            Some(control) => control.close_all().await,
-            None => Ok(()),
-        }
-    }
-
-    pub async fn shutdown_subagents(&self) -> Result<(), SubagentError> {
-        match &self.subagents {
-            Some(control) => control.shutdown().await,
-            None => Ok(()),
-        }
-    }
-
-    pub fn has_open_subagents(&self) -> bool {
-        self.subagents
-            .as_ref()
-            .is_some_and(|control| control.has_open_agents())
-    }
-
     pub fn register_agents(&mut self, control: Arc<dyn AgentControl>, wait_bounds: WaitBounds) {
         self.agents = Some(Arc::clone(&control));
         self.register(SpawnAgentTool::new(Arc::clone(&control)));
@@ -651,10 +611,6 @@ impl ToolBridge {
 
     pub fn agent_control(&self) -> Option<Arc<dyn AgentControl>> {
         self.agents.clone()
-    }
-
-    pub fn subagent_control(&self) -> Option<Arc<dyn SubagentControl>> {
-        self.subagents.clone()
     }
 
     pub fn register<T: Tool>(&mut self, tool: T) {

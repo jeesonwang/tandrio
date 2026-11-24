@@ -588,7 +588,9 @@ impl SessionPolicy {
 
         let mut merged_rules = self.policy.source_rules();
         for rule in live.policy.source_rules() {
-            if matches!(rule.action, RuleAction::Deny | RuleAction::Ask) {
+            if matches!(rule.action, RuleAction::Deny | RuleAction::Ask)
+                && !merged_rules.contains(&rule)
+            {
                 merged_rules.push(rule);
             }
         }

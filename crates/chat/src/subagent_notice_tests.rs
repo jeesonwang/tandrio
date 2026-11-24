@@ -3,9 +3,8 @@ use std::sync::Arc;
 use protocol::{
     AgentMessageDraft, AgentMessageItem, AgentMessageKind, AgentTurnStatus, ApiBackend,
     BackgroundTaskNoticeDraft, BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus,
-    ConversationItem, ProviderScope, SessionMetaItem, SubagentNoticeDraft, SubagentNoticeItem,
-    SubagentNoticeStatus, TokenUsage, ToolCall, TurnAbortedItem, UsageCompleteness,
-    ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG,
+    ConversationItem, ProviderScope, SessionMetaItem, TokenUsage, ToolCall, TurnAbortedItem,
+    UsageCompleteness, ENVIRONMENT_CONTEXT_CLOSE_TAG, ENVIRONMENT_CONTEXT_OPEN_TAG,
 };
 
 use crate::persist_fault::fail_atomic_replace_for;
@@ -21,13 +20,18 @@ fn scope() -> ProviderScope {
     ProviderScope::new(ApiBackend::ChatCompletions, "test", "notice-model")
 }
 
-fn draft(agent: &str, submission: &str, message: impl Into<String>) -> SubagentNoticeDraft {
-    SubagentNoticeDraft {
-        agent_id: agent.into(),
-        status: SubagentNoticeStatus::Completed,
-        submission_id: submission.into(),
-        message: message.into(),
-        result_truncated: false,
+fn draft(agent: &str, submission: &str, message: impl Into<String>) -> AgentMessageDraft {
+    AgentMessageDraft {
+        message_id: format!("{agent}-{submission}"),
+        sender_session_id: format!("sess-{agent}"),
+        sender_path: format!("/root/{agent}"),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::TurnResult,
+        turn_id: Some(submission.into()),
+        status: Some(AgentTurnStatus::Completed),
+        body: message.into(),
+        truncated: false,
     }
 }
 
@@ -49,11 +53,11 @@ fn bg_draft(delivery_id: &str, task_id: &str, summary: &str) -> BackgroundTaskNo
     }
 }
 
-fn notices(items: &[ConversationItem]) -> Vec<&SubagentNoticeItem> {
+fn notices(items: &[ConversationItem]) -> Vec<&AgentMessageItem> {
     items
         .iter()
         .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice),
+            ConversationItem::AgentMessage(notice) => Some(notice),
             _ => None,
         })
         .collect()
@@ -101,13 +105,13 @@ async fn subagent_notice_preserves_tool_pairing() {
     .await
     .unwrap();
     let first = chat
-        .append_subagent_notice(draft("agent", "sub-1", "notice-mid"))
+        .append_agent_message(draft("agent", "sub-1", "notice-mid"))
         .await
         .unwrap();
     chat.push_item(ConversationItem::tool_result("call-a", "result-a"))
         .await
         .unwrap();
-    chat.append_subagent_notice(draft("agent", "sub-2", "notice-between"))
+    chat.append_agent_message(draft("agent", "sub-2", "notice-between"))
         .await
         .unwrap();
     chat.push_item(ConversationItem::tool_result("call-b", "result-b"))
@@ -116,7 +120,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     let stored = chat.items().await.unwrap();
     let messages: Vec<&str> = notices(&stored)
         .iter()
-        .map(|notice| notice.message.as_str())
+        .map(|notice| notice.body.as_str())
         .collect();
     assert_eq!(messages, ["notice-mid", "notice-between"]);
     let call_at = stored
@@ -126,7 +130,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     let mid_at = stored
         .iter()
         .position(
-            |item| matches!(item, ConversationItem::SubagentNotice(n) if n.message == "notice-mid"),
+            |item| matches!(item, ConversationItem::AgentMessage(n) if n.body == "notice-mid"),
         )
         .unwrap();
     let result_a = stored
@@ -152,7 +156,7 @@ async fn subagent_notice_preserves_tool_pairing() {
     assert_eq!(notices(&reloaded_items).len(), 2);
 
     let duplicate = reloaded
-        .append_subagent_notice(draft("agent", "sub-1", "other-body"))
+        .append_agent_message(draft("agent", "sub-1", "other-body"))
         .await
         .unwrap();
     assert_eq!(duplicate.notice_seq, first.notice_seq);
@@ -164,7 +168,7 @@ async fn subagent_notice_preserves_tool_pairing() {
         .await
         .unwrap();
     broken
-        .append_subagent_notice(draft("agent", "gap", "between"))
+        .append_agent_message(draft("agent", "gap", "between"))
         .await
         .unwrap();
     broken.push_user_message("real-user".into()).await.unwrap();
@@ -194,7 +198,7 @@ async fn subagent_notice_preserves_inflight_usage() {
     let anchor: RequestAnchor = built.anchor.clone();
     assert_eq!(anchor.notice_seq, 0);
     let receipt = chat
-        .append_subagent_notice(draft("agent", "inflight", "n".repeat(40)))
+        .append_agent_message(draft("agent", "inflight", "n".repeat(40)))
         .await
         .unwrap();
     assert!(receipt.notice_seq > anchor.notice_seq);
@@ -209,7 +213,13 @@ async fn subagent_notice_preserves_inflight_usage() {
     let ledger = chat.usage_snapshot().await.unwrap();
     assert_eq!(ledger.authoritative_total, Some(1000));
     assert_eq!(ledger.authoritative_notice_seq, anchor.notice_seq);
-    assert_eq!(ledger.estimated_since_model, 40u64.div_ceil(4));
+    let stored_items = chat.items().await.unwrap();
+    let expected_tokens = notices(&stored_items)
+        .into_iter()
+        .map(|msg| protocol::agent_message_fragment(msg).len())
+        .sum::<usize>()
+        .div_ceil(4) as u64;
+    assert_eq!(ledger.estimated_since_model, expected_tokens);
     assert_eq!(
         ledger.usage_anchor_item_count,
         chat.items().await.unwrap().len() as u64
@@ -278,7 +288,7 @@ async fn subagent_notice_preserves_inflight_usage() {
     failed.push_user_message("ask".into()).await.unwrap();
     let built = failed.build_request(Vec::new(), scope()).await.unwrap();
     let kept = failed
-        .append_subagent_notice(draft("agent", "kept", "kept-notice"))
+        .append_agent_message(draft("agent", "kept", "kept-notice"))
         .await
         .unwrap();
     fail_atomic_replace_for(failed.path());
@@ -351,7 +361,7 @@ async fn compact_mismatch_keeps_notice_receipt() {
     meta.usage.authoritative_total = Some(1000);
     meta.notice_seq_high_water = 1;
     meta.notice_receipts
-        .insert(crate::usage::notice_key("agent", "sub"), 1);
+        .insert(crate::usage::agent_turn_result_key("sess-agent", "sub"), 1);
     crate::usage::write_meta_atomic(&crate::usage::meta_path_for(&path), &meta).unwrap();
     let chat = ChatStateHandle::load(path, "sys".into()).await.unwrap();
     assert_eq!(
@@ -359,7 +369,7 @@ async fn compact_mismatch_keeps_notice_receipt() {
         None
     );
     let receipt = chat
-        .append_subagent_notice(draft("agent", "sub", "again"))
+        .append_agent_message(draft("agent", "sub", "again"))
         .await
         .unwrap();
     assert_eq!(receipt.notice_seq, 1);
@@ -377,7 +387,7 @@ async fn prompt_index_repair_keeps_notice_receipts() {
     meta.history_epoch = 4;
     meta.notice_seq_high_water = 9;
     meta.notice_receipts
-        .insert(crate::usage::notice_key("agent", "sub"), 9);
+        .insert(crate::usage::agent_turn_result_key("sess-agent", "sub"), 9);
     crate::usage::write_meta_atomic(&crate::usage::meta_path_for(&path), &meta).unwrap();
 
     let chat = ChatStateHandle::load(path.clone(), "sys".into())
@@ -391,12 +401,12 @@ async fn prompt_index_repair_keeps_notice_receipts() {
     assert_eq!(
         stored
             .notice_receipts
-            .get(&crate::usage::notice_key("agent", "sub")),
+            .get(&crate::usage::agent_turn_result_key("sess-agent", "sub")),
         Some(&9)
     );
     assert!(stored.next_prompt_index >= 4);
     let receipt = chat
-        .append_subagent_notice(draft("agent", "sub", "again"))
+        .append_agent_message(draft("agent", "sub", "again"))
         .await
         .unwrap();
     assert_eq!(receipt.notice_seq, 9);
@@ -408,7 +418,7 @@ async fn subagent_notice_commit_sample_is_atomic() {
     chat.push_user_message("ask".into()).await.unwrap();
     let built = chat.build_request(Vec::new(), scope()).await.unwrap();
     let kept = chat
-        .append_subagent_notice(draft("agent", "kept", "kept-notice"))
+        .append_agent_message(draft("agent", "kept", "kept-notice"))
         .await
         .unwrap();
     let before_len = chat.items().await.unwrap().len();
@@ -493,7 +503,7 @@ async fn subagent_notice_survives_commit_rules() {
         .await
         .unwrap();
     let early = chat
-        .append_subagent_notice(draft("agent", "early", "early-notice"))
+        .append_agent_message(draft("agent", "early", "early-notice"))
         .await
         .unwrap();
     chat.push_user_message("tail".into()).await.unwrap();
@@ -515,13 +525,13 @@ async fn subagent_notice_survives_commit_rules() {
     let again = chat.snapshot_for_compact().await.unwrap();
     assert_eq!(again.revision, snapshot.revision + 1);
     let tail = chat
-        .append_subagent_notice(draft("agent", "tail", "tail-notice"))
+        .append_agent_message(draft("agent", "tail", "tail-notice"))
         .await
         .unwrap();
     let prepared = prepare_compact_history(snapshot.items.clone());
     assert!(notices(&prepared)
         .iter()
-        .any(|notice| notice.message == "early-notice"));
+        .any(|notice| notice.body == "early-notice"));
     assert_eq!(
         last_user_index(&snapshot.items),
         snapshot.items.iter().rposition(
@@ -533,7 +543,7 @@ async fn subagent_notice_survives_commit_rules() {
     assert!(
         !notices(&assembled)
             .iter()
-            .any(|notice| notice.message == "early-notice")
+            .any(|notice| notice.body == "early-notice")
             || notices(&assembled)
                 .iter()
                 .all(|notice| notice.notice_seq != early.notice_seq)
@@ -554,7 +564,7 @@ async fn subagent_notice_survives_commit_rules() {
     let ledger = chat.usage_snapshot().await.unwrap();
     assert_eq!(ledger.authoritative_notice_seq, tail.notice_seq);
     let replay = chat
-        .append_subagent_notice(draft("agent", "early", "ignored"))
+        .append_agent_message(draft("agent", "early", "ignored"))
         .await
         .unwrap();
     assert_eq!(replay.notice_seq, early.notice_seq);
@@ -564,7 +574,7 @@ async fn subagent_notice_survives_commit_rules() {
     race.push_user_message("tail".into()).await.unwrap();
     let snapshot = race.snapshot_for_compact().await.unwrap();
     let kept = race
-        .append_subagent_notice(draft("agent", "race", "race-notice"))
+        .append_agent_message(draft("agent", "race", "race-notice"))
         .await
         .unwrap();
     race.push_user_message("mutated".into()).await.unwrap();
@@ -589,7 +599,7 @@ async fn subagent_notice_survives_commit_rules() {
     sized.push_user_message("tail".into()).await.unwrap();
     let snapshot = sized.snapshot_for_compact().await.unwrap();
     let kept = sized
-        .append_subagent_notice(draft("agent", "sized", "sized-notice"))
+        .append_agent_message(draft("agent", "sized", "sized-notice"))
         .await
         .unwrap();
     let err = sized
@@ -613,7 +623,7 @@ async fn subagent_notice_survives_commit_rules() {
     fault.push_user_message("tail".into()).await.unwrap();
     let snapshot = fault.snapshot_for_compact().await.unwrap();
     let kept = fault
-        .append_subagent_notice(draft("agent", "fault", "fault-notice"))
+        .append_agent_message(draft("agent", "fault", "fault-notice"))
         .await
         .unwrap();
     fail_atomic_replace_for(fault.path());
@@ -638,13 +648,18 @@ async fn subagent_notice_survives_commit_rules() {
 
     let lossy = prepare_lossy_history(vec![
         ConversationItem::system("sys"),
-        ConversationItem::SubagentNotice(SubagentNoticeItem {
+        ConversationItem::AgentMessage(AgentMessageItem {
             notice_seq: 1,
-            agent_id: "agent".into(),
-            status: SubagentNoticeStatus::Cancelled,
-            submission_id: "lossy".into(),
-            message: "keep-me".into(),
-            result_truncated: false,
+            message_id: "msg-lossy".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("lossy".into()),
+            status: Some(AgentTurnStatus::Interrupted),
+            body: "keep-me".into(),
+            truncated: false,
         }),
     ]);
     assert_eq!(notices(&lossy).len(), 1);
@@ -654,13 +669,18 @@ async fn subagent_notice_survives_commit_rules() {
 fn subagent_notice_tail_rules() {
     let items = vec![
         ConversationItem::system("sys"),
-        ConversationItem::SubagentNotice(SubagentNoticeItem {
+        ConversationItem::AgentMessage(AgentMessageItem {
             notice_seq: 1,
-            agent_id: "agent".into(),
-            status: SubagentNoticeStatus::Failed,
-            submission_id: "before".into(),
-            message: "before-user".into(),
-            result_truncated: false,
+            message_id: "msg-before".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("before".into()),
+            status: Some(AgentTurnStatus::Errored),
+            body: "before-user".into(),
+            truncated: false,
         }),
         ConversationItem::user("only-user"),
     ];
@@ -669,17 +689,22 @@ fn subagent_notice_tail_rules() {
     let prepared = prepare_compact_history(items.clone());
     assert!(notices(&prepared)
         .iter()
-        .any(|notice| notice.message == "before-user"));
+        .any(|notice| notice.body == "before-user"));
     let tail = vec![
         ConversationItem::system("sys"),
         ConversationItem::user("only-user"),
-        ConversationItem::SubagentNotice(SubagentNoticeItem {
+        ConversationItem::AgentMessage(AgentMessageItem {
             notice_seq: 2,
-            agent_id: "agent".into(),
-            status: SubagentNoticeStatus::Completed,
-            submission_id: "after".into(),
-            message: "after-user".into(),
-            result_truncated: false,
+            message_id: "msg-after".into(),
+            sender_session_id: "sess-agent".into(),
+            sender_path: "/root/agent".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("after".into()),
+            status: Some(AgentTurnStatus::Completed),
+            body: "after-user".into(),
+            truncated: false,
         }),
     ];
     assert!(!is_compactable(&tail));
@@ -687,14 +712,14 @@ fn subagent_notice_tail_rules() {
     let found = notices(&assembled);
     let kept: Vec<_> = found
         .iter()
-        .filter(|notice| notice.message == "after-user")
+        .filter(|notice| notice.body == "after-user")
         .collect();
     assert_eq!(kept.len(), 1);
     assert!(matches!(
         assembled
             .iter()
-            .find(|item| matches!(item, ConversationItem::SubagentNotice(_))),
-        Some(ConversationItem::SubagentNotice(_))
+            .find(|item| matches!(item, ConversationItem::AgentMessage(_))),
+        Some(ConversationItem::AgentMessage(_))
     ));
 }
 

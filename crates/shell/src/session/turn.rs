@@ -647,7 +647,7 @@ pub(crate) async fn process_conversation_turn(
     }
     if ctx.rewind.agents_are_open() {
         ctx.rewind.mark_taint(CheckpointTaint::Subagent {
-            reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+            reason: crate::subagents::V2_SUBAGENT_TAINT_REASON.to_string(),
         });
     }
     if !ctx.bridge.tasks.running_snapshots().is_empty() {
@@ -1303,7 +1303,6 @@ async fn chat_has_unsampled_tail(ctx: &TurnCtx) -> Result<bool, ChatError> {
             ConversationItem::User(_)
             | ConversationItem::AgentMessage(_)
             | ConversationItem::ToolResult(_)
-            | ConversationItem::SubagentNotice(_)
             | ConversationItem::BackgroundTaskNotice(_) => Some(true),
             ConversationItem::System(_)
             | ConversationItem::SystemReminder(_)

@@ -11,11 +11,10 @@ use protocol::ConversationItem;
 use shell::{
     sampler_config_from_route, AgentHost, HostError, RestoredQueueItem, RewindReport,
     SessionCommand, SessionEventReceiver, SessionHandle, SessionWiring, SubagentError,
-    SubagentStatus,
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
-use tools::{PermissionDecision, SubagentSnapshot};
+use tools::{AgentSnapshotV2, AgentStatus, PermissionDecision};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{skill_slash_entries, SystemKind};
@@ -444,8 +443,11 @@ pub(crate) async fn install_prepared_session(
     *after_cancel = AfterCancel::None;
     while asks_rx.try_recv().is_ok() {}
     apply_replaced_session_to_view(view, queue, &prepared.items);
-    match handle.subagents().await {
-        Ok(rows) => view.set_subagents(&rows),
+    match handle.agent_snapshots().await {
+        Ok(mut rows) => {
+            rows.retain(|row| row.canonical_path != "/root");
+            view.set_subagents(&rows);
+        }
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
     }
     view.set_header(branch, &handle.cwd());
@@ -739,6 +741,15 @@ pub(crate) fn subagent_failure_target(err: &SubagentError) -> String {
         SubagentError::Runtime(detail) | SubagentError::Persistence(detail) => detail.as_str(),
         _ => return "subagent".to_string(),
     };
+    if let Some(start) = detail.find("unconfirmed agents: [") {
+        let rest = &detail[start + "unconfirmed agents: [".len()..];
+        if let Some(end) = rest.find(']') {
+            let paths = rest[..end].trim();
+            if !paths.is_empty() {
+                return paths.to_string();
+            }
+        }
+    }
     match detail.split_whitespace().next() {
         Some(token) if !token.is_empty() => token.to_string(),
         _ => "subagent".to_string(),
@@ -799,7 +810,7 @@ pub(crate) fn drop_agent_permission_asks(
     agent_id: &str,
 ) -> bool {
     let matches_active = match rt.active_ask.as_ref() {
-        Some(ask) => permission_source(ask) == Some(agent_id),
+        Some(ask) => permission_matches_agent(ask, agent_id),
         None => false,
     };
     let mut dropped_active = false;
@@ -811,7 +822,7 @@ pub(crate) fn drop_agent_permission_asks(
     }
     let mut kept = VecDeque::new();
     while let Some(ask) = rt.queued_asks.pop_front() {
-        if permission_source(&ask) == Some(agent_id) {
+        if permission_matches_agent(&ask, agent_id) {
             let _ = ask.reply.send(PermissionDecision::Cancelled);
         } else {
             kept.push_back(ask);
@@ -824,21 +835,20 @@ pub(crate) fn drop_agent_permission_asks(
     dropped_active
 }
 
-pub(crate) fn permission_should_drop(status: SubagentStatus, resident: bool) -> bool {
-    !resident
-        || matches!(
-            status,
-            SubagentStatus::Cancelled | SubagentStatus::Interrupted
-        )
+pub(crate) fn permission_should_drop(status: AgentStatus, resident: bool) -> bool {
+    !resident || matches!(status, AgentStatus::Shutdown | AgentStatus::Interrupted)
 }
 
 /// Drop permission asks only when the manager's current row says this agent
 /// is no longer running. A stale terminal event must not cancel a newer segment.
 pub(crate) fn current_agent_should_drop_permissions(
-    rows: &[SubagentSnapshot],
+    rows: &[AgentSnapshotV2],
     agent_id: &str,
 ) -> bool {
-    let Some(row) = rows.iter().find(|row| row.agent_id == agent_id) else {
+    let Some(row) = rows
+        .iter()
+        .find(|row| row.canonical_path == agent_id || row.session_id == agent_id)
+    else {
         return false;
     };
     permission_should_drop(row.status, row.resident)
@@ -865,10 +875,12 @@ fn drop_closed_queued(rt: &mut SessionRuntime) {
     rt.queued_asks = kept;
 }
 
-fn permission_source(ask: &PermissionAsk) -> Option<&str> {
-    ask.preview
-        .as_ref()
-        .and_then(|preview| preview.source_agent_id.as_deref())
+fn permission_matches_agent(ask: &PermissionAsk, agent_id: &str) -> bool {
+    ask.preview.as_ref().is_some_and(|preview| {
+        preview.source_agent_path.as_deref() == Some(agent_id)
+            || preview.source_session_id.as_deref() == Some(agent_id)
+            || preview.source_agent_id.as_deref() == Some(agent_id)
+    })
 }
 
 pub(crate) fn start_delete(

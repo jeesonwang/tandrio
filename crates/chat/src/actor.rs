@@ -2,8 +2,7 @@ use std::path::PathBuf;
 
 use protocol::{
     AgentMessageDraft, AgentMessageItem, AgentMessageReceipt, BackgroundTaskNoticeDraft,
-    BackgroundTaskNoticeItem, BackgroundTaskNoticeReceipt, ConversationItem, RouteItem,
-    SubagentNoticeDraft, SubagentNoticeItem, SubagentNoticeReceipt, TokenUsage,
+    BackgroundTaskNoticeItem, BackgroundTaskNoticeReceipt, ConversationItem, RouteItem, TokenUsage,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
@@ -15,7 +14,7 @@ use crate::persist;
 use crate::usage::{
     agent_message_dedup_key, attach_extension_context, bg_task_notice_key, estimate_items_tokens,
     estimate_items_tokens_with_extension_context, is_provider_output_item, meta_path_for,
-    notice_key, read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
+    read_meta, write_meta_atomic, NoticeBook, SessionMeta, TokenLedger,
 };
 use crate::{ChatError, ChatResult, CompactCommitBudget, CompactSnapshot, RequestAnchor};
 
@@ -401,23 +400,6 @@ pub(crate) async fn run(
                         &mut notices,
                         &mut failed,
                         &mut rewind_pause,
-                    )
-                    .await,
-                );
-            }
-            ChatCommand::AppendSubagentNotice { notice, reply } => {
-                let _ = reply.send(
-                    append_subagent_notice(
-                        &mut persistence,
-                        &mut items,
-                        &mut ledger,
-                        &mut failed,
-                        &mut meta_dirty,
-                        &rewind_pause,
-                        &mut notices,
-                        next_prompt_index,
-                        history_epoch,
-                        notice,
                     )
                     .await,
                 );
@@ -1346,7 +1328,6 @@ fn max_notice_seq(items: &[ConversationItem]) -> u64 {
     items
         .iter()
         .filter_map(|item| match item {
-            ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
             ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
             ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
             _ => None,
@@ -1359,7 +1340,6 @@ fn uncovered_notice_tokens(items: &[ConversationItem], covered_seq: u64) -> u64 
     let mut total = 0u64;
     for item in items {
         let notice_seq = match item {
-            ConversationItem::SubagentNotice(notice) => notice.notice_seq,
             ConversationItem::BackgroundTaskNotice(notice) => notice.notice_seq,
             ConversationItem::AgentMessage(msg) => msg.notice_seq,
             _ => continue,
@@ -1384,8 +1364,7 @@ fn anchor_matches(items: &[ConversationItem], anchor: &RequestAnchor, history_ep
     items[count..].iter().all(|item| {
         matches!(
             item,
-            ConversationItem::SubagentNotice(_)
-                | ConversationItem::BackgroundTaskNotice(_)
+            ConversationItem::BackgroundTaskNotice(_)
                 | ConversationItem::AgentMessage(_)
                 | ConversationItem::Route(_)
                 | ConversationItem::SessionMeta(_)
@@ -1403,8 +1382,7 @@ fn live_matches_snapshot(snapshot: &[ConversationItem], live: &[ConversationItem
     live[snapshot.len()..].iter().all(|item| {
         matches!(
             item,
-            ConversationItem::SubagentNotice(_)
-                | ConversationItem::BackgroundTaskNotice(_)
+            ConversationItem::BackgroundTaskNotice(_)
                 | ConversationItem::AgentMessage(_)
                 | ConversationItem::Route(_)
                 | ConversationItem::SessionMeta(_)
@@ -1444,9 +1422,6 @@ fn merge_compact_candidate(
     let mut seen_seq = std::collections::BTreeSet::new();
     for item in &candidate {
         match item {
-            ConversationItem::SubagentNotice(notice) => {
-                seen_seq.insert(notice.notice_seq);
-            }
             ConversationItem::BackgroundTaskNotice(notice) => {
                 seen_seq.insert(notice.notice_seq);
             }
@@ -1458,11 +1433,6 @@ fn merge_compact_candidate(
     }
     for item in suffix {
         match item {
-            ConversationItem::SubagentNotice(notice) => {
-                if seen_seq.insert(notice.notice_seq) {
-                    candidate.push(item.clone());
-                }
-            }
             ConversationItem::BackgroundTaskNotice(notice) => {
                 if seen_seq.insert(notice.notice_seq) {
                     candidate.push(item.clone());
@@ -1513,50 +1483,6 @@ fn snapshot_for_compact(
         items: items.to_vec(),
         notice_seq,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn append_subagent_notice(
-    persistence: &mut ChatPersistence,
-    items: &mut Vec<ConversationItem>,
-    ledger: &mut TokenLedger,
-    failed: &mut Option<String>,
-    meta_dirty: &mut bool,
-    rewind_pause: &Option<RewindPause>,
-    notices: &mut NoticeBook,
-    next_prompt_index: u64,
-    history_epoch: u64,
-    draft: SubagentNoticeDraft,
-) -> ChatResult<SubagentNoticeReceipt> {
-    rewind_blocked(rewind_pause)?;
-    snapshot(failed, || ())?;
-    let key = notice_key(&draft.agent_id, &draft.submission_id);
-    if let Some(notice_seq) = notices.receipts.get(&key).copied() {
-        return Ok(SubagentNoticeReceipt { notice_seq });
-    }
-    let notice_seq = notices.high_water.saturating_add(1);
-    let submission_id = draft.submission_id.clone();
-    let item = ConversationItem::SubagentNotice(SubagentNoticeItem {
-        notice_seq,
-        agent_id: draft.agent_id,
-        status: draft.status,
-        submission_id,
-        message: draft.message,
-        result_truncated: draft.result_truncated,
-    });
-    push(persistence, items, ledger, failed, rewind_pause, item).await?;
-    notices.high_water = notice_seq;
-    notices.receipts.insert(key, notice_seq);
-    persist_meta(
-        persistence,
-        items,
-        ledger,
-        next_prompt_index,
-        meta_dirty,
-        history_epoch,
-        notices,
-    )?;
-    Ok(SubagentNoticeReceipt { notice_seq })
 }
 
 #[allow(clippy::too_many_arguments)]

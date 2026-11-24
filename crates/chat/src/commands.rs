@@ -2,8 +2,7 @@ use std::path::PathBuf;
 
 use protocol::{
     AgentMessageDraft, AgentMessageReceipt, BackgroundTaskNoticeDraft, BackgroundTaskNoticeReceipt,
-    ConversationItem, ConversationRequest, ProviderScope, RouteItem, SubagentNoticeDraft,
-    SubagentNoticeReceipt, TokenUsage, ToolSpec,
+    ConversationItem, ConversationRequest, ProviderScope, RouteItem, TokenUsage, ToolSpec,
 };
 use tokio::sync::oneshot;
 
@@ -103,10 +102,6 @@ pub(crate) enum ChatCommand {
     },
     RestoreAfterRewindRollback {
         reply: oneshot::Sender<ChatResult<()>>,
-    },
-    AppendSubagentNotice {
-        notice: SubagentNoticeDraft,
-        reply: oneshot::Sender<ChatResult<SubagentNoticeReceipt>>,
     },
     AppendBackgroundTaskNotice {
         notice: BackgroundTaskNoticeDraft,

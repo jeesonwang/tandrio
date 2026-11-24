@@ -303,11 +303,6 @@ fn mutation_lock_key(
             | "load_skill"
             | "get_task_output"
             | "kill_task"
-            | "spawn_subagent"
-            | "send_subagent_message"
-            | "wait_subagent"
-            | "interrupt_subagent"
-            | "list_subagents"
             | "spawn_agent"
             | "send_agent_message"
             | "wait_agent"
@@ -2571,7 +2566,10 @@ mod tests {
         };
 
         let mut bridge = ToolBridge::mvp();
-        bridge.register_subagents(crate::subagents::SubagentControlSlot::new());
+        bridge.register_agents(
+            crate::subagents::AgentControlSlot::new(),
+            tools::WaitBounds::DEFAULT,
+        );
         bridge.replace_skill_loader(Arc::new(skills::SkillCatalog::default()));
         let snapshot = bridge.snapshot();
 
@@ -2685,15 +2683,15 @@ mod tests {
         assert_eq!(key, super::MutationLockKey::None);
         assert!(!super::is_mutating_slot("get_task_output", &key));
 
-        // 7. load_skill, get_task_output, subagent tools
+        // 7. load_skill, get_task_output, V2 agent coordination tools
         let outside_tools = [
             "load_skill",
             "get_task_output",
-            "spawn_subagent",
-            "send_subagent_message",
-            "wait_subagent",
-            "interrupt_subagent",
-            "list_subagents",
+            "spawn_agent",
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
         ];
         for name in outside_tools {
             let tool = snapshot.get(name).unwrap_or_else(|| panic!("missing {name}"));
@@ -2724,11 +2722,11 @@ mod tests {
         }
         let companion_list = [
             "load_skill",
-            "spawn_subagent",
-            "send_subagent_message",
-            "wait_subagent",
-            "interrupt_subagent",
-            "list_subagents",
+            "spawn_agent",
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
         ];
         for name in companion_list {
             let tool = snapshot.get(name).unwrap();

@@ -19,34 +19,29 @@ use sampler::{
 use serde_json::Value;
 use shell::session::{
     ActorExitProbe, InjectTestPause, RewindTestHold, SessionEvent, SessionEventReceiver,
-    ShutdownTestHold, SubagentAcceptSendHold, SubagentTaintTestHold, TurnKey,
+    ShutdownTestHold, TurnKey,
 };
 use shell::{
-    definition_fingerprint, AgentHost, ChildConfigResolver, ChildSessionConfig,
+    definition_fingerprint, AgentHost, AgentInboxDrainer, AgentInboxDrainerSlot, AgentRecordV2,
+    AgentTreeManager, AgentTreeManagerConfig, ChildConfigResolver, ChildSessionConfig,
     ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, ExtensionOps, FollowUpRoute,
     PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
     ReloadConfigError, RouteSnapshot, SessionCommand, SessionHandle, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentBoot, SubagentError, SubagentManager, SubagentParent, SubagentRecord,
-    SubagentStatus, SubagentStore, TurnOutcome,
+    SpawnTestGate, SubagentBootV2, SubagentError, SubagentStore, TurnOutcome, V2ReloadRequest,
+    V2SpawnRequest, V2_SUBAGENT_TAINT_REASON, AGENT_RECORD_V2_VERSION,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AtomicPermission, FileOpLock, PermissionDecision, PermissionGrant, PermissionHandle,
-    SessionPolicy,
+    canonicalize_nearest_existing, AgentControl, AgentPath, AgentStatus, AtomicPermission,
+    FileOpLock, ForkTurns, PermissionDecision, PermissionGrant, PermissionHandle, SessionPolicy,
+    WaitBounds, V2_AGENT_COORDINATION_TOOLS,
 };
 
-const SUBAGENT_TOOLS: [&str; 5] = [
-    "spawn_subagent",
-    "send_subagent_message",
-    "wait_subagent",
-    "interrupt_subagent",
-    "list_subagents",
-];
-const SUBAGENT_TAINT_REASON: &str =
-    "subagent uses an independent checkpoint; parent rewind cannot cover all of its changes";
+const V2_TOOLS: &[&str] = V2_AGENT_COORDINATION_TOOLS;
+const SUBAGENT_TAINT_REASON: &str = V2_SUBAGENT_TAINT_REASON;
 
 const SECRET: &str = "sk-test-secret";
 const QUERY_SECRET: &str = "query-secret-value";
@@ -834,12 +829,13 @@ async fn persisted_policy_round_trips_permission_rules() {
     };
     let (handle, _) =
         scripted_session(dir.path(), "policy.jsonl", vec![], Some(policy.clone())).await;
+    let expected_root = canonicalize_nearest_existing(&root).unwrap();
     let snap = timeout(Duration::from_secs(2), handle.snapshot_for_subagent())
         .await
         .expect("snapshot")
         .expect("sampleable");
     assert_eq!(snap.policy.policy.source_rules(), rules);
-    assert_eq!(snap.policy.writable_roots, vec![root.clone()]);
+    assert_eq!(snap.policy.writable_roots, vec![expected_root.clone()]);
     assert_eq!(
         snap.policy.bash_enforcement,
         tools::BashEnforcement::RequireSandbox
@@ -853,10 +849,10 @@ async fn persisted_policy_round_trips_permission_rules() {
     }
     let decoded: PersistedSessionPolicy = serde_json::from_str(&encoded).unwrap();
     assert_eq!(decoded.rules, rules);
-    assert_eq!(decoded.writable_roots, vec![root]);
+    assert_eq!(decoded.writable_roots, vec![expected_root.clone()]);
     let restored = decoded.to_policy().expect("rules rebuild");
     assert_eq!(restored.policy.source_rules(), rules);
-    assert_eq!(restored.writable_roots, policy.writable_roots);
+    assert_eq!(restored.writable_roots, vec![expected_root]);
     assert!(restored.enforce_workspace_boundary);
     assert_eq!(
         restored.bash_enforcement,
@@ -1035,19 +1031,32 @@ fn summary_event() -> SamplingEvent {
 async fn child_boot_preserves_parent_permission() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
+    let parent_path = cwd.join("parent.jsonl");
+    std::fs::write(&parent_path, "").unwrap();
     let permission = Arc::new(CountingPermission::new());
     let permission_handle: Arc<dyn PermissionHandle> = permission.clone();
     let factory =
         ChildSessionFactory::new(permission_handle.clone(), dir.path().join("children"))
             .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let mut children = Vec::new();
-    for mode in [
+    for (idx, mode) in [
         agent::PermissionMode::Default,
         agent::PermissionMode::AcceptEdits,
         agent::PermissionMode::BypassPermissions,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let config = plain_child_config(cwd.clone(), mode, BTreeMap::new());
-        children.push(factory.create(config).await.expect("child"));
+        let (child, _spawned) = factory
+            .create_v2(v2_spawn_req(
+                config,
+                parent_path.clone(),
+                &format!("perm_{idx}"),
+            ))
+            .await
+            .expect("child");
+        children.push(child);
     }
     assert_eq!(permission.bypass_sets(), 0);
     assert_eq!(permission.accept_sets(), 0);
@@ -1056,7 +1065,7 @@ async fn child_boot_preserves_parent_permission() {
     permission.set_accept_edits(true);
     for child in &children {
         assert!(child.permission().accept_edits());
-        assert!(Arc::ptr_eq(&permission_handle, &child.permission()));
+        assert!(!child.permission().bypass());
     }
     permission.set_bypass(true);
     for child in &children {
@@ -1115,7 +1124,8 @@ async fn child_slots_and_extensions_are_isolated() {
     .with_extension_ops(parent_ops.clone())
     .with_mcp_servers(parent_mcp)
     .with_file_op_lock(lock.clone());
-    let chat = chat::ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
+    let parent_path = cwd.join("parent.jsonl");
+    let chat = chat::ChatStateHandle::spawn(parent_path.clone(), "sys".into())
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
@@ -1133,11 +1143,15 @@ async fn child_slots_and_extensions_are_isolated() {
     let factory =
         ChildSessionFactory::new(permission_handle, dir.path().join("children"))
             .with_sampler_factory(|_| scripted_handle(vec![]).0);
-    let empty_child = factory
-        .create(plain_child_config(
-            cwd.clone(),
-            agent::PermissionMode::BypassPermissions,
-            BTreeMap::new(),
+    let (empty_child, _) = factory
+        .create_v2(v2_spawn_req(
+            plain_child_config(
+                cwd.clone(),
+                agent::PermissionMode::BypassPermissions,
+                BTreeMap::new(),
+            ),
+            parent_path.clone(),
+            "empty_child",
         ))
         .await
         .unwrap();
@@ -1155,11 +1169,15 @@ async fn child_slots_and_extensions_are_isolated() {
         "docs".into(),
         shell::McpServerConfig::stdio("docs", "child-echo"),
     );
-    let busy_child = factory
-        .create(plain_child_config(
-            cwd.clone(),
-            agent::PermissionMode::AcceptEdits,
-            child_mcp,
+    let (busy_child, _) = factory
+        .create_v2(v2_spawn_req(
+            plain_child_config(
+                cwd.clone(),
+                agent::PermissionMode::AcceptEdits,
+                child_mcp,
+            ),
+            parent_path.clone(),
+            "busy_child",
         ))
         .await
         .unwrap();
@@ -1178,7 +1196,14 @@ async fn child_slots_and_extensions_are_isolated() {
     assert_eq!(permission.accept_sets(), 0);
 
     let saved = plain_child_config(cwd, agent::PermissionMode::Default, BTreeMap::new());
-    let created = factory.create(saved.clone()).await.unwrap();
+    let (created, spawned) = factory
+        .create_v2(v2_spawn_req(
+            saved.clone(),
+            parent_path,
+            "keep_child",
+        ))
+        .await
+        .unwrap();
     let path = created.session_path();
     let id = created.session_id();
     created
@@ -1188,7 +1213,23 @@ async fn child_slots_and_extensions_are_isolated() {
     let before = std::fs::read_to_string(&path).unwrap();
     assert!(before.contains("keep-this-transcript"));
     created.shutdown().await.unwrap();
-    let reloaded = factory.reload(saved.clone(), path.clone()).await.unwrap();
+    let reloaded = factory
+        .reload_v2(V2ReloadRequest {
+            config: spawned.config,
+            session_path: path.clone(),
+            root_session_id: "root-test".into(),
+            parent_session_id: "root-test".into(),
+            session_id: id.clone(),
+            agent_path: "/root/keep_child".into(),
+            role_catalog: agent::RoleCatalog::builtin(),
+            live_root_policy: None,
+            caller_taint: None,
+            inbox_drainer: None,
+            waiting_counter: None,
+            child_control_slot: None,
+        })
+        .await
+        .unwrap();
     assert_eq!(reloaded.session_id(), id);
     assert_eq!(reloaded.session_path(), path);
     let after = std::fs::read_to_string(&path).unwrap();
@@ -1249,7 +1290,8 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
     .with_route_slots(startup.clone(), live)
     .with_active_route(startup)
     .with_file_op_lock(lock.clone());
-    let chat = chat::ChatStateHandle::spawn(cwd.join("parent.jsonl"), "sys".into())
+    let parent_path = cwd.join("parent.jsonl");
+    let chat = chat::ChatStateHandle::spawn(parent_path.clone(), "sys".into())
         .await
         .unwrap();
     let (sampler, _) = scripted_handle(vec![]);
@@ -1268,11 +1310,15 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
 
     let _parent_excl = parent.file_op_lock().unwrap().wait_for_exclusive().await;
 
-    let child = factory
-        .create(plain_child_config(
-            cwd,
-            agent::PermissionMode::Default,
-            BTreeMap::new(),
+    let (child, _) = factory
+        .create_v2(v2_spawn_req(
+            plain_child_config(
+                cwd,
+                agent::PermissionMode::Default,
+                BTreeMap::new(),
+            ),
+            parent_path,
+            "lock_child",
         ))
         .await
         .unwrap();
@@ -1472,7 +1518,10 @@ fn assert_snapshot_matches_switch(
     assert_eq!(snap.max_turns, 100);
     assert_eq!(snap.auto_compact_threshold_percent, 42);
     assert!(snap.policy.enforce_workspace_boundary);
-    assert_eq!(snap.policy.writable_roots, vec![cwd.join("policy-root")]);
+    assert_eq!(
+        snap.policy.writable_roots,
+        vec![canonicalize_nearest_existing(&cwd.join("policy-root")).unwrap()]
+    );
     assert_eq!(snap.skills.paths, vec!["extra-skills".to_string()]);
     assert_eq!(snap.discovery_roots.cwd, cwd);
     assert_eq!(snap.discovery_roots.user_dir.as_deref(), Some(user_skills));
@@ -1691,6 +1740,43 @@ fn plain_child_config(
         can_background_bash: role.can_background_bash,
         initial_items: None,
         reload_spec,
+    }
+}
+
+fn fast_wait_bounds() -> WaitBounds {
+    WaitBounds {
+        min_ms: 1,
+        default_ms: 1_000,
+        max_ms: 60_000,
+    }
+}
+
+fn v2_spawn_req(
+    parent_config: ChildSessionConfig,
+    parent_session_path: PathBuf,
+    task_name: &str,
+) -> V2SpawnRequest {
+    V2SpawnRequest {
+        parent_config,
+        parent_items: Vec::new(),
+        parent_is_mid_turn: false,
+        parent_session_path,
+        parent_session_id: "root-test".into(),
+        parent_path: "/root".into(),
+        root_session_id: "root-test".into(),
+        agent_path: format!("/root/{task_name}"),
+        initial_task: "task".into(),
+        agent_type: None,
+        fork_turns: ForkTurns::None,
+        model: None,
+        reasoning_effort: None,
+        role_catalog: agent::RoleCatalog::builtin(),
+        default_thinking_level: ThinkingLevel::Medium,
+        live_root_policy: None,
+        caller_taint: None,
+        inbox_drainer: None,
+        waiting_counter: None,
+        child_control_slot: None,
     }
 }
 
@@ -1943,7 +2029,7 @@ struct ObservedChild {
     tool_names: Vec<String>,
     subagents_enabled: bool,
     probe: ActorExitProbe,
-    parent: SubagentParent,
+    session_id: String,
     session_path: PathBuf,
 }
 
@@ -1967,7 +2053,7 @@ struct ParentFixture {
     release_turn: Arc<Notify>,
     prompt_done: Mutex<Option<oneshot::Receiver<TurnOutcome>>>,
     prompt_seq: AtomicUsize,
-    permission: Arc<dyn PermissionHandle>,
+    call_seq: AtomicUsize,
     counting: Arc<CountingPermission>,
     store_dir: PathBuf,
     factory: ChildSessionFactory,
@@ -1975,8 +2061,7 @@ struct ParentFixture {
     seen_models: Arc<Mutex<Vec<String>>>,
     observed: Arc<Mutex<Vec<ObservedChild>>>,
     resolver: Arc<dyn ChildConfigResolver>,
-    child_accept_hold: Arc<Mutex<Option<SubagentTaintTestHold>>>,
-    child_accept_send_hold: Arc<Mutex<Option<SubagentAcceptSendHold>>>,
+    root_drainer_slot: Arc<AgentInboxDrainerSlot>,
     next_shutdown_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
 }
 
@@ -2023,6 +2108,7 @@ impl ParentFixture {
             .insert("X-Api-Key".into(), MCP_HEADER_SECRET.into());
         let mut mcp_servers = BTreeMap::new();
         mcp_servers.insert("docs".into(), docs);
+        let root_drainer_slot = AgentInboxDrainerSlot::new();
         let wiring = SessionWiring::new(protocol::ProviderScope::new(
             ApiBackend::ChatCompletions,
             "test",
@@ -2037,6 +2123,8 @@ impl ParentFixture {
         .with_policy(marker_policy(cwd.clone()))
         .with_mcp_servers(mcp_servers)
         .with_file_op_lock(lock.clone())
+        .with_wait_bounds(fast_wait_bounds())
+        .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>)
         .with_subagents(true);
         let turn_started = Arc::new(Notify::new());
         let release_turn = Arc::new(Notify::new());
@@ -2083,15 +2171,10 @@ impl ParentFixture {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&observed);
         let resolver: Arc<dyn ChildConfigResolver> = Arc::new(RejectResolver);
-        let resolver_for_hook = Arc::clone(&resolver);
-        let child_accept_hold = Arc::new(Mutex::new(None));
-        let accept_hold = Arc::clone(&child_accept_hold);
-        let child_accept_send_hold = Arc::new(Mutex::new(None));
-        let accept_send_hold = Arc::clone(&child_accept_send_hold);
         let child_script_queue = Arc::new(Mutex::new(child_scripts));
         let seen_models = Arc::new(Mutex::new(Vec::new()));
         let seen_for_factory = Arc::clone(&seen_models);
-        let next_shutdown_hold = Arc::new(Mutex::new(None));
+        let next_shutdown_hold = Arc::new(Mutex::new(None::<ShutdownTestHold>));
         let shutdown_for_child = Arc::clone(&next_shutdown_hold);
         let factory = ChildSessionFactory::new(
             Arc::clone(&counting) as Arc<dyn PermissionHandle>,
@@ -2132,18 +2215,11 @@ impl ParentFixture {
             if let Some(hold) = shutdown_for_child.lock().expect("shutdown hold").take() {
                 child.set_shutdown_test_hold(Some(hold));
             }
-            if let Some(hold) = accept_hold.lock().expect("accept hold").clone() {
-                child.set_subagent_taint_test_hold(Some(hold));
-            }
-            if let Some(hold) = accept_send_hold.lock().expect("accept send").clone() {
-                child.set_subagent_accept_send_hold(Some(hold));
-            }
             seen.lock().expect("observed").push(ObservedChild {
                 tool_names: child.tool_names(),
                 subagents_enabled: child.subagents_enabled(),
                 probe: child.actor_exit_probe(),
-                parent: SubagentParent::from_session(child, Arc::clone(&resolver_for_hook))
-                    .expect("child parent"),
+                session_id: child.session_id(),
                 session_path: child.session_path(),
             });
         });
@@ -2156,7 +2232,7 @@ impl ParentFixture {
             release_turn,
             prompt_done: Mutex::new(None),
             prompt_seq: AtomicUsize::new(0),
-            permission: permission_handle,
+            call_seq: AtomicUsize::new(0),
             counting,
             store_dir,
             factory,
@@ -2164,19 +2240,46 @@ impl ParentFixture {
             seen_models,
             observed,
             resolver,
-            child_accept_hold,
-            child_accept_send_hold,
+            root_drainer_slot,
             next_shutdown_hold,
         }
     }
 
-    fn manager(&self) -> SubagentManager {
-        let store = SubagentStore::open(self.handle.session_path()).unwrap();
-        SubagentManager::new(
-            SubagentParent::from_session(&self.handle, Arc::clone(&self.resolver)).unwrap(),
-            self.factory.clone(),
-            SubagentBoot::empty(store),
+    fn manager(&self) -> AgentTreeManager {
+        self.manager_with_boot(
+            SubagentBootV2::empty(SubagentStore::open(self.handle.session_path()).unwrap()),
+            Arc::clone(&self.resolver),
         )
+    }
+
+    fn manager_with_boot(
+        &self,
+        boot: SubagentBootV2,
+        resolver: Arc<dyn ChildConfigResolver>,
+    ) -> AgentTreeManager {
+        let manager = AgentTreeManager::new(
+            &self.handle,
+            self.factory.clone(),
+            boot,
+            resolver,
+            AgentTreeManagerConfig {
+                wait_bounds: fast_wait_bounds(),
+                ..AgentTreeManagerConfig::default()
+            },
+        );
+        self.root_drainer_slot
+            .bind(manager.drainer_for_session(&self.handle.session_id()));
+        manager
+    }
+
+    fn next_call_id(&self) -> String {
+        let seq = self.call_seq.fetch_add(1, Ordering::SeqCst);
+        format!("test-call-{seq}")
+    }
+
+    fn open_idle_checkpoint(&self) {
+        let seq = self.prompt_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.handle.begin_idle_checkpoint_for_test(seq as u64);
     }
 
     async fn open_checkpoint(&self) {
@@ -2228,22 +2331,40 @@ async fn cancel_before_observed_taint_receipt_leaves_no_mark() {
     let fixture = ParentFixture::boot().await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    let root_id = fixture.handle.session_id();
     let before = gate(SpawnPause::BeforeTaint);
-    manager.set_spawn_test_gate(Some(before.clone()));
+    manager.set_test_gate(Some(before.clone()));
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let task_manager = manager.clone();
-    let task =
-        tokio::spawn(async move { task_manager.spawn("queued mark".into(), &task_cancel).await });
+    let task_root = root_id.clone();
+    let call_id = fixture.next_call_id();
+    let task = tokio::spawn(async move {
+        task_manager
+            .spawn_agent(
+                &task_root,
+                "queued_mark",
+                "queued mark".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t-open"),
+                &call_id,
+                &task_cancel,
+            )
+            .await
+    });
     timeout(Duration::from_secs(3), before.entered.notified())
         .await
         .expect("paused before taint");
     let hold_started = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
     fixture
         .handle
-        .set_subagent_taint_test_hold(Some(SubagentTaintTestHold {
+        .set_subagent_taint_test_hold(Some(shell::session::SubagentTaintTestHold {
             started: Arc::clone(&hold_started),
-            release: Arc::new(Notify::new()),
+            release: Arc::clone(&hold_release),
         }));
     let (block_tx, block_rx) = oneshot::channel();
     fixture.handle.send(SessionCommand::MarkSubagentTaint {
@@ -2255,15 +2376,13 @@ async fn cancel_before_observed_taint_receipt_leaves_no_mark() {
     timeout(Duration::from_secs(3), hold_started.notified())
         .await
         .expect("parent mailbox held");
-    let queued = gate(SpawnPause::AfterTaintQueued);
-    manager.set_spawn_test_gate(Some(queued.clone()));
+    manager.set_test_gate(None);
     before.release.notify_waiters();
-    timeout(Duration::from_secs(3), queued.entered.notified())
-        .await
-        .expect("mark command queued");
+    tokio::task::yield_now().await;
     assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
     cancel.cancel();
     fixture.handle.set_subagent_taint_test_hold(None);
+    hold_release.notify_waiters();
     drop(block_rx);
     let error = timeout(Duration::from_secs(3), task)
         .await
@@ -2274,46 +2393,30 @@ async fn cancel_before_observed_taint_receipt_leaves_no_mark() {
     assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
     assert!(!manager.has_open_agents());
     fixture.release_turn.notify_waiters();
-
-    let fixture = ParentFixture::boot().await;
-    fixture.open_checkpoint().await;
-    let manager = fixture.manager();
-    let pause = gate(SpawnPause::AfterTaintQueued);
-    manager.set_spawn_test_gate(Some(pause.clone()));
-    let cancel = CancellationToken::new();
-    let task_cancel = cancel.clone();
-    let task_manager = manager.clone();
-    let task = tokio::spawn(async move {
-        task_manager
-            .spawn("receipt ready".into(), &task_cancel)
-            .await
-    });
-    timeout(Duration::from_secs(3), pause.entered.notified())
-        .await
-        .expect("waiting to observe taint");
-    let parent = Arc::clone(&fixture.handle);
-    wait_until(|| has_subagent_taint(&parent.open_checkpoint_taints().unwrap_or_default())).await;
-    cancel.cancel();
-    let error = timeout(Duration::from_secs(3), task)
-        .await
-        .expect("receipt cancel")
-        .expect("join")
-        .expect_err("cancelled");
-    assert_eq!(error, SubagentError::Cancelled);
-    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
-    fixture.release_turn.notify_waiters();
 }
 
 async fn sticky_mark_does_not_cover_the_next_checkpoint() {
     let fixture = ParentFixture::boot_with_turns(2).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    fixture.factory.fail_next_creates(1);
-    let failed = manager
-        .spawn("sticky".into(), &CancellationToken::new())
+    let root_id = fixture.handle.session_id();
+    let call_a = fixture.next_call_id();
+    let spawned = manager
+        .spawn_agent(
+            &root_id,
+            "sticky_child",
+            "sticky".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("turn-a"),
+            &call_a,
+            &CancellationToken::new(),
+        )
         .await
-        .expect_err("factory");
-    assert!(matches!(failed, SubagentError::Runtime(_)));
+        .expect("spawn A");
+    assert_eq!(spawned.task_name, "/root/sticky_child");
     assert!(
         has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default()),
         "checkpoint A was not marked"
@@ -2321,72 +2424,99 @@ async fn sticky_mark_does_not_cover_the_next_checkpoint() {
     let persisted = fixture.finish_turn().await;
     assert!(
         has_subagent_taint(&persisted),
-        "persisted A lost the sticky mark: {persisted:?}"
+        "persisted A lost the mark: {persisted:?}"
     );
+    let _ = manager.shutdown_descendants().await.unwrap();
+    assert!(!manager.has_open_agents());
 
     fixture.open_checkpoint().await;
     assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
-    let pause = gate(SpawnPause::BeforeInitialSubmit);
-    manager.set_spawn_test_gate(Some(pause.clone()));
+    let pause = gate(SpawnPause::BeforeFactoryReturn);
+    fixture.factory.set_return_gate(Some(pause.clone()));
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let task_manager = manager.clone();
+    let task_root = root_id.clone();
+    let call_b = fixture.next_call_id();
     let task = tokio::spawn(async move {
         task_manager
-            .spawn("checkpoint B".into(), &task_cancel)
+            .spawn_agent(
+                &task_root,
+                "checkpoint_b",
+                "checkpoint B".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("turn-b"),
+                &call_b,
+                &task_cancel,
+            )
             .await
     });
     timeout(Duration::from_secs(3), pause.entered.notified())
         .await
-        .expect("before accept on B");
+        .expect("paused in factory on B");
     assert!(
         has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default()),
         "checkpoint B was not marked before cancel"
     );
     cancel.cancel();
+    fixture.factory.set_return_gate(None);
+    pause.release.notify_waiters();
     let error = timeout(Duration::from_secs(3), task)
         .await
         .expect("cancel B")
         .expect("join")
         .expect_err("cancelled");
     assert_eq!(error, SubagentError::Cancelled);
-    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    wait_until(|| {
+        !has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default())
+    })
+    .await;
     let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
         .await
         .expect("points");
     assert!(
         points.iter().any(|point| has_subagent_taint(&point.taints)),
-        "checkpoint A lost its sticky mark: {points:?}"
+        "checkpoint A lost its mark: {points:?}"
     );
     assert!(!manager.has_open_agents());
     fixture.release_turn.notify_waiters();
 }
 
-async fn cancel_after_accept_sent_keeps_taint_but_not_registration() {
+async fn cancel_after_accept_sent_commits_registered_child_and_taint() {
     let fixture = ParentFixture::boot().await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let started = Arc::new(Notify::new());
-    *fixture.child_accept_hold.lock().expect("hold") = Some(SubagentTaintTestHold {
-        started: Arc::clone(&started),
-        release: Arc::new(Notify::new()),
-    });
+    let root_id = fixture.handle.session_id();
     let pause = gate(SpawnPause::BeforeAcceptObserve);
-    manager.set_spawn_test_gate(Some(pause.clone()));
+    manager.set_test_gate(Some(pause.clone()));
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let task_manager = manager.clone();
+    let task_root = root_id.clone();
+    let call_id = fixture.next_call_id();
     let task = tokio::spawn(async move {
         task_manager
-            .spawn("accept in flight".into(), &task_cancel)
+            .spawn_agent(
+                &task_root,
+                "accept_in_flight",
+                "accept in flight".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t-accept"),
+                &call_id,
+                &task_cancel,
+            )
             .await
     });
     timeout(Duration::from_secs(3), pause.entered.notified())
         .await
         .expect("before accept observe");
-    timeout(Duration::from_secs(3), started.notified())
-        .await
-        .expect("child sent accept");
+    tokio::time::sleep(Duration::from_millis(20)).await;
     cancel.cancel();
     let error = timeout(Duration::from_secs(3), task)
         .await
@@ -2394,6 +2524,7 @@ async fn cancel_after_accept_sent_keeps_taint_but_not_registration() {
         .expect("join")
         .expect_err("cancelled");
     assert_eq!(error, SubagentError::Cancelled);
+    manager.set_test_gate(None);
     assert!(
         fixture
             .handle
@@ -2403,81 +2534,11 @@ async fn cancel_after_accept_sent_keeps_taint_but_not_registration() {
             .any(|taint| {
                 matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
             }),
-        "accept receipt must not roll the taint back"
+        "accepted child must keep subagent taint"
     );
+    assert!(manager.resolve_target(&root_id, "/root/accept_in_flight").is_ok());
+    let _ = manager.shutdown_descendants().await.unwrap();
     assert!(!manager.has_open_agents());
-    assert!(manager.list().await.expect("list").agents.is_empty());
-    wait_until(|| {
-        let observed = fixture.observed.lock().expect("observed");
-        !observed.is_empty() && observed.iter().all(|child| child.probe.exited())
-    })
-    .await;
-    fixture.release_turn.notify_waiters();
-}
-
-async fn late_accept_after_cancel_keeps_taint_without_registration() {
-    let fixture = ParentFixture::boot().await;
-    fixture.open_checkpoint().await;
-    let manager = fixture.manager();
-    let reached = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let sent = Arc::new(Notify::new());
-    *fixture.child_accept_send_hold.lock().expect("accept send") = Some(SubagentAcceptSendHold {
-        after_sent: None,
-        reached: Arc::clone(&reached),
-        release: Arc::clone(&release),
-        sent: Arc::clone(&sent),
-    });
-    let window = gate(SpawnPause::CancelledAcceptBeforeClose);
-    manager.set_spawn_test_gate(Some(window.clone()));
-    let cancel = CancellationToken::new();
-    let task_cancel = cancel.clone();
-    let task_manager = manager.clone();
-    let task = tokio::spawn(async move {
-        task_manager
-            .spawn("accept after cancel".into(), &task_cancel)
-            .await
-    });
-    timeout(Duration::from_secs(3), reached.notified())
-        .await
-        .expect("child blocked before accept");
-    cancel.cancel();
-    timeout(Duration::from_secs(3), window.entered.notified())
-        .await
-        .expect("cancel observed while accept was empty");
-    let pending = manager.list().await.expect("pending list");
-    assert_eq!(pending.agents.len(), 1);
-    assert_eq!(pending.agents[0].status, SubagentStatus::Pending);
-    assert!(!pending.agents[0].resident);
-    assert!(has_subagent_taint(
-        &fixture.handle.open_checkpoint_taints().unwrap_or_default()
-    ));
-    let sent_wait = sent.notified();
-    release.notify_waiters();
-    timeout(Duration::from_secs(3), sent_wait)
-        .await
-        .expect("child sent accept after cancel");
-    window.release.notify_waiters();
-    let error = timeout(Duration::from_secs(3), task)
-        .await
-        .expect("late accept cancel")
-        .expect("join")
-        .expect_err("cancelled");
-    assert_eq!(error, SubagentError::Cancelled);
-    assert!(
-        fixture
-            .handle
-            .open_checkpoint_taints()
-            .unwrap_or_default()
-            .iter()
-            .any(|taint| {
-                matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
-            }),
-        "accept sent after cancel must not roll the taint back"
-    );
-    assert!(!manager.has_open_agents());
-    assert!(manager.list().await.expect("list").agents.is_empty());
-    assert_eq!(manager.live_supervisors(), 0);
     wait_until(|| {
         let observed = fixture.observed.lock().expect("observed");
         !observed.is_empty() && observed.iter().all(|child| child.probe.exited())
@@ -2521,7 +2582,7 @@ async fn wait_until(mut ready: impl FnMut() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_spawn_admission() {
     capacity_admits_four_and_rolls_back().await;
-    admitted_child_is_owned_and_cannot_spawn().await;
+    admitted_child_is_owned_and_explorer_cannot_spawn().await;
     mark_subagent_taint_precedes_factory().await;
     cancel_before_observed_taint_receipt_leaves_no_mark().await;
     sticky_mark_does_not_cover_the_next_checkpoint().await;
@@ -2534,8 +2595,9 @@ async fn capacity_admits_four_and_rolls_back() {
     let fixture = ParentFixture::boot_with_scripts(1, hangs).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    let root_id = fixture.handle.session_id();
     let pause = gate(SpawnPause::BeforeFactoryReturn);
-    manager.set_spawn_test_gate(Some(pause.clone()));
+    fixture.factory.set_return_gate(Some(pause.clone()));
     let outcomes = Arc::new(Mutex::new(vec![None; 8]));
     let mut tokens = Vec::new();
     let mut tasks = Vec::new();
@@ -2544,8 +2606,23 @@ async fn capacity_admits_four_and_rolls_back() {
         tokens.push(token.clone());
         let manager = manager.clone();
         let outcomes = Arc::clone(&outcomes);
+        let root_id = root_id.clone();
+        let call_id = fixture.next_call_id();
         tasks.push(tokio::spawn(async move {
-            let result = manager.spawn(format!("concurrent-{index}"), &token).await;
+            let result = manager
+                .spawn_agent(
+                    &root_id,
+                    &format!("concurrent_{index}"),
+                    format!("concurrent-{index}"),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("t-cap"),
+                    &call_id,
+                    &token,
+                )
+                .await;
             outcomes.lock().expect("outcomes")[index] = Some(result);
         }));
     }
@@ -2574,13 +2651,27 @@ async fn capacity_admits_four_and_rolls_back() {
     let before = pause.entered_count.load(Ordering::SeqCst);
     let replacement = CancellationToken::new();
     let manager_for_replacement = manager.clone();
+    let root_for_replacement = root_id.clone();
+    let repl_call = fixture.next_call_id();
     let replacement_task = tokio::spawn(async move {
         manager_for_replacement
-            .spawn("after-rollback".into(), &replacement)
+            .spawn_agent(
+                &root_for_replacement,
+                "after_rollback",
+                "after-rollback".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t-cap"),
+                &repl_call,
+                &replacement,
+            )
             .await
     });
     wait_until(|| pause.entered_count.load(Ordering::SeqCst) > before).await;
     pause.release.notify_waiters();
+    fixture.factory.set_return_gate(None);
     let replacement_result = timeout(Duration::from_secs(3), replacement_task)
         .await
         .expect("replacement")
@@ -2615,89 +2706,141 @@ async fn capacity_admits_four_and_rolls_back() {
     }
     assert!(manager.has_open_agents());
     let overflow = manager
-        .spawn("fifth-resident".into(), &CancellationToken::new())
+        .spawn_agent(
+            &root_id,
+            "fifth_resident",
+            "fifth-resident".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-cap"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
         .await;
     assert!(matches!(overflow, Err(SubagentError::CapacityExceeded)));
-    manager.set_spawn_test_gate(None);
+    let _ = manager.shutdown_descendants().await.unwrap();
     fixture.release_turn.notify_waiters();
 }
 
-async fn admitted_child_is_owned_and_cannot_spawn() {
-    let fixture = ParentFixture::boot().await;
+async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
+    let fixture = ParentFixture::boot_with_scripts(
+        1,
+        vec![vec![completed("owned-ok")], vec![completed("explorer-ok")]],
+    )
+    .await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
+    let root_id = fixture.handle.session_id();
     let spawned = manager
-        .spawn("owned child".into(), &CancellationToken::new())
+        .spawn_agent(
+            &root_id,
+            "owned_child",
+            "owned child".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-own"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
-    assert_eq!(spawned.status, SubagentStatus::Running);
-    assert!(spawned.resident);
-    assert!(spawned.reloadable);
-    assert!(!spawned.submission_id.is_empty());
-    assert!(spawned.agent_id.len() > 8);
-    let (child_parent, child_session_path) = {
-        let observed = fixture.observed.lock().expect("observed");
-        assert!(!observed.is_empty());
-        for child in observed.iter() {
-            assert!(!child.subagents_enabled);
-            for name in SUBAGENT_TOOLS {
-                assert!(
-                    !child.tool_names.iter().any(|tool| tool == name),
-                    "child bridge registered {name}"
-                );
-            }
-        }
-        let child = &observed[0];
-        (child.parent.clone(), child.session_path.clone())
-    };
-    let nested_factory = ChildSessionFactory::new(
-        Arc::clone(&fixture.permission),
-        fixture.store_dir.clone(),
-    )
-    .with_sampler_factory(|_config| {
-        let (sampler, _) = scripted_handle(vec![completed("nested")]);
-        sampler
-    });
-    let nested = SubagentManager::new(
-        child_parent,
-        nested_factory.clone(),
-        SubagentBoot::empty(SubagentStore::open(&child_session_path).unwrap()),
-    );
-    let denied = nested
-        .spawn("child must not spawn".into(), &CancellationToken::new())
-        .await
-        .expect_err("child spawn");
-    assert!(matches!(denied, SubagentError::Runtime(_)));
-    assert!(!format!("{denied:?}").contains(SECRET));
-    assert_eq!(nested_factory.create_count(), 0);
-    assert!(!nested.has_open_agents());
+    assert_eq!(spawned.task_name, "/root/owned_child");
+    let child_sid = manager
+        .resolve_target(&root_id, "/root/owned_child")
+        .expect("child sid");
+    assert!(child_sid.len() > 8);
 
-    let listed = manager.list().await.expect("list");
-    assert_eq!(listed.agents.len(), 1);
-    assert_eq!(listed.agents[0].agent_id, spawned.agent_id);
-    assert!(matches!(
-        listed.agents[0].status,
-        SubagentStatus::Running | SubagentStatus::Completed
-    ));
-    assert!(listed.agents[0].resident);
-    assert!(listed.agents[0].reloadable);
-    let snaps = manager.snapshots().await.expect("snapshots");
-    assert_eq!(snaps.len(), 1);
-    assert_eq!(
-        snaps[0].session_path.as_deref(),
-        Some(
-            fixture.observed.lock().expect("observed")[0]
-                .session_path
-                .to_string_lossy()
-                .as_ref()
+    let explorer = manager
+        .spawn_agent(
+            &root_id,
+            "read_only",
+            "read only".into(),
+            Some("explorer"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-own"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
         )
+        .await
+        .expect("explorer spawn");
+    assert_eq!(explorer.task_name, "/root/read_only");
+    let explorer_sid = manager
+        .resolve_target(&root_id, "/root/read_only")
+        .expect("explorer sid");
+    {
+        let observed = fixture.observed.lock().expect("observed");
+        let explorer_obs = observed
+            .iter()
+            .find(|c| c.session_id == explorer_sid)
+            .expect("explorer observed");
+        assert!(!explorer_obs.subagents_enabled);
+        for name in V2_TOOLS {
+            assert!(
+                !explorer_obs.tool_names.iter().any(|tool| tool == name),
+                "explorer bridge registered {name}"
+            );
+        }
+    }
+    let creates_before_denied = fixture.factory.create_count();
+    let explorer_ctrl = manager.child_control_for(
+        &explorer_sid,
+        AgentPath::parse_absolute("/root/read_only").unwrap(),
     );
-    assert!(snaps[0].session_path.is_some());
-    assert!(snaps[0].message.is_none());
+    let denied = explorer_ctrl
+        .spawn_agent(
+            "nested_child",
+            "child must not spawn".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "nested-call-1",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("explorer spawn");
+    assert!(matches!(denied, SubagentError::InvalidArguments(_)), "{denied:?}");
+    assert!(!format!("{denied:?}").contains(SECRET));
+    assert_eq!(fixture.factory.create_count(), creates_before_denied);
 
-    let meta_path = fixture
-        .store_dir
-        .join(format!("{}.meta.json", spawned.agent_id));
+    let listed = manager
+        .list_agents(&root_id, Some("/root/owned_child"))
+        .await
+        .expect("list");
+    assert_eq!(listed.agents.len(), 1);
+    assert_eq!(listed.agents[0].agent_name, "/root/owned_child");
+    assert!(matches!(
+        listed.agents[0].agent_status,
+        AgentStatus::Running | AgentStatus::Completed
+    ));
+    let snaps = manager.snapshots().await.expect("snapshots");
+    let child_snap = snaps
+        .iter()
+        .find(|s| s.session_id == child_sid)
+        .expect("child snapshot");
+    assert!(child_snap.resident);
+    assert!(child_snap.resumable);
+    assert_eq!(child_snap.canonical_path, "/root/owned_child");
+    let child_obs_path = {
+        let observed = fixture.observed.lock().expect("observed");
+        observed
+            .iter()
+            .find(|c| c.session_id == child_sid)
+            .unwrap()
+            .session_path
+            .to_string_lossy()
+            .into_owned()
+    };
+    assert_eq!(child_snap.session_path.as_deref(), Some(child_obs_path.as_str()));
+
+    let meta_path = fixture.store_dir.join(format!("{child_sid}.meta.json"));
     let raw = std::fs::read_to_string(&meta_path).expect("meta");
     for secret in [
         SECRET,
@@ -2711,19 +2854,19 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
     }
     assert!(!raw.contains("mcp_servers"), "{raw}");
     assert!(!raw.contains("api_key"), "{raw}");
-    let record: SubagentRecord = serde_json::from_str(&raw).expect("record");
-    assert_eq!(record.version, 1);
-    assert_eq!(record.parent_session_id, fixture.handle.session_id());
-    assert_eq!(record.depth, 1);
-    assert!(record.resident);
-    assert!(record.reloadable);
+    let record: AgentRecordV2 = serde_json::from_str(&raw).expect("record");
+    assert_eq!(record.version, AGENT_RECORD_V2_VERSION);
+    assert_eq!(record.root_session_id, root_id);
+    assert_eq!(record.parent_session_id, root_id);
+    assert_eq!(record.canonical_path, "/root/owned_child");
+    assert!(record.resumable);
     assert!(record.reload_failure.is_none());
     assert_rfc3339(&record.created_at);
     assert_rfc3339(&record.updated_at);
-    assert_eq!(record.snapshot.agent_id, spawned.agent_id);
+    assert_eq!(record.snapshot.session_id, child_sid);
     assert!(matches!(
         record.snapshot.status,
-        SubagentStatus::Running | SubagentStatus::Completed
+        AgentStatus::Running | AgentStatus::Completed
     ));
     assert!(record.snapshot.session_path.is_some());
     assert_spec_has_no_secrets(&record.creation_config);
@@ -2741,33 +2884,41 @@ async fn admitted_child_is_owned_and_cannot_spawn() {
 
     let other = ParentFixture::boot().await;
     let other_manager = other.manager();
+    assert!(other_manager.snapshot(&child_sid).is_none());
     assert!(matches!(
-        other_manager.lookup(&spawned.agent_id).unwrap_err(),
+        manager.read_transcript("../other").unwrap_err(),
+        SubagentError::InvalidArguments(_)
+    ));
+    assert!(matches!(
+        manager.read_transcript("0193a2b4-1234-7000-8000-000000000001").unwrap_err(),
         SubagentError::NotFound
     ));
     assert!(matches!(
-        manager
-            .lookup(&format!(
-                "../{}/{}",
-                other.handle.session_id(),
-                spawned.agent_id
-            ))
-            .unwrap_err(),
-        SubagentError::NotFound
+        manager.read_transcript(".").unwrap_err(),
+        SubagentError::NotFound | SubagentError::InvalidArguments(_)
     ));
-    assert!(matches!(
-        manager.lookup(".").unwrap_err(),
-        SubagentError::NotFound
-    ));
+    let _ = manager.shutdown_descendants().await.unwrap();
     fixture.release_turn.notify_waiters();
 }
 
 async fn mark_subagent_taint_precedes_factory() {
     let fixture = ParentFixture::boot().await;
     let manager = fixture.manager();
+    let root_id = fixture.handle.session_id();
     let points = rewind_points_path(&fixture.handle.session_path());
     let idle = manager
-        .spawn("no checkpoint".into(), &CancellationToken::new())
+        .spawn_agent(
+            &root_id,
+            "no_checkpoint",
+            "no checkpoint".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("turn-missing"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
         .await
         .expect_err("idle spawn");
     match idle {
@@ -2783,13 +2934,26 @@ async fn mark_subagent_taint_precedes_factory() {
     fixture.open_checkpoint().await;
     let baseline = fixture.factory.create_count();
     let pause = gate(SpawnPause::BeforeTaint);
-    manager.set_spawn_test_gate(Some(pause.clone()));
+    manager.set_test_gate(Some(pause.clone()));
     let manager_for_cancel = manager.clone();
+    let root_for_cancel = root_id.clone();
     let cancel = CancellationToken::new();
     let cancel_for_task = cancel.clone();
+    let cancel_call = fixture.next_call_id();
     let cancel_task = tokio::spawn(async move {
         manager_for_cancel
-            .spawn("cancel before taint".into(), &cancel_for_task)
+            .spawn_agent(
+                &root_for_cancel,
+                "cancel_before_taint",
+                "cancel before taint".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t-mark"),
+                &cancel_call,
+                &cancel_for_task,
+            )
             .await
     });
     timeout(Duration::from_secs(3), pause.entered.notified())
@@ -2807,24 +2971,38 @@ async fn mark_subagent_taint_precedes_factory() {
     assert_eq!(fixture.factory.create_count(), baseline);
     assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
     assert!(!manager.has_open_agents());
+    manager.set_test_gate(None);
 
     fixture.saw_taint_at_factory.store(false, Ordering::SeqCst);
     let hold_started = Arc::new(Notify::new());
     let hold_release = Arc::new(Notify::new());
     fixture
         .handle
-        .set_subagent_taint_test_hold(Some(SubagentTaintTestHold {
+        .set_subagent_taint_test_hold(Some(shell::session::SubagentTaintTestHold {
             started: Arc::clone(&hold_started),
             release: Arc::clone(&hold_release),
         }));
     let factory_gate = gate(SpawnPause::BeforeFactoryReturn);
-    manager.set_spawn_test_gate(Some(factory_gate.clone()));
+    fixture.factory.set_return_gate(Some(factory_gate.clone()));
     let ordering_cancel = CancellationToken::new();
     let ordering_for_task = ordering_cancel.clone();
     let ordering_manager = manager.clone();
+    let ordering_root = root_id.clone();
+    let ordering_call = fixture.next_call_id();
     let ordering = tokio::spawn(async move {
         ordering_manager
-            .spawn("ordering".into(), &ordering_for_task)
+            .spawn_agent(
+                &ordering_root,
+                "ordering_task",
+                "ordering".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t-mark"),
+                &ordering_call,
+                &ordering_for_task,
+            )
             .await
     });
     timeout(Duration::from_secs(3), hold_started.notified())
@@ -2833,8 +3011,6 @@ async fn mark_subagent_taint_precedes_factory() {
     assert_eq!(fixture.factory.create_count(), baseline);
     assert!(!fixture.saw_taint_at_factory.load(Ordering::SeqCst));
     assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
-    // The actor may signal `started` before it registers its release waiter.
-    // Retain a permit for that single waiter instead of losing an early release.
     hold_release.notify_one();
     timeout(Duration::from_secs(3), factory_gate.entered.notified())
         .await
@@ -2842,70 +3018,89 @@ async fn mark_subagent_taint_precedes_factory() {
     assert!(fixture.saw_taint_at_factory.load(Ordering::SeqCst));
     assert!(fixture.factory.create_count() > baseline);
     ordering_cancel.cancel();
+    fixture.factory.set_return_gate(None);
+    factory_gate.release.notify_waiters();
     let ordering_result = timeout(Duration::from_secs(3), ordering)
         .await
         .expect("ordering")
         .expect("join")
         .expect_err("cancelled after taint");
     assert_eq!(ordering_result, SubagentError::Cancelled);
-    assert_no_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default());
+    wait_until(|| {
+        !has_subagent_taint(&fixture.handle.open_checkpoint_taints().unwrap_or_default())
+    })
+    .await;
     fixture.handle.set_subagent_taint_test_hold(None);
-    manager.set_spawn_test_gate(None);
 
     fixture.factory.shutdown_child_before_return(true);
     let submit_failed = manager
-        .spawn("submit fails".into(), &CancellationToken::new())
+        .spawn_agent(
+            &root_id,
+            "submit_fails",
+            "submit fails".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-mark"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
         .await
         .expect_err("submit");
     assert!(matches!(submit_failed, SubagentError::Runtime(_)));
-    assert!(
-        fixture
-            .handle
-            .open_checkpoint_taints()
-            .unwrap_or_default()
-            .iter()
-            .any(|taint| matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON))
-    );
     assert!(!manager.has_open_agents());
     fixture.factory.shutdown_child_before_return(false);
 
     let creates_before_fail = fixture.factory.create_count();
     fixture.factory.fail_next_creates(1);
     let factory_failed = manager
-        .spawn("factory fails".into(), &CancellationToken::new())
+        .spawn_agent(
+            &root_id,
+            "factory_fails",
+            "factory fails".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-mark"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
         .await
         .expect_err("factory");
     assert!(matches!(factory_failed, SubagentError::Runtime(_)));
     assert_eq!(fixture.factory.create_count(), creates_before_fail + 1);
     assert!(!manager.has_open_agents());
-    assert!(
-        fixture
-            .handle
-            .open_checkpoint_taints()
-            .unwrap_or_default()
-            .iter()
-            .any(|taint| {
-                matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
-            }),
-        "factory failure cleared the subagent taint"
-    );
+
     let again = manager
-        .spawn("after factory failure".into(), &CancellationToken::new())
+        .spawn_agent(
+            &root_id,
+            "after_factory_failure",
+            "after factory failure".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-mark"),
+            &fixture.next_call_id(),
+            &CancellationToken::new(),
+        )
         .await;
     assert!(
         again.is_ok(),
         "factory failure did not release the slot: {again:?}"
     );
-    manager
-        .lookup(&again.unwrap().agent_id)
-        .expect("same parent finds the id");
+    assert!(manager
+        .resolve_target(&root_id, "/root/after_factory_failure")
+        .is_ok());
 
     let taints = fixture.finish_turn().await;
     assert!(
         taints.iter().any(|taint| {
             matches!(taint, CheckpointTaint::Subagent { reason } if reason == SUBAGENT_TAINT_REASON)
         }),
-        "taint missing after factory failure: {taints:?}"
+        "taint missing after committed child: {taints:?}"
     );
     assert!(
         !taints
@@ -2913,6 +3108,7 @@ async fn mark_subagent_taint_precedes_factory() {
             .any(|taint| matches!(taint, CheckpointTaint::IncompleteCheckpoint { .. })),
         "subagent was recorded as IncompleteCheckpoint: {taints:?}"
     );
+    let _ = manager.shutdown_descendants().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2920,25 +3116,32 @@ async fn cancel_during_spawn_leaks_no_child() {
     let fixture = ParentFixture::boot().await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    for phase in [
-        SpawnPause::BeforeFactoryReturn,
-        SpawnPause::AfterActorCreated,
-        SpawnPause::BeforeInitialSubmit,
-        SpawnPause::AfterAcceptBeforeCommit,
-    ] {
-        cancel_uncommitted_phase(&fixture, &manager, phase, false).await;
-    }
-    cancel_uncommitted_phase(&fixture, &manager, SpawnPause::AfterActorCreated, true).await;
+    let root_id = fixture.handle.session_id();
+    cancel_uncommitted_phase(&fixture, &manager, SpawnPause::BeforeTaint, false).await;
+    cancel_uncommitted_phase(&fixture, &manager, SpawnPause::BeforeFactoryReturn, false).await;
+    cancel_uncommitted_phase(&fixture, &manager, SpawnPause::BeforeFactoryReturn, true).await;
 
-    manager.set_spawn_test_gate(None);
+    manager.set_test_gate(None);
+    fixture.factory.set_return_gate(None);
     let token = CancellationToken::new();
     let spawned = manager
-        .spawn("committed".into(), &token)
+        .spawn_agent(
+            &root_id,
+            "committed_child",
+            "committed".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-cancel"),
+            &fixture.next_call_id(),
+            &token,
+        )
         .await
         .expect("committed spawn");
+    assert_eq!(spawned.task_name, "/root/committed_child");
     token.cancel();
-    let found = manager.lookup(&spawned.agent_id).expect("id remains");
-    assert_eq!(found.agent_id, spawned.agent_id);
+    assert!(manager.resolve_target(&root_id, "/root/committed_child").is_ok());
     assert!(manager.has_open_agents());
     assert!(!fixture
         .observed
@@ -2948,26 +3151,45 @@ async fn cancel_during_spawn_leaks_no_child() {
         .unwrap()
         .probe
         .exited());
+    let _ = manager.shutdown_descendants().await.unwrap();
     fixture.release_turn.notify_waiters();
-    cancel_after_accept_sent_keeps_taint_but_not_registration().await;
-    late_accept_after_cancel_keeps_taint_without_registration().await;
+    cancel_after_accept_sent_commits_registered_child_and_taint().await;
 }
 
 async fn cancel_uncommitted_phase(
     fixture: &ParentFixture,
-    manager: &SubagentManager,
+    manager: &AgentTreeManager,
     phase: SpawnPause,
     drop_future: bool,
 ) {
     let pause = gate(phase);
-    manager.set_spawn_test_gate(Some(pause.clone()));
+    match phase {
+        SpawnPause::BeforeFactoryReturn => fixture.factory.set_return_gate(Some(pause.clone())),
+        _ => manager.set_test_gate(Some(pause.clone())),
+    }
     let probes_before = fixture.observed.lock().expect("observed").len();
     let creates_before = fixture.factory.create_count();
     let token = CancellationToken::new();
+    let root_id = fixture.handle.session_id();
+    let call_id = fixture.next_call_id();
+    let task_name = format!(
+        "cancel_{}_{}",
+        if drop_future { "drop" } else { "tok" },
+        fixture.call_seq.load(Ordering::SeqCst)
+    );
     if drop_future {
-        let manager = manager.clone();
-        let token = token.clone();
-        let mut fut = Box::pin(manager.spawn(format!("drop-{phase:?}"), &token));
+        let mut fut = Box::pin(manager.spawn_agent(
+            &root_id,
+            &task_name,
+            "drop".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-cancel"),
+            &call_id,
+            &token,
+        ));
         tokio::select! {
             result = &mut fut => panic!("spawn finished before the gate: {result:?}"),
             _ = pause.entered.notified() => {}
@@ -2976,28 +3198,27 @@ async fn cancel_uncommitted_phase(
     } else {
         let manager_for_task = manager.clone();
         let token_for_task = token.clone();
-        let phase_name = format!("{phase:?}");
-        let task =
-            tokio::spawn(async move { manager_for_task.spawn(phase_name, &token_for_task).await });
+        let root_for_task = root_id.clone();
+        let task_name_owned = task_name.clone();
+        let task = tokio::spawn(async move {
+            manager_for_task
+                .spawn_agent(
+                    &root_for_task,
+                    &task_name_owned,
+                    "cancel".into(),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("t-cancel"),
+                    &call_id,
+                    &token_for_task,
+                )
+                .await
+        });
         timeout(Duration::from_secs(3), pause.entered.notified())
             .await
             .unwrap_or_else(|_| panic!("did not reach {phase:?}"));
-        if phase == SpawnPause::AfterAcceptBeforeCommit {
-            assert!(manager.has_open_agents());
-            let listed = manager.list().await.expect("pending list");
-            assert_eq!(listed.agents.len(), 1);
-            assert_eq!(listed.agents[0].status, SubagentStatus::Pending);
-            assert!(!listed.agents[0].resident);
-            let id = listed.agents[0].agent_id.clone();
-            let raw = std::fs::read_to_string(fixture.store_dir.join(format!("{id}.meta.json")))
-                .expect("pending meta");
-            let value: Value = serde_json::from_str(&raw).unwrap();
-            assert_eq!(value["version"], 1);
-            assert_eq!(value["snapshot"]["status"], "pending");
-            assert_eq!(value["depth"], 1);
-            assert!(value["creation_config"].is_object());
-            assert!(value.get("mcp_servers").is_none());
-        }
         token.cancel();
         let error = timeout(Duration::from_secs(3), task)
             .await
@@ -3006,8 +3227,11 @@ async fn cancel_uncommitted_phase(
             .expect_err("cancelled");
         assert_eq!(error, SubagentError::Cancelled);
     }
-    wait_until(|| !manager.has_open_agents() && manager.live_supervisors() == 0).await;
-    assert!(manager.list().await.expect("list").agents.is_empty());
+    pause.release.notify_waiters();
+    manager.set_test_gate(None);
+    fixture.factory.set_return_gate(None);
+    wait_until(|| !manager.has_open_agents()).await;
+    assert_eq!(manager.resident_subagent_count(), 0);
     if phase == SpawnPause::BeforeFactoryReturn || creates_before < fixture.factory.create_count() {
         wait_until(|| {
             let observed = fixture.observed.lock().expect("observed");
@@ -3018,7 +3242,6 @@ async fn cancel_uncommitted_phase(
         })
         .await;
     }
-    manager.set_spawn_test_gate(None);
 }
 
 #[path = "subagent_modules/subagent_task4.rs"]

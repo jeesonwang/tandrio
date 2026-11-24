@@ -1,8 +1,7 @@
 use chrono::{DateTime, Utc};
 use tools::{
-    sanitize_display_text, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
-    RunningTaskSnapshot, SessionChangesSnapshot, SubagentDelivery, SubagentSnapshot,
-    SubagentStatus, TodoItem,
+    sanitize_display_text, AgentSnapshotV2, AgentStatus, ChangesAvailability, FileChangeSnapshot,
+    FileChangeStatus, RunningTaskSnapshot, SessionChangesSnapshot, TodoItem,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -54,7 +53,7 @@ pub(crate) struct RailInput<'a> {
     pub now: DateTime<Utc>,
     pub height: u16,
     pub todo_hidden: bool,
-    pub subagents: &'a [SubagentSnapshot],
+    pub subagents: &'a [AgentSnapshotV2],
     pub todos: &'a [TodoItem],
     pub changes: &'a SessionChangesSnapshot,
     pub running: &'a [RunningTaskSnapshot],
@@ -226,14 +225,15 @@ fn assemble(content: &RailContent<'_>, layout: &RailLayout) -> RailFrame {
     }
 }
 
-fn subagent_lines(snaps: &[SubagentSnapshot], now: DateTime<Utc>) -> Option<Vec<String>> {
-    let alive: Vec<&SubagentSnapshot> = snaps
+fn subagent_lines(snaps: &[AgentSnapshotV2], now: DateTime<Utc>) -> Option<Vec<String>> {
+    let alive: Vec<&AgentSnapshotV2> = snaps
         .iter()
         .filter(|snap| {
-            matches!(
-                snap.status,
-                SubagentStatus::Pending | SubagentStatus::Running
-            )
+            snap.canonical_path != "/root"
+                && matches!(
+                    snap.status,
+                    AgentStatus::PendingInit | AgentStatus::Running
+                )
         })
         .collect();
     if alive.is_empty() {
@@ -261,7 +261,7 @@ fn subagent_lines(snaps: &[SubagentSnapshot], now: DateTime<Utc>) -> Option<Vec<
     Some(lines)
 }
 
-fn action_line(snap: &SubagentSnapshot) -> Option<String> {
+fn action_line(snap: &AgentSnapshotV2) -> Option<String> {
     if let Some(name) = snap.activity_name.as_deref() {
         if !name.is_empty() {
             if let Some(summary) = snap.activity_summary.as_deref() {
@@ -279,24 +279,22 @@ fn action_line(snap: &SubagentSnapshot) -> Option<String> {
             }
         }
     }
-    match snap.follow_up {
-        Some(SubagentDelivery::Steer) => Some("steer".to_string()),
-        Some(SubagentDelivery::Queue) => Some("queue".to_string()),
-        None => None,
-    }
+    None
 }
 
 pub(crate) fn subagent_clock_signature(
-    snaps: &[SubagentSnapshot],
+    snaps: &[AgentSnapshotV2],
     now: DateTime<Utc>,
 ) -> Option<String> {
     let mut key = String::new();
     let mut live = false;
     for snap in snaps {
-        if !matches!(
-            snap.status,
-            SubagentStatus::Pending | SubagentStatus::Running
-        ) {
+        if snap.canonical_path == "/root"
+            || !matches!(
+                snap.status,
+                AgentStatus::PendingInit | AgentStatus::Running
+            )
+        {
             continue;
         }
         live = true;
@@ -558,9 +556,8 @@ fn take_suffix_cols(text: &str, cols: usize) -> &str {
 mod tests {
     use chrono::{DateTime, SecondsFormat, Utc};
     use tools::{
-        ChangesAvailability, FileChangeSnapshot, FileChangeStatus, RunningTaskSnapshot,
-        SessionChangesSnapshot, SubagentDelivery, SubagentSnapshot, SubagentStatus, TodoItem,
-        TodoStatus,
+        AgentSnapshotV2, AgentStatus, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
+        RunningTaskSnapshot, SessionChangesSnapshot, TodoItem, TodoStatus,
     };
     use unicode_width::UnicodeWidthStr;
 
@@ -579,18 +576,23 @@ mod tests {
 
     fn agent(
         id: &str,
-        status: SubagentStatus,
+        status: AgentStatus,
         task: Option<&str>,
         started: Option<&str>,
         activity: Option<(&str, &str)>,
-        follow_up: Option<SubagentDelivery>,
-    ) -> SubagentSnapshot {
-        SubagentSnapshot {
-            agent_id: id.to_string(),
-            submission_id: None,
+        _follow_up: Option<()>,
+    ) -> AgentSnapshotV2 {
+        AgentSnapshotV2 {
+            root_session_id: "root-1".to_string(),
+            session_id: id.to_string(),
+            parent_session_id: "root-1".to_string(),
+            canonical_path: format!("/root/{id}"),
+            task_name: id.to_string(),
+            role_name: "default".to_string(),
             status,
             resident: true,
-            reloadable: false,
+            resumable: false,
+            last_turn_id: None,
             message: None,
             result_truncated: false,
             session_path: None,
@@ -599,7 +601,6 @@ mod tests {
             activity_name: activity.map(|(name, _)| name.to_string()),
             activity_summary: activity.map(|(_, summary)| summary.to_string()),
             segment_started_at: started.map(str::to_string),
-            follow_up,
         }
     }
 
@@ -652,7 +653,7 @@ mod tests {
 
     fn show(
         height: u16,
-        subagents: &[SubagentSnapshot],
+        subagents: &[AgentSnapshotV2],
         todos: &[TodoItem],
         todo_hidden: bool,
         changes: &SessionChangesSnapshot,
@@ -761,23 +762,23 @@ mod tests {
         let subagents = vec![
             agent(
                 "agent-hidden",
-                SubagentStatus::Running,
+                AgentStatus::Running,
                 Some(task),
                 Some(&started),
                 Some(("read_file", "session.rs\nignored")),
-                Some(SubagentDelivery::Steer),
+                None,
             ),
             agent(
                 "pending-1",
-                SubagentStatus::Pending,
+                AgentStatus::PendingInit,
                 Some("beta task"),
                 None,
                 None,
-                Some(SubagentDelivery::Steer),
+                None,
             ),
             agent(
                 "done-1",
-                SubagentStatus::Completed,
+                AgentStatus::Completed,
                 Some("completed-task-should-hide"),
                 Some(&started),
                 Some(("read_file", "secret.rs")),
@@ -785,15 +786,15 @@ mod tests {
             ),
             agent(
                 "queued-1",
-                SubagentStatus::Running,
+                AgentStatus::Running,
                 Some("   \nquoted second line"),
                 Some("not-rfc3339"),
                 None,
-                Some(SubagentDelivery::Queue),
+                None,
             ),
             agent(
                 "quiet-1",
-                SubagentStatus::Running,
+                AgentStatus::Running,
                 Some(""),
                 None,
                 None,
@@ -816,9 +817,7 @@ mod tests {
                 "Read session.rs".to_string(),
                 "beta task".to_string(),
                 "running".to_string(),
-                "steer".to_string(),
                 "running".to_string(),
-                "queue".to_string(),
                 "running".to_string(),
             ]
         );
@@ -846,13 +845,13 @@ mod tests {
             (None, "running"),
             (Some("yesterday".to_string()), "running"),
         ];
-        let subagents: Vec<SubagentSnapshot> = cases
+        let subagents: Vec<AgentSnapshotV2> = cases
             .iter()
             .enumerate()
             .map(|(index, (started, _))| {
                 agent(
                     &format!("agent-{index}"),
-                    SubagentStatus::Running,
+                    AgentStatus::Running,
                     None,
                     started.as_deref(),
                     None,
@@ -1122,7 +1121,7 @@ mod tests {
         let started = at_offset(-5);
         let tall = agent(
             "agent-tall",
-            SubagentStatus::Running,
+            AgentStatus::Running,
             Some("Implement Task 5 residency and rewind"),
             Some(&started),
             Some(("read_file", "session.rs")),
@@ -1288,7 +1287,7 @@ mod tests {
         let changes = empty_changes();
         let subagents = vec![agent(
             "agent-1",
-            SubagentStatus::Running,
+            AgentStatus::Running,
             Some("alpha\rbeta\nsecond line"),
             None,
             Some(("custom\ttool\u{1b}[31m", "sum\nmary")),
@@ -1321,7 +1320,7 @@ mod tests {
     fn rail_restores_sections_when_height_returns() {
         let subagents = vec![agent(
             "agent-1",
-            SubagentStatus::Running,
+            AgentStatus::Running,
             Some("parent task"),
             None,
             None,

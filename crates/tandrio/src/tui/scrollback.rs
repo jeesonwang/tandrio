@@ -918,7 +918,7 @@ fn tool_is_running(entry: &TranscriptEntry) -> bool {
         } => true,
         TranscriptEntry::SubagentRow { status, .. } => matches!(
             status,
-            tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+            tools::AgentStatus::PendingInit | tools::AgentStatus::Running
         ),
         TranscriptEntry::SubagentWait {
             phase: SubagentWaitPhase::Waiting,
@@ -1109,7 +1109,6 @@ mod tests {
                 Some(TranscriptEntry::Thought { .. }) => "thought",
                 Some(TranscriptEntry::System { .. }) => "system",
                 Some(TranscriptEntry::Worked { .. }) => "worked",
-                Some(TranscriptEntry::SubagentNotice { .. }) => "notice",
                 Some(TranscriptEntry::BackgroundTaskNotice { .. }) => "bg_notice",
                 Some(TranscriptEntry::SubagentRow { .. }) => "subagent",
                 Some(TranscriptEntry::SubagentWait { .. }) => "wait",

@@ -15,7 +15,7 @@ pub fn encode_responses_with_options(
     req: &ConversationRequest,
     max_completion_tokens: Option<u32>,
 ) -> Result<Value, ProviderStateError> {
-    let normalized = super::normalize_subagent_notices(&req.items)?;
+    let normalized = super::normalize_notices(&req.items)?;
     let items = normalized.as_ref();
     let mut instructions = String::new();
     let mut input = Vec::new();
@@ -120,17 +120,6 @@ pub fn encode_responses_with_options(
             }
             ConversationItem::Route(_) => can_replay_tool_item_ids = false,
             ConversationItem::SessionMeta(_) => continue,
-            ConversationItem::SubagentNotice(notice) => {
-                can_replay_tool_item_ids = false;
-                input.push(json!({
-                    "type": "message",
-                    "role": "user",
-                    "content": [{
-                        "type": "input_text",
-                        "text": super::notice::subagent_notice_fragment(notice),
-                    }],
-                }));
-            }
             ConversationItem::BackgroundTaskNotice(notice) => {
                 can_replay_tool_item_ids = false;
                 input.push(json!({

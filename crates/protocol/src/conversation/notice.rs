@@ -5,13 +5,8 @@ use std::fmt::Write as _;
 use super::{
     AgentMessageItem, AgentMessageKind, AgentTurnStatus, BackgroundTaskNoticeEntry,
     BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus, ConversationItem, ProviderStateError,
-    SubagentNoticeItem, TurnAbortedItem,
+    TurnAbortedItem,
 };
-
-pub fn subagent_notice_fragment(notice: &SubagentNoticeItem) -> String {
-    let json = serde_json::to_string(notice).unwrap_or_else(|_| "{}".to_string());
-    format!("<subagent_notification>{json}</subagent_notification>")
-}
 
 pub fn agent_message_fragment(msg: &AgentMessageItem) -> String {
     let kind = match msg.kind {
@@ -159,7 +154,6 @@ fn is_prefix_token(item: &ConversationItem) -> bool {
         item,
         ConversationItem::Reasoning(_)
             | ConversationItem::BackendToolCall(_)
-            | ConversationItem::SubagentNotice(_)
             | ConversationItem::BackgroundTaskNotice(_)
     )
 }
@@ -181,15 +175,13 @@ fn tool_call_ids(item: &ConversationItem) -> Vec<String> {
 
 /// Delay in-group notices until after that parallel tool group's results.
 /// JSONL order of non-notices, and the relative order of notices, stay unchanged.
-pub fn normalize_subagent_notices(
+pub fn normalize_notices(
     items: &[ConversationItem],
 ) -> Result<Cow<'_, [ConversationItem]>, ProviderStateError> {
     if !items.iter().any(|item| {
         matches!(
             item,
-            ConversationItem::SubagentNotice(_)
-                | ConversationItem::BackgroundTaskNotice(_)
-                | ConversationItem::AgentMessage(_)
+            ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_)
         )
     }) {
         return Ok(Cow::Borrowed(items));
@@ -257,8 +249,7 @@ fn tool_group_end(
                     break;
                 }
             }
-            ConversationItem::SubagentNotice(_)
-            | ConversationItem::BackgroundTaskNotice(_)
+            ConversationItem::BackgroundTaskNotice(_)
             | ConversationItem::AgentMessage(_)
             | ConversationItem::Reasoning(_)
             | ConversationItem::BackendToolCall(_)
@@ -285,9 +276,7 @@ fn delay_notices(group: &[ConversationItem]) -> Vec<ConversationItem> {
     for item in group {
         if matches!(
             item,
-            ConversationItem::SubagentNotice(_)
-                | ConversationItem::BackgroundTaskNotice(_)
-                | ConversationItem::AgentMessage(_)
+            ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_)
         ) {
             notices.push(item.clone());
         } else {

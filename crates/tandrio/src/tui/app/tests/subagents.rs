@@ -13,23 +13,56 @@ use crate::session_ui::{
 };
 use crate::tui::overlays::subagents::render_lines;
 use crate::ui::{OverlayCommand, OverlayOpen, PromptQueueView};
-use protocol::{ConversationItem, SubagentNoticeItem, SubagentNoticeStatus};
+use protocol::{AgentMessageItem, AgentMessageKind, AgentTurnStatus, ConversationItem};
 use shell::session::ShutdownTestHold;
 use shell::{
-    AgentHost, ChildConfigResolver, ChildSessionConfig, ConfigRef, ConfigSourceRef,
-    PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
-    ReloadConfigError, RouteSnapshot, SessionEvent, SessionHandle, TurnOutcome,
+    AgentEventCorrelation, AgentHost, AgentRecordV2, ChildConfigResolver, ChildSessionConfig,
+    ConfigRef, ConfigSourceRef, PersistedAgentDefinition, PersistedChildConfig,
+    PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, RouteSnapshot,
+    SessionEvent, SessionHandle, TurnOutcome, AGENT_RECORD_V2_VERSION,
 };
 use tokio::sync::{oneshot, Notify};
-use tools::{PermissionDecision, PermissionPreview, SubagentSnapshot, SubagentStatus};
+use tools::{
+    AgentSnapshotV2, AgentStatus, ForkTurns, PermissionDecision, PermissionPreview,
+};
 
-fn snapshot(id: &str, status: SubagentStatus) -> SubagentSnapshot {
-    SubagentSnapshot {
-        agent_id: id.to_string(),
-        submission_id: Some("sub-1".into()),
+fn canonical_agent_path(id: &str) -> String {
+    if id.starts_with('/') {
+        id.to_string()
+    } else {
+        format!("/root/{id}")
+    }
+}
+
+fn deterministic_uuid(key: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in key.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let mid = ((hash >> 48) & 0x0fff) | 0x8000;
+    let tail = hash & 0xffff_ffff_ffff;
+    format!("00000000-0000-4000-{mid:04x}-{tail:012x}")
+}
+
+fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshotV2 {
+    let canonical_path = canonical_agent_path(id);
+    let task_name = canonical_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(id)
+        .to_string();
+    AgentSnapshotV2 {
+        root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+        session_id: deterministic_uuid(&canonical_path),
+        parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+        canonical_path,
+        task_name,
+        role_name: "default".into(),
         status,
         resident: true,
-        reloadable: true,
+        resumable: true,
+        last_turn_id: Some("turn-1".into()),
         message: None,
         result_truncated: false,
         session_path: None,
@@ -38,22 +71,31 @@ fn snapshot(id: &str, status: SubagentStatus) -> SubagentSnapshot {
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
-        follow_up: None,
     }
 }
 
-fn notice(id: &str, status: SubagentNoticeStatus, message: &str) -> ConversationItem {
-    ConversationItem::SubagentNotice(SubagentNoticeItem {
+fn agent_message(id: &str, status: AgentTurnStatus, message: &str) -> ConversationItem {
+    let sender_path = canonical_agent_path(id);
+    ConversationItem::AgentMessage(AgentMessageItem {
         notice_seq: 1,
-        agent_id: id.to_string(),
-        status,
-        submission_id: "sub-a".into(),
-        message: message.to_string(),
-        result_truncated: false,
+        message_id: "msg-a".into(),
+        sender_session_id: deterministic_uuid(&sender_path),
+        sender_path,
+        recipient_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::TurnResult,
+        turn_id: Some("turn-a".into()),
+        status: Some(status),
+        body: message.to_string(),
+        truncated: false,
     })
 }
 
-fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+fn child_ask(
+    name: &str,
+    agent_id: &str,
+) -> (PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+    let path = canonical_agent_path(agent_id);
     let (reply, rx) = oneshot::channel();
     let ask = PermissionAsk {
         name: name.to_string(),
@@ -62,9 +104,9 @@ fn child_ask(name: &str, agent_id: &str) -> (PermissionAsk, oneshot::Receiver<Pe
             call_id: format!("call-{name}"),
             summary: format!("allow {name}"),
             display: None,
-            source_agent_id: Some(agent_id.to_string()),
-            source_agent_path: None,
-            source_session_id: None,
+            source_agent_id: None,
+            source_agent_path: Some(path.clone()),
+            source_session_id: Some(deterministic_uuid(&path)),
         }),
         grant: None,
         reply,
@@ -90,13 +132,6 @@ fn tool_status(v: &TuiView, call_id: &str) -> Option<ToolStatus> {
             status,
             ..
         } if id == call_id => Some(*status),
-        _ => None,
-    })
-}
-
-fn notice_message(v: &TuiView) -> Option<String> {
-    v.transcript.entries().iter().find_map(|entry| match entry {
-        TranscriptEntry::SubagentNotice { message, .. } => Some(message.clone()),
         _ => None,
     })
 }
@@ -163,13 +198,13 @@ fn row_text(v: &TuiView, needle: &str) -> String {
     buffer_row_in(v, area, y)
 }
 
-fn spawn_preview(agent_id: &str, status: &str, submission_id: &str) -> String {
+fn spawn_preview(agent_path: &str, status: &str, message_id: &str) -> String {
     serde_json::json!({
-        "agent_id": agent_id,
-        "submission_id": submission_id,
+        "task_name": canonical_agent_path(agent_path),
+        "message_id": message_id,
         "status": status,
         "resident": true,
-        "reloadable": true,
+        "resumable": true,
     })
     .to_string()
 }
@@ -183,22 +218,21 @@ fn subagent_view_isolated_from_parent() {
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-VISIBLE".into(),
     });
-    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&finished(
         "spawn-1",
-        "spawn_subagent",
+        "spawn_agent",
         true,
-        &spawn_preview("aa11", "running", "sub-1"),
+        &spawn_preview("/root/aa11", "running", "msg-1"),
     ));
-    let mut child = snapshot("aa11", SubagentStatus::Completed);
+    let mut child = snapshot("/root/aa11", AgentStatus::Completed);
     child.message = Some("CHILD-STREAM".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
-    let items = [notice(
-        "aa11",
-        SubagentNoticeStatus::Completed,
+    let items = [agent_message(
+        "/root/aa11",
+        AgentTurnStatus::Completed,
         "CHILD-RESULT",
     )];
-    v.sync_subagent_notices(&items);
 
     assert_eq!(v.used_tokens, Some(11));
     assert!(
@@ -213,9 +247,9 @@ fn subagent_view_isolated_from_parent() {
     assert!(!parent.contains("CHILD-STREAM"), "{parent}");
     assert!(matches!(
         &items[0],
-        ConversationItem::SubagentNotice(item) if item.message == "CHILD-RESULT"
+        ConversationItem::AgentMessage(item) if item.body == "CHILD-RESULT"
     ));
-    let mut running = snapshot("aa11", SubagentStatus::Running);
+    let mut running = snapshot("/root/aa11", AgentStatus::Running);
     running.message = Some("CHILD-STREAM".into());
     running.task_line = Some("Inspect auth middleware".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
@@ -225,13 +259,6 @@ fn subagent_view_isolated_from_parent() {
     assert!(painted.contains("running"), "{painted}");
     assert!(!painted.contains("CHILD-RESULT"), "{painted}");
     assert!(!painted.contains("CHILD-STREAM"), "{painted}");
-    assert!(
-        v.transcript
-            .entries()
-            .iter()
-            .all(|entry| !matches!(entry, TranscriptEntry::SubagentNotice { .. })),
-        "parent scrollback still grew a notice card"
-    );
 }
 
 #[test]
@@ -239,9 +266,12 @@ fn subagent_view_idle_completion_stays_idle() {
     let mut v = TuiView::headless_for_test(80, 24);
     assert!(turn_idle(&v));
     assert_eq!(v.used_tokens, None);
-    v.sync_subagent_notices(&[notice(
-        "aa11",
-        SubagentNoticeStatus::Completed,
+    let mut done = snapshot("/root/aa11", AgentStatus::Completed);
+    done.message = Some("IDLE-CHILD-RESULT".into());
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: done });
+    v.replace_items(&[agent_message(
+        "/root/aa11",
+        AgentTurnStatus::Completed,
         "IDLE-CHILD-RESULT",
     )]);
     assert!(turn_idle(&v), "idle completion started a parent turn");
@@ -251,7 +281,7 @@ fn subagent_view_idle_completion_stays_idle() {
     let painted = buffer_text(&v);
     assert!(
         !painted.contains("IDLE-CHILD-RESULT"),
-        "idle notice became a card\n{painted}"
+        "idle message became a card\n{painted}"
     );
 }
 
@@ -261,17 +291,13 @@ fn subagent_view_replace_items_paints_notice_card() {
     v.replace_items(&[
         ConversationItem::user("parent ask"),
         ConversationItem::assistant("PARENT-ONLY", Vec::new()),
-        notice("aa11", SubagentNoticeStatus::Failed, "SEGMENT-BODY"),
+        agent_message("/root/aa11", AgentTurnStatus::Errored, "SEGMENT-BODY"),
     ]);
-    assert!(
-        notice_message(&v).is_none(),
-        "notice became a transcript card"
-    );
     assert!(!assistant_text(&v).contains("SEGMENT-BODY"));
     v.draw().expect("draw");
     assert!(
         !buffer_has(&v, "SEGMENT-BODY"),
-        "notice body was painted\n{}",
+        "agent message body was painted\n{}",
         buffer_text(&v)
     );
 }
@@ -279,23 +305,23 @@ fn subagent_view_replace_items_paints_notice_card() {
 #[test]
 fn subagent_view_session_switch_clears_list() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.set_subagents(&[snapshot("cached-not-from-manager", SubagentStatus::Running)]);
+    v.set_subagents(&[snapshot("/root/cached-not-from-manager", AgentStatus::Running)]);
     apply_replaced_session_to_view(&mut v, &PromptQueueView::default(), &[]);
     assert!(
         v.subagent_rows().is_empty(),
         "session switch kept {:?}",
         v.subagent_rows()
             .iter()
-            .map(|row| row.agent_id.clone())
+            .map(|row| row.canonical_path.clone())
             .collect::<Vec<_>>()
     );
 }
 
 #[test]
 fn subagent_view_segment_notice_keeps_running_list() {
-    let mut running = snapshot("aa11", SubagentStatus::Running);
+    let mut running = snapshot("/root/aa11", AgentStatus::Running);
     running.message = Some("segment A summary".into());
-    running.submission_id = Some("sub-b".into());
+    running.last_turn_id = Some("turn-b".into());
     running.task_line = Some("Segment task".into());
     running.session_path = Some("/tmp/aa11.jsonl".into());
     let lines = render_lines(std::slice::from_ref(&running), 80);
@@ -305,30 +331,18 @@ fn subagent_view_segment_notice_keeps_running_list() {
     assert!(blob.contains("“Segment task”"), "{blob}");
     assert!(blob.contains("resident"), "{blob}");
     assert!(!blob.contains("aa11"), "{blob}");
-    assert!(!blob.contains("sub-b"), "{blob}");
+    assert!(!blob.contains("turn-b"), "{blob}");
     assert!(!blob.contains("segment A summary"), "{blob}");
-    assert!(!blob.contains("reloadable"), "{blob}");
+    assert!(!blob.contains("resumable"), "{blob}");
     assert!(!blob.contains("/tmp/"), "{blob}");
     assert!(
         !blob.contains("completed"),
-        "list followed the segment notice\n{blob}"
+        "list followed the segment message\n{blob}"
     );
 
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_subagents(&[running]);
-    v.sync_subagent_notices(&[notice(
-        "aa11",
-        SubagentNoticeStatus::Completed,
-        "segment A summary",
-    )]);
-    assert_eq!(v.subagent_rows()[0].status, SubagentStatus::Running);
-    assert!(
-        v.transcript
-            .entries()
-            .iter()
-            .all(|entry| !matches!(entry, TranscriptEntry::SubagentNotice { .. })),
-        "segment notice became a card"
-    );
+    assert_eq!(v.subagent_rows()[0].status, AgentStatus::Running);
     v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
@@ -341,15 +355,15 @@ fn subagent_view_segment_notice_keeps_running_list() {
 
 #[test]
 fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
-    let mut changed = snapshot("aa11", SubagentStatus::Completed);
+    let mut changed = snapshot("/root/aa11", AgentStatus::Completed);
     changed.resident = false;
-    changed.reloadable = false;
+    changed.resumable = false;
     changed.message = Some("previous summary".into());
     changed.reload_failure = Some("config_changed".into());
     changed.session_path = Some("/tmp/agent-aa11.jsonl".into());
-    let mut secret = snapshot("bb22", SubagentStatus::Completed);
+    let mut secret = snapshot("/root/bb22", AgentStatus::Completed);
     secret.resident = false;
-    secret.reloadable = false;
+    secret.resumable = false;
     secret.message = Some("kept secret summary".into());
     secret.reload_failure = Some("api_key=sk-live-SECRET".into());
     secret.session_path = Some("/tmp/agent-bb22.jsonl".into());
@@ -371,9 +385,9 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
 
     let mut v = TuiView::headless_for_test(100, 24);
     v.set_subagents(&[changed, secret]);
-    v.sync_subagent_notices(&[notice(
-        "aa11",
-        SubagentNoticeStatus::Completed,
+    v.replace_items(&[agent_message(
+        "/root/aa11",
+        AgentTurnStatus::Completed,
         "previous summary",
     )]);
     v.draw().expect("draw");
@@ -382,30 +396,30 @@ fn subagent_view_reload_failure_keeps_summary_and_hides_secret() {
     assert!(!painted.contains("api_key"), "{painted}");
     assert!(
         !painted.contains("previous summary"),
-        "notice card came back\n{painted}"
+        "agent message body painted\n{painted}"
     );
 }
 
 #[test]
 fn subagent_view_narrow_width_truncates_long_id_and_summary() {
-    let mut row = snapshot(&"abcd".repeat(16), SubagentStatus::Running);
+    let mut row = snapshot(&"abcd".repeat(16), AgentStatus::Running);
     let summary = "S".repeat(500);
     let task = "T".repeat(500);
     row.message = Some(summary.clone());
     row.task_line = Some(task.clone());
-    row.submission_id = Some("sub-1".into());
+    row.last_turn_id = Some("turn-1".into());
     row.session_path = Some("/tmp/long-session.jsonl".into());
     let lines = render_lines(std::slice::from_ref(&row), 18);
     assert_eq!(lines.len(), 1, "{lines:?}");
     let blob = lines.join("\n");
     assert!(blob.contains("running"), "{blob}");
     assert!(blob.contains('…'), "{blob}");
-    assert!(!blob.contains(&row.agent_id), "{blob}");
+    assert!(!blob.contains(&row.canonical_path), "{blob}");
     assert!(!blob.contains("abcdabcd"), "{blob}");
     assert!(!blob.contains(&task[..40]), "{blob}");
     assert!(!blob.contains(&summary[..40]), "{blob}");
-    assert!(!blob.contains("reloadable"), "{blob}");
-    assert!(!blob.contains("sub-1"), "{blob}");
+    assert!(!blob.contains("resumable"), "{blob}");
+    assert!(!blob.contains("turn-1"), "{blob}");
     assert!(!blob.contains("/tmp/"), "{blob}");
     assert!(
         lines.iter().all(|line| line.chars().count() <= 18),
@@ -426,16 +440,16 @@ fn subagent_view_narrow_width_truncates_long_id_and_summary() {
 
 #[test]
 fn stale_cancelled_row_does_not_drop_a_live_permission() {
-    let mut stale = snapshot("aa11", SubagentStatus::Cancelled);
+    let mut stale = snapshot("/root/aa11", AgentStatus::Shutdown);
     stale.resident = false;
-    let mut live = snapshot("aa11", SubagentStatus::Running);
+    let mut live = snapshot("/root/aa11", AgentStatus::Running);
     live.resident = true;
     assert!(current_agent_should_drop_permissions(
         &[stale.clone()],
-        "aa11"
+        "/root/aa11"
     ));
-    assert!(!current_agent_should_drop_permissions(&[live], "aa11"));
-    assert!(!current_agent_should_drop_permissions(&[], "aa11"));
+    assert!(!current_agent_should_drop_permissions(&[live], "/root/aa11"));
+    assert!(!current_agent_should_drop_permissions(&[], "/root/aa11"));
 }
 
 #[test]
@@ -443,8 +457,8 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(80, 24);
     assert!(turn_idle(&v));
-    let (first, mut first_rx) = child_ask("bash", "aa11");
-    let (second, mut second_rx) = child_ask("read_file", "bb22");
+    let (first, mut first_rx) = child_ask("bash", "/root/aa11");
+    let (second, mut second_rx) = child_ask("read_file", "/root/bb22");
     queue_permission_ask(&mut rt, &mut v, first);
     queue_permission_ask(&mut rt, &mut v, second);
     assert_eq!(rt.active_ask.as_ref().expect("active").name, "bash");
@@ -455,7 +469,7 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
             .as_ref()
             .and_then(|card| card.source_agent_id.clone())
             .as_deref(),
-        Some("aa11")
+        Some("/root/aa11")
     );
 
     v.apply_event(&SessionEvent::TurnEnded {
@@ -470,7 +484,7 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
     );
     assert!(turn_idle(&v));
 
-    assert!(drop_agent_permission_asks(&mut rt, &mut v, "aa11"));
+    assert!(drop_agent_permission_asks(&mut rt, &mut v, "/root/aa11"));
     assert_eq!(
         first_rx.try_recv().expect("first decision"),
         PermissionDecision::Cancelled
@@ -485,7 +499,7 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
             .as_ref()
             .and_then(|card| card.source_agent_id.clone())
             .as_deref(),
-        Some("bb22")
+        Some("/root/bb22")
     );
     assert_ne!(tool_status(&v, "call-bash"), Some(ToolStatus::Failed));
     assert!(turn_idle(&v), "promoting the queue started a parent turn");
@@ -495,10 +509,10 @@ fn subagent_view_permission_queue_keeps_both_and_survives_parent_turn() {
 fn subagent_view_drop_only_child_ask_clears_card() {
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(80, 24);
-    let (only, mut only_rx) = child_ask("bash", "aa11");
+    let (only, mut only_rx) = child_ask("bash", "/root/aa11");
     queue_permission_ask(&mut rt, &mut v, only);
     assert_eq!(v.permission.as_ref().expect("card").tool_name, "bash");
-    assert!(drop_agent_permission_asks(&mut rt, &mut v, "aa11"));
+    assert!(drop_agent_permission_asks(&mut rt, &mut v, "/root/aa11"));
     assert_eq!(
         only_rx.try_recv().expect("only decision"),
         PermissionDecision::Cancelled
@@ -516,13 +530,13 @@ fn subagent_view_drop_only_child_ask_clears_card() {
 fn subagent_view_unload_drops_child_asks_without_deny() {
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(80, 24);
-    let (active, mut active_rx) = child_ask("bash", "aa11");
-    let (queued, mut queued_rx) = child_ask("read_file", "aa11");
-    let (other, mut other_rx) = child_ask("grep", "bb22");
+    let (active, mut active_rx) = child_ask("bash", "/root/aa11");
+    let (queued, mut queued_rx) = child_ask("read_file", "/root/aa11");
+    let (other, mut other_rx) = child_ask("grep", "/root/bb22");
     queue_permission_ask(&mut rt, &mut v, active);
     queue_permission_ask(&mut rt, &mut v, queued);
     queue_permission_ask(&mut rt, &mut v, other);
-    assert!(drop_agent_permission_asks(&mut rt, &mut v, "aa11"));
+    assert!(drop_agent_permission_asks(&mut rt, &mut v, "/root/aa11"));
     assert_eq!(
         active_rx.try_recv().expect("active cancel"),
         PermissionDecision::Cancelled
@@ -537,8 +551,8 @@ fn subagent_view_unload_drops_child_asks_without_deny() {
     assert_ne!(tool_status(&v, "call-bash"), Some(ToolStatus::Failed));
     assert_ne!(tool_status(&v, "call-read_file"), Some(ToolStatus::Failed));
 
-    let (closed, closed_rx) = child_ask("bash", "aa11");
-    let (kept, mut kept_rx) = child_ask("grep", "bb22");
+    let (closed, closed_rx) = child_ask("bash", "/root/aa11");
+    let (kept, mut kept_rx) = child_ask("grep", "/root/bb22");
     drop(closed_rx);
     let mut rt = crate::session_ui_tests::test_runtime();
     let mut v = TuiView::headless_for_test(80, 24);
@@ -588,9 +602,9 @@ fn child_permission_stays_off_the_parent_transcript() {
             call_id: "call-1".into(),
             summary: "child bash".into(),
             display: None,
-            source_agent_id: Some("aa11".into()),
-            source_agent_path: None,
-            source_session_id: None,
+            source_agent_id: None,
+            source_agent_path: Some("/root/aa11".into()),
+            source_session_id: Some(deterministic_uuid("/root/aa11")),
         },
     );
     assert_eq!(tool_summary(&v, "call-1").as_deref(), Some("src/lib.rs"));
@@ -599,7 +613,7 @@ fn child_permission_stays_off_the_parent_transcript() {
         v.permission
             .as_ref()
             .and_then(|card| card.source_agent_id.as_deref()),
-        Some("aa11")
+        Some("/root/aa11")
     );
     v.permission_resolved(false);
     assert_eq!(tool_status(&v, "call-1"), Some(ToolStatus::Running));
@@ -612,14 +626,21 @@ fn child_permission_stays_off_the_parent_transcript() {
             call_id: "child-only".into(),
             summary: "child only".into(),
             display: None,
-            source_agent_id: Some("aa11".into()),
-            source_agent_path: None,
-            source_session_id: None,
+            source_agent_id: None,
+            source_agent_path: Some("/root/aa11".into()),
+            source_session_id: Some(deterministic_uuid("/root/aa11")),
         },
     );
     v.permission_resolved(true);
     v.apply_event(&SessionEvent::SubagentTranscript {
-        agent_id: "aa11".into(),
+        correlation: AgentEventCorrelation {
+            root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+            parent_session_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into()),
+            session_id: deterministic_uuid("/root/aa11"),
+            agent_path: "/root/aa11".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(SessionEvent::ToolFinished {
             call_id: "child-only".into(),
             name: "bash".into(),
@@ -639,30 +660,30 @@ fn child_permission_stays_off_the_parent_transcript() {
 #[test]
 fn subagent_view_existing_notice_picks_up_reload_reason() {
     let mut v = TuiView::headless_for_test(100, 24);
-    let items = [notice(
-        "aa11",
-        SubagentNoticeStatus::Completed,
+    let items = [agent_message(
+        "/root/aa11",
+        AgentTurnStatus::Completed,
         "previous summary",
     )];
-    v.sync_subagent_notices(&items);
+    v.replace_items(&items);
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(
         !painted.contains("previous summary"),
-        "notice card came back\n{painted}"
+        "agent message card painted\n{painted}"
     );
     assert!(matches!(
         &items[0],
-        ConversationItem::SubagentNotice(item) if item.message == "previous summary"
+        ConversationItem::AgentMessage(item) if item.body == "previous summary"
     ));
 
-    let mut changed = snapshot("aa11", SubagentStatus::Completed);
+    let mut changed = snapshot("/root/aa11", AgentStatus::Completed);
     changed.resident = false;
-    changed.reloadable = false;
+    changed.resumable = false;
     changed.message = Some("SNAPSHOT-SUMMARY-SHOULD-NOT-REPLACE".into());
     changed.reload_failure = Some("config_changed".into());
     v.set_subagents(std::slice::from_ref(&changed));
-    v.sync_subagent_notices(&items);
+    v.replace_items(&items);
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     assert!(!painted.contains("previous summary"), "{painted}");
@@ -675,7 +696,7 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
     v.draw().expect("draw");
     assert!(
         !buffer_text(&v).contains("previous summary"),
-        "replace painted the notice body\n{}",
+        "replace painted the message body\n{}",
         buffer_text(&v)
     );
     changed.reload_failure = Some("source_missing".into());
@@ -695,58 +716,54 @@ fn subagent_view_existing_notice_picks_up_reload_reason() {
 
 #[test]
 fn subagent_agents_list_is_one_row() {
-    let mut running = snapshot("agent-run", SubagentStatus::Running);
+    let mut running = snapshot("agent-run", AgentStatus::Running);
     running.task_line = Some("Inspect auth middleware".into());
     running.activity_name = Some("read_file".into());
     running.activity_summary = Some("src/auth.rs".into());
     running.reload_failure = Some("source_missing".into());
-    running.follow_up = Some(tools::SubagentDelivery::Steer);
     running.session_path = Some("/tmp/agent-run.jsonl".into());
-    running.submission_id = Some("sub-run".into());
+    running.last_turn_id = Some("turn-run".into());
     running.message = Some("should not show the summary".into());
     running.resident = true;
 
-    let mut pending = snapshot("agent-pending", SubagentStatus::Pending);
+    let mut pending = snapshot("agent-pending", AgentStatus::PendingInit);
     pending.task_line = Some("Wait for the review".into());
     pending.resident = false;
     pending.activity_name = None;
     pending.activity_summary = None;
     pending.reload_failure = None;
     pending.session_path = Some("/tmp/pending.jsonl".into());
-    pending.submission_id = Some("sub-pending".into());
+    pending.last_turn_id = Some("turn-pending".into());
 
-    let mut label_only = snapshot("agent-label", SubagentStatus::Running);
+    let mut label_only = snapshot("agent-label", AgentStatus::Running);
     label_only.task_line = None;
     label_only.activity_name = Some("bash".into());
     label_only.activity_summary = Some(String::new());
     label_only.resident = true;
-    label_only.follow_up = Some(tools::SubagentDelivery::Queue);
     label_only.session_path = Some("/tmp/label.jsonl".into());
 
-    let mut completed = snapshot("agent-done", SubagentStatus::Completed);
+    let mut completed = snapshot("agent-done", AgentStatus::Completed);
     completed.task_line = Some("Add the missing tests".into());
     completed.resident = true;
     completed.activity_name = None;
     completed.activity_summary = None;
-    completed.follow_up = Some(tools::SubagentDelivery::Queue);
     completed.session_path = Some("/tmp/done.jsonl".into());
 
-    let mut failed = snapshot("agent-fail", SubagentStatus::Failed);
+    let mut failed = snapshot("agent-fail", AgentStatus::Errored);
     failed.task_line = Some("Check the config".into());
     failed.resident = true;
     failed.reload_failure = Some("config_changed".into());
     failed.session_path = Some("/tmp/fail.jsonl".into());
 
-    let mut cancelled = snapshot("agent-cancel", SubagentStatus::Cancelled);
+    let mut cancelled = snapshot("agent-cancel", AgentStatus::Shutdown);
     cancelled.task_line = None;
     cancelled.resident = false;
     cancelled.reload_failure = Some("credential_missing".into());
     cancelled.session_path = Some("/tmp/cancel.jsonl".into());
 
-    let mut interrupted = snapshot("agent-stop", SubagentStatus::Interrupted);
+    let mut interrupted = snapshot("agent-stop", AgentStatus::Interrupted);
     interrupted.task_line = Some("   \nsecond line secret".into());
     interrupted.resident = false;
-    interrupted.follow_up = Some(tools::SubagentDelivery::Steer);
     interrupted.session_path = Some("/tmp/stop.jsonl".into());
 
     let rows = vec![
@@ -767,7 +784,7 @@ fn subagent_agents_list_is_one_row() {
             "running  · Run".to_string(),
             "completed  “Add the missing tests”  resident".to_string(),
             "failed  “Check the config”  config changed".to_string(),
-            "cancelled  credential missing".to_string(),
+            "shutdown  credential missing".to_string(),
             "interrupted".to_string(),
         ]
     );
@@ -775,13 +792,13 @@ fn subagent_agents_list_is_one_row() {
     assert!(!blob.contains("/tmp/"), "{blob}");
     assert!(!blob.contains("agent-run"), "{blob}");
     assert!(!blob.contains("agent-pending"), "{blob}");
-    assert!(!blob.contains("sub-run"), "{blob}");
-    assert!(!blob.contains("sub-pending"), "{blob}");
-    assert!(!blob.contains("sub-1"), "{blob}");
+    assert!(!blob.contains("turn-run"), "{blob}");
+    assert!(!blob.contains("turn-pending"), "{blob}");
+    assert!(!blob.contains("turn-1"), "{blob}");
     assert!(!blob.contains("should not show"), "{blob}");
     assert!(!blob.contains("steer"), "{blob}");
     assert!(!blob.contains("queue"), "{blob}");
-    assert!(!blob.contains("reloadable"), "{blob}");
+    assert!(!blob.contains("resumable"), "{blob}");
     assert!(!blob.contains("source_missing"), "{blob}");
     assert!(!blob.contains("second line"), "{blob}");
     assert!(!blob.contains("Pending"), "{blob}");
@@ -811,7 +828,7 @@ fn subagent_agents_list_is_one_row() {
         "enter submitted the parent composer: {event:?}"
     );
     assert!(v.overlays.agents.is_none(), "enter left the card open");
-    assert_eq!(v.subagent_open_request(), Some("agent-pending"));
+    assert_eq!(v.subagent_open_request(), Some("/root/agent-pending"));
     assert_eq!(v.input.buffer(), "parent next");
 }
 
@@ -820,7 +837,7 @@ fn subagent_view_agents_list_scrolls_to_later_id() {
     let count = crate::tui::card::MAX_BODY_ROWS + 1;
     let rows: Vec<_> = (0..count)
         .map(|index| {
-            let mut row = snapshot(&format!("agent-{index}"), SubagentStatus::Running);
+            let mut row = snapshot(&format!("agent-{index}"), AgentStatus::Running);
             row.resident = false;
             row.task_line = Some(if index + 1 == count {
                 "Omega target".into()
@@ -904,15 +921,15 @@ fn subagent_view_agents_command_is_read_only() {
 #[test]
 fn subagent_row_replaces_the_tool_card() {
     let mut v = TuiView::headless_for_test(100, 24);
-    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-AFTER-SLOT".into(),
     });
     v.apply_event(&finished(
         "spawn-1",
-        "spawn_subagent",
+        "spawn_agent",
         true,
-        &spawn_preview("agent-aa11-secret", "pending", "sub-1"),
+        &spawn_preview("/root/agent_aa11_secret", "pending_init", "msg-1"),
     ));
     v.draw().expect("draw");
     let painted = buffer_text(&v);
@@ -920,11 +937,11 @@ fn subagent_row_replaces_the_tool_card() {
     assert!(row.contains("running"), "{row}");
     assert!(!row.contains("Inspect auth middleware"), "{row}");
     assert!(
-        !painted.contains("spawn_subagent"),
+        !painted.contains("spawn_agent"),
         "tool name leaked\n{painted}"
     );
     assert!(
-        !painted.contains("agent-aa11-secret"),
+        !painted.contains("agent_aa11_secret"),
         "agent id leaked\n{painted}"
     );
     assert!(!painted.contains("agent_id"), "{painted}");
@@ -934,7 +951,7 @@ fn subagent_row_replaces_the_tool_card() {
         row_y < after_y,
         "reserved slot fell to the end: row {row_y} text {after_y}\n{painted}"
     );
-    let mut accepted = snapshot("agent-aa11-secret", SubagentStatus::Pending);
+    let mut accepted = snapshot("/root/agent_aa11_secret", AgentStatus::PendingInit);
     accepted.task_line = Some("Inspect auth middleware".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: accepted });
     v.draw().expect("draw");
@@ -945,11 +962,11 @@ fn subagent_row_replaces_the_tool_card() {
     assert!(row.contains("“Inspect auth middleware”"), "{row}");
     assert!(!row.contains("then the session store"), "{row}");
     assert!(
-        !painted.contains("spawn_subagent"),
+        !painted.contains("spawn_agent"),
         "tool name leaked\n{painted}"
     );
     assert!(
-        !painted.contains("agent-aa11-secret"),
+        !painted.contains("agent_aa11_secret"),
         "agent id leaked\n{painted}"
     );
     assert!(!painted.contains("agent_id"), "{painted}");
@@ -960,8 +977,12 @@ fn subagent_row_replaces_the_tool_card() {
         "reserved slot fell to the end: row {row_y} text {after_y}\n{painted}"
     );
 
-    let spawn_args = serde_json::json!({ "message": "Restore the task line\nmore" }).to_string();
-    let result = spawn_preview("hist-agent", "running", "sub-h");
+    let spawn_args = serde_json::json!({
+        "task_name": "hist_agent",
+        "message": "Restore the task line\nmore"
+    })
+    .to_string();
+    let result = spawn_preview("/root/hist_agent", "running", "msg-h");
     let mut history = TuiView::headless_for_test(80, 24);
     history.replace_items(&[
         ConversationItem::user("ask"),
@@ -969,15 +990,15 @@ fn subagent_row_replaces_the_tool_card() {
             "",
             vec![protocol::ToolCall {
                 id: "spawn-h".into(),
-                name: "spawn_subagent".into(),
+                name: "spawn_agent".into(),
                 arguments: spawn_args,
             }],
         ),
         ConversationItem::tool_result("spawn-h", result),
         ConversationItem::assistant("AFTER-HISTORY", Vec::new()),
-        notice(
-            "hist-agent",
-            SubagentNoticeStatus::Completed,
+        agent_message(
+            "/root/hist_agent",
+            AgentTurnStatus::Completed,
             "NOTICE-BODY-NOT-QUOTE",
         ),
     ]);
@@ -987,51 +1008,57 @@ fn subagent_row_replaces_the_tool_card() {
     assert!(row.contains("Subagent") && row.contains("running"), "{row}");
     assert!(row.contains("“Restore the task line”"), "{row}");
     assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
-    assert!(!painted.contains("spawn_subagent"), "{painted}");
-    assert!(!painted.contains("hist-agent"), "{painted}");
+    assert!(!painted.contains("spawn_agent"), "{painted}");
+    assert!(!painted.contains("hist_agent"), "{painted}");
     assert!(
         find_row(&history, "Restore the task line").unwrap()
             < find_row(&history, "AFTER-HISTORY").unwrap(),
         "history row left the spawn call\n{painted}"
     );
-    assert!(
-        history
-            .transcript
-            .entries()
-            .iter()
-            .all(|entry| !matches!(entry, TranscriptEntry::SubagentNotice { .. })),
-        "history still painted a notice card"
-    );
 
-    let mut snap = snapshot("only-notice", SubagentStatus::Running);
+    let mut snap = snapshot("/root/only_notice", AgentStatus::Running);
     snap.task_line = Some("Snapshot task".into());
     let mut compacted = TuiView::headless_for_test(80, 24);
     compacted.set_subagents(std::slice::from_ref(&snap));
-    compacted.replace_items(&[notice(
-        "only-notice",
-        SubagentNoticeStatus::Completed,
+    compacted.replace_items(&[agent_message(
+        "/root/only_notice",
+        AgentTurnStatus::Completed,
         "NOTICE-BODY-NOT-QUOTE",
     )]);
     compacted.draw().expect("draw");
     let painted = buffer_text(&compacted);
-    let row = row_text(&compacted, "Snapshot task");
-    assert!(row.contains("running"), "{row}");
-    assert!(row.contains("“Snapshot task”"), "{row}");
     assert!(!painted.contains("NOTICE-BODY-NOT-QUOTE"), "{painted}");
     assert!(!painted.contains("completed"), "{painted}");
 
+    let spawn_notice_args = serde_json::json!({
+        "task_name": "notice_agent",
+        "message": "Initial spawn line"
+    })
+    .to_string();
     let send_args = serde_json::json!({
-        "id": "notice-agent",
+        "target": "/root/notice_agent",
         "message": "Send quote line\nmore",
-        "delivery": "steer"
+        "mode": "steer"
     })
     .to_string();
     let send_items = [
         ConversationItem::user("ask"),
         ConversationItem::assistant("BEFORE-NOTICE", Vec::new()),
-        notice(
-            "notice-agent",
-            SubagentNoticeStatus::Completed,
+        ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "spawn-n".into(),
+                name: "spawn_agent".into(),
+                arguments: spawn_notice_args,
+            }],
+        ),
+        ConversationItem::tool_result(
+            "spawn-n",
+            spawn_preview("/root/notice_agent", "running", "msg-n"),
+        ),
+        agent_message(
+            "/root/notice_agent",
+            AgentTurnStatus::Completed,
             "NOTICE-BODY-NOT-QUOTE",
         ),
         ConversationItem::assistant("BETWEEN-NOTICE-AND-SEND", Vec::new()),
@@ -1039,13 +1066,13 @@ fn subagent_row_replaces_the_tool_card() {
             "",
             vec![protocol::ToolCall {
                 id: "send-h".into(),
-                name: "send_subagent_message".into(),
+                name: "send_agent_message".into(),
                 arguments: send_args,
             }],
         ),
         ConversationItem::tool_result(
             "send-h",
-            serde_json::json!({ "submission_id": "sub-s" }).to_string(),
+            serde_json::json!({ "message_id": "msg-s" }).to_string(),
         ),
         ConversationItem::assistant("AFTER-SEND", Vec::new()),
     ];
@@ -1060,10 +1087,10 @@ fn subagent_row_replaces_the_tool_card() {
     assert!(
         find_row(&anchored, "Send quote line").unwrap()
             < find_row(&anchored, "BETWEEN-NOTICE-AND-SEND").unwrap(),
-        "send call chose the row position\n{painted}"
+        "send call moved the spawn row position\n{painted}"
     );
 
-    let mut snap = snapshot("notice-agent", SubagentStatus::Running);
+    let mut snap = snapshot("/root/notice_agent", AgentStatus::Running);
     snap.task_line = Some("Snapshot wins".into());
     let mut with_snap = TuiView::headless_for_test(80, 24);
     with_snap.set_subagents(std::slice::from_ref(&snap));
@@ -1087,34 +1114,41 @@ fn subagent_row_replaces_the_tool_card() {
                 "BETWEEN-NOTICE-AND-SEND"
             )
             .unwrap(),
-        "snapshot row left the notice\n{painted}"
+        "snapshot row left the spawn row\n{painted}"
     );
 }
 
 #[test]
 fn subagent_row_updates_in_place() {
     let mut v = TuiView::headless_for_test(120, 24);
-    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-VISIBLE".into(),
     });
     v.apply_event(&finished(
         "spawn-1",
-        "spawn_subagent",
+        "spawn_agent",
         true,
-        &spawn_preview("aa11", "running", "sub-1"),
+        &spawn_preview("/root/aa11", "running", "msg-1"),
     ));
-    let mut child = snapshot("aa11", SubagentStatus::Running);
+    let mut child = snapshot("/root/aa11", AgentStatus::Running);
     child.task_line = Some("Inspect auth middleware".into());
     child.message = Some("CHILD-STREAM-BODY".into());
     child.activity_name = Some("read_file".into());
     child.activity_summary = Some("src/auth.rs".into());
-    child.submission_id = Some("sub-1".into());
+    child.last_turn_id = Some("turn-1".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: child.clone(),
     });
     v.apply_event(&SessionEvent::SubagentTranscript {
-        agent_id: "aa11".into(),
+        correlation: AgentEventCorrelation {
+            root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+            parent_session_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into()),
+            session_id: deterministic_uuid("/root/aa11"),
+            agent_path: "/root/aa11".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(SessionEvent::TextDelta {
             text: "CHILD-TRANSCRIPT-BODY".into(),
         }),
@@ -1130,21 +1164,14 @@ fn subagent_row_updates_in_place() {
     let row_y =
         find_row_in(&v, v.geometry.transcript_area, "Inspect auth middleware").expect("row");
 
-    child.status = SubagentStatus::Completed;
+    child.status = AgentStatus::Completed;
     child.segment_started_at = Some("2020-01-01T00:00:00.000Z".into());
     child.activity_name = None;
     child.activity_summary = None;
-    child.follow_up = None;
     child.message = Some("CHILD-STREAM-BODY".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: child.clone(),
     });
-    let items = [notice(
-        "aa11",
-        SubagentNoticeStatus::Completed,
-        "CHILD-RESULT-NOTICE",
-    )];
-    v.sync_subagent_notices(&items);
     v.draw().expect("draw");
     let painted = buffer_text(&v);
     let row = row_text(&v, "Inspect auth middleware");
@@ -1156,31 +1183,21 @@ fn subagent_row_updates_in_place() {
         Some(row_y),
         "completed row moved\n{painted}"
     );
-    assert!(!painted.contains("CHILD-RESULT-NOTICE"), "{painted}");
-    assert!(!painted.contains("Subagent aa11"), "{painted}");
-    assert!(matches!(
-        &items[0],
-        ConversationItem::SubagentNotice(item) if item.message == "CHILD-RESULT-NOTICE"
-    ));
-    assert!(v
-        .transcript
-        .entries()
-        .iter()
-        .all(|entry| { !matches!(entry, TranscriptEntry::SubagentNotice { .. }) }));
+    assert!(!painted.contains("Subagent /root/aa11"), "{painted}");
 
     v.apply_event(&prepared(
         "send-1",
-        "send_subagent_message",
-        "send_subagent_message",
+        "send_agent_message",
+        "send_agent_message",
     ));
     v.apply_event(&SessionEvent::TextDelta {
         text: "PARENT-AFTER-SEND".into(),
     });
     v.apply_event(&finished(
         "send-1",
-        "send_subagent_message",
+        "send_agent_message",
         true,
-        &serde_json::json!({ "submission_id": "sub-2" }).to_string(),
+        &serde_json::json!({ "message_id": "msg-2" }).to_string(),
     ));
     v.draw().expect("draw");
     let held = row_text(&v, "Inspect auth middleware");
@@ -1196,13 +1213,12 @@ fn subagent_row_updates_in_place() {
         buffer_text(&v)
     );
     let mut running = child.clone();
-    running.status = SubagentStatus::Running;
+    running.status = AgentStatus::Running;
     running.task_line = Some("Add the missing tests".into());
     running.activity_name = Some("read_file".into());
     running.activity_summary = Some("src/auth.rs".into());
-    running.submission_id = Some("sub-2".into());
+    running.last_turn_id = Some("turn-2".into());
     running.segment_started_at = Some("2026-10-12T00:00:00.000Z".into());
-    running.follow_up = None;
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: running.clone(),
     });
@@ -1220,39 +1236,36 @@ fn subagent_row_updates_in_place() {
 
     v.apply_event(&prepared(
         "send-2",
-        "send_subagent_message",
-        "send_subagent_message",
+        "send_agent_message",
+        "send_agent_message",
     ));
     v.apply_event(&finished(
         "send-2",
-        "send_subagent_message",
+        "send_agent_message",
         true,
-        &serde_json::json!({ "submission_id": "sub-2" }).to_string(),
+        &serde_json::json!({ "message_id": "msg-2" }).to_string(),
     ));
-    running.follow_up = Some(tools::SubagentDelivery::Steer);
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: running });
     v.draw().expect("draw");
     let row = row_text(&v, "Add the missing tests");
     assert!(row.contains("“Add the missing tests”"), "{row}");
     assert!(!row.contains("Also check logs"), "{row}");
-    let read_at = row.find("· Read").expect(&row);
-    let steer_at = row.find("· steer").expect(&row);
-    assert!(read_at < steer_at, "activity must precede steer\n{row}");
+    assert!(row.contains("· Read"), "{row}");
     assert!(row.contains("src/auth.rs"), "{row}");
 
     v.apply_event(&prepared(
         "int-1",
-        "interrupt_subagent",
-        &serde_json::json!({ "id": "aa11" }).to_string(),
+        "interrupt_agent",
+        &serde_json::json!({ "target": "/root/aa11" }).to_string(),
     ));
     v.apply_event(&finished(
         "int-1",
-        "interrupt_subagent",
+        "interrupt_agent",
         true,
         &serde_json::json!({
-            "agent_id": "aa11",
+            "target": "/root/aa11",
             "previous_status": "running",
-            "status": "cancelled"
+            "status": "interrupted"
         })
         .to_string(),
     ));
@@ -1262,24 +1275,22 @@ fn subagent_row_updates_in_place() {
         row.contains("running"),
         "interrupt success must wait for the snapshot\n{row}"
     );
-    let mut cancelled = snapshot("aa11", SubagentStatus::Cancelled);
+    let mut cancelled = snapshot("/root/aa11", AgentStatus::Shutdown);
     cancelled.task_line = Some("Add the missing tests".into());
     cancelled.segment_started_at = Some("2020-01-01T00:00:00.000Z".into());
-    cancelled.submission_id = Some("sub-2".into());
-    cancelled.follow_up = Some(tools::SubagentDelivery::Steer);
+    cancelled.last_turn_id = Some("turn-2".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: cancelled,
     });
     v.draw().expect("draw");
     let row = row_text(&v, "Add the missing tests");
-    assert!(row.contains("cancelled in"), "{row}");
+    assert!(row.contains("shutdown in"), "{row}");
     assert!(!row.contains("steer"), "{row}");
     assert!(!row.contains("·"), "{row}");
 
-    let mut interrupted = snapshot("aa11", SubagentStatus::Interrupted);
+    let mut interrupted = snapshot("/root/aa11", AgentStatus::Interrupted);
     interrupted.task_line = Some("Add the missing tests".into());
     interrupted.segment_started_at = None;
-    interrupted.follow_up = None;
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: interrupted,
     });
@@ -1292,14 +1303,14 @@ fn subagent_row_updates_in_place() {
 #[test]
 fn subagent_row_drops_the_quote_when_the_task_line_is_blank() {
     let mut v = TuiView::headless_for_test(90, 24);
-    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&finished(
         "spawn-1",
-        "spawn_subagent",
+        "spawn_agent",
         true,
-        &spawn_preview("aa11", "running", "sub-1"),
+        &spawn_preview("/root/aa11", "running", "msg-1"),
     ));
-    let mut child = snapshot("aa11", SubagentStatus::Running);
+    let mut child = snapshot("/root/aa11", AgentStatus::Running);
     child.task_line = Some("Inspect auth middleware".into());
     child.segment_started_at = Some("2026-10-12T00:00:00.000Z".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
@@ -1314,7 +1325,6 @@ fn subagent_row_drops_the_quote_when_the_task_line_is_blank() {
 
     child.task_line = None;
     child.segment_started_at = Some("2026-10-12T00:00:01.000Z".into());
-    child.follow_up = Some(tools::SubagentDelivery::Queue);
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: child });
     v.draw().expect("draw");
     let painted = buffer_text(&v);
@@ -1323,12 +1333,11 @@ fn subagent_row_drops_the_quote_when_the_task_line_is_blank() {
         "blank task line kept the previous quote\n{painted}"
     );
     assert!(painted.contains("running"), "{painted}");
-    assert!(painted.contains("queue"), "{painted}");
 }
 
 #[test]
 fn subagent_row_activity_summary_uses_the_first_line() {
-    let mut child = snapshot("aa11", SubagentStatus::Running);
+    let mut child = snapshot("/root/aa11", AgentStatus::Running);
     child.task_line = Some("Inspect auth middleware".into());
     child.activity_name = Some("bash".into());
     child.activity_summary = Some("list files\n$ ls -la".into());
@@ -1355,12 +1364,12 @@ fn subagent_row_activity_summary_uses_the_first_line() {
     );
 
     let mut v = TuiView::headless_for_test(100, 24);
-    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&finished(
         "spawn-1",
-        "spawn_subagent",
+        "spawn_agent",
         true,
-        &spawn_preview("aa11", "running", "sub-1"),
+        &spawn_preview("/root/aa11", "running", "msg-1"),
     ));
     v.apply_event(&SessionEvent::SubagentUpdated {
         snapshot: child.clone(),
@@ -1380,17 +1389,17 @@ fn subagent_row_activity_summary_uses_the_first_line() {
 #[test]
 fn subagent_row_wait_does_not_open() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&finished(
         "spawn-1",
-        "spawn_subagent",
+        "spawn_agent",
         true,
-        &spawn_preview("aa11", "running", "sub-1"),
+        &spawn_preview("/root/aa11", "running", "msg-1"),
     ));
-    let mut spawned = snapshot("aa11", SubagentStatus::Running);
+    let mut spawned = snapshot("/root/aa11", AgentStatus::Running);
     spawned.task_line = Some("Inspect auth middleware".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: spawned });
-    v.apply_event(&prepared("wait-1", "wait_subagent", "{}"));
+    v.apply_event(&prepared("wait-1", "wait_agent", "{}"));
     v.draw().expect("draw");
     let waiting = row_text(&v, "waiting");
     assert!(waiting.contains("Subagent"), "{waiting}");
@@ -1433,20 +1442,20 @@ fn subagent_row_wait_does_not_open() {
     assert!(v.handle_crossterm(key_code(KeyCode::Right)).is_none());
     assert_eq!(v.subagent_open_request(), None, "arrows opened a record");
     assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
-    assert_eq!(v.subagent_open_request(), Some("aa11"));
+    assert_eq!(v.subagent_open_request(), Some("/root/aa11"));
 
     v.subagent_open_request = None;
     v.draw().expect("draw");
     let quote_y = find_row_in(&v, v.geometry.transcript_area, "Inspect auth").expect("row");
     assert!(v.handle_crossterm(mouse_down(2, quote_y)).is_none());
     assert!(v.handle_crossterm(mouse_up(2, quote_y)).is_none());
-    assert_eq!(v.subagent_open_request(), Some("aa11"));
+    assert_eq!(v.subagent_open_request(), Some("/root/aa11"));
     // The next draw would open the child and cover the parent wait row.
     v.subagent_open_request = None;
 
     v.apply_event(&finished(
         "wait-1",
-        "wait_subagent",
+        "wait_agent",
         true,
         &serde_json::json!({
             "updated": [],
@@ -1461,10 +1470,10 @@ fn subagent_row_wait_does_not_open() {
     assert!(done.contains("wait finished"), "{done}");
     assert!(!done.contains("waiting"), "{done}");
 
-    v.apply_event(&prepared("wait-2", "wait_subagent", "{}"));
+    v.apply_event(&prepared("wait-2", "wait_agent", "{}"));
     v.apply_event(&finished(
         "wait-2",
-        "wait_subagent",
+        "wait_agent",
         true,
         &serde_json::json!({
             "updated": [],
@@ -1477,10 +1486,10 @@ fn subagent_row_wait_does_not_open() {
     v.draw().expect("draw");
     assert!(buffer_has(&v, "wait timed out"), "{}", buffer_text(&v));
 
-    v.apply_event(&prepared("wait-3", "wait_subagent", "{}"));
+    v.apply_event(&prepared("wait-3", "wait_agent", "{}"));
     v.apply_event(&finished(
         "wait-3",
-        "wait_subagent",
+        "wait_agent",
         true,
         &serde_json::json!({
             "updated": [],
@@ -1497,13 +1506,13 @@ fn subagent_row_wait_does_not_open() {
 #[test]
 fn subagent_row_list_adds_no_row() {
     let mut v = TuiView::headless_for_test(80, 24);
-    v.apply_event(&prepared("list-1", "list_subagents", "{}"));
+    v.apply_event(&prepared("list-1", "list_agents", "{}"));
     v.apply_event(&SessionEvent::TextDelta {
         text: "AFTER-LIST".into(),
     });
     v.apply_event(&finished(
         "list-1",
-        "list_subagents",
+        "list_agents",
         true,
         &serde_json::json!({ "agents": [], "truncated": false }).to_string(),
     ));
@@ -1511,13 +1520,13 @@ fn subagent_row_list_adds_no_row() {
     let painted = buffer_text(&v);
     assert!(painted.contains("AFTER-LIST"), "{painted}");
     assert!(!painted.contains("Subagent"), "{painted}");
-    assert!(!painted.contains("list_subagents"), "{painted}");
+    assert!(!painted.contains("list_agents"), "{painted}");
     assert!(!painted.contains("agent_id"), "{painted}");
 
-    v.apply_event(&prepared("list-2", "list_subagents", "{}"));
+    v.apply_event(&prepared("list-2", "list_agents", "{}"));
     v.apply_event(&finished(
         "list-2",
-        "list_subagents",
+        "list_agents",
         false,
         &serde_json::json!({
             "error": "capacity_exceeded",
@@ -1536,12 +1545,12 @@ fn subagent_row_list_adds_no_row() {
 
     v.apply_event(&prepared(
         "send-1",
-        "send_subagent_message",
-        "send_subagent_message",
+        "send_agent_message",
+        "send_agent_message",
     ));
     v.apply_event(&finished(
         "send-1",
-        "send_subagent_message",
+        "send_agent_message",
         false,
         &serde_json::json!({
             "error": "not_resumable",
@@ -1557,31 +1566,40 @@ fn subagent_row_list_adds_no_row() {
         "{painted}"
     );
     assert!(!painted.contains("not_resumable"), "{painted}");
-    assert!(!painted.contains("send_subagent_message"), "{painted}");
+    assert!(!painted.contains("send_agent_message"), "{painted}");
 }
 
-const OPEN_AGENT: &str = "aa11fd156033";
+const OPEN_AGENT: &str = "/root/aa11fd156033";
+const OPEN_AGENT_SID: &str = "22222222-2222-4222-8222-222222222222";
 
-fn running_snapshot(status: SubagentStatus) -> SubagentSnapshot {
+fn running_snapshot(status: AgentStatus) -> AgentSnapshotV2 {
     let mut child = snapshot(OPEN_AGENT, status);
+    child.session_id = OPEN_AGENT_SID.into();
     child.task_line = Some("Inspect auth middleware".into());
     child.resident = true;
     child
 }
 
 fn push_parent_row(v: &mut TuiView) {
-    v.apply_event(&prepared("spawn-1", "spawn_subagent", "spawn_subagent"));
+    v.apply_event(&prepared("spawn-1", "spawn_agent", "spawn_agent"));
     v.apply_event(&finished(
         "spawn-1",
-        "spawn_subagent",
+        "spawn_agent",
         true,
-        &spawn_preview(OPEN_AGENT, "pending", "sub-1"),
+        &spawn_preview(OPEN_AGENT, "pending_init", "msg-1"),
     ));
 }
 
 fn child_stream_event(event: SessionEvent) -> SessionEvent {
     SessionEvent::SubagentTranscript {
-        agent_id: OPEN_AGENT.into(),
+        correlation: AgentEventCorrelation {
+            root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+            parent_session_id: Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into()),
+            session_id: OPEN_AGENT_SID.into(),
+            agent_path: OPEN_AGENT.into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(event),
     }
 }
@@ -1641,7 +1659,7 @@ fn subagent_transcript_opens_and_returns() {
     let mut v = TuiView::headless_for_test(100, 24);
     push_parent_row(&mut v);
     v.apply_event(&SessionEvent::SubagentUpdated {
-        snapshot: running_snapshot(SubagentStatus::Pending),
+        snapshot: running_snapshot(AgentStatus::PendingInit),
     });
     push_live_child_stream(&mut v);
     v.draw().expect("draw");
@@ -1743,7 +1761,7 @@ fn subagent_transcript_opens_and_returns() {
     let mut narrow = TuiView::headless_for_test(24, 24);
     push_parent_row(&mut narrow);
     narrow.apply_event(&SessionEvent::SubagentUpdated {
-        snapshot: running_snapshot(SubagentStatus::Running),
+        snapshot: running_snapshot(AgentStatus::Running),
     });
     open_selected_row(&mut narrow, OPEN_AGENT);
     let painted = buffer_text(&narrow);
@@ -1758,7 +1776,7 @@ fn subagent_transcript_keeps_prompt_before_first_resident_snapshot() {
     let mut v = TuiView::headless_for_test(80, 24);
     push_parent_row(&mut v);
 
-    let mut pending = running_snapshot(SubagentStatus::Pending);
+    let mut pending = running_snapshot(AgentStatus::PendingInit);
     pending.resident = false;
     pending.task_line = Some("Inspect auth middleware".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
@@ -1771,7 +1789,7 @@ fn subagent_transcript_keeps_prompt_before_first_resident_snapshot() {
         skill_name: None,
     }));
 
-    let mut resident = running_snapshot(SubagentStatus::Running);
+    let mut resident = running_snapshot(AgentStatus::Running);
     resident.resident = true;
     resident.task_line = Some("Inspect auth middleware".into());
     v.apply_event(&SessionEvent::SubagentUpdated {
@@ -1801,7 +1819,7 @@ fn subagent_transcript_keeps_parent_composer_keys() {
     v.input.remember("earlier parent".into());
     push_parent_row(&mut v);
     v.apply_event(&SessionEvent::SubagentUpdated {
-        snapshot: running_snapshot(SubagentStatus::Running),
+        snapshot: running_snapshot(AgentStatus::Running),
     });
     push_live_child_stream(&mut v);
     open_selected_row(&mut v, OPEN_AGENT);
@@ -2087,27 +2105,36 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         .join("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1.jsonl");
     write_parent(&path, Some("resumed parent"));
     let store = shell::SubagentStore::open(&path).expect("store");
-    let mut record = shell::SubagentRecord {
-        version: 1,
+    let child_sid = "11111111-1111-4111-8111-111111111111";
+    let child_path = store.directory().join(format!("{child_sid}.jsonl"));
+    std::fs::write(&child_path, "").unwrap();
+    let mut snap = snapshot("/root/aa11", AgentStatus::Completed);
+    snap.session_id = child_sid.into();
+    snap.resident = false;
+    snap.resumable = false;
+    snap.message = Some("from manager".into());
+    snap.session_path = Some(child_path.display().to_string());
+    let record = AgentRecordV2 {
+        version: AGENT_RECORD_V2_VERSION,
+        root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+        session_id: child_sid.into(),
         parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
-        depth: 1,
+        canonical_path: "/root/aa11".into(),
+        task_name: "aa11".into(),
+        role_name: shell::default_child_role().name,
+        fork_turns: ForkTurns::None,
+        last_turn_id: snap.last_turn_id.clone(),
+        turn_effects: Vec::new(),
+        status: AgentStatus::Completed,
+        resumable: false,
+        reload_failure: None,
+        creation_config: seed_config(dir.path()),
+        snapshot: snap,
         created_at: "2026-10-08T00:00:00Z".into(),
         updated_at: "2026-10-08T00:00:00Z".into(),
-        resident: false,
-        reloadable: false,
-        creation_config: seed_config(dir.path()),
-        reload_failure: None,
-        snapshot: snapshot("aa11", SubagentStatus::Completed),
+        last_used_seq: 0,
     };
-    record.snapshot.resident = false;
-    record.snapshot.reloadable = false;
-    record.snapshot.message = Some("from manager".into());
-    record.snapshot.session_path = Some(dir.path().join("child.jsonl").display().to_string());
-    std::fs::write(
-        store.directory().join("aa11.meta.json"),
-        serde_json::to_vec(&record).unwrap(),
-    )
-    .unwrap();
+    store.write_record_v2(&record).unwrap();
 
     let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
     let (parent_sampler, _probe) =
@@ -2164,7 +2191,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     let mut pending_rewind = None;
     let mut after_cancel = crate::session_ui::AfterCancel::None;
     let mut view = TuiView::headless_for_test(80, 24);
-    view.set_subagents(&[snapshot("cached-not-from-manager", SubagentStatus::Running)]);
+    view.set_subagents(&[snapshot("/root/cached-not-from-manager", AgentStatus::Running)]);
     install_prepared_session(
         &mut handle,
         &mut events,
@@ -2189,20 +2216,20 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     )
     .await;
 
-    let manager = handle.subagents().await.expect("snapshots");
+    let mut manager = handle.agent_snapshots().await.expect("snapshots");
+    manager.retain(|row| row.canonical_path != "/root");
     assert!(
-        manager.iter().any(|row| row.agent_id == "aa11"),
+        manager.iter().any(|row| row.canonical_path == "/root/aa11"),
         "{manager:?}"
     );
     assert_eq!(view.subagent_rows(), manager.as_slice());
+    assert!(view.subagent_rows().iter().any(|row| {
+        row.canonical_path == "/root/aa11" && row.message.as_deref() == Some("from manager")
+    }));
     assert!(view
         .subagent_rows()
         .iter()
-        .any(|row| row.agent_id == "aa11" && row.message.as_deref() == Some("from manager")));
-    assert!(view
-        .subagent_rows()
-        .iter()
-        .all(|row| row.agent_id != "cached-not-from-manager"));
+        .all(|row| row.canonical_path != "/root/cached-not-from-manager"));
     handle.shutdown().await.expect("shutdown");
 }
 
@@ -2233,19 +2260,34 @@ async fn subagent_view_delete_keeps_artifacts_when_shutdown_fails() {
     let handle = open_parent(dir.path(), Some("keep me"), wiring).await;
     let prompt = begin_prompt(&handle);
     wait_submits(&probe.submits).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let spawned = control
-        .spawn(
+        .spawn_agent(
+            "child",
             "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
         .expect("spawn");
+    let child_sid = handle
+        .agent_snapshots()
+        .await
+        .expect("snapshots")
+        .into_iter()
+        .find(|row| row.canonical_path == spawned.task_name)
+        .expect("child snapshot")
+        .session_id;
     let path = handle.session_path();
     let meta = shell::SubagentStore::open(&path)
         .expect("store")
         .directory()
-        .join(format!("{}.meta.json", spawned.agent_id));
+        .join(format!("{child_sid}.meta.json"));
     assert!(meta.exists(), "missing {meta:?}");
     let mut view = TuiView::headless_for_test(80, 24);
     let mut delete_rx = None;
@@ -2254,7 +2296,7 @@ async fn subagent_view_delete_keeps_artifacts_when_shutdown_fails() {
     assert!(path.exists(), "parent artifact deleted");
     assert!(meta.exists(), "child record deleted");
     let text = system_text(&view);
-    assert!(text.contains(&spawned.agent_id), "{text}");
+    assert!(text.contains(&spawned.task_name), "{text}");
     assert!(!text.contains("sk-"), "{text}");
     parent_release.notify_one();
     let _ = prompt.await;
@@ -2285,19 +2327,34 @@ async fn subagent_view_delete_removes_artifacts_after_shutdown() {
     let handle = open_parent(dir.path(), Some("delete me"), wiring).await;
     let prompt = begin_prompt(&handle);
     wait_submits(&probe.submits).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let spawned = control
-        .spawn(
+        .spawn_agent(
+            "child",
             "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
         .expect("spawn");
+    let child_sid = handle
+        .agent_snapshots()
+        .await
+        .expect("snapshots")
+        .into_iter()
+        .find(|row| row.canonical_path == spawned.task_name)
+        .expect("child snapshot")
+        .session_id;
     let path = handle.session_path();
     let meta = shell::SubagentStore::open(&path)
         .expect("store")
         .directory()
-        .join(format!("{}.meta.json", spawned.agent_id));
+        .join(format!("{child_sid}.meta.json"));
     parent_release.notify_one();
     prompt.await.expect("parent turn");
     let mut view = TuiView::headless_for_test(80, 24);
@@ -2335,10 +2392,17 @@ async fn subagent_view_exit_waits_for_resident_stop() {
     let handle = open_parent(dir.path(), Some("do not delete"), wiring).await;
     let prompt = begin_prompt(&handle);
     wait_submits(&probe.submits).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     control
-        .spawn(
+        .spawn_agent(
+            "child",
             "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
             &tokio_util::sync::CancellationToken::new(),
         )
         .await
@@ -2370,7 +2434,7 @@ async fn subagent_transcript_replays_file() {
         .join("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1.jsonl");
     write_parent(&path, Some("resumed parent"));
     let store = shell::SubagentStore::open(&path).expect("store");
-    let transcript_path = store.directory().join("child.jsonl");
+    let transcript_path = store.directory().join(format!("{OPEN_AGENT_SID}.jsonl"));
     let user = ConversationItem::user("FILE-REPLAY");
     let assistant = ConversationItem::assistant(
         "FILE-ASSIST",
@@ -2391,27 +2455,33 @@ async fn subagent_transcript_replays_file() {
         store.directory().starts_with(dir.path().join("subagents")),
         "replay file must live under the subagent store"
     );
-    let mut record = shell::SubagentRecord {
-        version: 1,
+    let mut snap = snapshot(OPEN_AGENT, AgentStatus::Completed);
+    snap.session_id = OPEN_AGENT_SID.into();
+    snap.resident = false;
+    snap.resumable = false;
+    snap.task_line = Some("Inspect auth middleware".into());
+    snap.session_path = Some(transcript_path.display().to_string());
+    let record = AgentRecordV2 {
+        version: AGENT_RECORD_V2_VERSION,
+        root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
+        session_id: OPEN_AGENT_SID.into(),
         parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
-        depth: 1,
+        canonical_path: OPEN_AGENT.into(),
+        task_name: "aa11fd156033".into(),
+        role_name: shell::default_child_role().name,
+        fork_turns: ForkTurns::None,
+        last_turn_id: snap.last_turn_id.clone(),
+        turn_effects: Vec::new(),
+        status: AgentStatus::Completed,
+        resumable: false,
+        reload_failure: None,
+        creation_config: seed_config(dir.path()),
+        snapshot: snap,
         created_at: "2026-10-12T00:00:00Z".into(),
         updated_at: "2026-10-12T00:00:00Z".into(),
-        resident: false,
-        reloadable: false,
-        creation_config: seed_config(dir.path()),
-        reload_failure: None,
-        snapshot: snapshot(OPEN_AGENT, SubagentStatus::Completed),
+        last_used_seq: 0,
     };
-    record.snapshot.resident = false;
-    record.snapshot.reloadable = false;
-    record.snapshot.task_line = Some("Inspect auth middleware".into());
-    record.snapshot.session_path = Some(transcript_path.display().to_string());
-    std::fs::write(
-        store.directory().join(format!("{OPEN_AGENT}.meta.json")),
-        serde_json::to_vec(&record).unwrap(),
-    )
-    .unwrap();
+    store.write_record_v2(&record).unwrap();
 
     let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
     let (parent_sampler, _probe) =
@@ -2436,7 +2506,7 @@ async fn subagent_transcript_replays_file() {
     )
     .await
     .expect("parent");
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let loaded = control.read_transcript(OPEN_AGENT).expect("file replay");
     assert!(
         loaded.iter().any(|item| {
@@ -2449,7 +2519,7 @@ async fn subagent_transcript_replays_file() {
     v.bind_subagent_reader(Some(Arc::clone(&control)));
     push_parent_row(&mut v);
     v.apply_event(&SessionEvent::SubagentUpdated {
-        snapshot: running_snapshot(SubagentStatus::Running),
+        snapshot: running_snapshot(AgentStatus::Running),
     });
     v.apply_event(&child_stream_event(SessionEvent::TextDelta {
         text: "CHILD-LIVE".into(),
@@ -2460,7 +2530,7 @@ async fn subagent_transcript_replays_file() {
     assert!(painted.contains("· running"), "{painted}");
     assert!(!painted.contains("FILE-REPLAY"), "{painted}");
 
-    let mut unloaded = running_snapshot(SubagentStatus::Completed);
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
     unloaded.resident = false;
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
     v.apply_event(&child_stream_event(SessionEvent::TextDelta {
@@ -2498,11 +2568,11 @@ async fn subagent_transcript_replays_file() {
     assert!(held.contains("FILE-REPLAY"), "{held}");
     assert!(!held.contains("CHILD-GROW"), "{held}");
 
-    let mut missing = snapshot("bb22", SubagentStatus::Failed);
+    let mut missing = snapshot("/root/bb22", AgentStatus::Errored);
     missing.resident = false;
     missing.task_line = Some("Missing file".into());
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot: missing });
-    v.subagent_open_request = Some("bb22".into());
+    v.subagent_open_request = Some("/root/bb22".into());
     v.draw().expect("draw");
     let missing_paint = buffer_text(&v);
     assert!(missing_paint.contains("No transcript"), "{missing_paint}");
@@ -2516,7 +2586,7 @@ async fn subagent_transcript_replays_file() {
     v.draw().expect("draw");
     let closed = buffer_text(&v);
     assert!(!closed.contains("No transcript"), "{closed}");
-    assert_ne!(selected_subagent(&v), Some("bb22"));
+    assert_ne!(selected_subagent(&v), Some("/root/bb22"));
     assert!(closed.contains("“Inspect auth middleware”"), "{closed}");
     handle.shutdown().await.expect("shutdown");
 }

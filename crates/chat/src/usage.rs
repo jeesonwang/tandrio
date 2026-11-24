@@ -97,7 +97,6 @@ impl TokenLedger {
         let mut extra = 0u64;
         for item in items {
             let notice_seq = match item {
-                ConversationItem::SubagentNotice(notice) => notice.notice_seq,
                 ConversationItem::BackgroundTaskNotice(notice) => notice.notice_seq,
                 ConversationItem::AgentMessage(msg) => msg.notice_seq,
                 _ => continue,
@@ -109,9 +108,7 @@ impl TokenLedger {
         for item in tail {
             if matches!(
                 item,
-                ConversationItem::SubagentNotice(_)
-                    | ConversationItem::BackgroundTaskNotice(_)
-                    | ConversationItem::AgentMessage(_)
+                ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_)
             ) {
                 continue;
             }
@@ -184,7 +181,6 @@ pub fn estimate_items_tokens(items: &[ConversationItem]) -> u64 {
                 bytes += i.raw.byte_len();
             }
             ConversationItem::SessionMeta(_) | ConversationItem::Route(_) => {}
-            ConversationItem::SubagentNotice(notice) => bytes += notice.message.len(),
             ConversationItem::BackgroundTaskNotice(notice) => {
                 bytes += protocol::background_task_notice_fragment(notice)
                     .len()
@@ -253,10 +249,6 @@ impl SessionMeta {
     }
 }
 
-pub fn notice_key(agent_id: &str, submission_id: &str) -> String {
-    format!("{agent_id}\u{1f}{submission_id}")
-}
-
 pub fn bg_task_notice_key(delivery_id: &str) -> String {
     format!("bg_task\0{delivery_id}")
 }
@@ -300,10 +292,6 @@ pub fn reconcile_notice_book(meta: &SessionMeta, items: &[ConversationItem]) -> 
     let mut invalidate = false;
     for item in items {
         let (key, notice_seq) = match item {
-            ConversationItem::SubagentNotice(notice) => (
-                notice_key(&notice.agent_id, &notice.submission_id),
-                notice.notice_seq,
-            ),
             ConversationItem::BackgroundTaskNotice(notice) => (
                 bg_task_notice_key(&notice.delivery_id),
                 notice.notice_seq,

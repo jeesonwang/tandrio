@@ -30,7 +30,6 @@ pub enum ConversationItem {
     BackendToolCall(BackendToolCallItem),
     SessionMeta(SessionMetaItem),
     Route(RouteItem),
-    SubagentNotice(SubagentNoticeItem),
     #[serde(rename = "background_task_notice")]
     BackgroundTaskNotice(BackgroundTaskNoticeItem),
     #[serde(rename = "agent_message")]
@@ -152,39 +151,6 @@ pub struct BackgroundTaskNoticeDraft {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackgroundTaskNoticeReceipt {
-    pub notice_seq: u64,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SubagentNoticeStatus {
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubagentNoticeItem {
-    pub notice_seq: u64,
-    pub agent_id: String,
-    pub status: SubagentNoticeStatus,
-    pub submission_id: String,
-    pub message: String,
-    pub result_truncated: bool,
-}
-
-/// Notice fields before the parent chat actor assigns `notice_seq`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubagentNoticeDraft {
-    pub agent_id: String,
-    pub status: SubagentNoticeStatus,
-    pub submission_id: String,
-    pub message: String,
-    pub result_truncated: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct SubagentNoticeReceipt {
     pub notice_seq: u64,
 }
 
@@ -679,8 +645,8 @@ impl fmt::Display for ProviderStateError {
 pub mod notice;
 
 pub use notice::{
-    agent_message_fragment, background_task_notice_fragment, normalize_subagent_notices,
-    subagent_notice_fragment, turn_aborted_fragment,
+    agent_message_fragment, background_task_notice_fragment, normalize_notices,
+    turn_aborted_fragment,
 };
 
 pub(crate) fn prepared_image(
@@ -1029,7 +995,6 @@ impl ConversationItem {
 
     pub fn notice_seq(&self) -> Option<u64> {
         match self {
-            Self::SubagentNotice(notice) => Some(notice.notice_seq),
             Self::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
             Self::AgentMessage(msg) => Some(msg.notice_seq),
             _ => None,
@@ -1039,7 +1004,7 @@ impl ConversationItem {
     pub fn is_notice(&self) -> bool {
         matches!(
             self,
-            Self::SubagentNotice(_) | Self::BackgroundTaskNotice(_) | Self::AgentMessage(_)
+            Self::BackgroundTaskNotice(_) | Self::AgentMessage(_)
         )
     }
 }

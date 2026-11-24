@@ -7,27 +7,12 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tools::{
     open_snapshot_nofollow, AgentSnapshotV2, AgentStatus, ForkTurns, SnapshotOpen, SubagentError,
-    SubagentSnapshot,
 };
 
 use super::config::{PersistedChildConfig, ReloadConfigError};
 use super::taint::{TurnEffectKey, TurnEffectKind, TurnEffectRecord, TurnEffectRecorder, TurnEffectState};
 
 pub const AGENT_RECORD_V2_VERSION: u32 = 2;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentRecord {
-    pub version: u32,
-    pub parent_session_id: String,
-    pub depth: u32,
-    pub created_at: String,
-    pub updated_at: String,
-    pub resident: bool,
-    pub reloadable: bool,
-    pub creation_config: PersistedChildConfig,
-    pub reload_failure: Option<ReloadConfigError>,
-    pub snapshot: SubagentSnapshot,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecordV2 {
@@ -90,31 +75,6 @@ impl SubagentStore {
 
     pub fn root_session_id(&self) -> Option<&str> {
         self.directory.file_name().and_then(|name| name.to_str())
-    }
-
-    pub(crate) fn write_record(&self, record: &SubagentRecord) -> Result<(), SubagentError> {
-        let path = self.meta_path(&record.snapshot.agent_id)?;
-        let bytes = serde_json::to_vec(record)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        write_private_atomic(&path, &bytes)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))
-    }
-
-    pub(crate) fn read_record(&self, agent_id: &str) -> Result<SubagentRecord, SubagentError> {
-        let path = self.meta_path(agent_id)?;
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(SubagentError::NotFound);
-            }
-            Err(err) => return Err(SubagentError::Persistence(err.to_string())),
-        };
-        let record: SubagentRecord = serde_json::from_slice(&bytes)
-            .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        if record.snapshot.agent_id != agent_id {
-            return Err(SubagentError::NotFound);
-        }
-        Ok(record)
     }
 
     pub fn write_record_v2(&self, record: &AgentRecordV2) -> Result<(), SubagentError> {
@@ -231,7 +191,7 @@ impl SubagentStore {
     }
 
     pub fn remove_record(&self, agent_id: &str) -> Result<(), SubagentError> {
-        let path = self.meta_path(agent_id)?;
+        let path = self.meta_path_v2(agent_id)?;
         let lock = self.session_lock(agent_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.verify_store_dirs_no_symlinks_if_present()?;
@@ -324,13 +284,6 @@ impl SubagentStore {
             ));
         }
         Ok(record)
-    }
-
-    fn meta_path(&self, agent_id: &str) -> Result<PathBuf, SubagentError> {
-        if !valid_agent_id(agent_id) {
-            return Err(SubagentError::NotFound);
-        }
-        Ok(self.directory.join(format!("{agent_id}.meta.json")))
     }
 
     fn meta_path_v2(&self, session_id: &str) -> Result<PathBuf, SubagentError> {
@@ -446,14 +399,6 @@ fn merge_accepted_turn_effects(
             target.push(disk_entry.clone());
         }
     }
-}
-
-pub(crate) fn valid_agent_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 128
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
 }
 
 pub(crate) fn valid_session_id(id: &str) -> bool {

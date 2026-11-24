@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use protocol::{
-    ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay,
-    SubagentNoticeStatus, ToolResultItem,
+    ConversationItem, InvocationOutcome, InvocationPhase, SkillInvocationDisplay, ToolResultItem,
 };
 use shell::{SessionEvent, TurnOutcome};
 use tools::{
@@ -83,18 +82,6 @@ pub enum TranscriptEntry {
         text: String,
         kind: SystemKind,
     },
-    // Parent scrollback no longer constructs this card.
-    #[allow(dead_code)]
-    SubagentNotice {
-        id: EntryId,
-        notice_seq: u64,
-        agent_id: String,
-        status: String,
-        submission_id: String,
-        message: String,
-        result_truncated: bool,
-        reload_reason: Option<String>,
-    },
     BackgroundTaskNotice {
         id: EntryId,
         notice_seq: u64,
@@ -105,13 +92,13 @@ pub enum TranscriptEntry {
         call_id: Option<String>,
         agent_id: String,
         submission_id: Option<String>,
-        status: tools::SubagentStatus,
+        status: tools::AgentStatus,
         task_line: Option<String>,
         activity_name: Option<String>,
         activity_summary: Option<String>,
         segment_started_at: Option<String>,
         elapsed: Option<Duration>,
-        follow_up: Option<tools::SubagentDelivery>,
+        follow_up: Option<tools::AgentMessageMode>,
     },
     SubagentWait {
         id: EntryId,
@@ -125,7 +112,7 @@ pub enum TranscriptEntry {
         kind: SubagentToolKind,
         agent_id: Option<String>,
         task_line: Option<String>,
-        delivery: Option<tools::SubagentDelivery>,
+        delivery: Option<tools::AgentMessageMode>,
     },
 }
 
@@ -155,7 +142,6 @@ impl TranscriptEntry {
             | Self::Tool { id, .. }
             | Self::Worked { id, .. }
             | Self::System { id, .. }
-            | Self::SubagentNotice { id, .. }
             | Self::BackgroundTaskNotice { id, .. }
             | Self::SubagentRow { id, .. }
             | Self::SubagentWait { id, .. }
@@ -189,7 +175,7 @@ pub struct TranscriptModel {
     running_prompt_id: Option<String>,
     run_edit_cards: RunEditCards,
     show_timestamps: bool,
-    subagent_snapshots: HashMap<String, tools::SubagentSnapshot>,
+    subagent_snapshots: HashMap<String, tools::AgentSnapshotV2>,
 }
 
 impl Default for TranscriptModel {
@@ -617,20 +603,13 @@ impl TranscriptModel {
         }
     }
 
-    pub fn sync_subagent_notices(
-        &mut self,
-        _items: &[ConversationItem],
-        _rows: &[tools::SubagentSnapshot],
-    ) {
-        // Notices stay in the session items. The parent scrollback does not
-        // grow a card for them.
-    }
-
-    pub fn sync_subagent_rows(&mut self, rows: &[tools::SubagentSnapshot]) {
+    pub fn sync_subagent_rows(&mut self, rows: &[tools::AgentSnapshotV2]) {
         self.subagent_snapshots.clear();
         let now = Local::now();
         for row in rows {
-            self.apply_subagent_snapshot(row, now);
+            if row.canonical_path != "/root" {
+                self.apply_subagent_snapshot(row, now);
+            }
         }
     }
 
@@ -722,7 +701,8 @@ impl TranscriptModel {
         let parsed = serde_json::from_str::<serde_json::Value>(preview).ok();
         let agent_id = parsed.as_ref().and_then(|value| {
             value
-                .get("agent_id")
+                .get("task_name")
+                .or_else(|| value.get("agent_id"))
                 .and_then(|value| value.as_str())
                 .filter(|id| !id.is_empty())
                 .map(str::to_string)
@@ -733,14 +713,15 @@ impl TranscriptModel {
         };
         let submission_id = parsed.as_ref().and_then(|value| {
             value
-                .get("submission_id")
+                .get("message_id")
+                .or_else(|| value.get("submission_id"))
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
         });
         let status = parsed
             .as_ref()
             .and_then(|value| parse_subagent_status(value.get("status")))
-            .unwrap_or(tools::SubagentStatus::Running);
+            .unwrap_or(tools::AgentStatus::Running);
         let (task_line, entry_id) = match index.and_then(|index| self.entries.get(index)) {
             Some(TranscriptEntry::SubagentSlot { id, task_line, .. }) => (task_line.clone(), *id),
             _ => (None, self.alloc_id()),
@@ -773,12 +754,15 @@ impl TranscriptModel {
 
     fn apply_subagent_snapshot(
         &mut self,
-        snapshot: &tools::SubagentSnapshot,
+        snapshot: &tools::AgentSnapshotV2,
         now: DateTime<Local>,
     ) {
+        if snapshot.canonical_path == "/root" {
+            return;
+        }
         self.subagent_snapshots
-            .insert(snapshot.agent_id.clone(), snapshot.clone());
-        let Some(index) = self.row_index(&snapshot.agent_id) else {
+            .insert(snapshot.canonical_path.clone(), snapshot.clone());
+        let Some(index) = self.row_index(&snapshot.canonical_path) else {
             return;
         };
         apply_snapshot_to_entry(&mut self.entries[index], snapshot, now);
@@ -841,7 +825,7 @@ impl TranscriptModel {
     pub fn replace_items_with_subagents(
         &mut self,
         items: &[ConversationItem],
-        rows: &[tools::SubagentSnapshot],
+        rows: &[tools::AgentSnapshotV2],
     ) {
         self.pending_permission = None;
         self.turn_started = None;
@@ -849,7 +833,8 @@ impl TranscriptModel {
         self.running_prompt_id = None;
         self.subagent_snapshots = rows
             .iter()
-            .map(|row| (row.agent_id.clone(), row.clone()))
+            .filter(|row| row.canonical_path != "/root")
+            .map(|row| (row.canonical_path.clone(), row.clone()))
             .collect();
         let now_local = Local::now();
         let mut agents: HashMap<String, AgentHist> = HashMap::new();
@@ -902,15 +887,6 @@ impl TranscriptModel {
                         notice_seq: notice.notice_seq,
                         summary,
                     });
-                }
-                ConversationItem::SubagentNotice(notice) => {
-                    let hist = agents
-                        .entry(notice.agent_id.clone())
-                        .or_insert_with(AgentHist::new);
-                    if !hist.placed {
-                        hist.notice_index = Some(entries.len());
-                        hist.status = notice_status_to_subagent(&notice.status);
-                    }
                 }
                 ConversationItem::User(_) if item.is_environment_context() => {}
                 ConversationItem::User(user) => {
@@ -1038,21 +1014,6 @@ impl TranscriptModel {
                 }
             }
         }
-        let mut late = Vec::new();
-        for (agent_id, hist) in agents {
-            if hist.placed {
-                continue;
-            }
-            let Some(index) = hist.notice_index else {
-                continue;
-            };
-            late.push((index, self.history_row(agent_id, &hist, now_local)));
-        }
-        late.sort_by(|left, right| right.0.cmp(&left.0));
-        for (index, entry) in late {
-            let index = index.min(entries.len());
-            entries.insert(index, entry);
-        }
         for entry in &mut entries {
             let Some(agent_id) = entry_agent_id(entry) else {
                 continue;
@@ -1121,7 +1082,8 @@ impl TranscriptModel {
         let value = serde_json::from_str::<serde_json::Value>(preview).ok();
         let agent_id = value.as_ref().and_then(|value| {
             value
-                .get("agent_id")
+                .get("task_name")
+                .or_else(|| value.get("agent_id"))
                 .and_then(|value| value.as_str())
                 .filter(|id| !id.is_empty())
                 .map(str::to_string)
@@ -1132,14 +1094,15 @@ impl TranscriptModel {
         };
         let submission_id = value.as_ref().and_then(|value| {
             value
-                .get("submission_id")
+                .get("message_id")
+                .or_else(|| value.get("submission_id"))
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
         });
         let status = value
             .as_ref()
             .and_then(|value| parse_subagent_status(value.get("status")))
-            .unwrap_or(tools::SubagentStatus::Running);
+            .unwrap_or(tools::AgentStatus::Running);
         let hist = agents
             .entry(agent_id.clone())
             .or_insert_with(AgentHist::new);
@@ -1148,11 +1111,10 @@ impl TranscriptModel {
         }
         hist.status = status;
         hist.submission_id = submission_id.clone();
-        hist.placed = true;
+        let task_line = hist.task_line.clone();
         if row_index_in(entries, &agent_id).is_some() {
             return;
         }
-        let task_line = hist.task_line.clone();
         entries.push(subagent_row_entry(
             self.alloc_id(),
             Some(call_id.to_string()),
@@ -1181,7 +1143,8 @@ impl TranscriptModel {
             .ok()
             .and_then(|value| {
                 value
-                    .get("submission_id")
+                    .get("message_id")
+                    .or_else(|| value.get("submission_id"))
                     .and_then(|value| value.as_str())
                     .map(str::to_string)
             });
@@ -1198,7 +1161,7 @@ impl TranscriptModel {
             if parsed.task_line.is_some() {
                 hist.task_line = parsed.task_line.clone();
             }
-            hist.status = tools::SubagentStatus::Running;
+            hist.status = tools::AgentStatus::Running;
             hist.follow_up = parsed.delivery;
             if submission_id.is_some() {
                 hist.submission_id = submission_id;
@@ -1236,27 +1199,6 @@ impl TranscriptModel {
                 *elapsed = None;
             }
         }
-    }
-
-    fn history_row(
-        &mut self,
-        agent_id: String,
-        hist: &AgentHist,
-        now: DateTime<Local>,
-    ) -> TranscriptEntry {
-        subagent_row_entry(
-            self.alloc_id(),
-            None,
-            agent_id,
-            SubagentRowState {
-                submission_id: hist.submission_id.clone(),
-                status: hist.status,
-                task_line: hist.task_line.clone(),
-                follow_up: hist.follow_up,
-                segment_started_at: None,
-            },
-            now,
-        )
     }
 
     pub fn begin_turn(&mut self, at: Instant) {
@@ -1913,22 +1855,18 @@ fn format_replay_clock(created_at: &str, now_local: DateTime<Local>) -> Option<S
 
 struct AgentHist {
     task_line: Option<String>,
-    status: tools::SubagentStatus,
+    status: tools::AgentStatus,
     submission_id: Option<String>,
-    follow_up: Option<tools::SubagentDelivery>,
-    notice_index: Option<usize>,
-    placed: bool,
+    follow_up: Option<tools::AgentMessageMode>,
 }
 
 impl AgentHist {
     fn new() -> Self {
         Self {
             task_line: None,
-            status: tools::SubagentStatus::Running,
+            status: tools::AgentStatus::Running,
             submission_id: None,
             follow_up: None,
-            notice_index: None,
-            placed: false,
         }
     }
 }
@@ -1936,16 +1874,16 @@ impl AgentHist {
 struct ParsedSubagentArgs {
     agent_id: Option<String>,
     task_line: Option<String>,
-    delivery: Option<tools::SubagentDelivery>,
+    delivery: Option<tools::AgentMessageMode>,
 }
 
 fn subagent_tool(name: &str) -> Option<SubagentToolKind> {
     match name {
-        "spawn_subagent" => Some(SubagentToolKind::Spawn),
-        "send_subagent_message" => Some(SubagentToolKind::Send),
-        "wait_subagent" => Some(SubagentToolKind::Wait),
-        "interrupt_subagent" => Some(SubagentToolKind::Interrupt),
-        "list_subagents" => Some(SubagentToolKind::List),
+        "spawn_agent" => Some(SubagentToolKind::Spawn),
+        "send_agent_message" => Some(SubagentToolKind::Send),
+        "wait_agent" => Some(SubagentToolKind::Wait),
+        "interrupt_agent" => Some(SubagentToolKind::Interrupt),
+        "list_agents" => Some(SubagentToolKind::List),
         _ => None,
     }
 }
@@ -1964,7 +1902,7 @@ fn parse_subagent_args(name: &str, raw: &str) -> ParsedSubagentArgs {
             .filter(|line| !line.is_empty())
     });
     let task_line = task_from_json.or_else(|| {
-        if name == "spawn_subagent" && value.is_none() && raw != name {
+        if name == "spawn_agent" && value.is_none() && raw != name {
             let line = first_task_line(raw);
             if line.is_empty() {
                 None
@@ -1977,19 +1915,22 @@ fn parse_subagent_args(name: &str, raw: &str) -> ParsedSubagentArgs {
     });
     let agent_id = value.as_ref().and_then(|value| {
         value
-            .get("id")
+            .get("target")
+            .or_else(|| value.get("task_name"))
+            .or_else(|| value.get("id"))
             .and_then(|id| id.as_str())
             .filter(|id| !id.is_empty())
             .map(str::to_string)
     });
     let delivery = value.as_ref().and_then(|value| {
         value
-            .get("delivery")
+            .get("mode")
+            .or_else(|| value.get("delivery"))
             .and_then(|delivery| delivery.as_str())
             .and_then(parse_delivery)
     });
-    let delivery = if name == "send_subagent_message" && value.is_some() && delivery.is_none() {
-        Some(tools::SubagentDelivery::Steer)
+    let delivery = if name == "send_agent_message" && value.is_some() && delivery.is_none() {
+        Some(tools::AgentMessageMode::Steer)
     } else {
         delivery
     };
@@ -2000,42 +1941,35 @@ fn parse_subagent_args(name: &str, raw: &str) -> ParsedSubagentArgs {
     }
 }
 
-fn parse_delivery(raw: &str) -> Option<tools::SubagentDelivery> {
+fn parse_delivery(raw: &str) -> Option<tools::AgentMessageMode> {
     match raw {
-        "steer" => Some(tools::SubagentDelivery::Steer),
-        "queue" => Some(tools::SubagentDelivery::Queue),
+        "steer" => Some(tools::AgentMessageMode::Steer),
+        "queue" => Some(tools::AgentMessageMode::Queue),
+        "note" => Some(tools::AgentMessageMode::Note),
         _ => None,
     }
 }
 
-fn parse_subagent_status(value: Option<&serde_json::Value>) -> Option<tools::SubagentStatus> {
+fn parse_subagent_status(value: Option<&serde_json::Value>) -> Option<tools::AgentStatus> {
     match value.and_then(|value| value.as_str()) {
-        Some("pending") => Some(tools::SubagentStatus::Pending),
-        Some("running") => Some(tools::SubagentStatus::Running),
-        Some("completed") => Some(tools::SubagentStatus::Completed),
-        Some("failed") => Some(tools::SubagentStatus::Failed),
-        Some("cancelled") => Some(tools::SubagentStatus::Cancelled),
-        Some("interrupted") => Some(tools::SubagentStatus::Interrupted),
+        Some("pending_init" | "pending") => Some(tools::AgentStatus::PendingInit),
+        Some("running") => Some(tools::AgentStatus::Running),
+        Some("completed") => Some(tools::AgentStatus::Completed),
+        Some("errored" | "failed") => Some(tools::AgentStatus::Errored),
+        Some("shutdown" | "cancelled") => Some(tools::AgentStatus::Shutdown),
+        Some("interrupted") => Some(tools::AgentStatus::Interrupted),
         _ => None,
     }
 }
 
-fn status_is_terminal(status: tools::SubagentStatus) -> bool {
+fn status_is_terminal(status: tools::AgentStatus) -> bool {
     matches!(
         status,
-        tools::SubagentStatus::Completed
-            | tools::SubagentStatus::Failed
-            | tools::SubagentStatus::Cancelled
-            | tools::SubagentStatus::Interrupted
+        tools::AgentStatus::Completed
+            | tools::AgentStatus::Errored
+            | tools::AgentStatus::Shutdown
+            | tools::AgentStatus::Interrupted
     )
-}
-
-fn notice_status_to_subagent(status: &SubagentNoticeStatus) -> tools::SubagentStatus {
-    match status {
-        SubagentNoticeStatus::Completed => tools::SubagentStatus::Completed,
-        SubagentNoticeStatus::Failed => tools::SubagentStatus::Failed,
-        SubagentNoticeStatus::Cancelled => tools::SubagentStatus::Cancelled,
-    }
 }
 
 fn subagent_failure_text(preview: &str) -> String {
@@ -2074,7 +2008,7 @@ fn elapsed_since(started: &Option<String>, now: DateTime<Local>) -> Option<Durat
 }
 
 fn refresh_elapsed(
-    status: &tools::SubagentStatus,
+    status: &tools::AgentStatus,
     started: &Option<String>,
     elapsed: &mut Option<Duration>,
     now: DateTime<Local>,
@@ -2106,9 +2040,9 @@ fn subagent_failure_entry(id: EntryId, call_id: &str, message: &str) -> Transcri
 
 struct SubagentRowState {
     submission_id: Option<String>,
-    status: tools::SubagentStatus,
+    status: tools::AgentStatus,
     task_line: Option<String>,
-    follow_up: Option<tools::SubagentDelivery>,
+    follow_up: Option<tools::AgentMessageMode>,
     segment_started_at: Option<String>,
 }
 
@@ -2176,7 +2110,7 @@ fn row_entry_mut<'a>(
 
 fn apply_snapshot_to_entry(
     entry: &mut TranscriptEntry,
-    snapshot: &tools::SubagentSnapshot,
+    snapshot: &tools::AgentSnapshotV2,
     now: DateTime<Local>,
 ) {
     let TranscriptEntry::SubagentRow {
@@ -2202,9 +2136,9 @@ fn apply_snapshot_to_entry(
         .filter(|line| !line.is_empty());
     *activity_name = snapshot.activity_name.clone();
     *activity_summary = snapshot.activity_summary.clone();
-    *follow_up = snapshot.follow_up;
-    if snapshot.submission_id.is_some() {
-        *submission_id = snapshot.submission_id.clone();
+    *follow_up = None;
+    if snapshot.last_turn_id.is_some() {
+        *submission_id = snapshot.last_turn_id.clone();
     }
     if started_changed {
         *segment_started_at = snapshot.segment_started_at.clone();
@@ -2571,7 +2505,6 @@ mod tests {
             | TranscriptEntry::Tool { id, .. }
             | TranscriptEntry::Worked { id, .. }
             | TranscriptEntry::System { id, .. }
-            | TranscriptEntry::SubagentNotice { id, .. }
             | TranscriptEntry::BackgroundTaskNotice { id, .. }
             | TranscriptEntry::SubagentRow { id, .. }
             | TranscriptEntry::SubagentWait { id, .. }

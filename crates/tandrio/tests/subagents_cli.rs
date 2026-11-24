@@ -14,7 +14,7 @@ use shell::{
 use tandrio::run_headless;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tools::{AtomicPermission, SubagentControl, SubagentStatus};
+use tools::{AgentControl, AgentSnapshotV2, AgentStatus, AtomicPermission, ForkTurns};
 
 struct MemWrite(Arc<Mutex<Vec<u8>>>);
 
@@ -167,18 +167,21 @@ fn hold(
 }
 
 async fn wait_snapshot(
-    control: &Arc<dyn SubagentControl>,
-    id: &str,
-    pred: impl Fn(&tools::SubagentSnapshot) -> bool,
+    control: &Arc<dyn AgentControl>,
+    canonical_path: &str,
+    pred: impl Fn(&AgentSnapshotV2) -> bool,
 ) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let snaps = control.snapshots().await.expect("snapshots");
-        if snaps.iter().any(|row| row.agent_id == id && pred(row)) {
+        if snaps
+            .iter()
+            .any(|row| row.canonical_path == canonical_path && pred(row))
+        {
             return;
         }
         if std::time::Instant::now() > deadline {
-            panic!("status for {id} stayed {snaps:?}");
+            panic!("status for {canonical_path} stayed {snaps:?}");
         }
         tokio::task::yield_now().await;
     }
@@ -208,7 +211,7 @@ async fn subagent_headless_shutdown() {
         Arc::clone(&probe.submits)
     };
     let handle = open_parent(dir.path(), wiring).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = MemWrite(Arc::clone(&stdout_buf));
@@ -232,12 +235,22 @@ async fn subagent_headless_shutdown() {
         tokio::task::yield_now().await;
     }
     let spawned = control
-        .spawn("child task".into(), &CancellationToken::new())
+        .spawn_agent(
+            "child",
+            "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
     let stderr_text = || String::from_utf8(stderr_buf.lock().expect("stderr").clone()).unwrap();
     let stderr_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !stderr_text().contains(&spawned.agent_id) {
+    while !stderr_text().contains(&spawned.task_name) {
         if std::time::Instant::now() > stderr_deadline {
             panic!("stderr missing child id: {}", stderr_text());
         }
@@ -263,8 +276,8 @@ async fn subagent_headless_shutdown() {
     let stdout = String::from_utf8(stdout_buf.lock().expect("stdout").clone()).unwrap();
     let stderr = stderr_text();
     assert_eq!(stdout, "PARENT-FINAL\n");
-    assert!(!stdout.contains(&spawned.agent_id), "{stdout}");
-    assert!(stderr.contains(&spawned.agent_id), "{stderr}");
+    assert!(!stdout.contains(&spawned.task_name), "{stdout}");
+    assert!(stderr.contains(&spawned.task_name), "{stderr}");
     assert!(!control.has_open_agents());
     assert_eq!(probe.submits.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -281,7 +294,7 @@ async fn subagent_headless_shutdown_on_error() {
         hold(Arc::clone(&started), Arc::clone(&release), None),
     );
     let handle = open_parent(dir.path(), wiring).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = MemWrite(Arc::clone(&stdout_buf));
@@ -298,10 +311,20 @@ async fn subagent_headless_shutdown_on_error() {
     });
     wait_submits(&probe.submits).await;
     let spawned = control
-        .spawn("child task".into(), &CancellationToken::new())
+        .spawn_agent(
+            "child",
+            "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
-    wait_snapshot(&control, &spawned.agent_id, |row| row.resident).await;
+    wait_snapshot(&control, &spawned.task_name, |row| row.resident).await;
     parent_release.notify_one();
     tokio::time::timeout(Duration::from_secs(5), started.notified())
         .await
@@ -317,7 +340,7 @@ async fn subagent_headless_shutdown_on_error() {
     let stdout = String::from_utf8(stdout_buf.lock().expect("stdout").clone()).unwrap();
     let stderr = String::from_utf8(stderr_buf.lock().expect("stderr").clone()).unwrap();
     assert!(!stdout.contains("PARENT-FINAL"), "{stdout}");
-    assert!(stderr.contains(&spawned.agent_id), "{stderr}");
+    assert!(stderr.contains(&spawned.task_name), "{stderr}");
     assert!(!control.has_open_agents());
 }
 
@@ -332,7 +355,7 @@ async fn subagent_headless_shutdown_on_interrupt() {
         hold(Arc::clone(&started), Arc::clone(&release), None),
     );
     let handle = open_parent(dir.path(), wiring).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = MemWrite(Arc::clone(&stdout_buf));
@@ -351,10 +374,20 @@ async fn subagent_headless_shutdown_on_interrupt() {
     });
     wait_submits(&probe.submits).await;
     let spawned = control
-        .spawn("child task".into(), &CancellationToken::new())
+        .spawn_agent(
+            "child",
+            "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
-    wait_snapshot(&control, &spawned.agent_id, |row| row.resident).await;
+    wait_snapshot(&control, &spawned.task_name, |row| row.resident).await;
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(5), started.notified())
         .await
@@ -370,7 +403,7 @@ async fn subagent_headless_shutdown_on_interrupt() {
     let stdout = String::from_utf8(stdout_buf.lock().expect("stdout").clone()).unwrap();
     let stderr = String::from_utf8(stderr_buf.lock().expect("stderr").clone()).unwrap();
     assert!(stdout.is_empty(), "{stdout}");
-    assert!(stderr.contains(&spawned.agent_id), "{stderr}");
+    assert!(stderr.contains(&spawned.task_name), "{stderr}");
     assert!(!control.has_open_agents());
 }
 
@@ -397,7 +430,7 @@ async fn subagent_headless_shutdown_cleanup_failure() {
         ),
     );
     let handle = open_parent(dir.path(), wiring).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = MemWrite(Arc::clone(&stdout_buf));
@@ -414,10 +447,20 @@ async fn subagent_headless_shutdown_cleanup_failure() {
     });
     wait_submits(&probe.submits).await;
     let spawned = control
-        .spawn("child task".into(), &CancellationToken::new())
+        .spawn_agent(
+            "child",
+            "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
-    wait_snapshot(&control, &spawned.agent_id, |row| row.resident).await;
+    wait_snapshot(&control, &spawned.task_name, |row| row.resident).await;
     parent_release.notify_one();
     let code = tokio::time::timeout(Duration::from_secs(5), task)
         .await
@@ -429,7 +472,7 @@ async fn subagent_headless_shutdown_cleanup_failure() {
     assert_ne!(code, 0, "{stderr}");
     assert_eq!(stdout, "PARENT-FINAL\n");
     assert!(
-        stderr.contains(&spawned.agent_id),
+        stderr.contains(&spawned.task_name),
         "cleanup failure did not name the target\n{stderr}"
     );
     assert!(stderr.contains("subagent cleanup failed"), "{stderr}");
@@ -455,7 +498,7 @@ async fn subagent_headless_child_completion_does_not_start_parent_turn() {
     let submits = Arc::clone(&probe.submits);
     let handle = open_parent(dir.path(), wiring).await;
     let path = handle.session_path();
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let stdout_buf = Arc::new(Mutex::new(Vec::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     let mut stdout = MemWrite(Arc::clone(&stdout_buf));
@@ -478,16 +521,26 @@ async fn subagent_headless_child_completion_does_not_start_parent_turn() {
         tokio::task::yield_now().await;
     }
     let spawned = control
-        .spawn("child task".into(), &CancellationToken::new())
+        .spawn_agent(
+            "child",
+            "child task".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
-    wait_snapshot(&control, &spawned.agent_id, |row| {
-        row.status == SubagentStatus::Completed
+    wait_snapshot(&control, &spawned.task_name, |row| {
+        row.status == AgentStatus::Completed
     })
     .await;
     let stderr_text = || String::from_utf8(stderr_buf.lock().expect("stderr").clone()).unwrap();
     let stderr_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !stderr_text().contains(&spawned.agent_id) {
+    while !stderr_text().contains(&spawned.task_name) {
         if std::time::Instant::now() > stderr_deadline {
             panic!("stderr missing completed child: {}", stderr_text());
         }

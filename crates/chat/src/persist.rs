@@ -519,7 +519,6 @@ pub fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
                     | ConversationItem::BackendToolCall(_)
                     | ConversationItem::SessionMeta(_)
                     | ConversationItem::Route(_)
-                    | ConversationItem::SubagentNotice(_)
                     | ConversationItem::BackgroundTaskNotice(_)
                     | ConversationItem::AgentMessage(_),
                 ) => {

@@ -526,13 +526,6 @@ pub(crate) fn render_entry_painted_with_timestamps(
             Some(0),
             false,
         ),
-        TranscriptEntry::SubagentNotice {
-            agent_id,
-            status,
-            message,
-            reload_reason,
-            ..
-        } => painted_subagent_notice(agent_id, status, message, reload_reason.as_deref(), width),
         TranscriptEntry::SubagentRow {
             status,
             task_line,
@@ -1217,57 +1210,15 @@ fn painted_thought_body(
     }
 }
 
-fn painted_subagent_notice(
-    agent_id: &str,
-    status: &str,
-    message: &str,
-    reload_reason: Option<&str>,
-    width: usize,
-) -> Vec<PaintedLine> {
-    let mut lines = wrap_plain(
-        &format!("Subagent {agent_id} {status}"),
-        width,
-        SpanStyle::default(),
-        LineStyle::ToolHeader(ToolStatus::Ok),
-        Some(0),
-        false,
-    );
-    if !message.is_empty() {
-        lines.extend(wrap_plain(
-            message,
-            width,
-            dim_style(),
-            LineStyle::ToolOutput,
-            Some(0),
-            false,
-        ));
-    }
-    if let Some(reason) = reload_reason {
-        if !reason.is_empty() {
-            lines.extend(wrap_plain(
-                reason,
-                width,
-                dim_style(),
-                LineStyle::ToolOutput,
-                Some(0),
-                false,
-            ));
-        }
-    }
-    lines
-}
-
-fn subagent_row_header(status: tools::SubagentStatus) -> HeaderPresentation {
+fn subagent_row_header(status: tools::AgentStatus) -> HeaderPresentation {
     let running = matches!(
         status,
-        tools::SubagentStatus::Pending | tools::SubagentStatus::Running
+        tools::AgentStatus::PendingInit | tools::AgentStatus::Running
     );
     let colored = running
         || matches!(
             status,
-            tools::SubagentStatus::Completed
-                | tools::SubagentStatus::Failed
-                | tools::SubagentStatus::Cancelled
+            tools::AgentStatus::Completed | tools::AgentStatus::Errored | tools::AgentStatus::Shutdown
         );
     HeaderPresentation {
         expanded: false,
@@ -1290,24 +1241,24 @@ fn subagent_wait_header(phase: SubagentWaitPhase) -> HeaderPresentation {
 }
 
 fn painted_subagent_row(
-    status: tools::SubagentStatus,
+    status: tools::AgentStatus,
     task_line: Option<&str>,
     activity_name: Option<&str>,
     activity_summary: Option<&str>,
     elapsed: Option<std::time::Duration>,
-    follow_up: Option<tools::SubagentDelivery>,
+    follow_up: Option<tools::AgentMessageMode>,
     width: usize,
 ) -> Vec<PaintedLine> {
     let tool_status = match status {
-        tools::SubagentStatus::Pending | tools::SubagentStatus::Running => ToolStatus::Running,
-        tools::SubagentStatus::Failed | tools::SubagentStatus::Cancelled => ToolStatus::Failed,
-        tools::SubagentStatus::Completed | tools::SubagentStatus::Interrupted => ToolStatus::Ok,
+        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => ToolStatus::Running,
+        tools::AgentStatus::Errored | tools::AgentStatus::Shutdown => ToolStatus::Failed,
+        tools::AgentStatus::Completed | tools::AgentStatus::Interrupted => ToolStatus::Ok,
     };
     let status_role = match status {
-        tools::SubagentStatus::Pending | tools::SubagentStatus::Running => SpanRole::ToolRunning,
-        tools::SubagentStatus::Failed | tools::SubagentStatus::Cancelled => SpanRole::ToolFailed,
-        tools::SubagentStatus::Interrupted => SpanRole::ToolAuxiliary,
-        tools::SubagentStatus::Completed => SpanRole::Plain,
+        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => SpanRole::ToolRunning,
+        tools::AgentStatus::Errored | tools::AgentStatus::Shutdown => SpanRole::ToolFailed,
+        tools::AgentStatus::Interrupted => SpanRole::ToolAuxiliary,
+        tools::AgentStatus::Completed => SpanRole::Plain,
     };
     let mut detail = Vec::new();
     push_subagent_piece(
@@ -1391,22 +1342,22 @@ fn push_subagent_piece(spans: &mut Vec<MdSpan>, text: &str, role: SpanRole) {
 }
 
 fn subagent_status_text(
-    status: tools::SubagentStatus,
+    status: tools::AgentStatus,
     elapsed: Option<std::time::Duration>,
 ) -> String {
     let verb = match status {
-        tools::SubagentStatus::Pending | tools::SubagentStatus::Running => "running",
-        tools::SubagentStatus::Completed => "completed",
-        tools::SubagentStatus::Failed => "failed",
-        tools::SubagentStatus::Cancelled => "cancelled",
-        tools::SubagentStatus::Interrupted => "interrupted",
+        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => "running",
+        tools::AgentStatus::Completed => "completed",
+        tools::AgentStatus::Errored => "failed",
+        tools::AgentStatus::Shutdown => "shutdown",
+        tools::AgentStatus::Interrupted => "interrupted",
     };
     let terminal = matches!(
         status,
-        tools::SubagentStatus::Completed
-            | tools::SubagentStatus::Failed
-            | tools::SubagentStatus::Cancelled
-            | tools::SubagentStatus::Interrupted
+        tools::AgentStatus::Completed
+            | tools::AgentStatus::Errored
+            | tools::AgentStatus::Shutdown
+            | tools::AgentStatus::Interrupted
     );
     if terminal {
         if let Some(elapsed) = elapsed {
@@ -1432,22 +1383,22 @@ fn first_summary_line(summary: &str) -> &str {
 }
 
 fn subagent_delivery_text(
-    status: tools::SubagentStatus,
-    follow_up: Option<tools::SubagentDelivery>,
+    status: tools::AgentStatus,
+    follow_up: Option<tools::AgentMessageMode>,
 ) -> Option<&'static str> {
     if matches!(
         status,
-        tools::SubagentStatus::Completed
-            | tools::SubagentStatus::Failed
-            | tools::SubagentStatus::Cancelled
-            | tools::SubagentStatus::Interrupted
+        tools::AgentStatus::Completed
+            | tools::AgentStatus::Errored
+            | tools::AgentStatus::Shutdown
+            | tools::AgentStatus::Interrupted
     ) {
         return None;
     }
     match follow_up {
-        Some(tools::SubagentDelivery::Steer) => Some("steer"),
-        Some(tools::SubagentDelivery::Queue) => Some("queue"),
-        None => None,
+        Some(tools::AgentMessageMode::Steer) => Some("steer"),
+        Some(tools::AgentMessageMode::Queue) => Some("queue"),
+        Some(tools::AgentMessageMode::Note) | None => None,
     }
 }
 

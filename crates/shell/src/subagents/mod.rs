@@ -19,7 +19,6 @@ pub use config::{
     PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin, ReloadConfigError,
     SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
-pub use control_slot::SubagentControlSlot;
 #[allow(unused_imports)]
 pub use control_slot::AgentControlSlot;
 #[allow(unused_imports)]
@@ -32,16 +31,14 @@ pub use factory::{
 };
 #[allow(unused_imports)]
 pub use inbox::{ActivityEvent, AgentEnvelope, DeliveryTiming, NodeActivityLog, NodeInbox};
-pub(crate) use manager::SUBAGENT_TAINT_REASON;
 #[allow(unused_imports)]
 pub use manager::{
     AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, PendingSpawnGuard,
+    WaitTestHooks,
 };
-pub use manager::{SubagentBoot, SubagentManager, SubagentParent, WaitTestHooks};
 pub use permission::ChildPermissionHandle;
 #[allow(unused_imports)]
-pub use store::{AgentRecordV2, AGENT_RECORD_V2_VERSION};
-pub use store::{SubagentRecord, SubagentStore};
+pub use store::{AgentRecordV2, SubagentStore, AGENT_RECORD_V2_VERSION};
 pub use taint::{
     CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, InMemoryTurnEffectRecorder,
     ProvisionalTaintGuard, SessionCheckpointTaint, TurnEffectKey, TurnEffectKind,

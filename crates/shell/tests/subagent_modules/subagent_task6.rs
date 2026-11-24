@@ -1,4 +1,4 @@
-//! Task 6: enabled-root assembly, prompts, permission attribution, and resume.
+//! Task 6 (V2): enabled-root assembly, prompts, permission attribution, and resume.
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,39 +14,46 @@ use sampler::{
     scripted_handle, EndpointUpdate, SamplerConfig, SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
 use shell::{
-    definition_fingerprint, AgentHost, ChildConfigResolver, ChildSessionConfig, ConfigRef,
-    ConfigSourceRef, CredentialRef, FollowUpRoute, PersistedAgentDefinition, PersistedChildConfig,
-    PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin, ReloadConfigError,
-    RouteSnapshot, SessionCommand, SessionEvent, SessionHandle, SessionWiring, SubagentOrigins,
-    SubagentRecord, SubagentStore, TurnOutcome,
+    definition_fingerprint, AgentHost, AgentRecordV2, ChildConfigResolver, ChildSessionConfig,
+    ConfigRef, ConfigSourceRef, CredentialRef, FollowUpRoute, PersistedAgentDefinition,
+    PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin,
+    ReloadConfigError, RouteSnapshot, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
+    SubagentBootV2, SubagentOrigins, SubagentStore, TurnOutcome, AGENT_RECORD_V2_VERSION,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AtomicPermission, FileOpLock, PermissionDecision, PermissionGrant, PermissionHandle,
-    PermissionPreview, SubagentDelivery, SubagentError, SubagentSnapshot, SubagentStatus,
+    canonicalize_nearest_existing, AgentMessageMode, AgentSnapshotV2, AgentStatus,
+    AtomicPermission, FileOpLock, ForkTurns, PermissionDecision, PermissionGrant,
+    PermissionHandle, PermissionPreview, SubagentError,
 };
 
-const ROOT_PHRASES: [&str; 14] = [
-    "does not include result text",
-    "The result body is in the parent transcript inside `<subagent_notification>`.",
-    "get_task_output waits only for background Bash.",
-    "A positive timeout waits until every requested Bash task finishes.",
-    "The default timeout is 0.",
-    "Subagent ids and Bash task ids cannot be used on each other's tool.",
-    "does not free a resident slot",
-    "not_resumable",
-    "cannot spawn",
-    "steer",
-    "queue",
-    "enters the current turn at the next safe point",
-    "queue waits for a later turn.",
-    "An unloaded Cancelled subagent is not resumable.",
+const ROOT_PHRASES: [&str; 9] = [
+    "# Multi-Agent Coordination (V2)",
+    "Your canonical path in this agent tree is `/root`.",
+    "`spawn_agent`:",
+    "`send_agent_message`:",
+    "`wait_agent`:",
+    "`interrupt_agent`:",
+    "`list_agents`:",
+    "Shared workspace: all agents in this tree operate in the same project directory.",
+    "Per-session shell isolation:",
 ];
 const CHILD_BODY: &str = "CHILD-BODY-UNIQUE";
 const NOTICE_BODY: &str = "NOTICE-BODY-UNIQUE";
+
+fn test_uuid(index: u128) -> String {
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+        (index >> 96) as u32,
+        ((index >> 80) & 0xffff) as u16,
+        ((index >> 64) & 0x0fff) as u16,
+        ((index >> 48) & 0x0fff) as u16,
+        index & 0xffff_ffff_ffff
+    )
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_effective_config_and_permissions() {
@@ -66,9 +73,10 @@ async fn subagent_effective_config_and_permissions() {
     let origins = origins_for(&origin, "switched", &revision, "docs");
     let resolver = Arc::new(SpecResolver);
     let configs = Arc::new(Mutex::new(Vec::<ChildSessionConfig>::new()));
-    let plans = Arc::new(Mutex::new(VecDeque::from([ChildPlan::WritesThen(
-        CHILD_BODY.into(),
-    )])));
+    let plans = Arc::new(Mutex::new(VecDeque::from([
+        ChildPlan::WritesThen(CHILD_BODY.into()),
+        ChildPlan::Done("explorer-done".into()),
+    ])));
     let child_tools = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
     let child_ext = Arc::new(Mutex::new(None));
     let permission = Arc::new(ScriptedPermission::new(vec![
@@ -135,39 +143,77 @@ async fn subagent_effective_config_and_permissions() {
     }
     let prompt = begin_prompt(&handle, "parent-turn");
     wait_submits(&parent_probe, 1).await;
-    let control = handle.subagent_control().expect("root control");
+    let control = handle.agent_control().expect("root control");
     assert!(five_tools_present(&handle.tool_names()));
     let spawned = control
-        .spawn("write the note".into(), &CancellationToken::new())
+        .spawn_agent(
+            "note_worker",
+            "write the note".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("parent-turn"),
+            "call-spawn-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
-    let id = spawned.agent_id.clone();
+    let path = spawned.task_name.clone();
+    assert_eq!(path, "/root/note_worker");
+    let child_sid = control
+        .snapshots()
+        .await
+        .expect("snapshots")
+        .into_iter()
+        .find(|snap| snap.canonical_path == path)
+        .expect("child snap")
+        .session_id;
     let waited = timeout(
         Duration::from_secs(15),
-        control.wait(10_000, &CancellationToken::new()),
+        control.wait_agent(10_000, &CancellationToken::new()),
     )
     .await
     .expect("wait timeout")
     .expect("wait");
     assert!(!waited.timed_out, "{waited:?}");
-    // A permission deny ends that child turn, so the cancel decision is a later turn.
+
     control
-        .send_message(
-            &id,
+        .send_agent_message(
+            &path,
             "write it again".into(),
-            SubagentDelivery::Steer,
+            AgentMessageMode::Steer,
+            Some("parent-turn"),
+            "call-send-2",
             &CancellationToken::new(),
         )
         .await
         .expect("append after deny");
     let waited_again = timeout(
         Duration::from_secs(15),
-        control.wait(10_000, &CancellationToken::new()),
+        control.wait_agent(10_000, &CancellationToken::new()),
     )
     .await
     .expect("second wait timeout")
     .expect("second wait");
     assert!(!waited_again.timed_out, "{waited_again:?}");
+
+    // Also spawn an explorer child to confirm read-only role disables coordination tools.
+    control
+        .spawn_agent(
+            "explorer_child",
+            "inspect workspace".into(),
+            Some("explorer"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("parent-turn"),
+            "call-spawn-explorer",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("explorer spawn");
+
     parent_release.notify_one();
     let outcome = timeout(Duration::from_secs(10), prompt)
         .await
@@ -179,7 +225,7 @@ async fn subagent_effective_config_and_permissions() {
     );
 
     let captured = configs.lock().expect("configs").clone();
-    assert_eq!(captured.len(), 1, "one child config");
+    assert!(!captured.is_empty(), "child config missing");
     let child = &captured[0];
     assert_eq!(child.route.model_id, "switched-model");
     assert_eq!(child.route.route_name, "switched");
@@ -198,15 +244,19 @@ async fn subagent_effective_config_and_permissions() {
     let previews = permission.previews();
     assert!(previews.len() >= 2, "{previews:?}");
     for preview in &previews {
-        assert_eq!(preview.source_agent_id.as_deref(), Some(id.as_str()));
-        assert!(preview.summary.contains(&id), "{}", preview.summary);
+        assert_eq!(preview.source_agent_path.as_deref(), Some(path.as_str()));
+        assert_eq!(
+            preview.source_session_id.as_deref(),
+            Some(child_sid.as_str())
+        );
+        assert!(preview.summary.contains(&path), "{}", preview.summary);
     }
     let child_path = control
         .snapshots()
         .await
         .expect("snapshots")
         .into_iter()
-        .find(|snap| snap.agent_id == id)
+        .find(|snap| snap.canonical_path == path)
         .and_then(|snap| snap.session_path)
         .expect("child path");
     let outcomes = tool_outcomes(Path::new(&child_path));
@@ -225,15 +275,16 @@ async fn subagent_effective_config_and_permissions() {
     let seen = events.lock().expect("events").clone();
     assert!(seen.iter().any(|event| matches!(
         event,
-        SessionEvent::SubagentUpdated { snapshot } if snapshot.agent_id == id
+        SessionEvent::SubagentUpdated { snapshot } if snapshot.canonical_path == path
     )));
     assert!(!seen.iter().any(|event| matches!(
         event,
         SessionEvent::TextDelta { text } if text.contains(CHILD_BODY)
     )));
     let child_names = child_tools.lock().expect("tools").clone();
-    assert!(!child_names.is_empty());
-    assert!(!five_tools_present(&child_names[0]));
+    assert!(child_names.len() >= 2);
+    assert!(five_tools_present(&child_names[0]));
+    assert!(!five_tools_present(&child_names[1]));
     let child_extensions = child_ext.lock().expect("ext").clone().expect("child ext");
     assert!(!handle.extensions().same_runtime(&child_extensions));
     let parent_names_before: Vec<_> = handle
@@ -303,9 +354,19 @@ async fn subagent_parent_cancel_preserves_started_child() {
     assert!(five_tools_present(&handle.tool_names()));
     let prompt_a = begin_prompt(&handle, "turn-a");
     wait_submits(&probe, 1).await;
-    let control = handle.subagent_control().expect("control");
+    let control = handle.agent_control().expect("control");
     let spawned = control
-        .spawn("stay running".into(), &CancellationToken::new())
+        .spawn_agent(
+            "kept_worker",
+            "stay running".into(),
+            Some("explorer"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("turn-a"),
+            "call-spawn-kept",
+            &CancellationToken::new(),
+        )
         .await
         .expect("spawn");
     timeout(Duration::from_secs(10), child_started.notified())
@@ -329,32 +390,32 @@ async fn subagent_parent_cancel_preserves_started_child() {
     child_release.notify_one();
     let waited = timeout(
         Duration::from_secs(10),
-        control.wait(10_000, &CancellationToken::new()),
+        control.wait_agent(10_000, &CancellationToken::new()),
     )
     .await
     .expect("wait timeout")
     .expect("wait");
+    assert!(!waited.timed_out, "{waited:?}");
     assert!(
-        waited
-            .updated
-            .iter()
-            .any(|row| row.agent_id == spawned.agent_id),
+        waited.message.contains("kept_worker"),
         "{waited:?}"
     );
     let prompt_b = begin_prompt(&handle, "turn-b");
     timeout(Duration::from_secs(10), turn_b_started.notified())
         .await
         .expect("turn b");
-    let submission = control
-        .send_message(
-            &spawned.agent_id,
+    let sent = control
+        .send_agent_message(
+            &spawned.task_name,
             "append after cancel".into(),
-            SubagentDelivery::Steer,
+            AgentMessageMode::Steer,
+            Some("turn-b"),
+            "call-send-kept",
             &CancellationToken::new(),
         )
         .await
         .expect("follow-up");
-    assert!(!submission.is_empty());
+    assert!(sent.accepted && !sent.message_id.is_empty());
     turn_b_release.notify_one();
     timeout(Duration::from_secs(10), prompt_b)
         .await
@@ -371,7 +432,7 @@ async fn subagent_parent_cancel_preserves_started_child() {
         None,
     )
     .await;
-    assert!(disabled.subagent_control().is_none());
+    assert!(disabled.agent_control().is_none());
     assert!(!five_tools_present(&disabled.tool_names()));
     disabled.shutdown().await.expect("disabled shutdown");
     handle
@@ -384,7 +445,7 @@ async fn subagent_parent_cancel_preserves_started_child() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_resume_loads_records() {
     let dir = tempfile::tempdir().expect("temp");
-    let cwd = dir.path().to_path_buf();
+    let cwd = canonicalize_nearest_existing(dir.path()).unwrap();
     let origin = cwd.join("origin.txt");
     std::fs::write(&origin, "resume-def").unwrap();
     let good_rev = definition_fingerprint("resume-def");
@@ -394,61 +455,90 @@ async fn subagent_resume_loads_records() {
     let store = SubagentStore::open(&parent_path).expect("store");
     let seed_cfg = seed_config(&cwd, &origin, &good_rev);
     let bad_cfg = seed_config(&cwd, &origin, "rev-bad");
-    write_meta(
-        store.directory(),
-        &seeded(
+
+    let sid1 = test_uuid(0x01);
+    let sid2 = test_uuid(0x02);
+    let sid3 = test_uuid(0x03);
+    let sid4 = test_uuid(0x04);
+    let sid5 = test_uuid(0x05);
+    let sid6 = test_uuid(0x06);
+    for file in [
+        "running.jsonl",
+        "completed.jsonl",
+        "errored.jsonl",
+        "changed.jsonl",
+        "shutdown.jsonl",
+    ] {
+        std::fs::write(store.directory().join(file), "{\"schema_version\":4}\n").unwrap();
+    }
+
+    store
+        .write_record_v2(&seeded_v2(
             parent_id,
-            "aa01",
-            SubagentStatus::Pending,
-            true,
+            &sid1,
+            "pending_no_tx",
+            AgentStatus::PendingInit,
+            false,
             None,
             &seed_cfg,
-        ),
-    );
-    write_meta(
-        store.directory(),
-        &seeded(
+        ))
+        .unwrap();
+    store
+        .write_record_v2(&seeded_v2(
             parent_id,
-            "aa02",
-            SubagentStatus::Running,
+            &sid2,
+            "was_running",
+            AgentStatus::Running,
             true,
-            Some(cwd.join("running.jsonl")),
+            Some(store.directory().join("running.jsonl")),
             &seed_cfg,
-        ),
-    );
-    write_meta(
-        store.directory(),
-        &seeded(
+        ))
+        .unwrap();
+    store
+        .write_record_v2(&seeded_v2(
             parent_id,
-            "aa03",
-            SubagentStatus::Completed,
+            &sid3,
+            "was_completed",
+            AgentStatus::Completed,
             true,
-            Some(cwd.join("completed.jsonl")),
+            Some(store.directory().join("completed.jsonl")),
             &seed_cfg,
-        ),
-    );
-    write_meta(
-        store.directory(),
-        &seeded(
+        ))
+        .unwrap();
+    store
+        .write_record_v2(&seeded_v2(
             parent_id,
-            "aa04",
-            SubagentStatus::Failed,
+            &sid4,
+            "was_errored",
+            AgentStatus::Errored,
             true,
-            Some(cwd.join("failed.jsonl")),
+            Some(store.directory().join("errored.jsonl")),
             &seed_cfg,
-        ),
-    );
-    write_meta(
-        store.directory(),
-        &seeded(
+        ))
+        .unwrap();
+    store
+        .write_record_v2(&seeded_v2(
             parent_id,
-            "aa05",
-            SubagentStatus::Completed,
+            &sid5,
+            "bad_cfg",
+            AgentStatus::Completed,
             true,
-            Some(cwd.join("changed.jsonl")),
+            Some(store.directory().join("changed.jsonl")),
             &bad_cfg,
-        ),
-    );
+        ))
+        .unwrap();
+    store
+        .write_record_v2(&seeded_v2(
+            parent_id,
+            &sid6,
+            "was_shutdown",
+            AgentStatus::Shutdown,
+            false,
+            Some(store.directory().join("shutdown.jsonl")),
+            &seed_cfg,
+        ))
+        .unwrap();
+
     let creates = Arc::new(AtomicUsize::new(0));
     let seeded_handle = open_root(
         &cwd,
@@ -458,18 +548,19 @@ async fn subagent_resume_loads_records() {
     )
     .await;
     assert_eq!(creates.load(Ordering::SeqCst), 0);
-    let control = seeded_handle.subagent_control().expect("seeded control");
+    let control = seeded_handle.agent_control().expect("seeded control");
     let snaps = control.snapshots().await.expect("seeded snapshots");
-    assert_snapshot(&snaps, "aa01", SubagentStatus::Interrupted, false);
-    assert_snapshot(&snaps, "aa02", SubagentStatus::Interrupted, false);
-    assert_snapshot(&snaps, "aa03", SubagentStatus::Completed, true);
-    assert_snapshot(&snaps, "aa04", SubagentStatus::Failed, true);
+    assert_snapshot(&snaps, &sid1, AgentStatus::Interrupted, false);
+    assert_snapshot(&snaps, &sid2, AgentStatus::Interrupted, true);
+    assert_snapshot(&snaps, &sid3, AgentStatus::Completed, true);
+    assert_snapshot(&snaps, &sid4, AgentStatus::Errored, true);
+    assert_snapshot(&snaps, &sid6, AgentStatus::Shutdown, false);
     let bad = snaps
         .iter()
-        .find(|snap| snap.agent_id == "aa05")
+        .find(|snap| snap.session_id == sid5)
         .expect("bad");
-    assert_eq!(bad.status, SubagentStatus::Completed);
-    assert!(!bad.reloadable);
+    assert_eq!(bad.status, AgentStatus::Completed);
+    assert!(!bad.resumable);
     assert!(!bad.resident);
     assert_eq!(bad.reload_failure.as_deref(), Some("config_changed"));
     seeded_handle
@@ -483,7 +574,7 @@ async fn subagent_resume_loads_records() {
     write_parent_jsonl(&corrupt_path);
     let corrupt_store = SubagentStore::open(&corrupt_path).expect("corrupt store");
     std::fs::write(
-        corrupt_store.directory().join("aa.meta.json"),
+        corrupt_store.directory().join(format!("{}.meta.json", test_uuid(0x99))),
         "{ \"secret\": \"sk-corrupt-secret\"",
     )
     .unwrap();
@@ -512,7 +603,9 @@ async fn subagent_resume_loads_records() {
             let text = error.to_string();
             assert!(!text.contains("sk-corrupt-secret"), "{text}");
             assert!(
-                text.contains("persistence") || text.contains("subagent"),
+                text.contains("persistence")
+                    || text.contains("subagent")
+                    || text.contains("EOF"),
                 "{text}"
             );
         }
@@ -520,7 +613,7 @@ async fn subagent_resume_loads_records() {
 
     let marker = "MARKER-UNTRUNCATED-BODY-0123456789".repeat(32);
     let live_dir = tempfile::tempdir().expect("live");
-    let live_cwd = live_dir.path().to_path_buf();
+    let live_cwd = canonicalize_nearest_existing(live_dir.path()).unwrap();
     let live_origin = live_cwd.join("origin.txt");
     std::fs::write(&live_origin, "live-def").unwrap();
     let live_rev = definition_fingerprint("live-def");
@@ -576,16 +669,26 @@ async fn subagent_resume_loads_records() {
     let live_prompt = begin_prompt(&live, "create-child");
     wait_submits(&live_probe, 1).await;
     let created = live
-        .subagent_control()
+        .agent_control()
         .expect("live control")
-        .spawn(marker.clone(), &CancellationToken::new())
+        .spawn_agent(
+            "resumable_child",
+            marker.clone(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("create-child"),
+            "call-create-child",
+            &CancellationToken::new(),
+        )
         .await
         .expect("create child");
     timeout(
         Duration::from_secs(10),
-        live.subagent_control()
+        live.agent_control()
             .expect("live control")
-            .wait(10_000, &CancellationToken::new()),
+            .wait_agent(10_000, &CancellationToken::new()),
     )
     .await
     .expect("create wait")
@@ -635,14 +738,13 @@ async fn subagent_resume_loads_records() {
         Some(live_parent.clone()),
     )
     .await;
-    let resumed_control = resumed.subagent_control().expect("resumed control");
-    let listed = resumed_control.list().await.expect("list before send");
-    let row = listed
-        .agents
+    let resumed_control = resumed.agent_control().expect("resumed control");
+    let snaps = resumed_control.snapshots().await.expect("snaps before send");
+    let row = snaps
         .iter()
-        .find(|row| row.agent_id == created.agent_id)
+        .find(|row| row.canonical_path == created.task_name)
         .expect("old child");
-    assert!(row.reloadable);
+    assert!(row.resumable);
     assert!(!row.resident);
     assert!(resumed_configs.lock().expect("configs").is_empty());
     let resumed_prompt = begin_prompt(&resumed, "append");
@@ -652,10 +754,12 @@ async fn subagent_resume_loads_records() {
     let child_wait = resumed_started.notified();
     tokio::pin!(child_wait);
     resumed_control
-        .send_message(
-            &created.agent_id,
+        .send_agent_message(
+            &created.task_name,
             "follow the old transcript".into(),
-            SubagentDelivery::Steer,
+            AgentMessageMode::Steer,
+            Some("append"),
+            "call-reload-old",
             &CancellationToken::new(),
         )
         .await
@@ -694,7 +798,7 @@ async fn subagent_resume_loads_records() {
         .await
         .expect("resumed snaps")
         .into_iter()
-        .find(|snap| snap.agent_id == created.agent_id)
+        .find(|snap| snap.canonical_path == created.task_name)
         .and_then(|snap| snap.session_path)
         .expect("child session");
     let child_file = std::fs::read_to_string(&child_path).expect("child jsonl");
@@ -730,12 +834,13 @@ async fn subagent_resume_loads_records() {
     )
     .await;
     let fresh_rows = fresh
-        .subagent_control()
+        .agent_control()
         .expect("fresh control")
-        .list()
+        .list_agents(None)
         .await
         .expect("fresh list");
-    assert!(fresh_rows.agents.is_empty());
+    assert_eq!(fresh_rows.agents.len(), 1);
+    assert_eq!(fresh_rows.agents[0].agent_name, "/root");
     fresh.delete().await.expect("delete fresh");
 
     let bind_dir = tempfile::tempdir().expect("bind");
@@ -753,7 +858,7 @@ async fn subagent_resume_loads_records() {
     .with_active_route(plain_route("startup", "startup-model", false))
     .with_file_op_lock(FileOpLock::new())
     .with_child_config_resolver(Arc::new(SpecResolver))
-    .with_prepared_subagent_boot(shell::SubagentBoot::empty(bind_store))
+    .with_prepared_subagent_boot(SubagentBootV2::empty(bind_store))
     .with_fail_subagent_bind();
     let bind_handle = AgentHost::new_session_with_handles_and_max_turns(
         bind_dir.path().to_path_buf(),
@@ -767,9 +872,9 @@ async fn subagent_resume_loads_records() {
     let rejected = bind_handle.submit_prompt("after-bind-failure".into());
     assert_eq!(rejected.unwrap_err(), "session actor closed");
     let unbound = bind_handle
-        .subagent_control()
+        .agent_control()
         .expect("slot stays registered")
-        .list()
+        .list_agents(None)
         .await
         .unwrap_err();
     match unbound {
@@ -788,7 +893,7 @@ async fn subagent_resume_loads_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reload_failure_emits_when_cache_is_full() {
     let dir = tempfile::tempdir().expect("temp");
-    let cwd = dir.path().to_path_buf();
+    let cwd = canonicalize_nearest_existing(dir.path()).unwrap();
     let origin = cwd.join("origin.txt");
     std::fs::write(&origin, "resume-def").unwrap();
     let revision = definition_fingerprint("resume-def");
@@ -796,29 +901,34 @@ async fn reload_failure_emits_when_cache_is_full() {
     let parent_path = parent_file(&cwd, parent_id);
     let store = SubagentStore::open(&parent_path).expect("store");
     let config = seed_config(&cwd, &origin, &revision);
-    let target = "0000";
-    let mut target_record = seeded(
+    let target_sid = test_uuid(0x1000);
+    std::fs::write(store.directory().join("target.jsonl"), "{\"schema_version\":4}\n").unwrap();
+    let mut target_record = seeded_v2(
         parent_id,
-        target,
-        SubagentStatus::Completed,
+        &target_sid,
+        "target",
+        AgentStatus::Completed,
         true,
-        Some(cwd.join("target.jsonl")),
+        Some(store.directory().join("target.jsonl")),
         &config,
     );
     target_record.updated_at = "2026-10-07T00:00:00Z".into();
-    write_meta(store.directory(), &target_record);
-    for index in 1..=64 {
-        let id = format!("{index:04x}");
-        let mut record = seeded(
+    store.write_record_v2(&target_record).unwrap();
+    for index in 1..=64u128 {
+        let id = test_uuid(0x2000 + index);
+        let jpath = store.directory().join(format!("{index:04x}.jsonl"));
+        std::fs::write(&jpath, "{\"schema_version\":4}\n").unwrap();
+        let mut record = seeded_v2(
             parent_id,
             &id,
-            SubagentStatus::Completed,
+            &format!("peer_{index}"),
+            AgentStatus::Completed,
             true,
-            Some(cwd.join(format!("{id}.jsonl"))),
+            Some(jpath),
             &config,
         );
         record.updated_at = "2026-10-08T00:00:00Z".into();
-        write_meta(store.directory(), &record);
+        store.write_record_v2(&record).unwrap();
     }
     let fail = Arc::new(AtomicBool::new(false));
     let (sampler, _probe) = scripted_handle(vec![super::completed("seed")]);
@@ -845,17 +955,18 @@ async fn reload_failure_emits_when_cache_is_full() {
         Some(parent_path),
     )
     .await;
-    let control = handle.subagent_control().expect("control");
-    let before = control.snapshots().await.expect("hot cache");
-    assert_eq!(before.len(), 64);
-    assert!(before.iter().all(|snap| snap.agent_id != target));
+    let control = handle.agent_control().expect("control");
+    let before = control.snapshots().await.expect("all records");
+    assert_eq!(before.len(), 66); // /root + target + 64 peers
     fail.store(true, Ordering::SeqCst);
     let mut events = handle.subscribe().expect("events");
     let failed = control
-        .send_message(
-            target,
+        .send_agent_message(
+            "/root/target",
             "reload the child".into(),
-            SubagentDelivery::Queue,
+            AgentMessageMode::Queue,
+            None,
+            "call-reload-fail",
             &CancellationToken::new(),
         )
         .await
@@ -865,21 +976,21 @@ async fn reload_failure_emits_when_cache_is_full() {
         "resolver failure aborted with {failed:?}"
     );
     let snaps = control.snapshots().await.expect("snapshots");
-    assert_eq!(snaps.len(), 64, "reload failure emptied the sibling cache");
+    assert_eq!(snaps.len(), 66, "reload failure evicted sibling records");
     let kept = snaps
         .iter()
-        .find(|snap| snap.agent_id == target)
-        .expect("target evicted");
+        .find(|snap| snap.session_id == target_sid)
+        .expect("target kept");
     assert_eq!(kept.reload_failure.as_deref(), Some("config_changed"));
-    assert!(!kept.reloadable);
+    assert!(!kept.resumable);
     assert!(
-        snaps.iter().any(|snap| snap.agent_id == "0002"),
-        "resolver failure evicted siblings"
+        snaps.iter().any(|snap| snap.canonical_path == "/root/peer_2" && snap.resumable),
+        "resolver failure affected sibling"
     );
     let mut updated = None;
     while let Ok(event) = events.try_recv() {
         if let SessionEvent::SubagentUpdated { snapshot } = event {
-            if snapshot.agent_id == target {
+            if snapshot.session_id == target_sid {
                 updated = Some(snapshot);
             }
         }
@@ -911,6 +1022,7 @@ impl ChildConfigResolver for GateResolver {
 async fn subagent_prompt_matches_runtime_tools() {
     let public_prompt = include_str!("../../../agent/templates/prompt.md");
     assert!(!public_prompt.contains("spawn_subagent"));
+    assert!(!public_prompt.contains("spawn_agent"));
 
     let enabled = capture_root_prompt(true, true).await;
     assert_prompt_tools(&enabled, true);
@@ -958,9 +1070,19 @@ async fn subagent_prompt_matches_runtime_tools() {
     let prompt = begin_prompt(&parent, "hold");
     wait_submits(&probe, 1).await;
     parent
-        .subagent_control()
+        .agent_control()
         .expect("control")
-        .spawn("work".into(), &CancellationToken::new())
+        .spawn_agent(
+            "ro_explorer",
+            "work".into(),
+            Some("explorer"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("hold"),
+            "call-ro-explorer",
+            &CancellationToken::new(),
+        )
         .await
         .expect("child");
     timeout(Duration::from_secs(10), child_started.notified())
@@ -977,13 +1099,10 @@ async fn subagent_prompt_matches_runtime_tools() {
         .expect("child request");
     let child_system = system_text(&child_request);
     let child_tools = serde_json::to_string(&child_request.tools).unwrap();
-    assert!(child_system.contains("cannot delegate"), "{child_system}");
-    assert!(
-        child_system.contains("shared project directory"),
-        "{child_system}"
-    );
+    assert!(!child_system.contains("# Multi-Agent Coordination (V2)"), "{child_system}");
+    assert!(!child_system.contains("spawn_agent"), "{child_system}");
     assert!(!child_system.contains("spawn_subagent"), "{child_system}");
-    for name in super::SUBAGENT_TOOLS {
+    for name in super::V2_TOOLS {
         assert!(!child_tools.contains(name), "{child_tools}");
     }
     child_release.notify_one();
@@ -997,17 +1116,14 @@ async fn subagent_prompt_matches_runtime_tools() {
     parent.shutdown().await.expect("parent");
     let resumed = capture_existing_prompt(&cwd, &resumed_path, &origin, &revision).await;
     let resumed_system = system_text(&resumed);
-    assert!(
-        resumed_system.contains("spawn_subagent"),
-        "{resumed_system}"
-    );
+    assert!(resumed_system.contains("spawn_agent"), "{resumed_system}");
     for phrase in ROOT_PHRASES {
         assert!(
             resumed_system.contains(phrase),
             "resumed missing {phrase}: {resumed_system}"
         );
     }
-    assert!(!resumed_system.contains("interject"), "{resumed_system}");
+    assert!(!resumed_system.contains("spawn_subagent"), "{resumed_system}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1028,10 +1144,10 @@ async fn subagent_prompt_wait_notice_tool_pairing() {
     let (sampler, probe) = scripted_handle(vec![
         tool_call_response(
             "call-spawn",
-            "spawn_subagent",
-            "{\"message\":\"child-task\"}",
+            "spawn_agent",
+            r#"{"task_name":"worker_a","message":"child-task","fork_turns":"none"}"#,
         ),
-        tool_call_response("call-wait", "wait_subagent", "{\"timeout_ms\":30000}"),
+        tool_call_response("call-wait", "wait_agent", r#"{"timeout_ms":30000}"#),
         gated_done(
             Arc::clone(&next_started),
             Arc::clone(&next_release),
@@ -1064,7 +1180,7 @@ async fn subagent_prompt_wait_notice_tool_pairing() {
     timeout(Duration::from_secs(15), async {
         loop {
             match events.recv().await {
-                Some(SessionEvent::ToolStarted { name, .. }) if name == "wait_subagent" => break,
+                Some(SessionEvent::ToolStarted { name, .. }) if name == "wait_agent" => break,
                 Some(_) => {}
                 None => panic!("events ended before wait"),
             }
@@ -1082,7 +1198,7 @@ async fn subagent_prompt_wait_notice_tool_pairing() {
         .cloned()
         .expect("post-wait request");
     let mut saw_wait = false;
-    let mut saw_notice = false;
+    let mut saw_msg = false;
     for item in &request.items {
         match item {
             ConversationItem::ToolResult(result) => {
@@ -1091,19 +1207,19 @@ async fn subagent_prompt_wait_notice_tool_pairing() {
                     saw_wait = true;
                     assert!(
                         !result.content.contains(NOTICE_BODY),
-                        "notice leaked into wait json: {}",
+                        "TurnResult body leaked into wait json: {}",
                         result.content
                     );
                 }
             }
-            ConversationItem::SubagentNotice(notice) if notice.message.contains(NOTICE_BODY) => {
-                saw_notice = true;
+            ConversationItem::AgentMessage(msg) if msg.body.contains(NOTICE_BODY) => {
+                saw_msg = true;
             }
             _ => {}
         }
     }
     assert!(saw_wait, "wait tool result missing: {request:?}");
-    assert!(saw_notice, "parent notice missing: {request:?}");
+    assert!(saw_msg, "parent AgentMessage missing: {request:?}");
     for encoded in [
         protocol::messages::encode_messages(&request).expect("messages"),
         protocol::encode_chat_completions(&request).expect("chat"),
@@ -1111,7 +1227,7 @@ async fn subagent_prompt_wait_notice_tool_pairing() {
     ] {
         let blob = serde_json::to_string(&encoded).unwrap();
         assert!(blob.contains(NOTICE_BODY), "{blob}");
-        assert!(blob.contains("<subagent_notification>"), "{blob}");
+        assert!(blob.contains("<agent_message"), "{blob}");
         assert!(!blob.contains("\"content\":\"interrupted\""), "{blob}");
         assert!(!blob.contains("\"content\": \"interrupted\""), "{blob}");
     }
@@ -1128,10 +1244,10 @@ fn assert_prompt_tools(request: &ConversationRequest, enabled: bool) {
     let system = system_text(request);
     let tools = serde_json::to_string(&request.tools).unwrap();
     let blob = format!("{system}\n{tools}");
-    assert!(!blob.contains("interject"), "{blob}");
-    assert!(!blob.contains("close_subagent"), "{blob}");
+    assert!(!blob.contains("spawn_subagent"), "{blob}");
+    assert!(!blob.contains("wait_subagent"), "{blob}");
     if enabled {
-        for name in super::SUBAGENT_TOOLS {
+        for name in super::V2_TOOLS {
             assert!(system.contains(name), "system missing {name}: {system}");
             assert!(tools.contains(name), "schema missing {name}: {tools}");
         }
@@ -1140,12 +1256,9 @@ fn assert_prompt_tools(request: &ConversationRequest, enabled: bool) {
         }
         assert!(system.contains("get_task_output"), "{system}");
     } else {
-        assert!(!system.contains("spawn_subagent"), "{system}");
-        assert!(!tools.contains("spawn_subagent"), "{tools}");
-        assert!(
-            !system.contains("does not free a resident slot"),
-            "{system}"
-        );
+        assert!(!system.contains("spawn_agent"), "{system}");
+        assert!(!tools.contains("spawn_agent"), "{tools}");
+        assert!(!system.contains("# Multi-Agent Coordination (V2)"), "{system}");
     }
 }
 
@@ -1274,7 +1387,7 @@ fn system_text(request: &ConversationRequest) -> String {
 }
 
 fn five_tools_present(names: &[String]) -> bool {
-    super::SUBAGENT_TOOLS
+    super::V2_TOOLS
         .iter()
         .all(|name| names.iter().any(|have| have == name))
 }
@@ -1305,15 +1418,15 @@ fn tool_outcomes(path: &Path) -> Vec<InvocationOutcome> {
     outcomes
 }
 
-fn assert_snapshot(snaps: &[SubagentSnapshot], id: &str, status: SubagentStatus, reloadable: bool) {
-    let snap = snaps.iter().find(|snap| snap.agent_id == id).expect(id);
-    assert_eq!(snap.status, status, "{id}");
-    assert_eq!(snap.reloadable, reloadable, "{id}");
-    assert!(!snap.resident, "{id}");
+fn assert_snapshot(snaps: &[AgentSnapshotV2], sid: &str, status: AgentStatus, resumable: bool) {
+    let snap = snaps.iter().find(|snap| snap.session_id == sid).expect(sid);
+    assert_eq!(snap.status, status, "{sid}");
+    assert_eq!(snap.resumable, resumable, "{sid}");
+    assert!(!snap.resident, "{sid}");
 }
 
 async fn open_root(
-    cwd: &Path,
+    cwd: &std::path::Path,
     wiring: SessionWiring,
     permission: Arc<dyn PermissionHandle>,
     resume: Option<PathBuf>,
@@ -1646,46 +1759,56 @@ fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfi
     }
 }
 
-fn seeded(
+fn seeded_v2(
     parent_id: &str,
-    agent_id: &str,
-    status: SubagentStatus,
-    reloadable: bool,
+    session_id: &str,
+    task_name: &str,
+    status: AgentStatus,
+    resumable: bool,
     session_path: Option<PathBuf>,
     config: &PersistedChildConfig,
-) -> SubagentRecord {
-    SubagentRecord {
-        version: 1,
+) -> AgentRecordV2 {
+    let canonical_path = format!("/root/{task_name}");
+    let session_path_str = session_path.map(|path| path.display().to_string());
+    AgentRecordV2 {
+        version: AGENT_RECORD_V2_VERSION,
+        root_session_id: parent_id.into(),
+        session_id: session_id.into(),
         parent_session_id: parent_id.into(),
-        depth: 1,
-        created_at: "2026-10-08T00:00:00Z".into(),
-        updated_at: "2026-10-08T00:00:00Z".into(),
-        resident: false,
-        reloadable,
-        creation_config: config.clone(),
+        canonical_path: canonical_path.clone(),
+        task_name: task_name.into(),
+        role_name: config.role_name.clone(),
+        fork_turns: ForkTurns::None,
+        last_turn_id: None,
+        turn_effects: Vec::new(),
+        status,
+        resumable,
         reload_failure: None,
-        snapshot: SubagentSnapshot {
-            agent_id: agent_id.into(),
-            submission_id: None,
+        creation_config: config.clone(),
+        snapshot: AgentSnapshotV2 {
+            root_session_id: parent_id.into(),
+            session_id: session_id.into(),
+            parent_session_id: parent_id.into(),
+            canonical_path,
+            task_name: task_name.into(),
+            role_name: config.role_name.clone(),
             status,
             resident: false,
-            reloadable,
+            resumable,
+            last_turn_id: None,
             message: None,
             result_truncated: false,
-            session_path: session_path.map(|path| path.display().to_string()),
+            session_path: session_path_str,
             reload_failure: None,
             task_line: None,
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
-            follow_up: None,
         },
+        created_at: "2026-10-08T00:00:00.000Z".into(),
+        updated_at: "2026-10-08T00:00:00.000Z".into(),
+        last_used_seq: 0,
     }
-}
-
-fn write_meta(dir: &Path, record: &SubagentRecord) {
-    let path = dir.join(format!("{}.meta.json", record.snapshot.agent_id));
-    std::fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();
 }
 
 struct SpecResolver;

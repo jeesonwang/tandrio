@@ -328,11 +328,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
     view.set_skill_slash_entries(&skill_slash_entries(&rt.skills_cache));
     super::session_ops::bind_view_session_images(view, &rt.handle);
     crate::tui::prewarm_image_pasteboard();
-    match rt.handle.subagents().await {
-        Ok(rows) => view.set_subagents(&rows),
+    match rt.handle.agent_snapshots().await {
+        Ok(mut rows) => {
+            rows.retain(|row| row.canonical_path != "/root");
+            view.set_subagents(&rows);
+        }
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
     }
-    view.bind_subagent_reader(rt.handle.subagent_control());
+    view.bind_subagent_reader(rt.handle.agent_control());
     publish_running_tasks(view, &rt.handle);
     let mut changes_rx = rt.handle.subscribe_changes();
     let mut changes_open = true;
@@ -364,28 +367,35 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     view.apply_event(&event);
                     rt.apply_task_lifecycle_event(&event, view).await;
                     if let SessionEvent::SubagentUpdated { snapshot } = &event {
-                        let drop_permissions = match rt.handle.subagents().await {
-                            Ok(rows) => {
-                                let drop = current_agent_should_drop_permissions(
-                                    &rows,
-                                    &snapshot.agent_id,
+                        if snapshot.canonical_path != "/root" {
+                            let drop_permissions = match rt.handle.agent_snapshots().await {
+                                Ok(mut rows) => {
+                                    rows.retain(|row| row.canonical_path != "/root");
+                                    let drop = current_agent_should_drop_permissions(
+                                        &rows,
+                                        &snapshot.canonical_path,
+                                    );
+                                    view.set_subagents(&rows);
+                                    drop
+                                }
+                                Err(_) => {
+                                    view.system("subagent list unavailable", SystemKind::Error);
+                                    false
+                                }
+                            };
+                            if drop_permissions {
+                                let dropped = drop_agent_permission_asks(
+                                    &mut rt,
+                                    view,
+                                    &snapshot.canonical_path,
+                                ) || drop_agent_permission_asks(
+                                    &mut rt,
+                                    view,
+                                    &snapshot.session_id,
                                 );
-                                view.set_subagents(&rows);
-                                drop
-                            }
-                            Err(_) => {
-                                view.system("subagent list unavailable", SystemKind::Error);
-                                false
-                            }
-                        };
-                        if let Ok(items) = rt.handle.items().await {
-                            view.sync_subagent_notices(&items);
-                        }
-                        if drop_permissions {
-                            let dropped =
-                                drop_agent_permission_asks(&mut rt, view, &snapshot.agent_id);
-                            if !dropped && rt.active_ask.is_none() {
-                                settle_idle_permissions(&mut rt, view);
+                                if !dropped && rt.active_ask.is_none() {
+                                    settle_idle_permissions(&mut rt, view);
+                                }
                             }
                         }
                     }
@@ -748,7 +758,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         rt.running_key = None;
                         rt.status.used_tokens = None;
                         refresh_route_chrome(&mut rt, view);
-                        view.bind_subagent_reader(rt.handle.subagent_control());
+                        view.bind_subagent_reader(rt.handle.agent_control());
                         changes_rx = rt.handle.subscribe_changes();
                         changes_open = true;
                         publish_bound_changes(view, &rt.handle, &mut changes_rx);

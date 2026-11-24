@@ -11,8 +11,7 @@ use crate::session::{
     TurnCtx, INTERJECTION_NOTE, SUBAGENT_FOLLOWUP_NOTE,
 };
 use agent::{
-    Agent, AgentBuilder, AgentCapabilities, AgentDefinition, DelegationPromptMode, PermissionMode,
-    RoleCatalog,
+    Agent, AgentBuilder, AgentCapabilities, AgentDefinition, PermissionMode, RoleCatalog,
 };
 use chat::ChatStateHandle;
 use mcp::McpServerConfig;
@@ -21,16 +20,15 @@ use sampler::{SamplerConfig, SamplerHandle};
 use skills::SkillsConfig;
 use tokio::sync::mpsc;
 use tools::{
-    AgentControl, AgentPath, FileOpLock, PermissionHandle, SessionPolicy, SubagentControl,
-    ToolBridge, ToolScope, WaitBounds, V2_AGENT_COORDINATION_TOOLS,
+    AgentControl, AgentPath, FileOpLock, PermissionHandle, SessionPolicy, ToolBridge, ToolScope,
+    WaitBounds, V2_AGENT_COORDINATION_TOOLS,
 };
 
 use crate::subagents::{
     fork as subagent_fork, AgentControlSlot, AgentInboxDrainerSlot, AgentTreeManager,
     AgentTreeManagerConfig, CallerTaintSession, ChildConfigResolver, ChildSamplerFactory,
-    ChildSessionConfig, ChildSessionFactory, ChildSessionObserver, SubagentBoot, SubagentBootV2,
-    SubagentControlSlot, SubagentManager, SubagentOrigins, SubagentParent,
-    DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    ChildSessionConfig, ChildSessionFactory, ChildSessionObserver, SubagentBootV2,
+    SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -80,8 +78,7 @@ pub struct SessionWiring {
     child_sampler_factory: Option<ChildSamplerFactory>,
     child_observer: Option<ChildSessionObserver>,
     sampler_override: Arc<Mutex<Option<SamplerHandle>>>,
-    prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
-    prepared_subagent_boot_v2: Arc<Mutex<Option<SubagentBootV2>>>,
+    prepared_subagent_boot: Arc<Mutex<Option<SubagentBootV2>>>,
     /// Test seam. Production startup leaves this false.
     fail_subagent_bind: bool,
     inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
@@ -120,7 +117,6 @@ impl SessionWiring {
             child_observer: None,
             sampler_override: Arc::new(Mutex::new(None)),
             prepared_subagent_boot: Arc::new(Mutex::new(None)),
-            prepared_subagent_boot_v2: Arc::new(Mutex::new(None)),
             fail_subagent_bind: false,
             inbox_drainer: None,
         }
@@ -151,16 +147,15 @@ impl SessionWiring {
         self
     }
 
-    pub fn with_prepared_subagent_boot_v2(self, boot: SubagentBootV2) -> Self {
+    pub fn with_prepared_subagent_boot(self, boot: SubagentBootV2) -> Self {
         *self
-            .prepared_subagent_boot_v2
+            .prepared_subagent_boot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(boot);
         self
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn with_inbox_drainer(mut self, drainer: Arc<dyn AgentInboxDrainer>) -> Self {
+    pub fn with_inbox_drainer(mut self, drainer: Arc<dyn AgentInboxDrainer>) -> Self {
         self.inbox_drainer = Some(drainer);
         self
     }
@@ -225,14 +220,6 @@ impl SessionWiring {
             .sampler_override
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sampler);
-        self
-    }
-
-    pub fn with_prepared_subagent_boot(self, boot: SubagentBoot) -> Self {
-        *self
-            .prepared_subagent_boot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(boot);
         self
     }
 
@@ -320,28 +307,6 @@ struct SessionHandles {
     sampler: SamplerHandle,
     chat: ChatStateHandle,
     permission: Arc<dyn PermissionHandle>,
-}
-
-fn build_agent_and_bridge(
-    cwd: PathBuf,
-    definition: AgentDefinition,
-    file_op_lock: Option<FileOpLock>,
-    delegation: DelegationPromptMode,
-    subagent_slot: Option<Arc<SubagentControlSlot>>,
-) -> BuiltTools {
-    let mut bridge = match file_op_lock {
-        Some(lock) => ToolBridge::mvp().with_file_op_lock(lock),
-        None => ToolBridge::mvp(),
-    };
-    if let Some(slot) = subagent_slot {
-        bridge.register_subagents(slot as Arc<dyn SubagentControl>);
-    }
-    let bridge = Arc::new(bridge);
-    let agent = AgentBuilder::new(cwd, definition)
-        .tools(bridge.clone())
-        .delegation_prompt_mode(delegation)
-        .build();
-    BuiltTools { agent, bridge }
 }
 
 fn build_agent_and_bridge_v2(
@@ -581,39 +546,6 @@ pub(crate) struct LoadedChildChat {
     bridge: Arc<ToolBridge>,
 }
 
-pub(crate) async fn load_child_chat(
-    config: &ChildSessionConfig,
-    session_path: PathBuf,
-    file_op_lock: FileOpLock,
-    reload: bool,
-) -> Result<LoadedChildChat, HostError> {
-    let bridge = Arc::new(ToolBridge::mvp().with_file_op_lock(file_op_lock));
-    let agent = AgentBuilder::new(config.cwd.clone(), config.definition.clone())
-        .tools(bridge.clone())
-        .delegation_prompt_mode(DelegationPromptMode::Child)
-        .build();
-    let chat = if reload {
-        ChatStateHandle::load_with_environment(
-            session_path,
-            agent.system_prompt.clone(),
-            Some(agent.environment_context.clone()),
-        )
-        .await?
-    } else {
-        ChatStateHandle::spawn_with_environment(
-            session_path,
-            agent.system_prompt.clone(),
-            Some(agent.environment_context.clone()),
-        )
-        .await?
-    };
-    Ok(LoadedChildChat {
-        agent,
-        chat,
-        bridge,
-    })
-}
-
 pub(crate) async fn load_child_chat_v2(
     config: &mut ChildSessionConfig,
     session_path: PathBuf,
@@ -665,34 +597,6 @@ pub(crate) struct ChildSessionV2Wiring {
     pub session_log_limit_bytes: Option<u64>,
 }
 
-pub(crate) fn finish_child_session(
-    config: ChildSessionConfig,
-    loaded: LoadedChildChat,
-    sampler: SamplerHandle,
-    permission: Arc<dyn PermissionHandle>,
-    provider_scope: ProviderScope,
-    changes: Option<Arc<crate::ChangesLedger>>,
-) -> SessionHandle {
-    finish_child_session_inner(
-        config,
-        loaded,
-        sampler,
-        permission,
-        provider_scope,
-        ChildSessionV2Wiring {
-            changes,
-            inbox_drainer: None,
-            live_root_policy: None,
-            caller_taint: None,
-            event_correlation: None,
-            task_log_limit_bytes: None,
-            session_log_limit_bytes: None,
-        },
-        false,
-        false,
-    )
-}
-
 pub(crate) fn finish_child_session_v2(
     config: ChildSessionConfig,
     loaded: LoadedChildChat,
@@ -713,7 +617,6 @@ pub(crate) fn finish_child_session_v2(
         provider_scope,
         v2,
         subagents_enabled,
-        true,
     )
 }
 
@@ -726,7 +629,6 @@ fn finish_child_session_inner(
     provider_scope: ProviderScope,
     v2: ChildSessionV2Wiring,
     subagents_enabled: bool,
-    is_v2: bool,
 ) -> SessionHandle {
     let LoadedChildChat {
         agent,
@@ -789,7 +691,7 @@ fn finish_child_session_inner(
         provider_scope,
         policy: config.policy.clone(),
         events: event_tx,
-        max_turns: Some(if is_v2 { 100 } else { config.max_turns }),
+        max_turns: Some(100),
         rewind,
         compact: CompactPolicy::new(),
         extensions,
@@ -948,7 +850,7 @@ impl AgentHost {
                 .child_config_resolver
                 .clone()
                 .ok_or_else(|| HostError::Resume("child config resolver missing".into()))?;
-            let boot = match take_prepared_boot_v2(&wiring) {
+            let boot = match take_prepared_boot(&wiring) {
                 Some(prepared_boot) => prepared_boot,
                 None => SubagentBootV2::load(chat.path(), resolver.as_ref())
                     .await
@@ -1016,17 +918,12 @@ impl AgentHost {
         mut wiring: SessionWiring,
         max_turns: Option<u32>,
     ) -> SessionHandle {
-        let prepared_boot_v2 = take_prepared_boot_v2(&wiring);
-        let prepared_boot_v1 = take_prepared_boot(&wiring);
-        let assemble_v2 = wiring.subagents_enabled
+        let prepared_boot = take_prepared_boot(&wiring);
+        let assemble = wiring.subagents_enabled
             && wiring.child_config_resolver.is_some()
-            && prepared_boot_v2.is_some();
-        let assemble_v1 = !assemble_v2
-            && wiring.subagents_enabled
-            && wiring.child_config_resolver.is_some()
-            && prepared_boot_v1.is_some();
+            && prepared_boot.is_some();
 
-        let (built, slot_v2, root_drainer_slot, slot_v1) = if assemble_v2 {
+        let (built, slot, root_drainer_slot) = if assemble {
             let slot = AgentControlSlot::new();
             let drainer = AgentInboxDrainerSlot::new();
             if wiring.inbox_drainer.is_none() {
@@ -1038,20 +935,10 @@ impl AgentHost {
                 &wiring,
                 Some(Arc::clone(&slot)),
             );
-            (built, Some(slot), Some(drainer), None)
-        } else if assemble_v1 {
-            let slot = SubagentControlSlot::new();
-            let built = build_agent_and_bridge(
-                cwd.clone(),
-                definition,
-                wiring.file_op_lock.clone(),
-                DelegationPromptMode::Root,
-                Some(Arc::clone(&slot)),
-            );
-            (built, None, None, Some(slot))
+            (built, Some(slot), Some(drainer))
         } else {
             let built = build_agent_and_bridge_v2(cwd.clone(), definition, &wiring, None);
-            (built, None, None, None)
+            (built, None, None)
         };
         let boot = session_boot(&sampler, &wiring, max_turns);
         let session_path = chat.path();
@@ -1068,11 +955,11 @@ impl AgentHost {
             boot,
             changes,
         );
-        if assemble_v2 {
+        if assemble {
             if let (Some(subagent_boot), Some(resolver), Some(slot), Some(drainer)) = (
-                prepared_boot_v2,
+                prepared_boot,
                 wiring.child_config_resolver.clone(),
-                slot_v2,
+                slot,
                 root_drainer_slot,
             ) {
                 if bind_agent_tree_manager(
@@ -1085,18 +972,6 @@ impl AgentHost {
                 )
                 .is_err()
                 {
-                    return prepared.handle;
-                }
-            }
-        } else if assemble_v1 {
-            if let (Some(subagent_boot), Some(resolver), Some(slot)) =
-                (prepared_boot_v1, wiring.child_config_resolver.clone(), slot_v1)
-            {
-                if bind_subagent_manager(&prepared.handle, &wiring, subagent_boot, resolver, slot)
-                    .is_err()
-                {
-                    // Drop the mailbox with the rest of `prepared`. The returned
-                    // handle's command channel is closed, so a prompt fails now.
                     return prepared.handle;
                 }
             }
@@ -1113,17 +988,9 @@ fn take_sampler_override(wiring: &SessionWiring) -> Option<SamplerHandle> {
         .take()
 }
 
-fn take_prepared_boot(wiring: &SessionWiring) -> Option<SubagentBoot> {
+fn take_prepared_boot(wiring: &SessionWiring) -> Option<SubagentBootV2> {
     wiring
         .prepared_subagent_boot
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
-}
-
-fn take_prepared_boot_v2(wiring: &SessionWiring) -> Option<SubagentBootV2> {
-    wiring
-        .prepared_subagent_boot_v2
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take()
@@ -1174,26 +1041,6 @@ fn bind_agent_tree_manager(
     root_drainer_slot.bind(manager.drainer_for_session(&handle.session_id()));
     let control = crate::subagents::root_control(&manager) as Arc<dyn AgentControl>;
     slot.bind(control)
-        .map_err(|err| HostError::Resume(err.to_string()))?;
-    Ok(())
-}
-
-fn bind_subagent_manager(
-    handle: &SessionHandle,
-    wiring: &SessionWiring,
-    boot: SubagentBoot,
-    resolver: Arc<dyn ChildConfigResolver>,
-    slot: Arc<SubagentControlSlot>,
-) -> Result<(), HostError> {
-    if wiring.fail_subagent_bind {
-        return Err(HostError::Resume("subagent bind failed".into()));
-    }
-    let parent = SubagentParent::from_session(handle, resolver)
-        .map_err(|err| HostError::Resume(err.to_string()))?;
-    let sessions_dir = boot.sessions_dir();
-    let factory = build_child_factory_from_wiring(handle, wiring, sessions_dir);
-    let manager = SubagentManager::new(parent, factory, boot);
-    slot.bind(Arc::new(manager) as Arc<dyn SubagentControl>)
         .map_err(|err| HostError::Resume(err.to_string()))?;
     Ok(())
 }
@@ -1297,11 +1144,16 @@ mod tests {
 
     #[test]
     fn agent_and_turn_ctx_share_the_single_tool_bridge() {
-        let built = build_agent_and_bridge(
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "grok-4",
+        ))
+        .with_subagents(false);
+        let built = build_agent_and_bridge_v2(
             std::env::temp_dir(),
             AgentDefinition::builtin(),
-            None,
-            DelegationPromptMode::Disabled,
+            &wiring,
             None,
         );
         assert!(Arc::ptr_eq(&built.agent.tools, &built.bridge));

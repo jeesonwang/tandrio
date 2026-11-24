@@ -204,7 +204,6 @@ fn with_prompt(
 
 fn item_notice_seq(item: &ConversationItem) -> Option<u64> {
     match item {
-        ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
         ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
         ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
         _ => None,
@@ -1223,8 +1222,7 @@ fn is_skeleton_keepable(item: &ConversationItem) -> bool {
         | ConversationItem::ToolResult(_)
         | ConversationItem::Reasoning(_)
         | ConversationItem::BackendToolCall(_) => true,
-        ConversationItem::SubagentNotice(_)
-        | ConversationItem::BackgroundTaskNotice(_)
+        ConversationItem::BackgroundTaskNotice(_)
         | ConversationItem::AgentMessage(_)
         | ConversationItem::TurnAborted(_) => true,
         ConversationItem::User(user) if user.interjection && !item.is_environment_context() => true,
@@ -1929,14 +1927,19 @@ mod tests {
         let task_lines: Vec<_> = reminder.lines().filter(|l| l.trim_start().starts_with("- `b-")).collect();
         assert_eq!(task_lines.len(), MAX_RUNTIME_TASKS, "expected capped at 20 tasks");
 
-        // Verify BackgroundTaskNotice and SubagentNotice retention helpers parity
-        let sub_notice_item = ConversationItem::SubagentNotice(protocol::SubagentNoticeItem {
+        // Verify BackgroundTaskNotice and AgentMessage retention helpers parity
+        let sub_notice_item = ConversationItem::AgentMessage(protocol::AgentMessageItem {
             notice_seq: 41,
-            agent_id: "agent-1".into(),
-            status: protocol::SubagentNoticeStatus::Completed,
-            submission_id: "sub-1".into(),
-            message: "subagent completed".into(),
-            result_truncated: false,
+            message_id: "msg-1".into(),
+            sender_session_id: "sess-1".into(),
+            sender_path: "/root/worker".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::TurnResult,
+            turn_id: Some("sub-1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: "subagent completed".into(),
+            truncated: false,
         });
         let bg_notice_item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
             delivery_id: "del-1".into(),
@@ -2012,7 +2015,7 @@ mod tests {
             .iter()
             .filter(|item| {
                 let seq = match item {
-                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
                     ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
                     _ => None,
                 };
@@ -2029,7 +2032,7 @@ mod tests {
             .iter()
             .filter(|item| {
                 let seq = match item {
-                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
                     ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
                     _ => None,
                 };
@@ -2048,7 +2051,7 @@ mod tests {
             .iter()
             .filter_map(|item| {
                 let seq = match item {
-                    ConversationItem::SubagentNotice(notice) => Some(notice.notice_seq),
+                    ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
                     ConversationItem::BackgroundTaskNotice(notice) => Some(notice.notice_seq),
                     _ => None,
                 };

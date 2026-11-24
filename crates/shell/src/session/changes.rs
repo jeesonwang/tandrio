@@ -3341,8 +3341,36 @@ mod tests {
             cwd.join("children"),
         )
         .with_changes(parent.changes_ledger().expect("ledger"));
-        let child = factory.create(config.clone()).await.expect("child");
-        let child_b = factory.create(config).await.expect("second child");
+        let make_req = |path: &str, cfg| crate::V2SpawnRequest {
+            parent_config: cfg,
+            parent_items: Vec::new(),
+            parent_is_mid_turn: false,
+            parent_session_path: parent.session_path(),
+            parent_session_id: parent.session_id(),
+            parent_path: "/root".into(),
+            root_session_id: parent.session_id(),
+            agent_path: path.into(),
+            initial_task: "child".into(),
+            agent_type: None,
+            fork_turns: tools::ForkTurns::None,
+            model: None,
+            reasoning_effort: None,
+            role_catalog: agent::RoleCatalog::builtin(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            live_root_policy: None,
+            caller_taint: None,
+            inbox_drainer: None,
+            waiting_counter: None,
+            child_control_slot: None,
+        };
+        let (child, _) = factory
+            .create_v2(make_req("/root/child_a", config.clone()))
+            .await
+            .expect("child");
+        let (child_b, _) = factory
+            .create_v2(make_req("/root/child_b", config))
+            .await
+            .expect("second child");
         assert_ne!(child.session_id(), parent.session_id());
         assert_ne!(child_b.session_id(), parent.session_id());
         assert_ne!(child.session_id(), child_b.session_id());

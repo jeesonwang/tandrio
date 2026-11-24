@@ -58,7 +58,7 @@ pub trait SessionView: Send {
         let _ = percent;
     }
     fn replace_items(&mut self, items: &[ConversationItem]);
-    fn set_subagents(&mut self, snapshots: &[tools::SubagentSnapshot]) {
+    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshotV2]) {
         let _ = snapshots;
     }
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {
@@ -76,11 +76,8 @@ pub trait SessionView: Send {
     fn needs_running_task_poll(&self) -> bool {
         false
     }
-    fn bind_subagent_reader(&mut self, reader: Option<std::sync::Arc<dyn tools::SubagentControl>>) {
+    fn bind_subagent_reader(&mut self, reader: Option<std::sync::Arc<dyn tools::AgentControl>>) {
         let _ = reader;
-    }
-    fn sync_subagent_notices(&mut self, items: &[ConversationItem]) {
-        let _ = items;
     }
     fn clear_todos(&mut self) {}
     fn foreground_bash_spawned(&mut self, call_id: &str) {

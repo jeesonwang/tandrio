@@ -10,9 +10,8 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use protocol::InvocationOutcome;
 use ratatui::style::Modifier;
 use tools::{
-    BackgroundTask, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
-    SessionChangesSnapshot, SubagentSnapshot, SubagentStatus, TaskRegistry, TaskStatus, TodoItem,
-    TodoStatus,
+    AgentSnapshotV2, AgentStatus, BackgroundTask, ChangesAvailability, FileChangeSnapshot,
+    FileChangeStatus, SessionChangesSnapshot, TaskRegistry, TaskStatus, TodoItem, TodoStatus,
 };
 
 #[path = "rail_preview.rs"]
@@ -55,13 +54,18 @@ fn mouse_scroll(column: u16, row: u16, down: bool) -> Event {
     })
 }
 
-fn running_agent(task: &str) -> SubagentSnapshot {
-    SubagentSnapshot {
-        agent_id: "agent-1".to_string(),
-        submission_id: None,
-        status: SubagentStatus::Running,
+fn running_agent(task: &str) -> AgentSnapshotV2 {
+    AgentSnapshotV2 {
+        root_session_id: "root-1".to_string(),
+        session_id: "agent-1".to_string(),
+        parent_session_id: "root-1".to_string(),
+        canonical_path: "/root/agent-1".to_string(),
+        task_name: "agent-1".to_string(),
+        role_name: "default".to_string(),
+        status: AgentStatus::Running,
         resident: true,
-        reloadable: false,
+        resumable: false,
+        last_turn_id: None,
         message: None,
         result_truncated: false,
         session_path: None,
@@ -70,7 +74,6 @@ fn running_agent(task: &str) -> SubagentSnapshot {
         activity_name: None,
         activity_summary: None,
         segment_started_at: None,
-        follow_up: None,
     }
 }
 
@@ -434,11 +437,11 @@ fn rail_paints_changes_and_running() {
 fn rail_paints_known_diff_counts_without_path_tokens() {
     let mut elapsed = running_agent("ship");
     elapsed.segment_started_at = Some(chrono::Utc::now().to_rfc3339());
-    elapsed.follow_up = Some(tools::SubagentDelivery::Steer);
     let mut queued = running_agent("");
-    queued.agent_id = "agent-2".to_string();
+    queued.session_id = "agent-2".to_string();
+    queued.canonical_path = "/root/agent-2".to_string();
+    queued.task_name = "agent-2".to_string();
     queued.task_line = None;
-    queued.follow_up = Some(tools::SubagentDelivery::Queue);
 
     let mut v = TuiView::headless_for_test(80, 24);
     v.subagents = vec![elapsed, queued];
@@ -486,10 +489,6 @@ fn rail_paints_known_diff_counts_without_path_tokens() {
         .expect("elapsed token")
         .to_string();
     assert_rail_fg(&v, status_y, &elapsed_text, rgb(MUTED));
-    let steer_y = find_row(&v, "steer").expect("steer");
-    assert_rail_fg(&v, steer_y, "steer", rgb(MUTED));
-    let queue_y = find_row(&v, "queue").expect("queue");
-    assert_rail_fg(&v, queue_y, "queue", rgb(MUTED));
 
     let totals_y = find_row(&v, "+1,413 -7").expect("totals");
     assert_rail_fg(&v, totals_y, "+1,413", rgb(DIFF_INSERT));
@@ -947,38 +946,45 @@ fn rail_is_open(v: &TuiView) -> bool {
         && v.geometry.transcript_area.width < v.geometry.footer_area.width
 }
 
-fn spawn_subagent(v: &mut TuiView, call_id: &str, agent_id: &str, task: &str) {
+fn spawn_child_agent(v: &mut TuiView, call_id: &str, agent_id: &str, task: &str) {
+    let path = format!("/root/{agent_id}");
     v.apply_event(&SessionEvent::ToolCallPrepared {
         call_id: call_id.into(),
-        name: "spawn_subagent".into(),
-        summary: serde_json::json!({ "message": task, "id": agent_id }).to_string(),
+        name: "spawn_agent".into(),
+        summary: serde_json::json!({ "message": task, "task_name": agent_id }).to_string(),
         display: None,
     });
     v.apply_event(&SessionEvent::ToolFinished {
         call_id: call_id.into(),
-        name: "spawn_subagent".into(),
+        name: "spawn_agent".into(),
         ok: true,
         outcome: InvocationOutcome::Succeeded,
-        summary: "spawn_subagent".into(),
+        summary: "spawn_agent".into(),
         preview: serde_json::json!({
-            "agent_id": agent_id,
-            "submission_id": call_id,
+            "task_name": path,
             "status": "running",
-            "resident": true,
-            "reloadable": true,
         })
         .to_string(),
         preview_truncated: false,
         display: None,
     });
     let mut snapshot = running_agent(task);
-    snapshot.agent_id = agent_id.to_string();
+    snapshot.session_id = agent_id.to_string();
+    snapshot.canonical_path = path;
+    snapshot.task_name = agent_id.to_string();
     v.apply_event(&SessionEvent::SubagentUpdated { snapshot });
 }
 
 fn child_text(agent_id: &str, text: &str) -> SessionEvent {
     SessionEvent::SubagentTranscript {
-        agent_id: agent_id.to_string(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root-1".into(),
+            parent_session_id: Some("root-1".into()),
+            session_id: agent_id.to_string(),
+            agent_path: format!("/root/{agent_id}"),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(SessionEvent::TextDelta {
             text: text.to_string(),
         }),
@@ -987,7 +993,14 @@ fn child_text(agent_id: &str, text: &str) -> SessionEvent {
 
 fn child_prompt(agent_id: &str) -> SessionEvent {
     SessionEvent::SubagentTranscript {
-        agent_id: agent_id.to_string(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root-1".into(),
+            parent_session_id: Some("root-1".into()),
+            session_id: agent_id.to_string(),
+            agent_path: format!("/root/{agent_id}"),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(SessionEvent::PromptStarted {
             prompt_id: format!("prompt-{agent_id}"),
             text: format!("task-{agent_id}"),
@@ -1091,12 +1104,12 @@ fn rail_resize_keeps_the_reading_anchor() {
     assert_eq!(tools.selection, Some(tool_target));
 
     let mut agents = TuiView::headless_for_test(80, 24);
-    spawn_subagent(&mut agents, "spawn-a", "agent-a", "alpha task");
-    spawn_subagent(&mut agents, "spawn-b", "agent-b", "beta task");
+    spawn_child_agent(&mut agents, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut agents, "spawn-b", "agent-b", "beta task");
     agents.draw().expect("rows");
     let agent_a = entry_id_of(
         &agents,
-        |entry| matches!(entry, TranscriptEntry::SubagentRow { agent_id, .. } if agent_id == "agent-a"),
+        |entry| matches!(entry, TranscriptEntry::SubagentRow { agent_id, .. } if agent_id == "/root/agent-a"),
     );
     let row_target = InteractionTarget::Member(agent_a);
     agents.focus = Focus::Scrollback;
@@ -1111,8 +1124,8 @@ fn rail_resize_keeps_the_reading_anchor() {
     assert!(agents.subagent_view.is_none());
 
     let mut child = TuiView::headless_for_test(80, 24);
-    spawn_subagent(&mut child, "spawn-a", "agent-a", "alpha task");
-    spawn_subagent(&mut child, "spawn-b", "agent-b", "beta task");
+    spawn_child_agent(&mut child, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut child, "spawn-b", "agent-b", "beta task");
     child.apply_event(&child_prompt("agent-a"));
     let mut body = "beforeword ".repeat(80);
     body.push_str("CHILDANCHOR ");
@@ -1121,7 +1134,7 @@ fn rail_resize_keeps_the_reading_anchor() {
     child.apply_event(&child_text("agent-a", &body));
     child.apply_event(&child_prompt("agent-b"));
     child.apply_event(&child_text("agent-b", "CHILD-B-ONLY"));
-    child.subagent_open_request = Some("agent-a".into());
+    child.subagent_open_request = Some("/root/agent-a".into());
     child.draw().expect("open child");
     assert!(child.subagent_view.is_some());
     assert!(
@@ -1205,8 +1218,8 @@ async fn rail_resize_drops_a_stale_text_selection_without_copying() {
     assert!(v.handle_crossterm(mouse_drag(end, row)).is_none());
     assert!(v.text_selection.is_some_and(|state| state.dragging));
 
-    spawn_subagent(&mut v, "spawn-a", "agent-a", "alpha task");
-    spawn_subagent(&mut v, "spawn-b", "agent-b", "beta task");
+    spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut v, "spawn-b", "agent-b", "beta task");
     v.apply_event(&child_prompt("agent-a"));
     v.apply_event(&child_text("agent-a", "CHILD-A-ONLY"));
     v.apply_event(&child_prompt("agent-b"));
@@ -1272,7 +1285,7 @@ fn near_tail_child_body(body_rows: usize, width: usize) -> String {
 fn rail_resize_keeps_a_near_tail_child_anchor() {
     let mut child = TuiView::headless_for_test(78, 24);
     set_todos(&mut child, 1, vec![todo("ship the rail")]);
-    spawn_subagent(&mut child, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut child, "spawn-a", "agent-a", "alpha task");
     child.draw().expect("rail draw");
     assert!(
         rail_is_open(&child),
@@ -1292,7 +1305,7 @@ fn rail_resize_keeps_a_near_tail_child_anchor() {
     );
     let body = near_tail_child_body(body_rows, 43);
     child.apply_event(&child_text("agent-a", &body));
-    child.subagent_open_request = Some("agent-a".into());
+    child.subagent_open_request = Some("/root/agent-a".into());
     child.draw().expect("open child");
     assert!(child.subagent_view.is_some());
     assert_eq!(child.geometry.transcript_area.height, tall);
@@ -1434,7 +1447,7 @@ fn rail_wheel_over_subagents_scrolls_the_transcript() {
     let parent_follow = v.follow;
     v.apply_event(&child_prompt("agent-1"));
     v.apply_event(&child_text("agent-1", &"child line\n".repeat(80)));
-    v.subagent_open_request = Some("agent-1".into());
+    v.subagent_open_request = Some("/root/agent-1".into());
     v.draw().expect("child");
     assert!(v.subagent_view.is_some());
     assert!(v.child_is_following());
@@ -1475,7 +1488,7 @@ fn left_of_rail(v: &TuiView, needle: &str) -> (u16, u16) {
 fn rail_press_never_selects_even_if_the_rail_closes() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.echo_user("alpha beta gamma");
-    spawn_subagent(&mut v, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
     v.draw().expect("rail");
     assert!(rail_is_open(&v), "{}", v.test_backend());
     let (left_x, row_y) = left_of_rail(&v, "alpha task");
@@ -1558,7 +1571,7 @@ async fn rail_drag_from_the_transcript_clamps_at_the_rail() {
     let mut v = TuiView::headless_for_test(80, 24);
     v.set_clipboard(Arc::clone(&clipboard) as Arc<dyn Clipboard>);
     v.echo_user("alpha beta gamma");
-    spawn_subagent(&mut v, "spawn-a", "agent-a", "alpha task");
+    spawn_child_agent(&mut v, "spawn-a", "agent-a", "alpha task");
     v.draw().expect("rail");
     assert!(rail_is_open(&v), "{}", v.test_backend());
     let row = find_row(&v, "alpha beta gamma").expect("user row");
@@ -1733,7 +1746,7 @@ fn painted_rail_rows(v: &TuiView) -> Vec<String> {
 fn rail_plan(
     height: u16,
     todo_hidden: bool,
-    subagents: &[tools::SubagentSnapshot],
+    subagents: &[tools::AgentSnapshotV2],
     todos: &[TodoItem],
     changes: &SessionChangesSnapshot,
     running: &[tools::RunningTaskSnapshot],
@@ -1769,7 +1782,7 @@ fn rail_closes_when_nothing_is_live() {
     use crate::tui::rail::RailTodoMode;
 
     let mut done = running_agent("completed task should hide");
-    done.status = SubagentStatus::Completed;
+    done.status = AgentStatus::Completed;
     let remembered = vec![FileChangeSnapshot {
         path: "secret.rs".to_string(),
         status: FileChangeStatus::Added,
@@ -1924,15 +1937,30 @@ fn rail_child_view_keeps_the_parent_column() {
     assert!(!view.todo_hidden);
 
     let mut child_agent = running_agent("child task should stay off the rail");
-    child_agent.agent_id = "agent-1".to_string();
+    child_agent.session_id = "agent-1".to_string();
+    child_agent.canonical_path = "/root/agent-1".to_string();
     view.apply_event(&SessionEvent::SubagentTranscript {
-        agent_id: "agent-1".into(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root-1".into(),
+            parent_session_id: Some("root-1".into()),
+            session_id: "agent-1".into(),
+            agent_path: "/root/agent-1".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(SessionEvent::SubagentUpdated {
             snapshot: child_agent,
         }),
     });
     view.apply_event(&SessionEvent::SubagentTranscript {
-        agent_id: "agent-1".into(),
+        correlation: shell::AgentEventCorrelation {
+            root_session_id: "root-1".into(),
+            parent_session_id: Some("root-1".into()),
+            session_id: "agent-1".into(),
+            agent_path: "/root/agent-1".into(),
+            turn_id: None,
+            tool_call_id: None,
+        },
         event: Box::new(SessionEvent::TodosUpdated {
             items: vec![todo("child-only todo")],
             prompt_text: String::new(),
@@ -1946,7 +1974,7 @@ fn rail_child_view_keeps_the_parent_column() {
     }
     body.push_str("CHILDTAIL");
     view.apply_event(&child_text("agent-1", &body));
-    view.subagent_open_request = Some("agent-1".into());
+    view.subagent_open_request = Some("/root/agent-1".into());
     view.draw().expect("open child");
     assert!(view.subagent_view.is_some());
     assert!(view.child_is_following());

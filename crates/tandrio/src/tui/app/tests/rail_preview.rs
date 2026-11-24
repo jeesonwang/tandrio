@@ -52,9 +52,10 @@ fn rail_visual_preview_all_sections_and_states() {
     editing.activity_name = Some("edit".into());
     editing.activity_summary = Some("src/views/long_directory/frame.rs".into());
     let mut queued = running_agent("Review tests and interactions");
-    queued.agent_id = "agent-2".into();
-    queued.status = SubagentStatus::Pending;
-    queued.follow_up = Some(tools::SubagentDelivery::Queue);
+    queued.session_id = "agent-2".into();
+    queued.canonical_path = "/root/agent-2".into();
+    queued.task_name = "agent-2".into();
+    queued.status = AgentStatus::PendingInit;
     v.subagents = vec![editing, queued];
     let items = [
         ("Review requirements", TodoStatus::Completed),
@@ -135,7 +136,6 @@ fn rail_visual_preview_all_sections_and_states() {
                 "A a_new.rs +127 -0",
                 "D old.rs +0 -12",
                 "+1 more",
-                "queue",
                 "Review requirements",
                 "Drop old design",
             ] {
@@ -155,11 +155,9 @@ fn rail_visual_preview_all_sections_and_states() {
     v.handle_crossterm(Event::Resize(80, 42));
     v.todo_hidden = true;
     v.subagents[0].activity_name = None;
-    v.subagents[0].follow_up = Some(tools::SubagentDelivery::Steer);
     v.draw().unwrap();
     print_frame(&v, "07-collapsed-steer");
     assert_eq!(v.geometry.todo_list_area.height, 1);
-    assert!(buffer_has(&v, "steer"));
     assert_rail_presentation_gutters(&v);
 
     v.changes.files[0].status = FileChangeStatus::Unknown;

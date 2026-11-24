@@ -42,25 +42,28 @@ impl TuiView {
         self.dirty = true;
     }
 
-    pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::SubagentSnapshot) {
+    pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::AgentSnapshotV2) {
         if snapshot.resident {
             self.subagent_seen_resident
-                .insert(snapshot.agent_id.clone());
+                .insert(snapshot.canonical_path.clone());
             return;
         }
         // `record_accept` publishes this row before commit, while `resident`
         // is still false. That is not an unload until a resident snapshot
         // has already been seen; the following `PromptStarted` must land.
-        if !self.subagent_seen_resident.contains(&snapshot.agent_id) {
+        if !self.subagent_seen_resident.contains(&snapshot.canonical_path) {
             return;
         }
-        self.freeze_or_drop_mirror(&snapshot.agent_id);
+        self.freeze_or_drop_mirror(&snapshot.canonical_path);
     }
 
     pub(super) fn reconcile_subagent_mirrors(&mut self) {
         self.sync_seen_resident();
         if let Some(request) = self.subagent_open_request.clone() {
-            let known = self.subagents.iter().any(|row| row.agent_id == request);
+            let known = self
+                .subagents
+                .iter()
+                .any(|row| row.canonical_path == request);
             if !known {
                 self.subagent_open_request = None;
             }
@@ -70,7 +73,7 @@ impl TuiView {
             .as_ref()
             .map(|view| view.agent_id.clone())
         {
-            let known = self.subagents.iter().any(|row| row.agent_id == id);
+            let known = self.subagents.iter().any(|row| row.canonical_path == id);
             if !known {
                 // A replaced session's snapshot list no longer contains this child.
                 self.subagent_view = None;
@@ -79,7 +82,7 @@ impl TuiView {
                 let resident = self
                     .subagents
                     .iter()
-                    .any(|row| row.agent_id == id && row.resident);
+                    .any(|row| row.canonical_path == id && row.resident);
                 // Only a fall from resident freezes an open view. The first
                 // non-resident snapshot still accepts the child stream.
                 if !resident && self.subagent_seen_resident.contains(&id) {
@@ -97,7 +100,7 @@ impl TuiView {
             if open.as_deref() == Some(id.as_str()) {
                 return true;
             }
-            match self.subagents.iter().find(|row| row.agent_id == *id) {
+            match self.subagents.iter().find(|row| row.canonical_path == *id) {
                 Some(row) if row.resident => true,
                 Some(_) => !self.subagent_seen_resident.contains(id),
                 None => false,
@@ -109,12 +112,12 @@ impl TuiView {
         let listed: HashSet<String> = self
             .subagents
             .iter()
-            .map(|row| row.agent_id.clone())
+            .map(|row| row.canonical_path.clone())
             .collect();
         self.subagent_seen_resident.retain(|id| listed.contains(id));
         for row in &self.subagents {
             if row.resident {
-                self.subagent_seen_resident.insert(row.agent_id.clone());
+                self.subagent_seen_resident.insert(row.canonical_path.clone());
             }
         }
     }
@@ -138,7 +141,7 @@ impl TuiView {
         let resident = self
             .subagents
             .iter()
-            .any(|row| row.agent_id == agent_id && row.resident);
+            .any(|row| row.canonical_path == agent_id && row.resident);
         if resident {
             self.open_live_subagent(agent_id);
             return;
@@ -428,7 +431,7 @@ impl TuiView {
         let resident = self
             .subagents
             .iter()
-            .any(|row| row.agent_id == agent_id && row.resident);
+            .any(|row| row.canonical_path == agent_id && row.resident);
         if resident || !self.subagent_seen_resident.contains(agent_id) {
             return;
         }
@@ -499,11 +502,11 @@ impl TuiView {
         let snap = self
             .subagents
             .iter()
-            .find(|row| row.agent_id == view.agent_id);
+            .find(|row| row.canonical_path == view.agent_id);
         let task = snap.and_then(|row| row.task_line.as_deref()).unwrap_or("");
         let status = snap
             .map(|row| row.status)
-            .unwrap_or(tools::SubagentStatus::Running);
+            .unwrap_or(tools::AgentStatus::Running);
         header_line(
             task,
             status_word(status),
@@ -567,13 +570,13 @@ impl TuiView {
     }
 }
 
-fn status_word(status: tools::SubagentStatus) -> &'static str {
+fn status_word(status: tools::AgentStatus) -> &'static str {
     match status {
-        tools::SubagentStatus::Pending | tools::SubagentStatus::Running => "running",
-        tools::SubagentStatus::Completed => "completed",
-        tools::SubagentStatus::Failed => "failed",
-        tools::SubagentStatus::Cancelled => "cancelled",
-        tools::SubagentStatus::Interrupted => "interrupted",
+        tools::AgentStatus::PendingInit | tools::AgentStatus::Running => "running",
+        tools::AgentStatus::Completed => "completed",
+        tools::AgentStatus::Errored => "failed",
+        tools::AgentStatus::Shutdown => "shutdown",
+        tools::AgentStatus::Interrupted => "interrupted",
     }
 }
 

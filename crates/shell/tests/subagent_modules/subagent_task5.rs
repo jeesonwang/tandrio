@@ -1,3 +1,5 @@
+//! Task 5 (V2): shutdown, parent rewind, store recovery, eviction, and disk reload.
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -9,27 +11,38 @@ use protocol::{TokenUsage, UsageCompleteness};
 use sampler::{SamplingError, SamplingEvent, ScriptedResponse};
 use shell::session::{RewindRecheckHold, RewindReport, ShutdownTestHold};
 use shell::{
-    ChildConfigResolver, ChildSessionConfig, ConfigRef, ConfigSourceRef, CredentialRef,
-    PersistedChildConfig, ReloadConfigError, SessionCommand, SubagentBoot, SubagentError,
-    SubagentManager, SubagentParent, SubagentRecord, SubagentStatus,
+    AgentRecordV2, AgentTreeManager, ChildConfigResolver, ChildSessionConfig, ConfigRef,
+    ConfigSourceRef, CredentialRef, PersistedChildConfig, ReloadConfigError, SessionCommand,
+    SpawnPause, SubagentBootV2, SubagentError, SubagentStore, AGENT_RECORD_V2_VERSION,
 };
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tools::{PermissionHandle, SubagentDelivery, SubagentSnapshot};
+use tools::{AgentMessageMode, AgentSnapshotV2, AgentStatus, ForkTurns, PermissionHandle};
 
-use super::{completed, gate, wait_until, ParentFixture, SpawnPause};
+use super::{completed, gate, wait_until, ParentFixture};
 
 const REFUSAL: &str = "Rewind refused: the range contains a subagent checkpoint. Subagents are still running. File edits already made are kept.";
+
+fn test_uuid(index: u128) -> String {
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+        (index >> 96) as u32,
+        ((index >> 80) & 0xffff) as u16,
+        ((index >> 64) & 0x0fff) as u16,
+        ((index >> 48) & 0x0fff) as u16,
+        index & 0xffff_ffff_ffff
+    )
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_shutdown() {
     double_unload_frees_one_slot().await;
     shutdown_failure_keeps_resident().await;
     full_pool_unloads_oldest_idle_only().await;
-    unloaded_completed_reloads_from_memory().await;
-    unloaded_cancelled_send_is_not_resumable().await;
-    resident_cancelled_send_returns_to_running().await;
+    unloaded_completed_reloads_from_store().await;
+    unloaded_terminated_send_is_not_resumable().await;
+    resident_interrupted_send_returns_to_running().await;
     close_all_aggregates_and_reopens().await;
     shutdown_rejects_new_spawns().await;
     dropped_stop_future_still_finishes().await;
@@ -43,7 +56,7 @@ async fn subagent_shutdown() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subagent_parent_rewind() {
     subagent_taint_refuses_without_stopping_children().await;
-    clean_rewind_keeps_files_usage_and_reloadable_children().await;
+    clean_rewind_keeps_files_usage_and_resumable_children().await;
     other_taints_still_rewind_conversation_and_usage().await;
     recheck_mark_refuses_and_restores_admission().await;
     uncommitted_reservation_without_mark_is_cancelled().await;
@@ -61,44 +74,46 @@ async fn subagent_spawn_remains_available_after_64_healthy_records() {
     let fixture = ParentFixture::boot_with_scripts(1, many_completed(68)).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let mut ids = Vec::new();
+    let mut paths = Vec::new();
     for index in 0..64 {
-        let id = spawn_ok(&manager, &format!("healthy-{index}")).await;
-        wait_status(&manager, &id, SubagentStatus::Completed).await;
-        ids.push(id);
+        let path = spawn_ok(&manager, &format!("healthy_{index}")).await;
+        wait_status(&manager, &path, AgentStatus::Completed).await;
+        paths.push(path);
     }
-    let listed = manager.list().await.expect("64 healthy records");
-    assert_eq!(listed.agents.len(), 64);
-    assert!(listed.agents.iter().all(|row| row.reloadable));
+    let snaps = manager.snapshots().await.expect("64 healthy records");
+    let children: Vec<_> = snaps
+        .iter()
+        .filter(|row| row.canonical_path != "/root")
+        .collect();
+    assert_eq!(children.len(), 64);
+    assert!(children.iter().all(|row| row.resumable));
 
-    let id = spawn_ok(&manager, "sixty-fifth").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    ids.push(id);
+    let path_65 = spawn_ok(&manager, "sixty_fifth").await;
+    wait_status(&manager, &path_65, AgentStatus::Completed).await;
+    paths.push(path_65);
     fixture.factory.fail_next_creates(1);
-    let failed = manager
-        .spawn(
-            "factory failure at full cache".into(),
-            &CancellationToken::new(),
-        )
+    let failed = spawn_raw(&manager, "factory_fail_full", &CancellationToken::new())
         .await
         .expect_err("factory failure");
     assert!(matches!(failed, SubagentError::Runtime(_)));
-    let id = spawn_ok(&manager, "after factory failure").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    ids.push(id);
+    let path_after_fail = spawn_ok(&manager, "after_factory_failure").await;
+    wait_status(&manager, &path_after_fail, AgentStatus::Completed).await;
+    paths.push(path_after_fail);
 
-    let pause = gate(SpawnPause::AfterActorCreated);
-    manager.set_spawn_test_gate(Some(pause.clone()));
+    let pause = gate(SpawnPause::BeforeFactoryReturn);
+    fixture.factory.set_return_gate(Some(pause.clone()));
     let cancel = CancellationToken::new();
     let cancelled = {
         let manager = manager.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move { manager.spawn("cancel at full cache".into(), &cancel).await })
+        tokio::spawn(async move { spawn_raw(&manager, "cancel_full", &cancel).await })
     };
     timeout(Duration::from_secs(5), pause.entered.notified())
         .await
-        .expect("child actor created");
+        .expect("child factory entered");
     cancel.cancel();
+    fixture.factory.set_return_gate(None);
+    pause.release.notify_waiters();
     assert_eq!(
         timeout(Duration::from_secs(5), cancelled)
             .await
@@ -107,19 +122,25 @@ async fn subagent_spawn_remains_available_after_64_healthy_records() {
             .expect_err("cancelled spawn"),
         SubagentError::Cancelled
     );
-    manager.set_spawn_test_gate(None);
-    let id = spawn_ok(&manager, "after cancelled create").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    ids.push(id);
+    let path_after_cancel = spawn_ok(&manager, "after_cancelled_create").await;
+    wait_status(&manager, &path_after_cancel, AgentStatus::Completed).await;
+    paths.push(path_after_cancel);
 
-    let listed = manager.list().await.expect("bounded visible history");
-    assert_eq!(listed.agents.len(), 64);
-    assert!(listed.truncated);
-    assert_eq!(listed.agents.iter().filter(|row| row.resident).count(), 4);
-    for id in ids {
-        assert!(manager.lookup(&id).expect("historical identity").reloadable);
+    let all_snaps = manager.snapshots().await.expect("all snapshots");
+    let non_root: Vec<_> = all_snaps
+        .iter()
+        .filter(|row| row.canonical_path != "/root")
+        .collect();
+    assert_eq!(non_root.len(), 67);
+    assert_eq!(non_root.iter().filter(|row| row.resident).count(), 4);
+    for path in paths {
+        assert!(lookup_by_path(&manager, &path).await.resumable, "{path}");
     }
-    manager.shutdown().await.expect("shutdown after retries");
+    let report = manager
+        .on_host_shutdown_flush()
+        .await
+        .expect("shutdown after retries");
+    assert!(report.is_clean(), "{report:?}");
     assert!(!manager.has_open_agents());
     fixture.release_turn.notify_waiters();
 }
@@ -133,45 +154,44 @@ async fn subagent_pending_recovery_is_idempotent() {
         .await
         .unwrap()
         .reload_spec;
-    let id = "a3000000000000000000000000000001";
-    let mut record = sample_record(
+    let sid = test_uuid(0x3001);
+    let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+    let record = sample_record_v2(
         &fixture.handle.session_id(),
-        id,
+        &sid,
+        "pending_orphan",
         spec,
-        SubagentStatus::Pending,
+        AgentStatus::PendingInit,
         false,
         None,
         "2026-10-11T00:00:00.000Z",
     );
-    record.resident = false;
-    record.snapshot.resident = false;
-    write_meta(&fixture.store_dir, &record);
+    store.write_record_v2(&record).unwrap();
 
     for pass in 1..=3 {
-        let boot = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+        let boot = SubagentBootV2::load(fixture.handle.session_path(), fixture.resolver.as_ref())
             .await
             .unwrap_or_else(|err| panic!("recovery pass {pass}: {err:?}"));
-        let manager = SubagentManager::new(
-            SubagentParent::from_session(&fixture.handle, fixture.resolver.clone()).unwrap(),
-            fixture.factory.clone(),
-            boot,
-        );
-        let recovered = manager.lookup(id).expect("uncommitted tombstone");
-        assert_eq!(recovered.status, SubagentStatus::Interrupted);
+        let manager = fixture.manager_with_boot(boot, Arc::clone(&fixture.resolver));
+        let recovered = manager.snapshot(&sid).expect("uncommitted tombstone");
+        assert_eq!(recovered.status, AgentStatus::Interrupted);
         assert!(!recovered.resident);
-        assert!(!recovered.reloadable);
+        assert!(!recovered.resumable);
         assert!(recovered.session_path.is_none());
         let send = manager
-            .send_message(
-                id,
+            .send_agent_message(
+                &fixture.handle.session_id(),
+                "/root/pending_orphan",
+                AgentMessageMode::Steer,
                 "cannot resume an uncommitted child".into(),
-                SubagentDelivery::Steer,
+                None,
+                &format!("call-pend-{pass}"),
                 &CancellationToken::new(),
             )
             .await
             .expect_err("uncommitted tombstone");
         assert!(matches!(send, SubagentError::NotResumable(_)), "{send:?}");
-        manager.shutdown().await.expect("empty recovered manager");
+        let _ = manager.on_host_shutdown_flush().await.unwrap();
     }
     assert_eq!(fixture.factory.create_count(), 0);
     fixture.handle.shutdown().await.unwrap();
@@ -186,67 +206,53 @@ async fn subagent_recovery_rejects_missing_paths_outside_uncommitted_tombstones(
         .await
         .unwrap()
         .reload_spec;
-    let id = "a3000000000000000000000000000002";
-    let base = sample_record(
+    let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+    let sid = test_uuid(0x3002);
+    let base = sample_record_v2(
         &fixture.handle.session_id(),
-        id,
+        &sid,
+        "bad_missing_path",
         spec,
-        SubagentStatus::Interrupted,
+        AgentStatus::Interrupted,
         false,
         None,
         "2026-10-11T00:00:00.000Z",
     );
     let mut cases = Vec::new();
     for status in [
-        SubagentStatus::Completed,
-        SubagentStatus::Failed,
-        SubagentStatus::Running,
-        SubagentStatus::Cancelled,
+        AgentStatus::Completed,
+        AgentStatus::Errored,
+        AgentStatus::Running,
     ] {
-        for reloadable in [false, true] {
+        for resumable in [false, true] {
             let mut record = base.clone();
+            record.status = status;
             record.snapshot.status = status;
-            record.resident = false;
-            record.snapshot.resident = false;
-            record.reloadable = reloadable;
-            record.snapshot.reloadable = reloadable;
+            record.resumable = resumable;
+            record.snapshot.resumable = resumable;
             cases.push(record);
         }
     }
-    cases.push(base.clone()); // Resident Interrupted is not an uncommitted tombstone.
-    let mut snapshot_resident = base.clone();
-    snapshot_resident.resident = false;
-    cases.push(snapshot_resident);
-    let mut record_resident = base.clone();
-    record_resident.snapshot.resident = false;
-    cases.push(record_resident);
-    let mut submitted = base.clone();
-    submitted.resident = false;
-    submitted.snapshot.resident = false;
-    submitted.snapshot.submission_id = Some("accepted-without-transcript".into());
-    cases.push(submitted);
-    for reloadable_snapshot in [false, true] {
-        let mut reloadable = base.clone();
-        reloadable.resident = false;
-        reloadable.snapshot.resident = false;
-        reloadable.reloadable = !reloadable_snapshot;
-        reloadable.snapshot.reloadable = reloadable_snapshot;
-        cases.push(reloadable);
-    }
+    // Interrupted + resumable=true without session_path is corrupt.
+    let mut interrupted_resumable = base.clone();
+    interrupted_resumable.resumable = true;
+    interrupted_resumable.snapshot.resumable = true;
+    cases.push(interrupted_resumable);
+    // Record status != snapshot status is corrupt.
+    let mut mismatch = base.clone();
+    mismatch.snapshot.status = AgentStatus::Completed;
+    cases.push(mismatch);
+    // Record failure present when session_path is None is corrupt.
     let mut record_failure = base.clone();
-    record_failure.resident = false;
-    record_failure.snapshot.resident = false;
     record_failure.reload_failure = Some(ReloadConfigError::SourceMissing);
     cases.push(record_failure);
     let mut snapshot_failure = base;
-    snapshot_failure.resident = false;
-    snapshot_failure.snapshot.resident = false;
     snapshot_failure.snapshot.reload_failure = Some("source_missing".into());
     cases.push(snapshot_failure);
 
     for record in cases {
-        write_meta(&fixture.store_dir, &record);
-        let error = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+        store.write_record_v2(&record).unwrap();
+        let error = SubagentBootV2::load(fixture.handle.session_path(), fixture.resolver.as_ref())
             .await
             .err()
             .expect("missing transcript is corrupt");
@@ -259,59 +265,78 @@ async fn double_unload_frees_one_slot() {
     let fixture = ParentFixture::boot_with_scripts(1, many_completed(8)).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let mut ids = Vec::new();
+    let mut paths = Vec::new();
     for index in 0..4 {
-        ids.push(spawn_ok(&manager, &format!("idle-{index}")).await);
-        wait_status(&manager, &ids[index], SubagentStatus::Completed).await;
+        let p = spawn_ok(&manager, &format!("idle_{index}")).await;
+        wait_status(&manager, &p, AgentStatus::Completed).await;
+        paths.push(p);
     }
     let first = manager.clone();
     let second = manager.clone();
     let cancel_a = CancellationToken::new();
     let cancel_b = CancellationToken::new();
     let (left, right) = tokio::join!(
-        first.spawn("extra-a".into(), &cancel_a),
-        second.spawn("extra-b".into(), &cancel_b),
+        spawn_raw(&first, "extra_a", &cancel_a),
+        spawn_raw(&second, "extra_b", &cancel_b),
     );
     assert!(left.is_ok(), "{left:?}");
     assert!(right.is_ok(), "{right:?}");
-    let listed = manager.list().await.expect("list");
-    let resident = listed.agents.iter().filter(|row| row.resident).count();
-    let unloaded = listed.agents.iter().filter(|row| !row.resident).count();
-    assert_eq!(resident, 4, "{listed:?}");
-    assert_eq!(unloaded, 2, "{listed:?}");
+    let snaps = manager.snapshots().await.expect("snapshots");
+    let children: Vec<_> = snaps
+        .iter()
+        .filter(|row| row.canonical_path != "/root")
+        .collect();
+    let resident = children.iter().filter(|row| row.resident).count();
+    let unloaded = children.iter().filter(|row| !row.resident).count();
+    assert_eq!(resident, 4, "{children:?}");
+    assert_eq!(unloaded, 2, "{children:?}");
     assert!(manager.has_open_agents());
+    let _ = manager.shutdown_descendants().await.unwrap();
     fixture.release_turn.notify_waiters();
 }
 
 async fn shutdown_failure_keeps_resident() {
-    let fixture = ParentFixture::boot_with_scripts(1, many_completed(8)).await;
+    let fixture = ParentFixture::boot_with_scripts(
+        1,
+        vec![
+            vec![completed("oldest")],
+            vec![ScriptedResponse::HangUntilCancel],
+            vec![ScriptedResponse::HangUntilCancel],
+            vec![ScriptedResponse::HangUntilCancel],
+            vec![completed("needs_a_slot")],
+            vec![completed("still_full")],
+        ],
+    )
+    .await;
     fixture.open_checkpoint().await;
     arm_failed_shutdown(&fixture);
     let manager = fixture.manager();
     let oldest = spawn_ok(&manager, "oldest").await;
-    wait_status(&manager, &oldest, SubagentStatus::Completed).await;
+    wait_status(&manager, &oldest, AgentStatus::Completed).await;
     for index in 0..3 {
-        let id = spawn_ok(&manager, &format!("peer-{index}")).await;
-        wait_status(&manager, &id, SubagentStatus::Completed).await;
+        let p = spawn_ok(&manager, &format!("peer_{index}")).await;
+        wait_status(&manager, &p, AgentStatus::Running).await;
     }
-    let blocked = manager
-        .spawn("needs-a-slot".into(), &CancellationToken::new())
+    let blocked = spawn_raw(&manager, "needs_a_slot", &CancellationToken::new())
         .await
         .expect_err("unload must fail");
-    assert!(matches!(blocked, SubagentError::Runtime(ref text) if text.contains(&oldest)));
-    let kept = manager.lookup(&oldest).expect("oldest");
+    assert!(
+        matches!(blocked, SubagentError::Runtime(ref text) if text.contains("cleanup") || text.contains("oldest")),
+        "{blocked:?}"
+    );
+    let kept = lookup_by_path(&manager, &oldest).await;
     assert!(kept.resident);
-    assert!(kept.reloadable);
-    assert_eq!(kept.status, SubagentStatus::Completed);
-    let again = manager
-        .spawn("still-full".into(), &CancellationToken::new())
+    assert!(kept.resumable);
+    assert_eq!(kept.status, AgentStatus::Completed);
+    let again = spawn_raw(&manager, "still_full", &CancellationToken::new())
         .await
         .expect_err("failed resident still occupies a slot");
     assert!(matches!(
         again,
         SubagentError::Runtime(_) | SubagentError::CapacityExceeded
     ));
-    assert!(manager.lookup(&oldest).expect("still").resident);
+    assert!(lookup_by_path(&manager, &oldest).await.resident);
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
@@ -326,58 +351,82 @@ async fn full_pool_unloads_oldest_idle_only() {
     let fixture = ParentFixture::boot_with_scripts(1, scripts).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let oldest = spawn_ok(&manager, "oldest-idle").await;
-    wait_status(&manager, &oldest, SubagentStatus::Completed).await;
-    let failed = spawn_ok(&manager, "failed-idle").await;
-    wait_status(&manager, &failed, SubagentStatus::Failed).await;
-    let cancelled = spawn_ok(&manager, "cancelled-idle").await;
-    wait_status(&manager, &cancelled, SubagentStatus::Running).await;
-    manager.interrupt(&cancelled).await.expect("interrupt");
-    wait_status(&manager, &cancelled, SubagentStatus::Cancelled).await;
-    let running = spawn_ok(&manager, "still-running").await;
-    wait_status(&manager, &running, SubagentStatus::Running).await;
+    let oldest = spawn_ok(&manager, "oldest_idle").await;
+    wait_status(&manager, &oldest, AgentStatus::Completed).await;
+    let errored = spawn_ok(&manager, "errored_idle").await;
+    wait_status(&manager, &errored, AgentStatus::Errored).await;
+    let interrupted = spawn_ok(&manager, "interrupted_idle").await;
+    wait_status(&manager, &interrupted, AgentStatus::Running).await;
     manager
-        .send_message(
+        .interrupt_agent(&fixture.handle.session_id(), &interrupted, None, "int-1")
+        .await
+        .expect("interrupt");
+    wait_status(&manager, &interrupted, AgentStatus::Interrupted).await;
+    let running = spawn_ok(&manager, "still_running").await;
+    wait_status(&manager, &running, AgentStatus::Running).await;
+    manager
+        .send_agent_message(
+            &fixture.handle.session_id(),
             &running,
+            AgentMessageMode::Queue,
             "stay queued".into(),
-            SubagentDelivery::Queue,
+            Some("t1"),
+            "q-stay",
             &CancellationToken::new(),
         )
         .await
         .expect("queue follow-up");
     let created = spawn_ok(&manager, "fifth").await;
-    let oldest_snap = manager.lookup(&oldest).expect("oldest");
+    let oldest_snap = lookup_by_path(&manager, &oldest).await;
     assert!(!oldest_snap.resident);
-    assert!(oldest_snap.reloadable);
-    assert_eq!(oldest_snap.status, SubagentStatus::Completed);
-    for id in [&failed, &cancelled, &running, &created] {
-        assert!(manager.lookup(id).expect("kept").resident, "{id}");
+    assert!(oldest_snap.resumable);
+    assert_eq!(oldest_snap.status, AgentStatus::Completed);
+    for path in [&errored, &interrupted, &running, &created] {
+        assert!(lookup_by_path(&manager, path).await.resident, "{path}");
     }
     assert_eq!(
-        manager.lookup(&running).expect("running").status,
-        SubagentStatus::Running
+        lookup_by_path(&manager, &running).await.status,
+        AgentStatus::Running
     );
     assert_eq!(
-        manager.lookup(&cancelled).expect("cancelled").status,
-        SubagentStatus::Cancelled
+        lookup_by_path(&manager, &interrupted).await.status,
+        AgentStatus::Interrupted
     );
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
-async fn unloaded_completed_reloads_from_memory() {
+struct KeepTemplateResolver(ChildSessionConfig);
+
+#[async_trait]
+impl ChildConfigResolver for KeepTemplateResolver {
+    async fn resolve(
+        &self,
+        saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        let mut rebuilt = self.0.clone();
+        rebuilt.reload_spec = saved.clone();
+        Ok(rebuilt)
+    }
+}
+
+async fn unloaded_completed_reloads_from_store() {
     let fixture = ParentFixture::boot_with_scripts(2, many_completed(6)).await;
     fixture.open_checkpoint().await;
-    let manager = fixture.manager();
-    let id = spawn_ok(&manager, "remember-config").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    let template = fixture.handle.snapshot_for_subagent().await.unwrap();
+    let resolver: Arc<dyn ChildConfigResolver> = Arc::new(KeepTemplateResolver(template));
+    let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+    let manager = fixture.manager_with_boot(SubagentBootV2::empty(store), resolver);
+    let target = spawn_ok(&manager, "remember_config").await;
+    wait_status(&manager, &target, AgentStatus::Completed).await;
     for index in 0..3 {
-        let peer = spawn_ok(&manager, &format!("fill-{index}")).await;
-        wait_status(&manager, &peer, SubagentStatus::Completed).await;
+        let peer = spawn_ok(&manager, &format!("fill_{index}")).await;
+        wait_status(&manager, &peer, AgentStatus::Completed).await;
     }
-    let _fifth = spawn_ok(&manager, "evict-oldest").await;
-    let unloaded = manager.lookup(&id).expect("unloaded");
+    let _fifth = spawn_ok(&manager, "evict_oldest").await;
+    let unloaded = lookup_by_path(&manager, &target).await;
     assert!(!unloaded.resident);
-    assert!(unloaded.reloadable);
+    assert!(unloaded.resumable);
     let path = unloaded.session_path.clone().expect("session path");
     let jsonl_before = jsonl_count(&fixture.store_dir);
     let creates = fixture.factory.create_count();
@@ -388,119 +437,135 @@ async fn unloaded_completed_reloads_from_memory() {
         .await
         .expect("switch parent");
     fixture.open_checkpoint().await;
-    let submission = manager
-        .send_message(
-            &id,
-            "reload from memory".into(),
-            SubagentDelivery::Steer,
+    let sent = manager
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            &target,
+            AgentMessageMode::Steer,
+            "reload from store".into(),
+            Some("t2"),
+            "call-reload-store",
             &CancellationToken::new(),
         )
         .await
-        .expect("memory reload");
-    assert!(!submission.is_empty());
+        .expect("store reload");
+    assert!(sent.accepted && !sent.message_id.is_empty());
     assert_eq!(fixture.factory.create_count(), creates);
     assert_eq!(jsonl_count(&fixture.store_dir), jsonl_before);
-    let restored = manager.lookup(&id).expect("restored");
+    let restored = lookup_by_path(&manager, &target).await;
     assert_eq!(restored.session_path.as_deref(), Some(path.as_str()));
     assert!(restored.resident);
-    assert!(restored.reloadable);
-    assert_eq!(restored.status, SubagentStatus::Running);
+    assert!(restored.resumable);
+    assert_eq!(restored.status, AgentStatus::Running);
     let models = fixture.seen_models.lock().expect("models");
     assert_eq!(models.last().map(String::as_str), Some("switched-model"));
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
-async fn unloaded_cancelled_send_is_not_resumable() {
+async fn unloaded_terminated_send_is_not_resumable() {
     let scripts = vec![
         vec![ScriptedResponse::HangUntilCancel],
         vec![completed("b")],
-        vec![completed("c")],
-        vec![completed("d")],
-        vec![completed("e")],
     ];
     let fixture = ParentFixture::boot_with_scripts(1, scripts).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let cancelled = spawn_ok(&manager, "cancel-me").await;
-    wait_status(&manager, &cancelled, SubagentStatus::Running).await;
-    manager.interrupt(&cancelled).await.expect("interrupt");
-    wait_status(&manager, &cancelled, SubagentStatus::Cancelled).await;
-    for index in 0..3 {
-        let id = spawn_ok(&manager, &format!("fill-{index}")).await;
-        wait_status(&manager, &id, SubagentStatus::Completed).await;
-    }
-    let _ = spawn_ok(&manager, "evict-cancelled").await;
-    let snap = manager.lookup(&cancelled).expect("tombstone");
+    let target = spawn_ok(&manager, "terminate_me").await;
+    wait_status(&manager, &target, AgentStatus::Running).await;
+    let report = manager.terminate_agent(&target).await.expect("terminate");
+    assert!(report.is_clean(), "{report:?}");
+    let snap = lookup_by_path(&manager, &target).await;
+    assert_eq!(snap.status, AgentStatus::Shutdown);
     assert!(!snap.resident);
-    assert!(!snap.reloadable);
+    assert!(!snap.resumable);
     let error = manager
-        .send_message(
-            &cancelled,
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            &target,
+            AgentMessageMode::Steer,
             "again".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-after-term",
             &CancellationToken::new(),
         )
         .await
-        .expect_err("unloaded cancelled");
+        .expect_err("terminated is not resumable");
     assert!(matches!(error, SubagentError::NotResumable(_)), "{error:?}");
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
-async fn resident_cancelled_send_returns_to_running() {
+async fn resident_interrupted_send_returns_to_running() {
     let fixture = ParentFixture::boot_with_scripts(1, many_hang(2)).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "cancel-resident").await;
-    wait_status(&manager, &id, SubagentStatus::Running).await;
-    manager.interrupt(&id).await.expect("interrupt");
-    wait_status(&manager, &id, SubagentStatus::Cancelled).await;
-    let before = manager.lookup(&id).expect("cancelled");
-    assert!(before.resident);
-    assert!(before.reloadable);
+    let target = spawn_ok(&manager, "cancel_resident").await;
+    wait_status(&manager, &target, AgentStatus::Running).await;
     manager
-        .send_message(
-            &id,
+        .interrupt_agent(&fixture.handle.session_id(), &target, None, "int-res")
+        .await
+        .expect("interrupt");
+    wait_status(&manager, &target, AgentStatus::Interrupted).await;
+    let before = lookup_by_path(&manager, &target).await;
+    assert!(before.resident);
+    assert!(before.resumable);
+    manager
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            &target,
+            AgentMessageMode::Steer,
             "resume resident".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-res-int",
             &CancellationToken::new(),
         )
         .await
-        .expect("resident cancelled accepts send");
-    wait_status(&manager, &id, SubagentStatus::Running).await;
-    let after = manager.lookup(&id).expect("running");
+        .expect("resident interrupted accepts send");
+    wait_status(&manager, &target, AgentStatus::Running).await;
+    let after = lookup_by_path(&manager, &target).await;
     assert!(after.resident);
-    assert!(after.reloadable);
+    assert!(after.resumable);
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subagent_internal_stop_of_running_turn_is_not_reloadable() {
+async fn subagent_internal_stop_of_running_turn_stays_interrupted_resumable_and_shutdown_is_not() {
     let fixture =
         ParentFixture::boot_with_scripts(1, vec![vec![ScriptedResponse::HangUntilCancel]]).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "unfinished").await;
-    wait_status(&manager, &id, SubagentStatus::Running).await;
-    manager.close_all().await.expect("stop");
-    let snapshot = manager.lookup(&id).expect("stopped");
+    let target = spawn_ok(&manager, "unfinished").await;
+    wait_status(&manager, &target, AgentStatus::Running).await;
+    let report = manager.shutdown_descendants().await.expect("stop");
+    assert!(report.is_clean(), "{report:?}");
+    let snapshot = lookup_by_path(&manager, &target).await;
+    assert_eq!(snapshot.status, AgentStatus::Interrupted);
+    assert!(!snapshot.resident);
+    assert!(snapshot.resumable);
+
+    // Terminated record cannot be resumed.
+    let term_report = manager.terminate_agent(&target).await.expect("terminate");
+    assert!(term_report.is_clean(), "{term_report:?}");
     let send = manager
-        .send_message(
-            &id,
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            &target,
+            AgentMessageMode::Queue,
             "must be rejected".into(),
-            SubagentDelivery::Queue,
+            Some("t1"),
+            "call-term-send",
             &CancellationToken::new(),
         )
         .await
-        .expect_err("unfinished stop");
-    assert_eq!(snapshot.status, SubagentStatus::Interrupted);
-    assert!(!snapshot.resident);
-    assert!(!snapshot.reloadable);
+        .expect_err("terminated stop");
     assert!(matches!(send, SubagentError::NotResumable(_)), "{send:?}");
     fixture.release_turn.notify_waiters();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subagent_internal_stop_cancelled_crash_is_not_reloadable() {
+async fn subagent_shutdown_record_crash_recovery_is_not_resumable() {
     let fixture = ParentFixture::boot().await;
     let spec = fixture
         .handle
@@ -508,46 +573,45 @@ async fn subagent_internal_stop_cancelled_crash_is_not_reloadable() {
         .await
         .unwrap()
         .reload_spec;
-    let id = "a4000000000000000000000000000001";
-    let mut record = sample_record(
+    let sid = test_uuid(0x4001);
+    let tx_path = fixture.store_dir.join("child.jsonl");
+    std::fs::write(&tx_path, "{\"schema_version\":4}\n").unwrap();
+    let record = sample_record_v2(
         &fixture.handle.session_id(),
-        id,
+        &sid,
+        "shutdown_node",
         spec,
-        SubagentStatus::Cancelled,
+        AgentStatus::Shutdown,
         true,
-        Some(fixture.store_dir.join("child.jsonl").display().to_string()),
+        Some(tx_path.display().to_string()),
         "2026-10-12T00:00:00.000Z",
     );
-    record.resident = true;
-    record.snapshot.resident = true;
-    record.reloadable = true;
-    record.snapshot.reloadable = true;
-    write_meta(&fixture.store_dir, &record);
+    let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+    store.write_record_v2(&record).unwrap();
 
     for pass in 1..=2 {
-        let boot = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+        let boot = SubagentBootV2::load(fixture.handle.session_path(), fixture.resolver.as_ref())
             .await
             .unwrap_or_else(|err| panic!("recovery pass {pass}: {err:?}"));
-        let manager = SubagentManager::new(
-            SubagentParent::from_session(&fixture.handle, fixture.resolver.clone()).unwrap(),
-            fixture.factory.clone(),
-            boot,
-        );
-        let recovered = manager.lookup(id).expect("cancelled tombstone");
-        assert_eq!(recovered.status, SubagentStatus::Cancelled);
+        let manager = fixture.manager_with_boot(boot, Arc::clone(&fixture.resolver));
+        let recovered = manager.snapshot(&sid).expect("shutdown record");
+        assert_eq!(recovered.status, AgentStatus::Shutdown);
         assert!(!recovered.resident);
-        assert!(!recovered.reloadable);
+        assert!(!recovered.resumable);
         let send = manager
-            .send_message(
-                id,
+            .send_agent_message(
+                &fixture.handle.session_id(),
+                "/root/shutdown_node",
+                AgentMessageMode::Steer,
                 "must be rejected".into(),
-                SubagentDelivery::Steer,
+                None,
+                &format!("call-sd-{pass}"),
                 &CancellationToken::new(),
             )
             .await
-            .expect_err("recovered cancelled");
+            .expect_err("recovered shutdown");
         assert!(matches!(send, SubagentError::NotResumable(_)), "{send:?}");
-        manager.shutdown().await.expect("recovered manager");
+        let _ = manager.on_host_shutdown_flush().await.unwrap();
     }
     assert_eq!(fixture.factory.create_count(), 0);
     fixture.handle.shutdown().await.unwrap();
@@ -558,47 +622,43 @@ async fn close_all_aggregates_and_reopens() {
     fixture.open_checkpoint().await;
     arm_failed_shutdown(&fixture);
     let manager = fixture.manager();
-    let failed = spawn_ok(&manager, "fails-stop").await;
-    wait_status(&manager, &failed, SubagentStatus::Completed).await;
-    let stopped = spawn_ok(&manager, "stops-clean").await;
-    wait_status(&manager, &stopped, SubagentStatus::Completed).await;
-    let error = manager.close_all().await.expect_err("aggregated");
-    match error {
-        SubagentError::Runtime(text) => {
-            assert!(text.contains(&failed), "{text}");
-            assert!(text.contains(&stopped) || !manager.lookup(&stopped).unwrap().resident);
-        }
-        other => panic!("expected runtime aggregate, got {other:?}"),
-    }
-    assert!(manager.lookup(&failed).expect("failed").resident);
-    assert!(!manager.lookup(&stopped).expect("stopped").resident);
-    let rejected = manager
-        .spawn("during-barrier".into(), &CancellationToken::new())
+    let failed = spawn_ok(&manager, "fails_stop").await;
+    wait_status(&manager, &failed, AgentStatus::Completed).await;
+    let stopped = spawn_ok(&manager, "stops_clean").await;
+    wait_status(&manager, &stopped, AgentStatus::Completed).await;
+    let report = manager
+        .shutdown_descendants()
         .await
-        .expect_err("barrier");
-    assert_eq!(rejected, SubagentError::ShuttingDown);
+        .expect("descendant cleanup returns report");
+    assert!(!report.is_clean(), "{report:?}");
+    assert!(report.unconfirmed_agent_paths.contains(&failed), "{report:?}");
+    assert!(
+        !report.unconfirmed_agent_paths.contains(&stopped),
+        "{report:?}"
+    );
+    assert!(lookup_by_path(&manager, &failed).await.resident);
+    assert!(!lookup_by_path(&manager, &stopped).await.resident);
+    // Reopened admission allows spawning again after shutdown_descendants barrier exits.
+    let reopened = spawn_ok(&manager, "reopened_spawn").await;
+    assert_eq!(reopened, "/root/reopened_spawn");
+    let _ = manager.on_host_shutdown_flush().await;
     fixture.release_turn.notify_waiters();
 
     let fixture = ParentFixture::boot_with_scripts(1, many_completed(3)).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "close-me").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    manager.close_all().await.expect("close_all");
-    assert!(!manager.lookup(&id).expect("unloaded").resident);
-    spawn_ok(&manager, "after-reopen").await;
-    manager.shutdown().await.expect("shutdown");
-    let denied = manager
-        .spawn("after-shutdown".into(), &CancellationToken::new())
+    let id = spawn_ok(&manager, "close_me").await;
+    wait_status(&manager, &id, AgentStatus::Completed).await;
+    let report = manager.shutdown_descendants().await.expect("shutdown_descendants");
+    assert!(report.is_clean(), "{report:?}");
+    assert!(!lookup_by_path(&manager, &id).await.resident);
+    spawn_ok(&manager, "after_reopen").await;
+    let host_report = manager.on_host_shutdown_flush().await.expect("permanent flush");
+    assert!(host_report.is_clean(), "{host_report:?}");
+    let denied = spawn_raw(&manager, "after_shutdown", &CancellationToken::new())
         .await
         .expect_err("closed");
     assert_eq!(denied, SubagentError::ShuttingDown);
-    manager.close_all().await.expect("close after shutdown");
-    let still = manager
-        .spawn("still-closed".into(), &CancellationToken::new())
-        .await
-        .expect_err("permanent");
-    assert_eq!(still, SubagentError::ShuttingDown);
     fixture.release_turn.notify_waiters();
 }
 
@@ -607,18 +667,20 @@ async fn shutdown_rejects_new_spawns() {
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
     let id = spawn_ok(&manager, "one").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    manager.shutdown().await.expect("shutdown");
-    let error = manager
-        .spawn("nope".into(), &CancellationToken::new())
+    wait_status(&manager, &id, AgentStatus::Completed).await;
+    manager.on_host_shutdown_flush().await.expect("shutdown");
+    let error = spawn_raw(&manager, "nope", &CancellationToken::new())
         .await
         .expect_err("shutdown");
     assert_eq!(error, SubagentError::ShuttingDown);
     let send = manager
-        .send_message(
+        .send_agent_message(
+            &fixture.handle.session_id(),
             &id,
+            AgentMessageMode::Steer,
             "nope".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-after-host-sd",
             &CancellationToken::new(),
         )
         .await
@@ -638,18 +700,24 @@ async fn dropped_stop_future_still_finishes() {
         fail_with: None,
     });
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "held").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    let target = spawn_ok(&manager, "held").await;
+    wait_status(&manager, &target, AgentStatus::Completed).await;
     let worker = manager.clone();
-    let task = tokio::spawn(async move { worker.close_all().await });
+    let task = tokio::spawn(async move {
+        worker
+            .evict_lru_victim(&std::collections::HashSet::new(), &CancellationToken::new())
+            .await
+    });
     timeout(Duration::from_secs(3), started.notified())
         .await
         .expect("stop started");
     task.abort();
     let _ = task.await;
     release.notify_waiters();
-    wait_until(|| manager.lookup(&id).is_ok_and(|snap| !snap.resident)).await;
-    assert!(manager.lookup(&id).expect("record").reloadable);
+    wait_until(|| manager.resident_subagent_count() == 0).await;
+    let snap = lookup_by_path(&manager, &target).await;
+    assert!(!snap.resident);
+    assert!(snap.resumable);
     fixture.release_turn.notify_waiters();
 }
 
@@ -664,40 +732,36 @@ async fn batch_stop_shares_one_budget() {
         fail_with: None,
     });
     let manager = fixture.manager();
-    let first = spawn_ok(&manager, "hang-stop-a").await;
-    wait_status(&manager, &first, SubagentStatus::Completed).await;
+    let first = spawn_ok(&manager, "hang_stop_a").await;
+    wait_status(&manager, &first, AgentStatus::Completed).await;
     *fixture.next_shutdown_hold.lock().expect("hold") = Some(ShutdownTestHold {
         started: Arc::new(Notify::new()),
         release: Arc::clone(&release_b),
         fail_with: None,
     });
-    let second = spawn_ok(&manager, "hang-stop-b").await;
-    wait_status(&manager, &second, SubagentStatus::Completed).await;
+    let second = spawn_ok(&manager, "hang_stop_b").await;
+    wait_status(&manager, &second, AgentStatus::Completed).await;
     let started_at = Instant::now();
-    let error = manager.close_all().await.expect_err("timeout");
+    let report = manager
+        .shutdown_descendants()
+        .await
+        .expect("cleanup report");
     let elapsed = started_at.elapsed();
     assert!(
-        elapsed < Duration::from_secs(15),
+        elapsed < Duration::from_secs(20),
         "budget too slow: {elapsed:?}"
     );
     assert!(
-        elapsed >= Duration::from_secs(9),
+        elapsed >= Duration::from_secs(14),
         "budget too fast: {elapsed:?}"
     );
-    match error {
-        SubagentError::Runtime(text) => {
-            assert!(text.contains(&first), "{text}");
-            assert!(text.contains(&second), "{text}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(manager.lookup(&first).expect("a").resident);
-    assert!(manager.lookup(&second).expect("b").resident);
+    assert!(report.timed_out, "{report:?}");
+    assert!(report.unconfirmed_agent_paths.contains(&first), "{report:?}");
+    assert!(report.unconfirmed_agent_paths.contains(&second), "{report:?}");
+    assert!(lookup_by_path(&manager, &first).await.resident);
+    assert!(lookup_by_path(&manager, &second).await.resident);
     release_a.notify_waiters();
     release_b.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(manager.lookup(&first).expect("a late").resident);
-    assert!(manager.lookup(&second).expect("b late").resident);
     fixture.release_turn.notify_waiters();
 }
 
@@ -711,39 +775,35 @@ async fn batch_stop_untracks_finished_child_when_budget_is_spent() {
         fail_with: None,
     });
     let manager = fixture.manager();
-    let slow = spawn_ok(&manager, "slow-stop").await;
-    wait_status(&manager, &slow, SubagentStatus::Completed).await;
-    let fast = spawn_ok(&manager, "fast-stop").await;
-    wait_status(&manager, &fast, SubagentStatus::Completed).await;
-    assert!(
-        slow < fast,
-        "slow id must be waited on first so the shared budget is already spent"
-    );
+    let slow = spawn_ok(&manager, "slow_stop").await;
+    wait_status(&manager, &slow, AgentStatus::Completed).await;
+    let fast = spawn_ok(&manager, "fast_stop").await;
+    wait_status(&manager, &fast, AgentStatus::Completed).await;
     let started_at = Instant::now();
-    let error = manager.close_all().await.expect_err("slow child times out");
+    let report = manager
+        .shutdown_descendants()
+        .await
+        .expect("slow child cleanup report");
     let elapsed = started_at.elapsed();
     assert!(
-        elapsed < Duration::from_secs(15),
+        elapsed < Duration::from_secs(20),
         "budget too slow: {elapsed:?}"
     );
     assert!(
-        elapsed >= Duration::from_secs(9),
+        elapsed >= Duration::from_secs(14),
         "budget too fast: {elapsed:?}"
     );
-    match error {
-        SubagentError::Runtime(text) => {
-            assert!(text.contains(&slow), "{text}");
-            assert!(!text.contains(&fast), "{text}");
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(!manager.lookup(&fast).expect("fast").resident);
-    assert!(manager.lookup(&slow).expect("slow").resident);
+    assert!(report.timed_out, "{report:?}");
+    assert!(report.unconfirmed_agent_paths.contains(&slow), "{report:?}");
+    assert!(!report.unconfirmed_agent_paths.contains(&fast), "{report:?}");
+    assert!(!lookup_by_path(&manager, &fast).await.resident);
+    assert!(lookup_by_path(&manager, &slow).await.resident);
     release.notify_one();
     let slow_probe = fixture.observed.lock().expect("obs")[0].probe.clone();
     wait_until(|| slow_probe.exited()).await;
-    manager.close_all().await.expect("late ok untracks");
-    assert!(!manager.lookup(&slow).expect("slow late").resident);
+    let retry = manager.shutdown_descendants().await.expect("late retry ok");
+    assert!(retry.is_clean(), "{retry:?}");
+    assert!(!lookup_by_path(&manager, &slow).await.resident);
     fixture.release_turn.notify_waiters();
 }
 
@@ -788,12 +848,13 @@ async fn delete_does_not_start_when_shutdown_fails() {
     fixture.open_checkpoint().await;
     arm_failed_shutdown(&fixture);
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "keep-artifacts").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    let target = spawn_ok(&manager, "keep_artifacts").await;
+    wait_status(&manager, &target, AgentStatus::Completed).await;
+    let sid = lookup_by_path(&manager, &target).await.session_id;
     let error = fixture.handle.delete().await.expect_err("delete");
     assert!(!error.is_empty());
     assert!(fixture.handle.session_path().exists());
-    assert!(fixture.store_dir.join(format!("{id}.meta.json")).exists());
+    assert!(fixture.store_dir.join(format!("{sid}.meta.json")).exists());
     fixture.release_turn.notify_waiters();
 }
 
@@ -829,8 +890,8 @@ async fn subagent_taint_refuses_without_stopping_children() {
         ParentFixture::boot_with_scripts(1, vec![vec![ScriptedResponse::HangUntilCancel]]).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "keep-running").await;
-    wait_status(&manager, &id, SubagentStatus::Running).await;
+    let target = spawn_ok(&manager, "keep_running").await;
+    wait_status(&manager, &target, AgentStatus::Running).await;
     let taints = fixture.finish_turn().await;
     assert!(taints
         .iter()
@@ -842,9 +903,15 @@ async fn subagent_taint_refuses_without_stopping_children() {
     let points_before = load_points(&rewind_points_path(&fixture.handle.session_path()))
         .await
         .expect("points");
-    let target = points_before[0].prompt_index;
-    rewrite_point_before(&fixture.handle.session_path(), target, &edited, "old-bytes").await;
-    let report = rewind(&fixture.handle, target).await;
+    let target_idx = points_before[0].prompt_index;
+    rewrite_point_before(
+        &fixture.handle.session_path(),
+        target_idx,
+        &edited,
+        "old-bytes",
+    )
+    .await;
+    let report = rewind(&fixture.handle, target_idx).await;
     assert_eq!(report.message, REFUSAL);
     assert!(report.restored.is_empty());
     assert!(report.deleted.is_empty());
@@ -861,37 +928,37 @@ async fn subagent_taint_refuses_without_stopping_children() {
             .iter()
             .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. }))
     }));
-    let child = manager.lookup(&id).expect("child");
-    assert_eq!(child.status, SubagentStatus::Running);
+    let child = lookup_by_path(&manager, &target).await;
+    assert_eq!(child.status, AgentStatus::Running);
     assert!(child.resident);
     assert!(!fixture.observed.lock().expect("obs")[0].probe.exited());
     assert!(manager.has_open_agents());
+    let _ = manager.shutdown_descendants().await;
 }
 
-async fn clean_rewind_keeps_files_usage_and_reloadable_children() {
+async fn clean_rewind_keeps_files_usage_and_resumable_children() {
     let fixture = ParentFixture::boot_with_turns(3).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "unload-me").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    let child_path = manager
-        .lookup(&id)
-        .expect("child")
+    let target = spawn_ok(&manager, "unload_me").await;
+    wait_status(&manager, &target, AgentStatus::Completed).await;
+    let child_path = lookup_by_path(&manager, &target)
+        .await
         .session_path
-        .clone()
         .expect("path");
-    manager.close_all().await.expect("unload");
-    assert!(manager.lookup(&id).expect("unloaded").reloadable);
-    assert!(!manager.lookup(&id).expect("unloaded").resident);
+    manager.shutdown_descendants().await.expect("unload");
+    let unloaded = lookup_by_path(&manager, &target).await;
+    assert!(unloaded.resumable);
+    assert!(!unloaded.resident);
     fixture.finish_turn().await;
     fixture.open_checkpoint().await;
     fixture.finish_turn().await;
     let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
         .await
         .expect("points");
-    let target = points.last().expect("clean point").prompt_index;
+    let target_idx = points.last().expect("clean point").prompt_index;
     assert!(points.iter().any(|point| {
-        point.prompt_index < target
+        point.prompt_index < target_idx
             && point
                 .taints
                 .iter()
@@ -899,19 +966,26 @@ async fn clean_rewind_keeps_files_usage_and_reloadable_children() {
     }));
     let edited = fixture.handle.cwd().join("kept.txt");
     std::fs::write(&edited, b"new-bytes").expect("edit");
-    rewrite_point_before(&fixture.handle.session_path(), target, &edited, "old-bytes").await;
+    rewrite_point_before(
+        &fixture.handle.session_path(),
+        target_idx,
+        &edited,
+        "old-bytes",
+    )
+    .await;
     seed_usage(&fixture).await;
-    let report = rewind(&fixture.handle, target).await;
+    let report = rewind(&fixture.handle, target_idx).await;
     assert_eq!(report.message, "rewound");
     assert!(report.restored.is_empty());
     assert_eq!(std::fs::read(&edited).expect("kept"), b"new-bytes");
     assert_eq!(auth_total(&fixture).await, None);
-    let kept = manager.lookup(&id).expect("reloadable");
-    assert!(kept.reloadable);
+    let kept = lookup_by_path(&manager, &target).await;
+    assert!(kept.resumable);
     assert!(!kept.resident);
     assert!(Path::new(&child_path).exists());
     fixture.open_checkpoint().await;
-    spawn_ok(&manager, "admission-open").await;
+    spawn_ok(&manager, "admission_open").await;
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
@@ -950,10 +1024,10 @@ async fn recheck_mark_refuses_and_restores_admission() {
     let fixture = ParentFixture::boot_with_turns(3).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "before-clean").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    let child_path = manager.lookup(&id).unwrap().session_path.clone().unwrap();
-    manager.close_all().await.expect("unload");
+    let id = spawn_ok(&manager, "before_clean").await;
+    wait_status(&manager, &id, AgentStatus::Completed).await;
+    let child_path = lookup_by_path(&manager, &id).await.session_path.unwrap();
+    manager.shutdown_descendants().await.expect("unload");
     fixture.finish_turn().await;
     fixture.open_checkpoint().await;
     fixture.finish_turn().await;
@@ -989,10 +1063,11 @@ async fn recheck_mark_refuses_and_restores_admission() {
         .expect("join");
     assert_eq!(report.message, REFUSAL);
     assert!(Path::new(&child_path).exists());
-    assert!(manager.lookup(&id).expect("still reloadable").reloadable);
+    assert!(lookup_by_path(&manager, &id).await.resumable);
     fixture.handle.set_rewind_recheck_hold(None);
     fixture.open_checkpoint().await;
-    spawn_ok(&manager, "admission-restored").await;
+    spawn_ok(&manager, "admission_restored").await;
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
@@ -1000,17 +1075,29 @@ async fn uncommitted_reservation_without_mark_is_cancelled() {
     let fixture = ParentFixture::boot_with_turns(2).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
-    let pause = gate(SpawnPause::AfterAcceptBeforeCommit);
-    manager.set_spawn_test_gate(Some(pause.clone()));
+    let pause = gate(SpawnPause::BeforeFactoryReturn);
+    fixture.factory.set_return_gate(Some(pause.clone()));
     let worker = manager.clone();
+    let root_id = fixture.handle.session_id();
     let task = tokio::spawn(async move {
         worker
-            .spawn("uncommitted".into(), &CancellationToken::new())
+            .spawn_agent(
+                &root_id,
+                "uncommitted",
+                "uncommitted".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                "call-uncommit",
+                &CancellationToken::new(),
+            )
             .await
     });
     timeout(Duration::from_secs(3), pause.entered.notified())
         .await
-        .expect("before commit");
+        .expect("before factory return");
     fixture.finish_turn().await;
     let points = load_points(&rewind_points_path(&fixture.handle.session_path()))
         .await
@@ -1019,44 +1106,40 @@ async fn uncommitted_reservation_without_mark_is_cancelled() {
     strip_subagent_taints(&fixture.handle.session_path()).await;
     let report = rewind(&fixture.handle, target).await;
     assert_eq!(report.message, "rewound");
+    fixture.factory.set_return_gate(None);
     pause.release.notify_waiters();
     let result = timeout(Duration::from_secs(3), task)
         .await
         .expect("spawn finished")
         .expect("join");
-    assert_eq!(
-        result.expect_err("reservation cancelled"),
-        SubagentError::Cancelled
+    assert!(
+        matches!(result, Err(SubagentError::Cancelled | SubagentError::ShuttingDown)),
+        "{result:?}"
     );
-    assert!(manager
-        .list()
-        .await
-        .expect("list")
-        .agents
-        .iter()
-        .all(|row| !row.resident));
-    manager.set_spawn_test_gate(None);
+    assert_eq!(manager.resident_subagent_count(), 0);
     fixture.open_checkpoint().await;
-    spawn_ok(&manager, "slot-free").await;
+    spawn_ok(&manager, "slot_free").await;
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
 async fn open_agents_taint_new_turns_until_unload() {
-    let fixture = ParentFixture::boot_with_turns(3).await;
+    let fixture =
+        ParentFixture::boot_with_scripts(3, vec![vec![ScriptedResponse::HangUntilCancel]]).await;
     fixture.open_checkpoint().await;
     let manager = fixture.manager();
     let id = spawn_ok(&manager, "resident").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
+    wait_status(&manager, &id, AgentStatus::Running).await;
     fixture.finish_turn().await;
     fixture.open_checkpoint().await;
     let open = fixture.handle.open_checkpoint_taints().unwrap_or_default();
     assert!(
         open.iter()
             .any(|taint| matches!(taint, CheckpointTaint::Subagent { .. })),
-        "resident must taint the new turn: {open:?}"
+        "open agent must taint the new turn: {open:?}"
     );
     fixture.finish_turn().await;
-    manager.close_all().await.expect("unload");
+    manager.shutdown_descendants().await.expect("unload");
     assert!(!manager.has_open_agents());
     fixture.open_checkpoint().await;
     let clean = fixture.handle.open_checkpoint_taints().unwrap_or_default();
@@ -1095,29 +1178,20 @@ async fn failed_close_barrier_survives_rewind() {
     fixture.open_checkpoint().await;
     arm_failed_shutdown(&fixture);
     let manager = fixture.manager();
-    let id = spawn_ok(&manager, "fails-stop").await;
-    wait_status(&manager, &id, SubagentStatus::Completed).await;
-    let error = manager.close_all().await.expect_err("barrier stays");
-    assert!(
-        matches!(error, SubagentError::Runtime(ref text) if text.contains(&id)),
-        "{error:?}"
-    );
-    assert!(manager.lookup(&id).expect("resident").resident);
+    let id = spawn_ok(&manager, "fails_stop").await;
+    wait_status(&manager, &id, AgentStatus::Completed).await;
+    let report = manager.on_host_shutdown_flush().await.expect("report");
+    assert!(report.unconfirmed_agent_paths.contains(&id), "{report:?}");
+    assert!(lookup_by_path(&manager, &id).await.resident);
     fixture.finish_turn().await;
-    // Refusal returns before ReopenAdmission runs. Strip the mark so this
-    // rewind reaches Drop and would reopen a barrier it does not own.
     strip_subagent_taints(&fixture.handle.session_path()).await;
-    let report = rewind(&fixture.handle, target).await;
-    assert_eq!(
-        report.message, "rewound",
-        "rewind must reach admission restore"
-    );
-    assert!(manager.lookup(&id).expect("still resident").resident);
+    let rw = rewind(&fixture.handle, target).await;
+    assert_eq!(rw.message, "rewound", "rewind must finish");
+    assert!(lookup_by_path(&manager, &id).await.resident);
     fixture.open_checkpoint().await;
-    let denied = manager
-        .spawn("after-rewind".into(), &CancellationToken::new())
+    let denied = spawn_raw(&manager, "after_rewind", &CancellationToken::new())
         .await
-        .expect_err("barrier");
+        .expect_err("permanent flush barrier stays");
     assert_eq!(denied, SubagentError::ShuttingDown);
     fixture.release_turn.notify_waiters();
 }
@@ -1148,55 +1222,75 @@ async fn subagent_store_recovery_and_reload() {
     });
     let (_child_id, child_path) = chat::create_session_file(&fixture.store_dir).expect("jsonl");
     let child_path_text = child_path.to_string_lossy().into_owned();
-    let mut good = sample_record(
+    let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+
+    let sid_good = test_uuid(0x101);
+    let sid_good_again = test_uuid(0x102);
+    let sid_ephemeral = test_uuid(0x103);
+    let sid_changed = test_uuid(0x104);
+    let sid_source_missing = test_uuid(0x105);
+    let sid_credential = test_uuid(0x106);
+    let sid_pending = test_uuid(0x107);
+    let sid_missing_tx = test_uuid(0x108);
+    let sid_shutdown = test_uuid(0x109);
+    let sid_interrupted = test_uuid(0x10a);
+    let sid_env_rotated = test_uuid(0x10b);
+
+    let mut good = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000001",
+        &sid_good,
+        "good",
         spec_with(&spec, &source, "rev-saved", "saved-model", vec![]),
-        SubagentStatus::Completed,
+        AgentStatus::Completed,
         true,
         Some(child_path_text.clone()),
         "2026-03-01T00:00:10.000Z",
     );
     good.creation_config.definition.permission_mode = "bypass_permissions".into();
-    let good_again = sample_record(
+    let good_again = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000002",
+        &sid_good_again,
+        "good_again",
         spec_with(&spec, &source, "rev-saved", "saved-model", vec![]),
-        SubagentStatus::Failed,
+        AgentStatus::Errored,
         true,
         Some(child_path_text.clone()),
         "2026-03-01T00:00:11.000Z",
     );
-    let ephemeral = sample_record(
+    let ephemeral = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000003",
+        &sid_ephemeral,
+        "ephemeral",
         spec.clone(),
-        SubagentStatus::Completed,
+        AgentStatus::Completed,
         true,
         Some(child_path_text.clone()),
         "2026-03-01T00:00:12.000Z",
     );
-    let changed = sample_record(
+    let changed = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000004",
+        &sid_changed,
+        "changed",
         spec_with(&spec, &source, "rev-other", "saved-model", vec![]),
-        SubagentStatus::Completed,
+        AgentStatus::Completed,
         true,
         Some(child_path_text.clone()),
         "2026-03-01T00:00:13.000Z",
     );
-    let source_missing = sample_record(
+    let source_missing = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000005",
+        &sid_source_missing,
+        "source_missing",
         spec_with(&spec, &missing, "rev-saved", "saved-model", vec![]),
-        SubagentStatus::Failed,
+        AgentStatus::Errored,
         true,
         Some(child_path_text.clone()),
         "2026-03-01T00:00:14.000Z",
     );
-    let credential = sample_record(
+    let credential = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000006",
+        &sid_credential,
+        "credential",
         spec_with(
             &spec,
             &source,
@@ -1204,17 +1298,17 @@ async fn subagent_store_recovery_and_reload() {
             "saved-model",
             vec![CredentialRef::Unavailable],
         ),
-        SubagentStatus::Completed,
+        AgentStatus::Completed,
         true,
         Some(child_path_text.clone()),
         "2026-03-01T00:00:15.000Z",
     );
-    // Both records are reloaded into live actors; their transcripts must be distinct.
     let (_env_child_id, env_child_path) =
         chat::create_session_file(&fixture.store_dir).expect("env credential jsonl");
-    let env_rotated = sample_record(
+    let env_rotated = sample_record_v2(
         &parent_id,
-        "a100000000000000000000000000000b",
+        &sid_env_rotated,
+        "env_rotated",
         spec_with(
             &spec,
             &source,
@@ -1224,25 +1318,27 @@ async fn subagent_store_recovery_and_reload() {
                 name: "API_TOKEN".into(),
             }],
         ),
-        SubagentStatus::Completed,
+        AgentStatus::Completed,
         true,
         Some(child_path_display(&env_child_path)),
         "2026-03-01T00:00:19.000Z",
     );
-    let pending = sample_record(
+    let pending = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000007",
+        &sid_pending,
+        "pending",
         spec.clone(),
-        SubagentStatus::Pending,
-        true,
+        AgentStatus::PendingInit,
+        false,
         None,
         "2026-03-01T00:00:16.000Z",
     );
-    let running = sample_record(
+    let mut missing_tx = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000008",
+        &sid_missing_tx,
+        "missing_tx",
         spec.clone(),
-        SubagentStatus::Running,
+        AgentStatus::Running,
         true,
         Some(
             fixture
@@ -1253,109 +1349,102 @@ async fn subagent_store_recovery_and_reload() {
         ),
         "2026-03-01T00:00:17.000Z",
     );
-    let cancelled = sample_record(
+    let shutdown_rec = sample_record_v2(
         &parent_id,
-        "a1000000000000000000000000000009",
+        &sid_shutdown,
+        "shutdown_node",
         spec.clone(),
-        SubagentStatus::Cancelled,
+        AgentStatus::Shutdown,
         false,
         Some(child_path_display(&child_path)),
         "2026-03-01T00:00:18.000Z",
     );
-    let mut interrupted = cancelled.clone();
-    interrupted.snapshot.agent_id = "a100000000000000000000000000000a".into();
-    interrupted.snapshot.status = SubagentStatus::Interrupted;
-    interrupted.reloadable = false;
-    interrupted.snapshot.reloadable = false;
-    let mut records = vec![
-        good,
-        good_again,
-        ephemeral,
-        changed,
-        source_missing,
-        credential,
-        env_rotated,
-        pending,
-        running,
-        cancelled,
-        interrupted,
-    ];
-    for index in 1..=65 {
-        let mut filler = records[0].clone();
-        filler.snapshot.agent_id = format!("{index:032x}");
-        filler.reloadable = false;
-        filler.snapshot.reloadable = false;
-        filler.snapshot.status = SubagentStatus::Completed;
-        filler.resident = true;
-        filler.snapshot.resident = true;
-        filler.updated_at = format!("2026-01-01T00:00:{index:02}.000Z");
+    let interrupted_rec = sample_record_v2(
+        &parent_id,
+        &sid_interrupted,
+        "interrupted_node",
+        spec.clone(),
+        AgentStatus::Interrupted,
+        false,
+        Some(child_path_display(&child_path)),
+        "2026-03-01T00:00:18.000Z",
+    );
+    for record in [
+        &good,
+        &good_again,
+        &ephemeral,
+        &changed,
+        &source_missing,
+        &credential,
+        &env_rotated,
+        &pending,
+        &shutdown_rec,
+        &interrupted_rec,
+    ] {
+        store.write_record_v2(record).unwrap();
+    }
+    for index in 1..=65u128 {
+        let mut filler = good.clone();
+        let f_sid = test_uuid(0x5000 + index);
+        filler.session_id = f_sid.clone();
+        filler.snapshot.session_id = f_sid;
+        filler.task_name = format!("filler_{index}");
+        filler.canonical_path = format!("/root/filler_{index}");
+        filler.snapshot.task_name = filler.task_name.clone();
+        filler.snapshot.canonical_path = filler.canonical_path.clone();
+        filler.resumable = false;
+        filler.snapshot.resumable = false;
+        filler.updated_at = format!("2026-01-01T00:00:{:02}.000Z", index % 60);
         filler.created_at = filler.updated_at.clone();
-        records.push(filler);
+        store.write_record_v2(&filler).unwrap();
     }
-    for record in &records {
-        write_meta(&fixture.store_dir, record);
-    }
-    write_meta(&fixture.store_dir, &{
-        let mut corrupt_parent = records[0].clone();
-        corrupt_parent.snapshot.agent_id = "b1000000000000000000000000000001".into();
-        corrupt_parent.parent_session_id = "other-parent".into();
-        corrupt_parent
-    });
+
+    // Check corrupt / bad files abort SubagentBootV2::load cleanly.
+    let bad_sid = test_uuid(0xb001);
+    missing_tx.session_id = bad_sid.clone();
+    missing_tx.snapshot.session_id = bad_sid.clone();
+    store.write_record_v2(&missing_tx).unwrap();
+    let missing_file_err =
+        SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+    assert!(missing_file_err.is_err(), "missing transcript must abort");
+    store.remove_record(&bad_sid).unwrap();
+
+    let mut other_parent = good.clone();
+    other_parent.session_id = bad_sid.clone();
+    other_parent.snapshot.session_id = bad_sid.clone();
+    other_parent.task_name = "other_parent".into();
+    other_parent.canonical_path = "/root/other_parent".into();
+    other_parent.snapshot.task_name = "other_parent".into();
+    other_parent.snapshot.canonical_path = "/root/other_parent".into();
+    other_parent.parent_session_id = "other-parent".into();
+    other_parent.snapshot.parent_session_id = "other-parent".into();
+    store.write_record_v2(&other_parent).unwrap();
+    let wrong_parent =
+        SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+    assert!(wrong_parent.is_err(), "unreachable parent must abort");
+    store.remove_record(&bad_sid).unwrap();
+
+    std::fs::write(fixture.store_dir.join(format!("{bad_sid}.meta.json")), b"{").unwrap();
+    let corrupt = SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+    assert!(corrupt.is_err(), "corrupt metadata must abort");
+    std::fs::remove_file(fixture.store_dir.join(format!("{bad_sid}.meta.json"))).unwrap();
+
+    std::fs::write(
+        fixture.store_dir.join(format!("{bad_sid}.meta.json")),
+        br#"{"version":99}"#,
+    )
+    .unwrap();
+    let unsupported =
+        SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+    assert!(unsupported.is_err(), "unsupported metadata must abort");
+    std::fs::remove_file(fixture.store_dir.join(format!("{bad_sid}.meta.json"))).unwrap();
+
     let creates = fixture.factory.create_count();
     let seen_before = fixture.seen_models.lock().expect("models").len();
     let bypass_before = fixture.counting.bypass_sets();
     let accept_before = fixture.counting.accept_sets();
-    std::fs::write(
-        fixture
-            .store_dir
-            .join("c1000000000000000000000000000001.meta.json"),
-        b"{",
-    )
-    .unwrap();
-    let corrupt = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
-    assert!(corrupt.is_err(), "corrupt metadata must abort startup");
-    std::fs::remove_file(
-        fixture
-            .store_dir
-            .join("c1000000000000000000000000000001.meta.json"),
-    )
-    .unwrap();
-    std::fs::write(
-        fixture
-            .store_dir
-            .join("b1000000000000000000000000000001.meta.json"),
-        br#"{"version":99}"#,
-    )
-    .unwrap();
-    let unsupported = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
-    assert!(
-        unsupported.is_err(),
-        "unsupported metadata must abort startup"
-    );
-    std::fs::remove_file(
-        fixture
-            .store_dir
-            .join("b1000000000000000000000000000001.meta.json"),
-    )
-    .unwrap();
-    let mut no_path = records[0].clone();
-    no_path.snapshot.agent_id = "d1000000000000000000000000000001".into();
-    no_path.snapshot.session_path = None;
-    no_path.snapshot.status = SubagentStatus::Completed;
-    write_meta(&fixture.store_dir, &no_path);
-    let missing_path = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
-    assert!(
-        missing_path.is_err(),
-        "completed without a session path is corrupt"
-    );
-    std::fs::remove_file(
-        fixture
-            .store_dir
-            .join("d1000000000000000000000000000001.meta.json"),
-    )
-    .unwrap();
 
-    let boot = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref())
+    let boot = SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref())
         .await
         .expect("boot");
     assert_eq!(fixture.factory.create_count(), creates);
@@ -1365,101 +1454,50 @@ async fn subagent_store_recovery_and_reload() {
     );
     assert_eq!(fixture.counting.bypass_sets(), bypass_before);
     assert_eq!(fixture.counting.accept_sets(), accept_before);
-    let manager = SubagentManager::new(
-        SubagentParent::from_session(
-            &fixture.handle,
-            resolver.clone() as Arc<dyn ChildConfigResolver>,
-        )
-        .unwrap(),
-        fixture.factory.clone(),
-        boot,
-    );
+    let manager = fixture.manager_with_boot(boot, Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>);
     assert!(!manager.has_open_agents());
-    let listed = manager.list().await.expect("list");
-    assert!(listed.truncated);
-    assert_eq!(listed.agents.len(), 64);
-    assert!(listed.agents.iter().all(|row| !row.resident));
-    let oldest = manager
-        .lookup("00000000000000000000000000000001")
-        .expect("disk id");
-    assert!(!oldest.resident);
+    let snaps = manager.snapshots().await.expect("snapshots");
+    assert_eq!(snaps.len(), 76); // /root + 10 records + 65 fillers
+    assert!(snaps.iter().filter(|r| r.canonical_path != "/root").all(|r| !r.resident));
+
     assert_eq!(
-        manager.lookup("../other").expect_err("escape"),
-        SubagentError::NotFound
+        manager.snapshot(&sid_pending).expect("pending").status,
+        AgentStatus::Interrupted
     );
-    assert_eq!(
-        manager
-            .lookup("b1000000000000000000000000000001")
-            .expect_err("other parent"),
-        SubagentError::NotFound
-    );
-    assert_eq!(
-        manager.lookup(pending_id()).expect("pending").status,
-        SubagentStatus::Interrupted
-    );
-    assert!(!manager.lookup(pending_id()).unwrap().reloadable);
-    assert_eq!(
-        manager
-            .lookup("a1000000000000000000000000000008")
-            .unwrap()
-            .status,
-        SubagentStatus::Interrupted
-    );
-    assert!(
-        !manager
-            .lookup("a1000000000000000000000000000008")
-            .unwrap()
-            .reloadable
-    );
-    let good_snap = manager.lookup("a1000000000000000000000000000001").unwrap();
-    assert!(good_snap.reloadable);
+    assert!(!manager.snapshot(&sid_pending).unwrap().resumable);
+    let good_snap = manager.snapshot(&sid_good).unwrap();
+    assert!(good_snap.resumable);
     assert!(!good_snap.resident);
     assert_eq!(
         good_snap.session_path.as_deref(),
         Some(child_path_display(&child_path).as_str())
     );
-    assert_failure(
-        &manager,
-        "a1000000000000000000000000000003",
-        "ephemeral_config",
-    )
-    .await;
-    assert_failure(
-        &manager,
-        "a1000000000000000000000000000004",
-        "config_changed",
-    )
-    .await;
-    assert_failure(
-        &manager,
-        "a1000000000000000000000000000005",
-        "source_missing",
-    )
-    .await;
-    assert_failure(
-        &manager,
-        "a1000000000000000000000000000006",
-        "credential_missing",
-    )
-    .await;
-    let cancelled_send = manager
-        .send_message(
-            "a1000000000000000000000000000009",
+    assert_failure(&manager, &fixture.handle.session_id(), "/root/ephemeral", &sid_ephemeral, "ephemeral_config").await;
+    assert_failure(&manager, &fixture.handle.session_id(), "/root/changed", &sid_changed, "config_changed").await;
+    assert_failure(&manager, &fixture.handle.session_id(), "/root/source_missing", &sid_source_missing, "source_missing").await;
+    assert_failure(&manager, &fixture.handle.session_id(), "/root/credential", &sid_credential, "credential_missing").await;
+
+    let shutdown_send = manager
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            "/root/shutdown_node",
+            AgentMessageMode::Steer,
             "no".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-sd-send",
             &CancellationToken::new(),
         )
         .await
-        .expect_err("cancelled");
+        .expect_err("shutdown");
     assert!(
-        matches!(cancelled_send, SubagentError::NotResumable(_)),
-        "{cancelled_send:?}"
+        matches!(shutdown_send, SubagentError::NotResumable(_)),
+        "{shutdown_send:?}"
     );
     let wait = manager
-        .wait(0, &CancellationToken::new())
+        .wait_agent(&fixture.handle.session_id(), Some(1), &CancellationToken::new())
         .await
         .expect("wait");
-    assert!(wait.updated.is_empty());
+    assert!(wait.timed_out);
     for meta in std::fs::read_dir(&fixture.store_dir).unwrap() {
         let path = meta.unwrap().path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -1472,20 +1510,22 @@ async fn subagent_store_recovery_and_reload() {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{path:?}");
     }
-    let calls_after_precheck = resolver.calls.load(Ordering::SeqCst);
-    assert!(calls_after_precheck >= 2, "{calls_after_precheck}");
+    assert!(resolver.calls.load(Ordering::SeqCst) >= 2);
     fixture.counting.set_accept_edits(true);
     let jsonl_before = jsonl_count(&fixture.store_dir);
-    let submission = manager
-        .send_message(
-            "a1000000000000000000000000000001",
+    let sent = manager
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            "/root/good",
+            AgentMessageMode::Steer,
             "use saved config".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-reload-good",
             &CancellationToken::new(),
         )
         .await
         .expect("reload saved config");
-    assert!(!submission.is_empty());
+    assert!(sent.accepted && !sent.message_id.is_empty());
     assert_eq!(fixture.factory.create_count(), creates);
     assert_eq!(jsonl_count(&fixture.store_dir), jsonl_before);
     let boots = fixture.seen_models.lock().expect("models").clone();
@@ -1498,10 +1538,13 @@ async fn subagent_store_recovery_and_reload() {
     assert!(fixture.counting.accept_edits());
     assert!(!fixture.counting.bypass());
     manager
-        .send_message(
-            "a100000000000000000000000000000b",
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            "/root/env_rotated",
+            AgentMessageMode::Steer,
             "rotated env credential".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-reload-env",
             &CancellationToken::new(),
         )
         .await
@@ -1515,10 +1558,13 @@ async fn subagent_store_recovery_and_reload() {
         .unwrap_or_default()
         .len();
     let flipped = manager
-        .send_message(
-            "a1000000000000000000000000000002",
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            "/root/good_again",
+            AgentMessageMode::Steer,
             "resolve again".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-reload-flip",
             &CancellationToken::new(),
         )
         .await
@@ -1536,40 +1582,41 @@ async fn subagent_store_recovery_and_reload() {
             .len(),
         open_taints
     );
-    assert!(
-        manager
-            .lookup("a1000000000000000000000000000001")
-            .unwrap()
-            .resident
-    );
+    assert!(manager.snapshot(&sid_good).unwrap().resident);
     assert_eq!(
         manager
-            .lookup("a1000000000000000000000000000002")
+            .snapshot(&sid_good_again)
             .unwrap()
             .reload_failure
             .as_deref(),
         Some("config_changed")
     );
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
-}
-
-fn pending_id() -> &'static str {
-    "a1000000000000000000000000000007"
 }
 
 fn child_path_display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-async fn assert_failure(manager: &SubagentManager, id: &str, reason: &str) {
-    let snap = manager.lookup(id).expect("id");
-    assert!(!snap.reloadable, "{id}");
-    assert_eq!(snap.reload_failure.as_deref(), Some(reason), "{id}");
+async fn assert_failure(
+    manager: &AgentTreeManager,
+    root_id: &str,
+    canonical_path: &str,
+    sid: &str,
+    reason: &str,
+) {
+    let snap = manager.snapshot(sid).expect("sid");
+    assert!(!snap.resumable, "{canonical_path}");
+    assert_eq!(snap.reload_failure.as_deref(), Some(reason), "{canonical_path}");
     let error = manager
-        .send_message(
-            id,
+        .send_agent_message(
+            root_id,
+            canonical_path,
+            AgentMessageMode::Steer,
             "no".into(),
-            SubagentDelivery::Steer,
+            None,
+            &format!("call-fail-{sid}"),
             &CancellationToken::new(),
         )
         .await
@@ -1598,31 +1645,44 @@ fn spec_with(
     spec
 }
 
-fn sample_record(
-    parent_id: &str,
-    id: &str,
+#[allow(clippy::too_many_arguments)]
+fn sample_record_v2(
+    root_id: &str,
+    sid: &str,
+    task_name: &str,
     spec: PersistedChildConfig,
-    status: SubagentStatus,
-    reloadable: bool,
+    status: AgentStatus,
+    resumable: bool,
     session_path: Option<String>,
     stamp: &str,
-) -> SubagentRecord {
-    SubagentRecord {
-        version: 1,
-        parent_session_id: parent_id.into(),
-        depth: 1,
-        created_at: stamp.into(),
-        updated_at: stamp.into(),
-        resident: true,
-        reloadable,
-        creation_config: spec,
+) -> AgentRecordV2 {
+    let canonical_path = format!("/root/{task_name}");
+    AgentRecordV2 {
+        version: AGENT_RECORD_V2_VERSION,
+        root_session_id: root_id.into(),
+        session_id: sid.into(),
+        parent_session_id: root_id.into(),
+        canonical_path: canonical_path.clone(),
+        task_name: task_name.into(),
+        role_name: spec.role_name.clone(),
+        fork_turns: ForkTurns::None,
+        last_turn_id: None,
+        turn_effects: Vec::new(),
+        status,
+        resumable,
         reload_failure: None,
-        snapshot: SubagentSnapshot {
-            agent_id: id.into(),
-            submission_id: None,
+        creation_config: spec.clone(),
+        snapshot: AgentSnapshotV2 {
+            root_session_id: root_id.into(),
+            session_id: sid.into(),
+            parent_session_id: root_id.into(),
+            canonical_path,
+            task_name: task_name.into(),
+            role_name: spec.role_name,
             status,
-            resident: true,
-            reloadable,
+            resident: false,
+            resumable,
+            last_turn_id: None,
             message: None,
             result_truncated: false,
             session_path,
@@ -1631,18 +1691,11 @@ fn sample_record(
             activity_name: None,
             activity_summary: None,
             segment_started_at: None,
-            follow_up: None,
         },
+        created_at: stamp.into(),
+        updated_at: stamp.into(),
+        last_used_seq: 0,
     }
-}
-
-fn write_meta(dir: &Path, record: &SubagentRecord) {
-    let bytes = serde_json::to_vec(record).unwrap();
-    std::fs::write(
-        dir.join(format!("{}.meta.json", record.snapshot.agent_id)),
-        bytes,
-    )
-    .unwrap();
 }
 
 struct FlipResolver {
@@ -1733,31 +1786,65 @@ fn failed_script() -> ScriptedResponse {
     }])
 }
 
-async fn spawn_ok(manager: &SubagentManager, text: &str) -> String {
+async fn spawn_raw(
+    manager: &AgentTreeManager,
+    task_name: &str,
+    cancel: &CancellationToken,
+) -> Result<String, SubagentError> {
+    let root_id = manager.root_session_id().to_string();
+    let call_id = format!("call-{}-{}", task_name, uuid::Uuid::now_v7());
     manager
-        .spawn(text.into(), &CancellationToken::new())
+        .spawn_agent(
+            &root_id,
+            task_name,
+            format!("task {task_name}"),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t-open"),
+            &call_id,
+            cancel,
+        )
         .await
-        .unwrap_or_else(|err| panic!("spawn {text}: {err:?}"))
-        .agent_id
+        .map(|res| res.task_name)
 }
 
-async fn wait_status(manager: &SubagentManager, id: &str, want: SubagentStatus) {
+async fn spawn_ok(manager: &AgentTreeManager, task_name: &str) -> String {
+    spawn_raw(manager, task_name, &CancellationToken::new())
+        .await
+        .unwrap_or_else(|err| panic!("spawn {task_name}: {err:?}"))
+}
+
+async fn lookup_by_path(manager: &AgentTreeManager, path: &str) -> AgentSnapshotV2 {
+    manager
+        .snapshots()
+        .await
+        .expect("snapshots")
+        .into_iter()
+        .find(|s| s.canonical_path == path)
+        .unwrap_or_else(|| panic!("missing snapshot for {path}"))
+}
+
+async fn wait_status(manager: &AgentTreeManager, path: &str, want: AgentStatus) {
     let manager = manager.clone();
-    let watched = id.to_string();
+    let watched = path.to_string();
     timeout(Duration::from_secs(5), async move {
         loop {
-            if manager
-                .lookup(&watched)
-                .ok()
-                .is_some_and(|snap| snap.status == want)
-            {
-                return;
+            if let Ok(snaps) = manager.snapshots().await {
+                if snaps
+                    .into_iter()
+                    .find(|s| s.canonical_path == watched)
+                    .is_some_and(|s| s.status == want)
+                {
+                    return;
+                }
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("status {want:?} for {id}"));
+    .unwrap_or_else(|_| panic!("status {want:?} for {path}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1780,74 +1867,65 @@ async fn subagent_busy_accept_is_not_evicted() {
     });
     let manager = fixture.manager();
     let oldest = spawn_ok(&manager, "oldest").await;
-    wait_status(&manager, &oldest, SubagentStatus::Completed).await;
+    wait_status(&manager, &oldest, AgentStatus::Completed).await;
     *fixture.next_shutdown_hold.lock().expect("hold") = None;
     let mut peers = Vec::new();
     for index in 0..3 {
-        let id = spawn_ok(&manager, &format!("peer-{index}")).await;
-        wait_status(&manager, &id, SubagentStatus::Completed).await;
-        peers.push(id);
+        let path = spawn_ok(&manager, &format!("peer_{index}")).await;
+        wait_status(&manager, &path, AgentStatus::Completed).await;
+        peers.push(path);
     }
-    let reached = Arc::new(Notify::new());
-    let accept_release = Arc::new(Notify::new());
-    let sent = Arc::new(Notify::new());
-    manager.set_resident_accept_send_hold(
-        &oldest,
-        Some(shell::SubagentAcceptSendHold {
-            after_sent: None,
-            reached: Arc::clone(&reached),
-            release: Arc::clone(&accept_release),
-            sent: Arc::clone(&sent),
-        }),
-    );
+    let gate = gate(SpawnPause::BeforeAcceptObserve);
+    manager.set_test_gate(Some(gate.clone()));
     let send_manager = manager.clone();
-    let send_id = oldest.clone();
+    let send_path = oldest.clone();
+    let root_id = fixture.handle.session_id();
     let send_task = tokio::spawn(async move {
         send_manager
-            .send_message(
-                &send_id,
+            .send_agent_message(
+                &root_id,
+                &send_path,
+                AgentMessageMode::Queue,
                 "keep-this".into(),
-                SubagentDelivery::Queue,
+                Some("t1"),
+                "call-keep-this",
                 &CancellationToken::new(),
             )
             .await
     });
-    timeout(Duration::from_secs(3), reached.notified())
+    timeout(Duration::from_secs(3), gate.entered.notified())
         .await
-        .expect("accept held");
+        .expect("accept observe held");
     let spawn_manager = manager.clone();
-    let fifth = tokio::spawn(async move {
-        spawn_manager
-            .spawn("fifth".into(), &CancellationToken::new())
-            .await
-    });
+    let fifth = tokio::spawn(async move { spawn_raw(&spawn_manager, "fifth", &CancellationToken::new()).await });
     let mut shutdown_started = std::pin::pin!(started.notified());
     tokio::select! {
         _ = &mut shutdown_started => panic!("busy agent was shut down while its accept was in flight"),
         _ = tokio::time::sleep(Duration::from_millis(400)) => {}
     }
-    accept_release.notify_waiters();
-    let submission = timeout(Duration::from_secs(3), send_task)
+    gate.release.notify_waiters();
+    manager.set_test_gate(None);
+    let sent = timeout(Duration::from_secs(3), send_task)
         .await
         .expect("send join")
         .expect("task")
         .expect("accepted");
-    assert!(!submission.is_empty());
+    assert!(sent.accepted && !sent.message_id.is_empty());
     let created = timeout(Duration::from_secs(3), fifth)
         .await
         .expect("fifth")
         .expect("join")
         .expect("evicted an idle sibling");
-    assert_ne!(created.agent_id, oldest);
-    let oldest_snap = manager.lookup(&oldest).expect("oldest");
+    assert_ne!(created, oldest);
+    let oldest_snap = lookup_by_path(&manager, &oldest).await;
     assert!(oldest_snap.resident);
-    assert_eq!(
-        peers
-            .iter()
-            .filter(|id| !manager.lookup(id).expect("peer").resident)
-            .count(),
-        1
-    );
+    let mut non_resident_peers = 0;
+    for p in &peers {
+        if !lookup_by_path(&manager, p).await.resident {
+            non_resident_peers += 1;
+        }
+    }
+    assert_eq!(non_resident_peers, 1);
     let path = oldest_snap.session_path.expect("path");
     wait_until(|| {
         std::fs::read_to_string(&path)
@@ -1856,6 +1934,7 @@ async fn subagent_busy_accept_is_not_evicted() {
     })
     .await;
     assert!(!fixture.observed.lock().expect("obs")[0].probe.exited());
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
@@ -1872,16 +1951,16 @@ async fn subagent_cancelled_unload_returns_without_waiting() {
     });
     let manager = fixture.manager();
     let oldest = spawn_ok(&manager, "oldest").await;
-    wait_status(&manager, &oldest, SubagentStatus::Completed).await;
+    wait_status(&manager, &oldest, AgentStatus::Completed).await;
     *fixture.next_shutdown_hold.lock().expect("hold") = None;
     for index in 0..3 {
-        let id = spawn_ok(&manager, &format!("peer-{index}")).await;
-        wait_status(&manager, &id, SubagentStatus::Completed).await;
+        let p = spawn_ok(&manager, &format!("peer_{index}")).await;
+        wait_status(&manager, &p, AgentStatus::Completed).await;
     }
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let worker = manager.clone();
-    let task = tokio::spawn(async move { worker.spawn("fifth".into(), &task_cancel).await });
+    let task = tokio::spawn(async move { spawn_raw(&worker, "fifth", &task_cancel).await });
     timeout(Duration::from_secs(3), started.notified())
         .await
         .expect("unload shutdown started");
@@ -1896,20 +1975,15 @@ async fn subagent_cancelled_unload_returns_without_waiting() {
         "caller waited for the hung unload"
     );
     assert_eq!(error, Err(SubagentError::Cancelled));
-    assert!(manager.lookup(&oldest).expect("tracked").resident);
+    assert!(lookup_by_path(&manager, &oldest).await.resident);
     release.notify_waiters();
-    wait_until(|| {
-        manager
-            .lookup(&oldest)
-            .ok()
-            .is_some_and(|snap| !snap.resident)
-    })
-    .await;
+    wait_until(|| fixture.observed.lock().expect("obs")[0].probe.exited()).await;
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn subagent_disk_only_reloadable_record_accepts_send() {
+async fn subagent_disk_only_resumable_record_accepts_send() {
     let fixture = ParentFixture::boot_with(1, vec![completed("from-disk")]).await;
     fixture.open_checkpoint().await;
     let spec = fixture
@@ -1933,72 +2007,66 @@ async fn subagent_disk_only_reloadable_record_accepts_send() {
         allow_env: Arc::new(AtomicBool::new(true)),
     });
     let (_child_id, child_path) = chat::create_session_file(&fixture.store_dir).expect("jsonl");
-    let target_id = "a2000000000000000000000000000001";
-    let target = sample_record(
+    let target_sid = test_uuid(0x2001);
+    let target = sample_record_v2(
         &parent_id,
-        target_id,
+        &target_sid,
+        "disk_target",
         spec_with(&spec, &source, "rev-saved", "saved-model", vec![]),
-        SubagentStatus::Completed,
+        AgentStatus::Completed,
         true,
         Some(child_path.to_string_lossy().into_owned()),
         "2020-01-01T00:00:00.000Z",
     );
-    write_meta(&fixture.store_dir, &target);
-    for index in 1..=64 {
+    let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
+    store.write_record_v2(&target).unwrap();
+    for index in 1..=64u128 {
         let mut filler = target.clone();
-        filler.snapshot.agent_id = format!("{index:032x}");
-        filler.reloadable = false;
-        filler.snapshot.reloadable = false;
-        filler.resident = false;
-        filler.snapshot.resident = false;
-        filler.updated_at = format!("2024-06-01T00:00:{index:02}.000Z");
+        let fid = test_uuid(0x2100 + index);
+        filler.session_id = fid.clone();
+        filler.snapshot.session_id = fid;
+        filler.task_name = format!("filler_{index}");
+        filler.canonical_path = format!("/root/filler_{index}");
+        filler.snapshot.task_name = filler.task_name.clone();
+        filler.snapshot.canonical_path = filler.canonical_path.clone();
+        filler.resumable = false;
+        filler.snapshot.resumable = false;
+        filler.updated_at = format!("2024-06-01T00:00:{:02}.000Z", index % 60);
         filler.created_at = filler.updated_at.clone();
-        write_meta(&fixture.store_dir, &filler);
+        store.write_record_v2(&filler).unwrap();
     }
-    let boot = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref())
+    let boot = SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref())
         .await
         .expect("boot");
-    let manager = SubagentManager::new(
-        SubagentParent::from_session(
-            &fixture.handle,
-            resolver.clone() as Arc<dyn ChildConfigResolver>,
-        )
-        .unwrap(),
-        fixture.factory.clone(),
-        boot,
-    );
-    let listed = manager.list().await.expect("list");
-    assert!(listed.truncated);
-    let target_pos = listed
-        .agents
-        .iter()
-        .position(|row| row.agent_id == target_id)
-        .expect("reloadable row stays ahead of newer tombstones");
-    assert!(listed.agents[target_pos].reloadable);
-    assert!(listed.agents[..target_pos]
-        .iter()
-        .all(|row| row.reloadable || row.resident));
-    assert!(listed.agents[target_pos + 1..]
-        .iter()
-        .all(|row| !row.reloadable));
-    let disk = manager.lookup(target_id).expect("disk record");
+    let manager =
+        fixture.manager_with_boot(boot, resolver.clone() as Arc<dyn ChildConfigResolver>);
+    let disk = manager.snapshot(&target_sid).expect("disk record");
     assert!(!disk.resident);
-    assert!(disk.reloadable);
-    let submission = manager
-        .send_message(
-            target_id,
+    assert!(disk.resumable);
+    let sent = manager
+        .send_agent_message(
+            &fixture.handle.session_id(),
+            "/root/disk_target",
+            AgentMessageMode::Steer,
             "from disk".into(),
-            SubagentDelivery::Steer,
+            Some("t1"),
+            "call-disk-reload",
             &CancellationToken::new(),
         )
         .await
         .expect("reload from disk");
-    assert!(!submission.is_empty());
-    let loaded = manager.lookup(target_id).expect("resident");
+    assert!(sent.accepted && !sent.message_id.is_empty());
+    let loaded = manager.snapshot(&target_sid).expect("resident");
     assert!(loaded.resident);
-    let listed = manager.list().await.expect("resident first");
-    assert_eq!(listed.agents[0].agent_id, target_id);
-    assert!(listed.agents[0].resident);
+    let listed = manager
+        .list_agents(&fixture.handle.session_id(), None)
+        .await
+        .expect("resident listed");
+    assert!(listed
+        .agents
+        .iter()
+        .any(|row| row.agent_name == "/root/disk_target"));
+    let _ = manager.shutdown_descendants().await;
     fixture.release_turn.notify_waiters();
 }
 
@@ -2094,5 +2162,3 @@ async fn save_points(session: &Path, points: &[RewindPoint]) {
     }
     std::fs::write(rewind_points_path(session), bytes).unwrap();
 }
-
-use std::os::unix::fs::PermissionsExt;

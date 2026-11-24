@@ -7,8 +7,8 @@ use clap::Parser;
 use protocol::{ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    sampler_config_from_route, AgentHost, ConfigSourceRef, CredentialRef, PersistedChildConfig,
-    ReloadConfigError, RewindTestHold, SessionCommand, SubagentRecord,
+    sampler_config_from_route, AgentHost, AgentRecordV2, ConfigSourceRef, CredentialRef,
+    PersistedChildConfig, ReloadConfigError, RewindTestHold, SessionCommand,
 };
 use tokio::sync::Notify;
 use tokio::time::timeout;
@@ -120,17 +120,33 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     let parent_turn = handle.submit_prompt("create old child".into()).unwrap();
     parent_turn.accepted.await.unwrap().unwrap();
     let old_child = handle
-        .subagent_control()
+        .agent_control()
         .unwrap()
-        .spawn("old configuration".into(), &CancellationToken::new())
+        .spawn_agent(
+            "old_child",
+            "old configuration".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-old-child",
+            &CancellationToken::new(),
+        )
         .await
         .unwrap();
+    let old_snap = handle
+        .agent_snapshots()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.canonical_path == old_child.task_name)
+        .expect("old child snapshot");
     let store = shell::SubagentStore::open(handle.session_path()).unwrap();
     let old_meta = store
         .directory()
-        .join(format!("{}.meta.json", old_child.agent_id));
-    let before: SubagentRecord =
-        serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
+        .join(format!("{}.meta.json", old_snap.session_id));
+    let before: AgentRecordV2 = serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
     wait_cancel_ack(&handle).await;
     parent_turn.completion.await.unwrap();
 
@@ -194,7 +210,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     let saved: PersistedChildConfig =
         serde_json::from_slice(&std::fs::read(disk_path).unwrap()).unwrap();
     let restored = resolver.resolve(&saved).await;
-    let after: SubagentRecord = serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
+    let after: AgentRecordV2 = serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
     assert_eq!(after.creation_config, before.creation_config);
     timeout(Duration::from_secs(5), handle.shutdown())
         .await

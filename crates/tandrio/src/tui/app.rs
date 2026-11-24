@@ -269,7 +269,7 @@ pub struct TuiView {
     queued: Vec<QueuedPromptView>,
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
-    subagents: Vec<tools::SubagentSnapshot>,
+    subagents: Vec<tools::AgentSnapshotV2>,
     changes: tools::SessionChangesSnapshot,
     bound_changes_session: String,
     changes_generation: u64,
@@ -349,7 +349,7 @@ pub struct TuiView {
     /// snapshot before that is the pre-commit row, not an unload.
     subagent_seen_resident: HashSet<String>,
     subagent_view: Option<subagent_transcript::SubagentTranscriptView>,
-    subagent_reader: Option<Arc<dyn tools::SubagentControl>>,
+    subagent_reader: Option<Arc<dyn tools::AgentControl>>,
     modal_pointer_capture: bool,
     pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
     #[cfg(test)]

@@ -318,42 +318,7 @@ pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, _now: Naiv
     parts.join("\n\n")
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum DelegationPromptMode {
-    #[default]
-    Disabled,
-    Root,
-    Child,
-}
-
-const SUBAGENT_COORDINATION: &str = include_str!("../templates/subagent-coordination.md");
-const SUBAGENT_WORKER: &str = include_str!("../templates/subagent-worker.md");
 const MULTIAGENT_V2_TEMPLATE: &str = include_str!("../templates/multiagent-v2.md");
-
-/// Public prompt and project rules stay as [`render_system_prompt`]. Delegation
-/// copy is appended only for an enabled root or a child.
-pub fn render_delegation_prompt(
-    cwd: &Path,
-    definition: &AgentDefinition,
-    now: NaiveDate,
-    mode: DelegationPromptMode,
-) -> String {
-    let mut prompt = render_system_prompt(cwd, definition, now);
-    let extra = match mode {
-        DelegationPromptMode::Disabled => "",
-        DelegationPromptMode::Root => SUBAGENT_COORDINATION,
-        DelegationPromptMode::Child => SUBAGENT_WORKER,
-    };
-    let extra = extra.trim();
-    if extra.is_empty() {
-        return prompt;
-    }
-    if !prompt.is_empty() {
-        prompt.push_str("\n\n");
-    }
-    prompt.push_str(extra);
-    prompt
-}
 
 fn render_capabilities_section(caps: &AgentCapabilities) -> String {
     let mut lines = vec![

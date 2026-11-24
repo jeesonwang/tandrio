@@ -18,7 +18,7 @@ use agent::AgentDefinition;
 use chat::rewind::{load_points, rewind_points_path, CheckpointTaint};
 use chat::ChatStateHandle;
 use protocol::{
-    normalize_subagent_notices, ApiBackend, BackgroundTaskNoticeEntry, BackgroundTaskNoticeItem,
+    normalize_notices, ApiBackend, BackgroundTaskNoticeEntry, BackgroundTaskNoticeItem,
     BackgroundTaskNoticeStatus, ConversationItem, ConversationResponse, ProviderScope, ToolCall,
 };
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
@@ -1023,7 +1023,7 @@ fn item5_parallel_tool_group_ordering_normalizes_notices_after_group() {
         ConversationItem::tool_result("c2", "ok"),
     ];
 
-    let normalized = normalize_subagent_notices(&items).expect("normalize succeeds");
+    let normalized = normalize_notices(&items).expect("normalize succeeds");
     assert_eq!(normalized.len(), 4);
     assert!(matches!(&normalized[0], ConversationItem::Assistant(_)));
     assert!(matches!(&normalized[1], ConversationItem::ToolResult(tr) if tr.tool_call_id == "c1"));

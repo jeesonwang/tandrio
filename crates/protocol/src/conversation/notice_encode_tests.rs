@@ -6,7 +6,7 @@ use super::{
     turn_aborted_fragment, AgentMessageItem, AgentMessageKind, AgentTurnStatus,
     BackgroundTaskNoticeEntry, BackgroundTaskNoticeItem, BackgroundTaskNoticeStatus,
     ConversationItem, ConversationRequest, ProviderRawItem, ProviderScope, ProviderStateError,
-    ReasoningItem, SubagentNoticeItem, SubagentNoticeStatus, ToolCall, TurnAbortedItem,
+    ReasoningItem, ToolCall, TurnAbortedItem,
 };
 use crate::ApiBackend;
 use serde_json::Value;
@@ -28,13 +28,37 @@ fn call(id: &str) -> ToolCall {
 }
 
 fn notice(seq: u64, message: &str) -> ConversationItem {
-    ConversationItem::SubagentNotice(SubagentNoticeItem {
+    ConversationItem::AgentMessage(AgentMessageItem {
         notice_seq: seq,
-        agent_id: "agent-1".into(),
-        status: SubagentNoticeStatus::Completed,
-        submission_id: format!("sub-{seq}"),
-        message: message.into(),
-        result_truncated: false,
+        message_id: format!("msg-{seq}"),
+        sender_session_id: "sess-agent-1".into(),
+        sender_path: "/root/agent-1".into(),
+        recipient_session_id: "sess-root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::TurnResult,
+        turn_id: Some(format!("turn-{seq}")),
+        status: Some(AgentTurnStatus::Completed),
+        body: message.into(),
+        truncated: false,
+    })
+}
+
+fn bg_notice(seq: u64, summary: &str) -> ConversationItem {
+    ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
+        notice_seq: seq,
+        delivery_id: format!("deliv-{seq}"),
+        entries: vec![BackgroundTaskNoticeEntry {
+            task_id: format!("task-{seq}"),
+            status: BackgroundTaskNoticeStatus::Completed,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: Some(100),
+            label: "echo prefix".into(),
+            output_note: None,
+            cleanup_unconfirmed: false,
+        }],
+        remaining_pending: 0,
+        summary: summary.into(),
     })
 }
 
@@ -62,21 +86,14 @@ fn blob(value: &Value) -> String {
 }
 
 fn assert_wrapped_notice(body: &str, message: &str) {
-    let open = body.find("<subagent_notification>").expect("open tag");
-    let close = body.find("</subagent_notification>").expect("close tag");
-    assert!(open < close, "{body}");
-    let raw = &body[open + "<subagent_notification>".len()..close];
-    let json = raw.replace("\\\"", "\"").replace("\\\\", "\\");
-    let parsed: Value = serde_json::from_str(json.trim()).expect(&json);
-    assert_eq!(parsed["message"], message);
-    assert_eq!(parsed["status"], "completed");
-    assert_eq!(parsed["agent_id"], "agent-1");
-    assert!(parsed.get("notice_seq").is_some());
-    assert!(!body.contains("SubagentNotice"));
+    assert!(body.contains("<agent_message "), "{body}");
+    assert!(body.contains("</agent_message>"), "{body}");
+    assert!(body.contains(message), "{body}");
+    assert!(!body.contains("AgentMessage("), "{body}");
 }
 
 #[test]
-fn subagent_notice_encodes_with_tool_results() {
+fn agent_message_encodes_with_tool_results() {
     let items = vec![
         ConversationItem::user("before"),
         assistant_calls("call-text", &["call-a", "call-b"]),
@@ -115,7 +132,7 @@ fn subagent_notice_encodes_with_tool_results() {
 }
 
 #[test]
-fn subagent_notice_encodes_reversed_results() {
+fn agent_message_encodes_reversed_results() {
     let items = vec![
         assistant_calls("calls", &["call-a", "call-b"]),
         ConversationItem::tool_result("call-b", "result-b"),
@@ -144,7 +161,7 @@ fn subagent_notice_encodes_reversed_results() {
 }
 
 #[test]
-fn subagent_notice_encodes_missing_result() {
+fn agent_message_encodes_missing_result() {
     let items = vec![
         assistant_calls("calls", &["call-a", "call-b"]),
         notice(5, "notice-missing"),
@@ -171,7 +188,7 @@ fn subagent_notice_encodes_missing_result() {
 }
 
 #[test]
-fn subagent_notice_encodes_user_boundary() {
+fn agent_message_encodes_user_boundary() {
     let items = vec![
         assistant_calls("calls", &["call-a"]),
         notice(6, "notice-boundary"),
@@ -195,7 +212,7 @@ fn subagent_notice_encodes_user_boundary() {
 }
 
 #[test]
-fn subagent_notice_encodes_reasoning_prefix() {
+fn background_task_notice_encodes_reasoning_prefix() {
     let messages_scope = scope(ApiBackend::Messages);
     let messages_items = vec![
         ConversationItem::Reasoning(ReasoningItem {
@@ -206,7 +223,7 @@ fn subagent_notice_encodes_reasoning_prefix() {
             raw: None,
             duration_ms: None,
         }),
-        notice(7, "notice-prefix"),
+        bg_notice(7, "notice-prefix"),
         assistant_calls("call-text", &["call-a"]),
         ConversationItem::tool_result("call-a", "result-a"),
     ];
@@ -242,7 +259,7 @@ fn subagent_notice_encodes_reasoning_prefix() {
             raw,
             summary: None,
         }),
-        notice(8, "notice-prefix"),
+        bg_notice(8, "notice-prefix"),
         assistant_calls("call-text", &["call-a"]),
         ConversationItem::tool_result("call-a", "result-a"),
     ];
@@ -271,7 +288,7 @@ fn subagent_notice_encodes_reasoning_prefix() {
             raw: Some(raw),
             duration_ms: None,
         }),
-        notice(9, "notice-prefix"),
+        bg_notice(9, "notice-prefix"),
         assistant_calls("call-text", &["call-a"]),
         ConversationItem::tool_result("call-a", "result-a"),
     ];
@@ -378,7 +395,7 @@ fn background_task_notice_is_not_encoded_as_bare_user_and_preserves_batch_fields
 }
 
 #[test]
-fn normalize_subagent_notices_delays_background_task_notice_across_tool_group() {
+fn normalize_notices_delays_background_task_notice_across_tool_group() {
     let bg_notice = ConversationItem::BackgroundTaskNotice(BackgroundTaskNoticeItem {
         notice_seq: 10,
         delivery_id: "deliv-bg".into(),
@@ -684,7 +701,7 @@ fn agent_message_preserves_followup_before_assistant_and_delays_only_in_group() 
 }
 
 #[test]
-fn agent_message_preserves_reasoning_and_legacy_notice_pairing_and_aborted_boundary() {
+fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_boundary() {
     let mid_agent = ConversationItem::AgentMessage(AgentMessageItem {
         notice_seq: 10,
         message_id: "msg-in-group".into(),
@@ -708,7 +725,7 @@ fn agent_message_preserves_reasoning_and_legacy_notice_pairing_and_aborted_bound
             raw: None,
             duration_ms: None,
         }),
-        notice(9, "legacy-prefix-marker"),
+        bg_notice(9, "legacy-prefix-marker"),
         assistant_calls("call-text", &["call-a"]),
         mid_agent.clone(),
         ConversationItem::tool_result("call-a", "result-a-marker"),
