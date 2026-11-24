@@ -1,14 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent::AgentDefinition;
 use clap::Parser;
-use protocol::{ConversationResponse, ProviderScope};
+use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::session::SubagentTaintTestHold;
 use shell::{
@@ -16,12 +16,17 @@ use shell::{
     PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, SessionCommand,
     SessionHandle, SessionWiring, SubagentStore, AGENT_RECORD_V2_VERSION,
 };
-use tandrio::{load_config_from_path, session_wiring_from_app_config, Cli, EnvSnapshot};
+use tandrio::{
+    load_config, load_config_from_path, resolve_child_config_with_live_policy,
+    session_policy_from_app_config, session_wiring_from_app_config, Cli, EnvSnapshot,
+};
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AgentMessageMode, AgentSnapshotV2, AgentStatus, AtomicPermission, ForkTurns, SubagentError,
+    AgentMessageMode, AgentSnapshotV2, AgentStatus, AtomicPermission, BashEnforcement, ForkTurns,
+    PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, PolicyVerdict,
+    SubagentError, ToolAccess,
 };
 
 const PROVIDER: &str = r#"
@@ -734,4 +739,737 @@ fn cold_missing_mcp_credentials_rejects_send_before_side_effects() {
 #[test]
 fn warm_missing_mcp_credentials_rejects_send_before_side_effects() {
     missing_credentials_after_boot(true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_reload_fails_explicitly_on_missing_credential_or_changed_source_without_plaintext_secrets()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    let env_key = format!(
+        "TANDRIO_V2_RELOAD_SECRET_{}",
+        uuid::Uuid::now_v7().simple()
+    );
+    let secret = "sk-v2-recovery-plaintext-must-not-persist";
+    std::env::set_var(&env_key, secret);
+
+    let initial_toml = format!(
+        r#"
+providers = [
+  {{ id = "a", api = "chat_completions", base_url = "https://inference.example/v1", auth_scheme = "bearer", api_key_env = "{env_key}", model_discovery = false, models = [{{ id = "a-model" }}] }}
+]
+"#
+    );
+    std::fs::write(&config_path, &initial_toml).unwrap();
+
+    let wiring = load_wiring(&config_path, tmp.path());
+    let saved = disk_snapshot(&wiring, tmp.path());
+    assert_eq!(saved.version, 2);
+
+    let raw_saved_json = std::fs::read_to_string(tmp.path().join("creation-config.json")).unwrap();
+    assert!(
+        !raw_saved_json.contains(secret) && !raw_saved_json.contains("sk-"),
+        "PersistedChildConfig must not contain plaintext secrets: {raw_saved_json}"
+    );
+
+    let (parent_path, meta_path, agent_path) = seed_completed_record(tmp.path(), saved.clone());
+    let meta: AgentRecordV2 =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    let child_jsonl = PathBuf::from(meta.snapshot.session_path.as_ref().unwrap());
+    let child_transcript =
+        "{\"schema_version\":2}\n{\"type\":\"system\",\"content\":\"sys\"}\n{\"type\":\"assistant\",\"content\":\"v2 child transcript\"}\n";
+    std::fs::write(&child_jsonl, child_transcript).unwrap();
+
+    let resolver = wiring.child_config_resolver().unwrap();
+    let initial_resolved = resolver
+        .resolve(&saved)
+        .await
+        .expect("v2 resolver must succeed while env credential and source match");
+    assert_eq!(initial_resolved.route.endpoint.api_key.as_deref(), Some(secret));
+    assert_eq!(initial_resolved.reload_spec.version, 2);
+
+    // 1. Remove env credential -> explicit ReloadConfigError::CredentialMissing and child .jsonl stays readable.
+    std::env::remove_var(&env_key);
+    assert_eq!(
+        resolver.resolve(&saved).await.map(|_| ()),
+        Err(ReloadConfigError::CredentialMissing)
+    );
+
+    let (handle, _probe) = root(wiring.clone(), tmp.path(), parent_path).await;
+    let first_turn = handle
+        .submit_prompt("attempt reload without credential".into())
+        .unwrap();
+    timeout(Duration::from_secs(5), first_turn.accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let control = handle.agent_control().unwrap();
+    let send_err = timeout(
+        Duration::from_secs(5),
+        control.send_agent_message(
+            agent_path,
+            "continue work".into(),
+            AgentMessageMode::Steer,
+            None,
+            "send-missing-cred",
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(send_err, Err(SubagentError::NotResumable(_))),
+        "expected NotResumable on missing credential, got {send_err:?}"
+    );
+    let updated_meta: AgentRecordV2 =
+        serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    assert_eq!(
+        updated_meta.reload_failure,
+        Some(ReloadConfigError::CredentialMissing)
+    );
+    timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 2. Reject downgraded/non-v2 version explicitly (before mutating TOML source).
+    std::env::set_var(&env_key, secret);
+    let mut non_v2 = saved.clone();
+    non_v2.version = 1;
+    assert_eq!(
+        resolver.resolve(&non_v2).await.map(|_| ()),
+        Err(ReloadConfigError::ConfigChanged)
+    );
+
+    // 3. Mutate TOML source -> explicit ReloadConfigError::ConfigChanged.
+    let mutated_toml = initial_toml.replace("https://inference.example/v1", "https://mutated.example/v1");
+    std::fs::write(&config_path, mutated_toml).unwrap();
+    assert_eq!(
+        resolver.resolve(&saved).await.map(|_| ()),
+        Err(ReloadConfigError::ConfigChanged)
+    );
+
+    // 4. Child .jsonl stays readable after reload failures.
+    let readable = std::fs::read_to_string(&child_jsonl).unwrap();
+    assert_eq!(readable, child_transcript);
+    let loaded = chat::ChatStateHandle::load(child_jsonl.clone(), "sys".into())
+        .await
+        .unwrap();
+    let loaded_items = loaded.items().await.unwrap();
+    assert!(loaded_items.len() >= 2);
+
+    std::env::remove_var(&env_key);
+}
+
+struct PausingGrantPermission {
+    grants: Mutex<Vec<PermissionGrant>>,
+    pause_substring: String,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl PermissionHandle for PausingGrantPermission {
+    async fn request(
+        &self,
+        name: &str,
+        summary: &str,
+        grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        self.request_preview(name, &PermissionPreview::new("", summary), grant)
+            .await
+    }
+
+    async fn request_preview(
+        &self,
+        _name: &str,
+        preview: &PermissionPreview,
+        _grant: Option<PermissionGrant>,
+    ) -> PermissionDecision {
+        if preview.summary.contains(&self.pause_substring) {
+            self.entered.notify_one();
+            self.release.notified().await;
+            PermissionDecision::Allow
+        } else {
+            PermissionDecision::AllowSession
+        }
+    }
+
+    fn set_bypass(&self, _on: bool) {}
+    fn bypass(&self) -> bool {
+        false
+    }
+    fn set_accept_edits(&self, _on: bool) {}
+    fn accept_edits(&self) -> bool {
+        false
+    }
+    fn grant(&self, grant: PermissionGrant) {
+        self.grants.lock().unwrap().push(grant);
+    }
+    fn is_granted(&self, grant: &PermissionGrant) -> bool {
+        self.grants.lock().unwrap().contains(grant)
+    }
+}
+
+fn completed_tool_response(call_id: &str, name: &str, args: serde_json::Value) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(
+            "",
+            vec![ToolCall {
+                id: call_id.to_string(),
+                name: name.to_string(),
+                arguments: args.to_string(),
+            }],
+        ),
+    }])
+}
+
+fn completed_text_response(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::assistant(text, vec![]),
+    }])
+}
+
+fn read_child_record_by_id(store: &SubagentStore, session_id: &str) -> AgentRecordV2 {
+    store.read_record_v2(session_id).unwrap()
+}
+
+fn read_tool_results(session_path: &Path) -> Vec<(String, bool)> {
+    let Ok(raw) = std::fs::read_to_string(session_path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<ConversationItem>(line).ok())
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(tr) => Some((tr.content, tr.ok == Some(false))),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_tightening_denies_granted_command_across_resident_grandchild_paused_approval_and_reload(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    let parent_path = tmp.path().join("parent.jsonl");
+    std::fs::write(&parent_path, "").unwrap();
+
+    let initial_toml = format!(
+        r#"{PROVIDER}
+[workspace]
+bash_requires_sandbox = false
+
+[subagents]
+max_resident = 2
+
+[subagents.roles.scoped]
+description = "Scoped worker without background bash or write_file"
+instructions = "Run scoped checks."
+allowed_tools = ["read_file", "bash"]
+can_delegate = true
+can_background_bash = false
+"#
+    );
+    std::fs::write(&config_path, &initial_toml).unwrap();
+
+    let wiring = load_wiring(&config_path, tmp.path());
+    assert_eq!(wiring.max_resident_subagents, 2);
+    let scoped_role = wiring.role_catalog.get("scoped").unwrap();
+    assert!(!scoped_role.can_background_bash);
+
+    let approval_entered = Arc::new(Notify::new());
+    let approval_release = Arc::new(Notify::new());
+    let perm = Arc::new(PausingGrantPermission {
+        grants: Mutex::new(Vec::new()),
+        pause_substring: "paused-approval".into(),
+        entered: Arc::clone(&approval_entered),
+        release: Arc::clone(&approval_release),
+    });
+
+    // Deterministic child sampler scripts in creation/reload order:
+    // 0: /root/worker_a (resident child: grant `echo ok` + spawn grandchild; turn 2 paused approval; turn 3 re-run `echo ok`)
+    // 1: /root/worker_a/grand (grandchild: turn 1 grant `echo ok`; turn 2 re-run `echo ok`)
+    // 2: /root/evictor (evictor child: completes immediately to evict /root/worker_a)
+    // 3: /root/worker_a (reloaded child: runs `echo ok` after eviction/reload)
+    let scripts: Arc<Mutex<VecDeque<Vec<ScriptedResponse>>>> = Arc::new(Mutex::new(VecDeque::from([
+        Vec::from([
+            // /root/worker_a turn 1: bash `echo ok` -> spawn `grand` -> done
+            completed_tool_response("c_a1", "bash", serde_json::json!({ "command": "echo ok" })),
+            completed_tool_response(
+                "c_a2",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "grand",
+                    "agent_type": "scoped",
+                    "fork_turns": "none",
+                    "message": "run grand"
+                }),
+            ),
+            completed_text_response("worker_a turn 1 done"),
+            // /root/worker_a turn 2: paused at approval
+            completed_tool_response(
+                "c_a3",
+                "bash",
+                serde_json::json!({ "command": "echo paused-approval" }),
+            ),
+            completed_text_response("worker_a turn 2 done"),
+            // /root/worker_a turn 3: previously granted `echo ok` after tightening
+            completed_tool_response("c_a4", "bash", serde_json::json!({ "command": "echo ok" })),
+            completed_text_response("worker_a turn 3 done"),
+        ]),
+        Vec::from([
+            // /root/worker_a/grand turn 1: bash `echo ok`
+            completed_tool_response("c_g1", "bash", serde_json::json!({ "command": "echo ok" })),
+            completed_text_response("grand turn 1 done"),
+            // /root/worker_a/grand turn 2: previously granted `echo ok` after tightening
+            completed_tool_response("c_g2", "bash", serde_json::json!({ "command": "echo ok" })),
+            completed_text_response("grand turn 2 done"),
+        ]),
+        Vec::from([completed_text_response("evictor 1 done")]),
+        Vec::from([completed_text_response("evictor 2 done")]),
+        Vec::from([
+            // /root/worker_a reloaded turn: previously granted `echo ok` after eviction + reload
+            completed_tool_response("c_r1", "bash", serde_json::json!({ "command": "echo ok" })),
+            completed_text_response("worker_a reloaded done"),
+        ]),
+    ])));
+
+    let sampler_config =
+        shell::sampler_config_from_route(wiring.active_route.as_ref().unwrap(), 60).unwrap();
+    let (root_sampler, _probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+    let child_scripts = Arc::clone(&scripts);
+    let child_count = Arc::new(AtomicUsize::new(0));
+    let root_wiring = wiring
+        .clone()
+        .with_sampler_override(root_sampler)
+        .with_child_sampler_factory(move |_cfg| {
+            let idx = child_count.fetch_add(1, Ordering::SeqCst);
+            let batch = child_scripts
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("missing scripted sampler batch #{idx}"));
+            scripted_handle(batch).0
+        });
+
+    let handle = timeout(
+        Duration::from_secs(5),
+        AgentHost::new_session(
+            tmp.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            sampler_config,
+            perm,
+            Some(parent_path.clone()),
+            root_wiring,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let first_turn = handle
+        .submit_prompt("orchestrate tightening test".into())
+        .unwrap();
+    timeout(Duration::from_secs(5), first_turn.accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let control = handle.agent_control().unwrap();
+
+    // Spawn /root/worker_a with custom `scoped` role.
+    let spawned = control
+        .spawn_agent(
+            "worker_a",
+            "initial task".into(),
+            Some("scoped"),
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "spawn-worker-a",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spawned.task_name, "/root/worker_a");
+
+    // Wait for both /root/worker_a and /root/worker_a/grand to complete turn 1.
+    let (worker_sid, grand_sid) = timeout(Duration::from_secs(10), async {
+        loop {
+            let snaps = handle.agent_snapshots().await.unwrap();
+            let a_snap = snaps.iter().find(|s| {
+                s.canonical_path == "/root/worker_a"
+                    && s.status == AgentStatus::Completed
+                    && s.resident
+            });
+            let g_snap = snaps.iter().find(|s| {
+                s.canonical_path == "/root/worker_a/grand"
+                    && s.status == AgentStatus::Completed
+                    && s.resident
+            });
+            if let (Some(a), Some(g)) = (a_snap, g_snap) {
+                break (a.session_id.clone(), g.session_id.clone());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker_a and grandchild must complete turn 1");
+
+    // Trigger paused-at-approval bash call on /root/worker_a.
+    control
+        .send_agent_message(
+            "/root/worker_a",
+            "run paused approval command".into(),
+            AgentMessageMode::Steer,
+            None,
+            "steer-paused",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), approval_entered.notified())
+        .await
+        .expect("worker_a must reach permission approval wait");
+
+    // While paused at approval, install tightened policy (`bash_requires_sandbox = true` + `RuleAction::Deny` for `echo ok*`).
+    let tightened_toml = format!(
+        r#"{PROVIDER}
+[workspace]
+bash_requires_sandbox = true
+
+[permission]
+rules = [
+  {{ tool = "bash", pattern = "echo ok*", action = "deny" }}
+]
+"#
+    );
+    let tightened_cfg =
+        load_config(&Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap(), &EnvSnapshot::default(), Some(&tightened_toml))
+            .unwrap();
+    let tightened_policy = session_policy_from_app_config(&tightened_cfg, tmp.path()).unwrap();
+    assert_eq!(
+        tightened_policy.bash_enforcement,
+        BashEnforcement::RequireSandbox
+    );
+    handle.update_live_policy(tightened_policy.clone());
+
+    // Release approval prompt -> execute_prepared must observe the tightened policy and deny!
+    approval_release.notify_one();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = handle.agent_snapshots().await.unwrap();
+            if snaps.iter().any(|s| {
+                s.canonical_path == "/root/worker_a" && s.status == AgentStatus::Completed
+            }) {
+                let store = SubagentStore::open(&parent_path).unwrap();
+                let rec = read_child_record_by_id(&store, &worker_sid);
+                let child_path = PathBuf::from(rec.snapshot.session_path.unwrap());
+                let results = read_tool_results(&child_path);
+                if results.len() >= 3 {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker_a turn 2 must complete");
+
+    // Re-run previously granted `echo ok` on resident /root/worker_a -> must be denied.
+    control
+        .send_agent_message(
+            "/root/worker_a",
+            "retry previously granted bash".into(),
+            AgentMessageMode::Steer,
+            None,
+            "steer-worker-deny",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let store = SubagentStore::open(&parent_path).unwrap();
+            let rec = read_child_record_by_id(&store, &worker_sid);
+            let child_path = PathBuf::from(rec.snapshot.session_path.unwrap());
+            let results = read_tool_results(&child_path);
+            if results.len() >= 4
+                && handle.agent_snapshots().await.unwrap().iter().any(|s| {
+                    s.canonical_path == "/root/worker_a" && s.status == AgentStatus::Completed
+                })
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker_a turn 3 must complete");
+
+    // Re-run previously granted `echo ok` on resident grandchild /root/worker_a/grand -> must be denied.
+    control
+        .send_agent_message(
+            "/root/worker_a/grand",
+            "retry previously granted bash in grandchild".into(),
+            AgentMessageMode::Steer,
+            None,
+            "steer-grand-deny",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let store = SubagentStore::open(&parent_path).unwrap();
+            let rec = read_child_record_by_id(&store, &grand_sid);
+            let grand_path = PathBuf::from(rec.snapshot.session_path.unwrap());
+            let results = read_tool_results(&grand_path);
+            if results.len() >= 2
+                && handle.agent_snapshots().await.unwrap().iter().any(|s| {
+                    s.canonical_path == "/root/worker_a/grand"
+                        && s.status == AgentStatus::Completed
+                })
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("grandchild turn 2 must complete");
+
+    // Evict /root/worker_a by spawning two evictors (max_resident = 2; grand's result delivery
+    // touches worker_a's LRU timestamp so grand is evicted first, then worker_a second).
+    for (idx, name) in ["evictor_1", "evictor_2"].into_iter().enumerate() {
+        control
+            .spawn_agent(
+                name,
+                "evict lru child".into(),
+                Some("scoped"),
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                &format!("spawn-{name}-{idx}"),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let target_path = format!("/root/{name}");
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let snaps = handle.agent_snapshots().await.unwrap();
+                if snaps.iter().any(|s| {
+                    s.canonical_path == target_path && s.status == AgentStatus::Completed
+                }) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("evictor must complete");
+    }
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snaps = handle.agent_snapshots().await.unwrap();
+            if snaps
+                .iter()
+                .any(|s| s.canonical_path == "/root/worker_a" && !s.resident)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker_a must be evicted when max_resident = 2");
+
+    // Reload /root/worker_a via send_agent_message and re-run `echo ok` -> must still observe denial.
+    control
+        .send_agent_message(
+            "/root/worker_a",
+            "retry after eviction reload".into(),
+            AgentMessageMode::Steer,
+            None,
+            "steer-reloaded-deny",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let store = SubagentStore::open(&parent_path).unwrap();
+            let rec = read_child_record_by_id(&store, &worker_sid);
+            let child_path = PathBuf::from(rec.snapshot.session_path.unwrap());
+            let results = read_tool_results(&child_path);
+            if results.len() >= 5
+                && handle.agent_snapshots().await.unwrap().iter().any(|s| {
+                    s.canonical_path == "/root/worker_a"
+                        && s.resident
+                        && s.status == AgentStatus::Completed
+                })
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reloaded worker_a turn must complete");
+
+    // Verify tool results across resident child, paused approval, grandchild, and reloaded child.
+    let store = SubagentStore::open(&parent_path).unwrap();
+    let worker_rec = read_child_record_by_id(&store, &worker_sid);
+    let worker_results =
+        read_tool_results(Path::new(worker_rec.snapshot.session_path.as_ref().unwrap()));
+    assert_eq!(worker_results.len(), 5, "worker_results={worker_results:?}");
+    assert!(!worker_results[0].1, "initial granted bash must succeed");
+    assert!(!worker_results[1].1, "spawn_agent grandchild must succeed");
+    assert!(
+        worker_results[2].1 && worker_results[2].0.contains("permission denied"),
+        "paused-at-approval must be denied after live tightening: {:?}",
+        worker_results[2]
+    );
+    assert!(
+        worker_results[3].1 && worker_results[3].0.contains("permission denied"),
+        "resident child must deny previously granted command after tightening: {:?}",
+        worker_results[3]
+    );
+    assert!(
+        worker_results[4].1 && worker_results[4].0.contains("permission denied"),
+        "evicted+reloaded child must deny previously granted command: {:?}",
+        worker_results[4]
+    );
+
+    let grand_rec = read_child_record_by_id(&store, &grand_sid);
+    let grand_results =
+        read_tool_results(Path::new(grand_rec.snapshot.session_path.as_ref().unwrap()));
+    assert_eq!(grand_results.len(), 2, "grand_results={grand_results:?}");
+    assert!(!grand_results[0].1, "initial grandchild bash must succeed");
+    assert!(
+        grand_results[1].1 && grand_results[1].0.contains("permission denied"),
+        "grandchild must deny previously granted command after tightening: {:?}",
+        grand_results[1]
+    );
+
+    timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Cold reload under SourceChildConfigResolver + tighten_session_policy:
+    let resolver = wiring.child_config_resolver().unwrap();
+    let cold_tightened = resolve_child_config_with_live_policy(
+        resolver.as_ref(),
+        &worker_rec.creation_config,
+        &tightened_policy,
+    )
+    .await
+    .expect("cold reload with tightened live policy must succeed");
+    assert_eq!(
+        cold_tightened.policy.bash_enforcement,
+        BashEnforcement::RequireSandbox
+    );
+    assert!(matches!(
+        cold_tightened
+            .policy
+            .policy
+            .evaluate(&ToolAccess::Bash("echo ok".into()), tmp.path()),
+        Some(PolicyVerdict::Deny(_))
+    ));
+
+    // Creation-time ceiling preservation & TOML role non-widening:
+    // Create a restrictive creation_config (`bash_requires_sandbox = true`, `RuleAction::Deny` on read `secret*`,
+    // `scoped` role without `write_file` and `can_background_bash = false`).
+    let mut restrictive_saved = worker_rec.creation_config.clone();
+    let restrictive_toml = format!(
+        r#"{PROVIDER}
+[workspace]
+bash_requires_sandbox = true
+
+[permission]
+rules = [
+  {{ tool = "read", pattern = "secret*", action = "deny" }}
+]
+"#
+    );
+    let restrictive_cfg = load_config(
+        &Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap(),
+        &EnvSnapshot::default(),
+        Some(&restrictive_toml),
+    )
+    .unwrap();
+    let restrictive_policy = session_policy_from_app_config(&restrictive_cfg, tmp.path()).unwrap();
+    restrictive_saved.policy = PersistedSessionPolicy::from_policy(&restrictive_policy);
+
+    // Edit config.toml to widen `[subagents.roles.scoped]` and build a permissive live policy.
+    let widened_toml = format!(
+        r#"{PROVIDER}
+[workspace]
+bash_requires_sandbox = false
+
+[permission]
+rules = [
+  {{ tool = "read", pattern = "secret*", action = "allow" }}
+]
+
+[subagents]
+max_resident = 4
+
+[subagents.roles.scoped]
+description = "Widened in current TOML"
+allowed_tools = ["read_file", "write_file", "bash", "get_task_output", "kill_task"]
+can_delegate = true
+can_background_bash = true
+"#
+    );
+    std::fs::write(&config_path, &widened_toml).unwrap();
+    let permissive_cfg = load_config_from_path(
+        &Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap(),
+        &EnvSnapshot::default(),
+        &config_path,
+    )
+    .unwrap();
+    let permissive_policy = session_policy_from_app_config(&permissive_cfg, tmp.path()).unwrap();
+
+    let cold_preserved = resolve_child_config_with_live_policy(
+        resolver.as_ref(),
+        &restrictive_saved,
+        &permissive_policy,
+    )
+    .await
+    .expect("cold reload with permissive live policy and widened TOML role must succeed");
+    assert_eq!(
+        cold_preserved.policy.bash_enforcement,
+        BashEnforcement::RequireSandbox,
+        "permissive live policy must not weaken creation-time RequireSandbox"
+    );
+    assert!(
+        matches!(
+            cold_preserved
+                .policy
+                .policy
+                .evaluate(&ToolAccess::Read(Some(tmp.path().join("secret.txt"))), tmp.path()),
+            Some(PolicyVerdict::Deny(_))
+        ),
+        "permissive live Allow rule must not weaken creation-time Deny ceiling"
+    );
+    assert_eq!(
+        cold_preserved.effective_tool_scope, restrictive_saved.effective_tool_scope,
+        "editing [subagents.roles.<name>] in TOML must not widen saved effective_tool_scope"
+    );
+    assert!(!cold_preserved.effective_tool_scope.allows("write_file"));
+    assert!(!cold_preserved.effective_tool_scope.allows("get_task_output"));
+    assert!(!cold_preserved.effective_tool_scope.allows("kill_task"));
+    assert!(
+        !cold_preserved.can_background_bash,
+        "editing [subagents.roles.<name>] in TOML must not widen saved can_background_bash"
+    );
 }

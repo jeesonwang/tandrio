@@ -51,7 +51,10 @@ pub use session_ui::{
     Submission,
 };
 pub use skills::SkillsConfig;
-pub use subagent_resolve::{load_config_from_path, load_startup_config};
+pub use subagent_resolve::{
+    load_config_from_path, load_startup_config, resolve_child_config_with_live_policy,
+    tighten_session_policy,
+};
 
 pub fn session_wiring_from_app_config(
     cfg: &AppConfig,
@@ -75,7 +78,10 @@ pub fn session_wiring_from_app_config(
         .with_child_config_resolver(cfg.child_config_resolver())
         .with_subagent_origins(cfg.subagent_origins().clone())
         .with_background_task_auto_wake(auto_wake)
-        .with_task_log_limits(task_limit_bytes, session_limit_bytes))
+        .with_task_log_limits(task_limit_bytes, session_limit_bytes)
+        .with_max_resident_subagents(cfg.max_resident_subagents)
+        .with_wait_bounds(cfg.wait_bounds)
+        .with_role_catalog(cfg.role_catalog.clone()))
 }
 
 fn route_snapshots(cfg: &AppConfig) -> (RouteSnapshot, Vec<RouteSnapshot>) {

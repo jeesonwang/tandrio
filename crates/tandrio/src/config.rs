@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use agent::{AgentRole, RoleCatalog};
 use mcp::{
     resolve_http_config, McpServerConfig, DEFAULT_STARTUP_TIMEOUT_SEC, DEFAULT_TOOL_TIMEOUT_SEC,
     MAX_TIMEOUT_SEC, MIN_TIMEOUT_SEC,
@@ -14,13 +15,13 @@ use serde::Deserialize;
 use skills::SkillsConfig;
 use tools::{
     canonicalize_nearest_existing, default_sensitive_rules, BashEnforcement, PermissionPolicy,
-    PermissionRule, SessionPolicy,
+    PermissionRule, SessionPolicy, WaitBounds,
 };
 
 use clap::Parser;
 use shell::{
     definition_fingerprint, ConfigRef, ConfigSourceRef, CredentialRef, ProviderOrigin,
-    SubagentOrigins,
+    SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
 };
 
 use crate::cli::Cli;
@@ -29,7 +30,7 @@ const DEFAULT_BASE_URL: &str = "https://api.x.ai/v1";
 const DEFAULT_MODEL: &str = "grok-4";
 const ENDPOINT_OVERRIDE_NOTICE: &str = "endpoint override applies to provider default";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AppConfig {
     pub api: ApiBackend,
     pub auth: AuthScheme,
@@ -71,8 +72,61 @@ pub struct AppConfig {
     pub background_task_auto_wake: Option<bool>,
     pub task_log_limit_mib: Option<u64>,
     pub task_log_session_limit_mib: Option<u64>,
+    pub max_resident_subagents: usize,
+    pub wait_bounds: WaitBounds,
+    pub role_catalog: RoleCatalog,
     pub(crate) subagent_origins: SubagentOrigins,
 }
+
+impl PartialEq for AppConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.api == other.api
+            && self.auth == other.auth
+            && self.base_url == other.base_url
+            && self.api_key == other.api_key
+            && self.model == other.model
+            && self.headers == other.headers
+            && self.query_params == other.query_params
+            && self.context_window == other.context_window
+            && self.context_window_overridden == other.context_window_overridden
+            && self.max_completion_tokens == other.max_completion_tokens
+            && self.max_completion_tokens_overridden == other.max_completion_tokens_overridden
+            && self.parallel_tool_calls == other.parallel_tool_calls
+            && self.auto_compact_threshold_percent == other.auto_compact_threshold_percent
+            && self.model_discovery == other.model_discovery
+            && self.models_url == other.models_url
+            && self.models_inherit_request_config == other.models_inherit_request_config
+            && self.include_stream_options == other.include_stream_options
+            && self.permission_rules == other.permission_rules
+            && self.disable_default_deny == other.disable_default_deny
+            && self.writable_roots == other.writable_roots
+            && self.enforce_workspace_boundary == other.enforce_workspace_boundary
+            && self.bash_requires_sandbox == other.bash_requires_sandbox
+            && self.mcp_servers == other.mcp_servers
+            && self.mcp_diagnostics == other.mcp_diagnostics
+            && self.skills == other.skills
+            && self.follow_up_behavior == other.follow_up_behavior
+            && self.theme == other.theme
+            && self.run_edit_cards == other.run_edit_cards
+            && self.show_timestamps == other.show_timestamps
+            && self.catalog == other.catalog
+            && self.route_name == other.route_name
+            && self.accepts_images == other.accepts_images
+            && self.reasoning == other.reasoning
+            && self.thinking_level == other.thinking_level
+            && self.thinking_map == other.thinking_map
+            && self.endpoint_override_notice == other.endpoint_override_notice
+            && self.background_task_auto_wake == other.background_task_auto_wake
+            && self.task_log_limit_mib == other.task_log_limit_mib
+            && self.task_log_session_limit_mib == other.task_log_session_limit_mib
+            && self.max_resident_subagents == other.max_resident_subagents
+            && self.wait_bounds == other.wait_bounds
+            && self.role_catalog.roles() == other.role_catalog.roles()
+            && self.subagent_origins == other.subagent_origins
+    }
+}
+
+impl Eq for AppConfig {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FollowUpBehavior {
@@ -271,6 +325,8 @@ pub enum ConfigError {
     BadPermissionRule(String),
     #[error("invalid writable root: {0}")]
     BadWritableRoot(String),
+    #[error("invalid subagent config: {0}")]
+    BadSubagentConfig(String),
     #[error("invalid TOML")]
     InvalidToml,
     #[error("unknown model: {0}")]
@@ -403,6 +459,34 @@ struct FileConfig {
     background_task_auto_wake: Option<bool>,
     task_log_limit_mib: Option<u64>,
     task_log_session_limit_mib: Option<u64>,
+    #[serde(default)]
+    subagents: SubagentsFileConfig,
+}
+
+#[derive(Default, Deserialize)]
+struct SubagentsFileConfig {
+    max_resident: Option<usize>,
+    wait_min_ms: Option<u64>,
+    wait_default_ms: Option<u64>,
+    wait_max_ms: Option<u64>,
+    #[serde(default)]
+    roles: BTreeMap<String, SubagentRoleFileConfig>,
+}
+
+#[derive(Default, Deserialize)]
+struct SubagentRoleFileConfig {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    instructions: String,
+    allowed_tools: Option<Vec<String>>,
+    default_model: Option<String>,
+    default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    can_delegate: bool,
+    can_background_bash: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -2382,6 +2466,8 @@ pub fn load_config_with_dir(
     let run_edit_cards = parse_run_edit_cards(file.run_edit_cards.as_ref());
     let show_timestamps = parse_show_timestamps(file.show_timestamps.as_ref());
     let (mcp_servers, mcp_diagnostics) = parse_mcp_servers(file.mcp_servers, config_dir);
+    let (max_resident_subagents, wait_bounds, role_catalog) =
+        parse_subagents_config(file.subagents)?;
     let subagent_origins = ephemeral_origins(&catalog, &mcp_servers);
 
     Ok(AppConfig {
@@ -2424,8 +2510,76 @@ pub fn load_config_with_dir(
         background_task_auto_wake: file.background_task_auto_wake,
         task_log_limit_mib: file.task_log_limit_mib,
         task_log_session_limit_mib: file.task_log_session_limit_mib,
+        max_resident_subagents,
+        wait_bounds,
+        role_catalog,
         subagent_origins,
     })
+}
+
+fn parse_subagents_config(
+    raw: SubagentsFileConfig,
+) -> Result<(usize, WaitBounds, RoleCatalog), ConfigError> {
+    let max_resident_subagents = raw.max_resident.unwrap_or(DEFAULT_MAX_RESIDENT_SUBAGENTS);
+    let defaults = WaitBounds::default();
+    let wait_bounds = WaitBounds {
+        min_ms: raw.wait_min_ms.unwrap_or(defaults.min_ms),
+        default_ms: raw.wait_default_ms.unwrap_or(defaults.default_ms),
+        max_ms: raw.wait_max_ms.unwrap_or(defaults.max_ms),
+    };
+    wait_bounds
+        .validate()
+        .map_err(ConfigError::BadSubagentConfig)?;
+
+    let mut role_catalog = RoleCatalog::builtin();
+    for (key, role_cfg) in raw.roles {
+        if let Some(explicit_name) = role_cfg.name.as_deref() {
+            if explicit_name.trim() != key {
+                return Err(ConfigError::BadSubagentConfig(format!(
+                    "role '{key}' has mismatched name '{explicit_name}'"
+                )));
+            }
+        }
+        if let Some(ref tools) = role_cfg.allowed_tools {
+            if tools.iter().any(|tool| tool.trim().is_empty()) {
+                return Err(ConfigError::BadSubagentConfig(format!(
+                    "role '{key}' contains an empty tool name in allowed_tools"
+                )));
+            }
+        }
+        let default_reasoning_effort = match role_cfg.default_reasoning_effort {
+            Some(raw_level) => {
+                let trimmed = raw_level.trim();
+                let parsed = ThinkingLevel::parse(trimmed).ok_or_else(|| {
+                    ConfigError::BadSubagentConfig(format!(
+                        "role '{key}' has invalid default_reasoning_effort '{raw_level}'"
+                    ))
+                })?;
+                Some(parsed)
+            }
+            None => None,
+        };
+        let can_background_bash = role_cfg.can_background_bash.unwrap_or_else(|| {
+            role_cfg
+                .allowed_tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|tool| tool == "bash"))
+        });
+        let role = AgentRole {
+            name: key,
+            description: role_cfg.description,
+            instructions: role_cfg.instructions,
+            allowed_tools: role_cfg.allowed_tools,
+            default_model: nonempty(role_cfg.default_model.as_deref()),
+            default_reasoning_effort,
+            can_delegate: role_cfg.can_delegate,
+            can_background_bash,
+        };
+        role_catalog
+            .register(role)
+            .map_err(ConfigError::BadSubagentConfig)?;
+    }
+    Ok((max_resident_subagents, wait_bounds, role_catalog))
 }
 
 fn ephemeral_origins(
@@ -2582,6 +2736,9 @@ pub fn print_config_error(err: &ConfigError) {
         }
         ConfigError::BadWritableRoot(detail) => {
             eprintln!("invalid writable root: {detail}");
+        }
+        ConfigError::BadSubagentConfig(detail) => {
+            eprintln!("invalid subagent config: {detail}");
         }
         ConfigError::InvalidToml => {
             eprintln!("invalid TOML");

@@ -2275,3 +2275,149 @@ mcp_servers = { docs = { command = "docs-bin", args = ["--stdio"], cwd = "rel" }
         Some(path.parent().unwrap().join("rel").as_path())
     );
 }
+
+#[test]
+fn config_rejects_invalid_wait_bounds_and_allows_zero_max_resident_with_custom_roles() {
+    let valid_toml = r#"
+api_key = "test-key"
+
+[subagents]
+max_resident = 0
+wait_min_ms = 5000
+wait_default_ms = 15000
+wait_max_ms = 120000
+
+[subagents.roles.reviewer]
+description = "Code review specialist"
+instructions = "Inspect diffs without modifying files."
+allowed_tools = ["read_file", "grep"]
+can_delegate = false
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(valid_toml)).unwrap();
+    assert_eq!(cfg.max_resident_subagents, 0);
+    assert_eq!(
+        cfg.wait_bounds,
+        tools::WaitBounds {
+            min_ms: 5_000,
+            default_ms: 15_000,
+            max_ms: 120_000,
+        }
+    );
+    let reviewer = cfg
+        .role_catalog
+        .get("reviewer")
+        .expect("custom reviewer role");
+    assert_eq!(reviewer.description, "Code review specialist");
+    assert_eq!(
+        reviewer.instructions,
+        "Inspect diffs without modifying files."
+    );
+    assert_eq!(
+        reviewer.allowed_tools.as_deref(),
+        Some(["read_file", "grep"].map(str::to_string).as_slice())
+    );
+    assert!(!reviewer.can_delegate);
+    assert!(!reviewer.can_background_bash);
+    assert!(cfg.role_catalog.get("default").is_some());
+    assert!(cfg.role_catalog.get("explorer").is_some());
+    assert!(cfg.role_catalog.get("worker").is_some());
+
+    for invalid_subagents in [
+        "wait_min_ms = 0",
+        "wait_min_ms = 20000\nwait_default_ms = 10000",
+        "wait_default_ms = 4000000\nwait_max_ms = 3600000",
+    ] {
+        let bad = format!("api_key = \"test-key\"\n\n[subagents]\n{invalid_subagents}\n");
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&bad)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadSubagentConfig(_)),
+            "expected BadSubagentConfig for {invalid_subagents}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn subagents_config_validates_roles_thinking_levels_and_wires_session() {
+    let default_cfg = empty_cfg();
+    assert_eq!(default_cfg.max_resident_subagents, 4);
+    assert_eq!(default_cfg.wait_bounds, tools::WaitBounds::DEFAULT);
+    assert_eq!(default_cfg.role_catalog.roles().len(), 3);
+
+    let custom_toml = r#"
+api_key = "test-key"
+
+[subagents]
+max_resident = 2
+wait_min_ms = 2000
+wait_default_ms = 10000
+wait_max_ms = 60000
+
+[subagents.roles.auditor]
+description = "Security auditor"
+instructions = "Check invariants."
+allowed_tools = ["read_file", "bash"]
+default_model = "grok-4"
+default_reasoning_effort = "high"
+can_delegate = true
+
+[subagents.roles.fg_runner]
+allowed_tools = ["bash"]
+can_background_bash = false
+
+[subagents.roles.open_worker]
+description = "Unrestricted tools"
+"#;
+    let cfg = load_config(&empty_cli(), &EnvSnapshot::default(), Some(custom_toml)).unwrap();
+    assert_eq!(cfg.max_resident_subagents, 2);
+    assert_eq!(
+        cfg.wait_bounds,
+        tools::WaitBounds {
+            min_ms: 2_000,
+            default_ms: 10_000,
+            max_ms: 60_000,
+        }
+    );
+    let auditor = cfg.role_catalog.get("auditor").unwrap();
+    assert_eq!(auditor.default_model.as_deref(), Some("grok-4"));
+    assert_eq!(
+        auditor.default_reasoning_effort,
+        Some(protocol::ThinkingLevel::High)
+    );
+    assert!(auditor.can_delegate);
+    assert!(
+        auditor.can_background_bash,
+        "omitted can_background_bash defaults to true when bash is allowed"
+    );
+
+    let fg = cfg.role_catalog.get("fg_runner").unwrap();
+    assert!(!fg.can_background_bash);
+
+    let open = cfg.role_catalog.get("open_worker").unwrap();
+    assert!(open.allowed_tools.is_none());
+    assert!(open.can_background_bash);
+
+    let cwd = tempfile::tempdir().unwrap();
+    let wiring = session_wiring_from_app_config(
+        &cfg,
+        cwd.path(),
+        ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+    )
+    .unwrap();
+    assert_eq!(wiring.max_resident_subagents, 2);
+    assert_eq!(wiring.wait_bounds, cfg.wait_bounds);
+    assert!(wiring.role_catalog.get("auditor").is_some());
+
+    for invalid_role in [
+        "[subagents.roles.\"\"]\ndescription = \"empty\"",
+        "[subagents.roles.\" padded \"]\ndescription = \"ws\"",
+        "[subagents.roles.explorer]\ndescription = \"duplicate builtin\"",
+        "[subagents.roles.bad_effort]\ndefault_reasoning_effort = \"x-high\"",
+    ] {
+        let toml = format!("api_key = \"test-key\"\n\n{invalid_role}\n");
+        let err = load_config(&empty_cli(), &EnvSnapshot::default(), Some(&toml)).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadSubagentConfig(_)),
+            "expected BadSubagentConfig for {invalid_role}, got {err:?}"
+        );
+    }
+}

@@ -7,10 +7,11 @@ use protocol::AuthScheme;
 use sampler::EndpointUpdate;
 use shell::{
     definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ConfigRef, ConfigSourceRef,
-    CredentialRef, PersistedChildConfig, ProviderOrigin, ReloadConfigError, RouteSnapshot,
-    SubagentOrigins,
+    CredentialRef, PersistedChildConfig, PersistedSessionPolicy, ProviderOrigin, ReloadConfigError,
+    RouteSnapshot, SubagentOrigins, AGENT_RECORD_V2_VERSION,
 };
 use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
+use tools::SessionPolicy;
 
 use crate::cli::Cli;
 use crate::config::{
@@ -79,6 +80,25 @@ impl AppConfig {
     pub fn child_config_resolver(&self) -> Arc<dyn ChildConfigResolver> {
         Arc::new(SourceChildConfigResolver)
     }
+}
+
+/// Tighten a child's saved creation-time policy against the live root policy.
+pub fn tighten_session_policy(saved: &SessionPolicy, live_root: &SessionPolicy) -> SessionPolicy {
+    saved.tighten_with(live_root)
+}
+
+/// Resolve a persisted V2 child configuration from its verified sources and
+/// apply live root policy tightening without widening creation-time ceilings.
+pub async fn resolve_child_config_with_live_policy(
+    resolver: &dyn ChildConfigResolver,
+    saved: &PersistedChildConfig,
+    live_root_policy: &SessionPolicy,
+) -> Result<ChildSessionConfig, ReloadConfigError> {
+    let mut resolved = resolver.resolve(saved).await?;
+    let tightened = tighten_session_policy(&resolved.policy, live_root_policy);
+    resolved.policy = tightened.clone();
+    resolved.reload_spec.policy = PersistedSessionPolicy::from_policy(&tightened);
+    Ok(resolved)
 }
 
 struct SourceChildConfigResolver;
@@ -418,6 +438,12 @@ fn named_credentials(
 }
 
 fn ensure_reloadable(saved: &PersistedChildConfig) -> Result<(), ReloadConfigError> {
+    if saved.version != AGENT_RECORD_V2_VERSION {
+        return Err(ReloadConfigError::ConfigChanged);
+    }
+    if saved.role_name.trim().is_empty() || saved.wait_bounds.validate().is_err() {
+        return Err(ReloadConfigError::ConfigChanged);
+    }
     if source_is_ephemeral(&saved.provider.source) {
         return Err(ReloadConfigError::EphemeralConfig);
     }
