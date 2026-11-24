@@ -381,14 +381,12 @@ pub(crate) fn preview_child_agent_surface(
     role_catalog: &RoleCatalog,
     child_control_slot: Option<Arc<dyn tools::AgentControl>>,
 ) -> (String, String, Vec<ToolSpec>) {
-    let slot = child_control_slot
-        .unwrap_or_else(|| Arc::new(NoopPreviewAgentControl) as Arc<dyn tools::AgentControl>);
     let (agent, bridge) = build_child_tool_bridge_and_agent(
         config,
         FileOpLock::new(),
         agent_path,
         role_catalog,
-        Some(slot),
+        child_control_slot,
     );
     let tool_defs = bridge.tool_definitions();
     (agent.system_prompt, agent.environment_context, tool_defs)
@@ -809,10 +807,12 @@ fn dry_run_encode(
         .map_err(|err| SubagentError::InvalidArguments(format!("preflight encode failed: {err}")))
 }
 
-struct NoopPreviewAgentControl;
+#[cfg(test)]
+struct DummyAgentControl;
 
+#[cfg(test)]
 #[async_trait::async_trait]
-impl tools::AgentControl for NoopPreviewAgentControl {
+impl tools::AgentControl for DummyAgentControl {
     async fn spawn_agent(
         &self,
         _task_name: &str,
@@ -1509,5 +1509,119 @@ mod tests {
         .unwrap();
         assert!(report.skeleton_tokens <= 1_000);
         assert!(report.exceeds_full_window);
+    }
+
+    #[test]
+    fn preview_and_live_builder_match_identically_for_none_and_some_control_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = RoleCatalog::builtin();
+        let worker = catalog.get("worker").unwrap().clone();
+        let explorer = catalog.get("explorer").unwrap().clone();
+        let route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::ChatCompletions,
+            false,
+            None,
+            &[],
+            64_000,
+            false,
+        );
+        let parent_cfg = crate::subagents::config::ChildSessionConfig {
+            cwd: dir.path().to_path_buf(),
+            definition: agent::AgentDefinition::builtin(),
+            route: route.clone(),
+            routes: vec![route.clone()],
+            thinking_level: None,
+            policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
+            skills: skills::SkillsConfig::default(),
+            discovery_roots: skills::DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 100,
+            role: crate::subagents::config::default_child_role(),
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            reload_spec: crate::subagents::config::PersistedChildConfig {
+                version: 2,
+                cwd: dir.path().to_path_buf(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_definition(
+                    &agent::AgentDefinition::builtin(),
+                ),
+                policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
+                    &SessionPolicy::default(),
+                ),
+                skills: skills::SkillsConfig::default(),
+                discovery_roots: skills::DiscoveryRoots::default(),
+                auto_compact_threshold_percent: 85,
+                max_turns: 100,
+                route: crate::subagents::config::PersistedRouteSettings::from_route(&route, None),
+                provider: crate::subagents::config::ConfigRef {
+                    source: crate::subagents::config::ConfigSourceRef::Ephemeral,
+                    selector: "gpt-5".to_string(),
+                    revision: "rev-1".to_string(),
+                },
+                mcp: BTreeMap::new(),
+                credential_refs: Vec::new(),
+                role_name: "default".to_string(),
+                role_instructions: String::new(),
+                effective_tool_scope: ToolScope::All,
+                can_delegate: true,
+                can_background_bash: true,
+                fork_turns: ForkTurns::All,
+                wait_bounds: tools::WaitBounds::default(),
+                max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            },
+        };
+
+        let worker_cfg =
+            build_child_config_for_spawn(&parent_cfg, worker, ForkTurns::None, route.clone(), None, None);
+        // 1. child_control_slot == None: neither preview nor live advertises/registers coordination tools.
+        let (prev_none_sys, prev_none_env, prev_none_defs) =
+            preview_child_agent_surface(&worker_cfg, "/root/w", &catalog, None);
+        let (live_none_agent, live_none_bridge) = build_child_tool_bridge_and_agent(
+            &worker_cfg,
+            FileOpLock::new(),
+            "/root/w",
+            &catalog,
+            None,
+        );
+        assert_eq!(prev_none_sys, live_none_agent.system_prompt);
+        assert_eq!(prev_none_env, live_none_agent.environment_context);
+        assert_eq!(prev_none_defs, live_none_bridge.tool_definitions());
+        for coord in V2_AGENT_COORDINATION_TOOLS {
+            assert!(!prev_none_defs.iter().any(|t| t.name == *coord));
+            assert!(!live_none_agent.system_prompt.contains(coord));
+        }
+
+        // 2. child_control_slot == Some(...): both preview and live advertise/register coordination tools.
+        let slot: Arc<dyn tools::AgentControl> = Arc::new(DummyAgentControl);
+        let (prev_some_sys, prev_some_env, prev_some_defs) =
+            preview_child_agent_surface(&worker_cfg, "/root/w", &catalog, Some(Arc::clone(&slot)));
+        let (live_some_agent, live_some_bridge) = build_child_tool_bridge_and_agent(
+            &worker_cfg,
+            FileOpLock::new(),
+            "/root/w",
+            &catalog,
+            Some(Arc::clone(&slot)),
+        );
+        assert_eq!(prev_some_sys, live_some_agent.system_prompt);
+        assert_eq!(prev_some_env, live_some_agent.environment_context);
+        assert_eq!(prev_some_defs, live_some_bridge.tool_definitions());
+        for coord in V2_AGENT_COORDINATION_TOOLS {
+            assert!(prev_some_defs.iter().any(|t| t.name == *coord));
+            assert!(live_some_agent.system_prompt.contains(coord));
+        }
+
+        // 3. can_delegate == false still excludes coordination tools even when slot is Some.
+        let explorer_cfg =
+            build_child_config_for_spawn(&parent_cfg, explorer, ForkTurns::None, route, None, None);
+        let (exp_sys, _, exp_defs) =
+            preview_child_agent_surface(&explorer_cfg, "/root/e", &catalog, Some(slot));
+        for coord in V2_AGENT_COORDINATION_TOOLS {
+            assert!(!exp_defs.iter().any(|t| t.name == *coord));
+            assert!(!exp_sys.contains(coord));
+        }
     }
 }

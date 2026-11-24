@@ -391,8 +391,8 @@ impl ChildSessionFactory {
             &req.initial_task,
         )?;
 
-        config.initial_items = Some(initial_items);
         let persisted_config = config.clone();
+        config.initial_items = Some(initial_items);
 
         let handle = self
             .start_v2(
@@ -1047,6 +1047,7 @@ mod tests {
         assert_eq!(handle.session_id(), spawned.artifacts.session_id);
         assert_eq!(handle.session_path(), spawned.artifacts.session_path);
         assert!(spawned.artifacts.session_path.exists());
+        assert!(spawned.config.initial_items.is_none());
 
         // ToolBridge & capabilities exclude coordination tools and background bash tools.
         let tool_names: BTreeSet<String> = handle
@@ -1315,5 +1316,213 @@ mod tests {
         let staged2 = staged_slot2.lock().unwrap().take().unwrap();
         assert_eq!(handle.session_path(), staged2.session_path);
         handle.shutdown().await.unwrap();
+    }
+
+    struct DummyFactoryAgentControl;
+
+    #[async_trait]
+    impl tools::AgentControl for DummyFactoryAgentControl {
+        async fn spawn_agent(
+            &self,
+            _task_name: &str,
+            _message: String,
+            _agent_type: Option<&str>,
+            _fork_turns: ForkTurns,
+            _model: Option<&str>,
+            _reasoning_effort: Option<&str>,
+            _caller_turn_id: Option<&str>,
+            _caller_call_id: &str,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<tools::AgentSpawnResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn send_agent_message(
+            &self,
+            _target: &str,
+            _message: String,
+            _mode: tools::AgentMessageMode,
+            _caller_turn_id: Option<&str>,
+            _caller_call_id: &str,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<tools::AgentSendResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn interrupt_agent(
+            &self,
+            _target: &str,
+            _caller_turn_id: Option<&str>,
+            _caller_call_id: &str,
+        ) -> Result<tools::AgentInterruptResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn list_agents(
+            &self,
+            _path_prefix: Option<&str>,
+        ) -> Result<tools::AgentListResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn wait_agent(
+            &self,
+            _timeout_ms: u64,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<tools::AgentWaitResult, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn terminate_agent(
+            &self,
+            _target_path: &str,
+        ) -> Result<tools::TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshotV2>, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        fn has_open_agents(&self) -> bool {
+            false
+        }
+
+        fn read_transcript(
+            &self,
+            _target_path: &str,
+        ) -> Result<Vec<ConversationItem>, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn list_tree_tasks(&self) -> Result<Vec<tools::TaskRecordSnapshot>, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn read_tree_task_log_page(
+            &self,
+            _owner_session_id: Option<&str>,
+            _task_id: &str,
+            _offset: u64,
+            _length: usize,
+        ) -> Result<tools::TaskLogPage, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+
+        async fn kill_tree_task(
+            &self,
+            _owner_session_id: Option<&str>,
+            _task_id: &str,
+        ) -> Result<tools::KillOutcome, SubagentError> {
+            Err(SubagentError::Runtime("dummy".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn v2_factory_preview_and_live_agent_match_for_both_none_and_some_control_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("subagents").join("root-1");
+        let parent_jsonl = dir.path().join("root-1.jsonl");
+        let perm = Arc::new(RecordingPermission::new());
+
+        let (sampler_none, _) = scripted_handle(vec![]);
+        let s_none = Arc::new(Mutex::new(Some(sampler_none)));
+        let factory_none = ChildSessionFactory::new(perm.clone(), sessions_dir.clone())
+            .with_sampler_factory(move |_| s_none.lock().unwrap().take().unwrap());
+
+        // 1. Worker role with child_control_slot == None.
+        let (handle_none, spawned_none) = factory_none
+            .create_v2(V2SpawnRequest {
+                parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_items: vec![],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl.clone(),
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/w_none".to_string(),
+                initial_task: "work".to_string(),
+                agent_type: Some("worker".to_string()),
+                fork_turns: ForkTurns::None,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+            .unwrap();
+        assert!(spawned_none.config.initial_items.is_none());
+        let defs_none = handle_none.tool_definitions();
+        let items_none = handle_none.items().await.unwrap();
+        let (prev_none_sys, _, prev_none_defs) = preview_child_agent_surface(
+            &spawned_none.config,
+            "/root/w_none",
+            &RoleCatalog::builtin(),
+            None,
+        );
+        assert_eq!(defs_none, prev_none_defs);
+        assert_eq!(items_none[0], ConversationItem::system(prev_none_sys.clone()));
+        for coord in V2_AGENT_COORDINATION_TOOLS {
+            assert!(!defs_none.iter().any(|t| t.name == *coord));
+            assert!(!prev_none_sys.contains(coord));
+        }
+        handle_none.shutdown().await.unwrap();
+
+        // 2. Worker role with child_control_slot == Some(...).
+        let (sampler_some, _) = scripted_handle(vec![]);
+        let s_some = Arc::new(Mutex::new(Some(sampler_some)));
+        let factory_some = ChildSessionFactory::new(perm, sessions_dir)
+            .with_sampler_factory(move |_| s_some.lock().unwrap().take().unwrap());
+        let slot: Arc<dyn tools::AgentControl> = Arc::new(DummyFactoryAgentControl);
+        let (handle_some, spawned_some) = factory_some
+            .create_v2(V2SpawnRequest {
+                parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_items: vec![],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl,
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/w_some".to_string(),
+                initial_task: "work".to_string(),
+                agent_type: Some("worker".to_string()),
+                fork_turns: ForkTurns::None,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: Some(Arc::clone(&slot)),
+            })
+            .await
+            .unwrap();
+        assert!(spawned_some.config.initial_items.is_none());
+        let defs_some = handle_some.tool_definitions();
+        let items_some = handle_some.items().await.unwrap();
+        let (prev_some_sys, _, prev_some_defs) = preview_child_agent_surface(
+            &spawned_some.config,
+            "/root/w_some",
+            &RoleCatalog::builtin(),
+            Some(slot),
+        );
+        assert_eq!(defs_some, prev_some_defs);
+        assert_eq!(items_some[0], ConversationItem::system(prev_some_sys.clone()));
+        for coord in V2_AGENT_COORDINATION_TOOLS {
+            assert!(defs_some.iter().any(|t| t.name == *coord));
+            assert!(prev_some_sys.contains(coord));
+        }
+        handle_some.shutdown().await.unwrap();
     }
 }
