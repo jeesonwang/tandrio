@@ -1289,6 +1289,72 @@ impl TreeState {
         }
     }
 
+    /// Rolls back an unstarted idle-wake turn (`turn_id`), or—when `allow_handoff` is true,
+    /// admission is open, the runtime generation matches without stopping, and another accepted
+    /// `Followup` already waits in `node.inbox`—atomically hands off the active slot and execution
+    /// permit to a freshly minted replacement `NextAgentTurn`.
+    pub fn rollback_or_handoff_unstarted_turn(
+        &mut self,
+        session_id: &str,
+        runtime_gen: u64,
+        turn_id: &str,
+        prev_status: AgentStatus,
+        allow_handoff: bool,
+    ) -> Option<NextAgentTurn> {
+        let rt_matches = self.runtimes_by_session.get(session_id).is_some_and(|rt| {
+            rt.runtime_gen == runtime_gen
+                && !rt.stopping
+                && rt.active_turn_id.as_deref() == Some(turn_id)
+        });
+        let followup_meta = if allow_handoff && self.admission_mode == AdmissionMode::Open && rt_matches
+        {
+            self.nodes_by_session.get(session_id).and_then(|node| {
+                node.inbox
+                    .first_pending_followup()
+                    .map(|env| (env.draft.message_id.clone(), env.draft.sender_session_id.clone()))
+            })
+        } else {
+            None
+        };
+
+        if let Some((origin_message_id, initiator_session_id)) = followup_meta {
+            let next_turn_id = uuid::Uuid::now_v7().to_string();
+            if let Ok(new_permit) = self.execution_pool.handoff_or_acquire(
+                session_id,
+                turn_id,
+                &next_turn_id,
+            ) {
+                self.admitted_turns
+                    .remove(&(session_id.to_string(), turn_id.to_string()));
+                if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
+                    rt.active_turn_id = Some(next_turn_id.clone());
+                }
+                if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                    node.status = AgentStatus::Running;
+                }
+                self.touch_lru(session_id);
+                self.admitted_turns.insert(
+                    (session_id.to_string(), next_turn_id.clone()),
+                    AdmittedTurn {
+                        runtime_gen,
+                        initiator_session_id: Some(initiator_session_id),
+                        turn_finished: false,
+                        claim_next_handled: false,
+                        result_delivered: false,
+                    },
+                );
+                return Some(NextAgentTurn {
+                    turn_id: next_turn_id,
+                    origin_message_id: Some(origin_message_id),
+                    execution_permit: Some(Arc::new(new_permit)),
+                });
+            }
+        }
+
+        self.rollback_unstarted_turn(session_id, runtime_gen, turn_id, prev_status);
+        None
+    }
+
     pub fn unload_runtime(&mut self, session_id: &str) -> Option<ResidentRuntime> {
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
             node.sampled_before_push.clear();

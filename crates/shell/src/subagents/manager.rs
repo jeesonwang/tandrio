@@ -4258,6 +4258,10 @@ mod v2 {
         child_control_factory: Mutex<Option<ChildControlFactory>>,
         test_gate: Mutex<Option<SpawnTestGate>>,
         drain_gate: Mutex<Option<SpawnTestGate>>,
+        #[cfg(test)]
+        pending_check_gate: Mutex<Option<SpawnTestGate>>,
+        #[cfg(test)]
+        inject_note_drain_error: Mutex<Option<String>>,
         wait_hooks: Mutex<WaitTestHooks>,
     }
 
@@ -4443,17 +4447,31 @@ mod v2 {
         }
     }
 
-    #[derive(Clone)]
-    enum DropAcceptProbe {
-        Accepted,
-        Rejected { err: SubagentError, purge_dead: bool },
-        Unanswered,
+    enum AcceptRxState {
+        NotSent,
+        Pending(oneshot::Receiver<Result<String, String>>),
+        ConsumedAccepted,
+        ConsumedRejected {
+            err: SubagentError,
+            actor_closed: bool,
+        },
+        CheckPendingOnly,
     }
 
-    fn probe_closed_accept_rx(
+    #[derive(Clone)]
+    enum AcceptProbeVerdict {
+        Accepted,
+        Rejected {
+            err: SubagentError,
+            actor_closed: bool,
+        },
+        CheckPendingOnly,
+    }
+
+    fn probe_pending_accept_rx(
         mut rx: oneshot::Receiver<Result<String, String>>,
         close_means_dead: bool,
-    ) -> DropAcceptProbe {
+    ) -> (AcceptRxState, AcceptProbeVerdict) {
         // Probe BEFORE rx.close() to distinguish an already-dropped sender (dead actor)
         // from a live sender that simply hasn't answered yet (close() forces Empty -> Closed).
         let before_close = rx.try_recv();
@@ -4465,20 +4483,36 @@ mod v2 {
             Err(_) => rx.try_recv(),
         };
         match after_close {
-            Ok(Ok(_)) => DropAcceptProbe::Accepted,
+            Ok(Ok(_)) => (AcceptRxState::ConsumedAccepted, AcceptProbeVerdict::Accepted),
             Ok(Err(msg)) => {
-                let purge_dead = close_means_dead
+                let actor_closed = close_means_dead
                     && (msg.contains("session actor closed") || msg.contains("shut down"));
-                DropAcceptProbe::Rejected {
-                    err: SubagentError::Runtime(msg),
-                    purge_dead,
-                }
+                let err = SubagentError::Runtime(msg);
+                (
+                    AcceptRxState::ConsumedRejected {
+                        err: err.clone(),
+                        actor_closed,
+                    },
+                    AcceptProbeVerdict::Rejected { err, actor_closed },
+                )
             }
-            Err(_) if was_closed_before_close => DropAcceptProbe::Rejected {
-                err: SubagentError::Runtime("session actor closed".into()),
-                purge_dead: close_means_dead,
-            },
-            Err(_) => DropAcceptProbe::Unanswered,
+            Err(_) if was_closed_before_close => {
+                let err = SubagentError::Runtime("session actor closed".into());
+                (
+                    AcceptRxState::ConsumedRejected {
+                        err: err.clone(),
+                        actor_closed: close_means_dead,
+                    },
+                    AcceptProbeVerdict::Rejected {
+                        err,
+                        actor_closed: close_means_dead,
+                    },
+                )
+            }
+            Err(_) => (
+                AcceptRxState::CheckPendingOnly,
+                AcceptProbeVerdict::CheckPendingOnly,
+            ),
         }
     }
 
@@ -4492,8 +4526,7 @@ mod v2 {
             message_id: String,
             sender_path: String,
             mode: AgentMessageMode,
-            accept_rx: Option<oneshot::Receiver<Result<String, String>>>,
-            drop_probe: Option<DropAcceptProbe>,
+            accept_state: AcceptRxState,
         },
         PreAcceptIdleNote {
             target_sid: String,
@@ -4502,8 +4535,7 @@ mod v2 {
             inbox_seq: u64,
             message_id: String,
             sender_path: String,
-            accept_rx: Option<oneshot::Receiver<Result<String, String>>>,
-            drop_probe: Option<DropAcceptProbe>,
+            accept_state: AcceptRxState,
         },
         AcceptedBeforeCommit {
             target_sid: String,
@@ -4555,10 +4587,14 @@ mod v2 {
         }
 
         fn set_accept_rx(&mut self, rx: oneshot::Receiver<Result<String, String>>) {
+            self.set_accept_state(AcceptRxState::Pending(rx));
+        }
+
+        fn set_accept_state(&mut self, next: AcceptRxState) {
             match self.phase.as_mut() {
-                Some(SendPhase::PreAcceptWakeIdle { accept_rx, .. })
-                | Some(SendPhase::PreAcceptIdleNote { accept_rx, .. }) => {
-                    *accept_rx = Some(rx);
+                Some(SendPhase::PreAcceptWakeIdle { accept_state, .. })
+                | Some(SendPhase::PreAcceptIdleNote { accept_state, .. }) => {
+                    *accept_state = next;
                 }
                 _ => {}
             }
@@ -4566,17 +4602,46 @@ mod v2 {
 
         fn accept_rx_mut(&mut self) -> Option<&mut oneshot::Receiver<Result<String, String>>> {
             match self.phase.as_mut() {
-                Some(SendPhase::PreAcceptWakeIdle { accept_rx, .. })
-                | Some(SendPhase::PreAcceptIdleNote { accept_rx, .. }) => accept_rx.as_mut(),
+                Some(SendPhase::PreAcceptWakeIdle {
+                    accept_state: AcceptRxState::Pending(rx),
+                    ..
+                })
+                | Some(SendPhase::PreAcceptIdleNote {
+                    accept_state: AcceptRxState::Pending(rx),
+                    ..
+                }) => Some(rx),
                 _ => None,
             }
         }
 
-        fn take_accept_rx(&mut self) -> Option<oneshot::Receiver<Result<String, String>>> {
-            match self.phase.as_mut() {
-                Some(SendPhase::PreAcceptWakeIdle { accept_rx, .. })
-                | Some(SendPhase::PreAcceptIdleNote { accept_rx, .. }) => accept_rx.take(),
-                _ => None,
+        fn probe_and_mark_accept(&mut self, close_means_dead: bool) -> AcceptProbeVerdict {
+            let slot = match self.phase.as_mut() {
+                Some(SendPhase::PreAcceptWakeIdle { accept_state, .. })
+                | Some(SendPhase::PreAcceptIdleNote { accept_state, .. }) => accept_state,
+                _ => return AcceptProbeVerdict::CheckPendingOnly,
+            };
+            match std::mem::replace(slot, AcceptRxState::CheckPendingOnly) {
+                AcceptRxState::Pending(rx) => {
+                    let (next_state, verdict) = probe_pending_accept_rx(rx, close_means_dead);
+                    *slot = next_state;
+                    verdict
+                }
+                AcceptRxState::ConsumedAccepted => {
+                    *slot = AcceptRxState::ConsumedAccepted;
+                    AcceptProbeVerdict::Accepted
+                }
+                AcceptRxState::ConsumedRejected { err, actor_closed } => {
+                    *slot = AcceptRxState::ConsumedRejected {
+                        err: err.clone(),
+                        actor_closed,
+                    };
+                    AcceptProbeVerdict::Rejected { err, actor_closed }
+                }
+                AcceptRxState::NotSent => {
+                    *slot = AcceptRxState::NotSent;
+                    AcceptProbeVerdict::CheckPendingOnly
+                }
+                AcceptRxState::CheckPendingOnly => AcceptProbeVerdict::CheckPendingOnly,
             }
         }
 
@@ -4710,23 +4775,27 @@ mod v2 {
             }
             self.disarmed = true;
             match self.phase.as_mut() {
-                Some(SendPhase::PreAcceptWakeIdle {
-                    accept_rx,
-                    drop_probe,
-                    ..
-                }) => {
-                    if let Some(rx) = accept_rx.take() {
-                        *drop_probe = Some(probe_closed_accept_rx(rx, true));
+                Some(SendPhase::PreAcceptWakeIdle { accept_state, .. })
+                    if matches!(accept_state, AcceptRxState::Pending(_)) =>
+                {
+                    if let AcceptRxState::Pending(rx) =
+                        std::mem::replace(accept_state, AcceptRxState::CheckPendingOnly)
+                    {
+                        let (next_state, _) = probe_pending_accept_rx(rx, true);
+                        *accept_state = next_state;
                     }
                 }
                 Some(SendPhase::PreAcceptIdleNote {
                     is_target_root,
-                    accept_rx,
-                    drop_probe,
+                    accept_state,
                     ..
-                }) => {
-                    if let Some(rx) = accept_rx.take() {
-                        *drop_probe = Some(probe_closed_accept_rx(rx, !*is_target_root));
+                }) if matches!(accept_state, AcceptRxState::Pending(_)) => {
+                    let close_means_dead = !*is_target_root;
+                    if let AcceptRxState::Pending(rx) =
+                        std::mem::replace(accept_state, AcceptRxState::CheckPendingOnly)
+                    {
+                        let (next_state, _) = probe_pending_accept_rx(rx, close_means_dead);
+                        *accept_state = next_state;
                     }
                 }
                 _ => {}
@@ -4752,7 +4821,16 @@ mod v2 {
 
     impl PendingSendCleanup {
         async fn finish_rejected(mut self, err: SubagentError, purge_dead: bool) {
-            let _token = self.fence_token.take();
+            let mut token = self.fence_token.take();
+            let mut handoff_task_args: Option<(
+                Arc<SharedTree>,
+                TaskTrackerToken,
+                Option<OwnedRwLockReadGuard<()>>,
+                String,
+                u64,
+                AgentStatus,
+                NextAgentTurn,
+            )> = None;
             if let Some(ref shared) = self.shared {
                 match self.phase.take() {
                     Some(SendPhase::PreAcceptWakeIdle {
@@ -4764,7 +4842,7 @@ mod v2 {
                         message_id,
                         ..
                     }) => {
-                        rollback_uncommitted_idle_send(
+                        let next_turn = rollback_or_handoff_idle_send(
                             shared,
                             &target_sid,
                             runtime_gen,
@@ -4772,11 +4850,37 @@ mod v2 {
                             prev_status,
                             inbox_seq,
                             &message_id,
+                            !purge_dead,
                         );
-                        drop(self.pin.take());
+                        let pin = self.pin.take();
                         drop(self.exec_permit.take());
                         if purge_dead {
+                            drop(pin);
                             purge_dead_child_runtime(shared, &target_sid, runtime_gen);
+                        } else if let Some(next_turn) = next_turn {
+                            if let Some(tok) = token.take() {
+                                handoff_task_args = Some((
+                                    Arc::clone(shared),
+                                    tok,
+                                    pin,
+                                    target_sid,
+                                    runtime_gen,
+                                    prev_status,
+                                    next_turn,
+                                ));
+                            } else {
+                                drop(pin);
+                                let mut state =
+                                    shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                                state.rollback_unstarted_turn(
+                                    &target_sid,
+                                    runtime_gen,
+                                    &next_turn.turn_id,
+                                    prev_status,
+                                );
+                            }
+                        } else {
+                            drop(pin);
                         }
                     }
                     Some(SendPhase::PreAcceptIdleNote {
@@ -4810,6 +4914,34 @@ mod v2 {
             if let Some(op_guard) = self.op_guard.take() {
                 op_guard.rollback(err);
             }
+            if let Some((shared, tok, pin, target_sid, runtime_gen, prev_status, next_turn)) =
+                handoff_task_args
+            {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _fence = tok;
+                        dispatch_handoff_wake(
+                            shared,
+                            pin,
+                            target_sid,
+                            runtime_gen,
+                            prev_status,
+                            next_turn,
+                        )
+                        .await;
+                    });
+                } else {
+                    drop(pin);
+                    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    state.rollback_unstarted_turn(
+                        &target_sid,
+                        runtime_gen,
+                        &next_turn.turn_id,
+                        prev_status,
+                    );
+                }
+            }
+            drop(token);
         }
 
         async fn finish_accepted(
@@ -4851,6 +4983,48 @@ mod v2 {
             drop(self.exec_permit.take());
         }
 
+        #[allow(clippy::too_many_arguments)]
+        async fn resolve_idle_note_pending(
+            mut self,
+            target_sid: String,
+            resident_gen: Option<u64>,
+            is_target_root: bool,
+            inbox_seq: u64,
+            message_id: String,
+            sender_path: String,
+            err_if_pending: SubagentError,
+        ) {
+            let delivered = if let Some(ref shared) = self.shared {
+                !is_inbox_seq_still_pending(shared, &target_sid, resident_gen, inbox_seq).await
+            } else {
+                false
+            };
+            if delivered {
+                self.finish_accepted(
+                    &target_sid,
+                    inbox_seq,
+                    &message_id,
+                    &sender_path,
+                    AgentMessageKind::Message,
+                    None,
+                    "note received",
+                    false,
+                )
+                .await;
+            } else {
+                self.phase = Some(SendPhase::PreAcceptIdleNote {
+                    target_sid,
+                    resident_gen,
+                    is_target_root,
+                    inbox_seq,
+                    message_id,
+                    sender_path,
+                    accept_state: AcceptRxState::NotSent,
+                });
+                self.finish_rejected(err_if_pending, false).await;
+            }
+        }
+
         async fn finish_on_drop(mut self) {
             match self.phase.take() {
                 Some(SendPhase::AcceptedBeforeCommit {
@@ -4885,10 +5059,9 @@ mod v2 {
                     message_id,
                     sender_path,
                     mode,
-                    drop_probe,
-                    ..
-                }) => match drop_probe {
-                    Some(DropAcceptProbe::Accepted) => {
+                    accept_state,
+                }) => match accept_state {
+                    AcceptRxState::ConsumedAccepted => {
                         let summary = if mode == AgentMessageMode::Steer {
                             "steer followup"
                         } else {
@@ -4906,7 +5079,7 @@ mod v2 {
                         )
                         .await;
                     }
-                    Some(DropAcceptProbe::Rejected { err, purge_dead }) => {
+                    AcceptRxState::ConsumedRejected { err, actor_closed } => {
                         self.phase = Some(SendPhase::PreAcceptWakeIdle {
                             target_sid,
                             runtime_gen,
@@ -4916,12 +5089,13 @@ mod v2 {
                             message_id,
                             sender_path,
                             mode,
-                            accept_rx: None,
-                            drop_probe: None,
+                            accept_state: AcceptRxState::NotSent,
                         });
-                        self.finish_rejected(err, purge_dead).await;
+                        self.finish_rejected(err, actor_closed).await;
                     }
-                    Some(DropAcceptProbe::Unanswered) | None => {
+                    AcceptRxState::NotSent
+                    | AcceptRxState::CheckPendingOnly
+                    | AcceptRxState::Pending(_) => {
                         self.phase = Some(SendPhase::PreAcceptWakeIdle {
                             target_sid,
                             runtime_gen,
@@ -4931,8 +5105,7 @@ mod v2 {
                             message_id,
                             sender_path,
                             mode,
-                            accept_rx: None,
-                            drop_probe: None,
+                            accept_state: AcceptRxState::NotSent,
                         });
                         self.finish_rejected(SubagentError::Cancelled, false).await;
                     }
@@ -4944,10 +5117,9 @@ mod v2 {
                     inbox_seq,
                     message_id,
                     sender_path,
-                    drop_probe,
-                    ..
-                }) => match drop_probe {
-                    Some(DropAcceptProbe::Accepted) => {
+                    accept_state,
+                }) => match accept_state {
+                    AcceptRxState::ConsumedAccepted => {
                         self.finish_accepted(
                             &target_sid,
                             inbox_seq,
@@ -4960,7 +5132,10 @@ mod v2 {
                         )
                         .await;
                     }
-                    Some(DropAcceptProbe::Rejected { err, purge_dead }) => {
+                    AcceptRxState::ConsumedRejected {
+                        err,
+                        actor_closed: true,
+                    } => {
                         self.phase = Some(SendPhase::PreAcceptIdleNote {
                             target_sid,
                             resident_gen,
@@ -4968,50 +5143,38 @@ mod v2 {
                             inbox_seq,
                             message_id,
                             sender_path,
-                            accept_rx: None,
-                            drop_probe: None,
+                            accept_state: AcceptRxState::NotSent,
                         });
-                        self.finish_rejected(err, purge_dead).await;
+                        self.finish_rejected(err, !is_target_root).await;
                     }
-                    Some(DropAcceptProbe::Unanswered) => {
-                        let delivered = if let Some(ref shared) = self.shared {
-                            !is_inbox_seq_still_pending(
-                                shared,
-                                &target_sid,
-                                resident_gen,
-                                inbox_seq,
-                            )
-                            .await
-                        } else {
-                            false
-                        };
-                        if delivered {
-                            self.finish_accepted(
-                                &target_sid,
-                                inbox_seq,
-                                &message_id,
-                                &sender_path,
-                                AgentMessageKind::Message,
-                                None,
-                                "note received",
-                                false,
-                            )
-                            .await;
-                        } else {
-                            self.phase = Some(SendPhase::PreAcceptIdleNote {
-                                target_sid,
-                                resident_gen,
-                                is_target_root,
-                                inbox_seq,
-                                message_id,
-                                sender_path,
-                                accept_rx: None,
-                                drop_probe: None,
-                            });
-                            self.finish_rejected(SubagentError::Cancelled, false).await;
-                        }
+                    AcceptRxState::ConsumedRejected {
+                        err,
+                        actor_closed: false,
+                    } => {
+                        self.resolve_idle_note_pending(
+                            target_sid,
+                            resident_gen,
+                            is_target_root,
+                            inbox_seq,
+                            message_id,
+                            sender_path,
+                            err,
+                        )
+                        .await;
                     }
-                    None => {
+                    AcceptRxState::CheckPendingOnly | AcceptRxState::Pending(_) => {
+                        self.resolve_idle_note_pending(
+                            target_sid,
+                            resident_gen,
+                            is_target_root,
+                            inbox_seq,
+                            message_id,
+                            sender_path,
+                            SubagentError::Cancelled,
+                        )
+                        .await;
+                    }
+                    AcceptRxState::NotSent => {
                         self.phase = Some(SendPhase::PreAcceptIdleNote {
                             target_sid,
                             resident_gen,
@@ -5019,8 +5182,7 @@ mod v2 {
                             inbox_seq,
                             message_id,
                             sender_path,
-                            accept_rx: None,
-                            drop_probe: None,
+                            accept_state: AcceptRxState::NotSent,
                         });
                         self.finish_rejected(SubagentError::Cancelled, false).await;
                     }
@@ -5109,6 +5271,18 @@ mod v2 {
             };
             let _drain_guard = drain_lock.lock().await;
             park_optional_gate(&shared.drain_gate).await;
+
+            #[cfg(test)]
+            if !for_running_turn {
+                if let Some(err) = shared
+                    .inject_note_drain_error
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                {
+                    return Err(err);
+                }
+            }
 
             let envelopes = {
                 let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -5383,6 +5557,10 @@ mod v2 {
                     child_control_factory: Mutex::new(None),
                     test_gate: Mutex::new(None),
                     drain_gate: Mutex::new(None),
+                    #[cfg(test)]
+                    pending_check_gate: Mutex::new(None),
+                    #[cfg(test)]
+                    inject_note_drain_error: Mutex::new(None),
                     wait_hooks: Mutex::new(WaitTestHooks::default()),
                 }),
             }
@@ -5435,6 +5613,24 @@ mod v2 {
                 .drain_gate
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = gate;
+        }
+
+        #[cfg(test)]
+        pub fn set_pending_check_gate(&self, gate: Option<SpawnTestGate>) {
+            *self
+                .shared
+                .pending_check_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = gate;
+        }
+
+        #[cfg(test)]
+        pub fn set_inject_note_drain_error(&self, err: Option<String>) {
+            *self
+                .shared
+                .inject_note_drain_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = err;
         }
 
         #[cfg(test)]
@@ -6525,8 +6721,7 @@ mod v2 {
                             message_id: message_id.clone(),
                             sender_path: sender_path.clone(),
                             mode,
-                            accept_rx: None,
-                            drop_probe: None,
+                            accept_state: AcceptRxState::NotSent,
                         },
                     );
 
@@ -6562,24 +6757,31 @@ mod v2 {
                         .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
                         .await
                     {
-                        let mut rx = pending.take_accept_rx().expect("rx set");
-                        if check_cancelled_accept(&mut rx).is_some() {
-                            record_accepted_send_activity(
-                                &self.shared,
-                                &target_sid,
-                                inbox_seq,
-                                &message_id,
-                                &sender_path,
-                                AgentMessageKind::Followup,
-                                Some(turn_id),
-                                summary,
-                            );
-                            pending.set_accepted_before_commit(true, send_result);
-                            let _ = pending.commit_now().await;
-                            return Err(err);
+                        match pending.probe_and_mark_accept(true) {
+                            AcceptProbeVerdict::Accepted => {
+                                record_accepted_send_activity(
+                                    &self.shared,
+                                    &target_sid,
+                                    inbox_seq,
+                                    &message_id,
+                                    &sender_path,
+                                    AgentMessageKind::Followup,
+                                    Some(turn_id),
+                                    summary,
+                                );
+                                pending.set_accepted_before_commit(true, send_result);
+                                let _ = pending.commit_now().await;
+                                return Err(err);
+                            }
+                            AcceptProbeVerdict::Rejected { actor_closed, .. } => {
+                                pending.rollback_now(err.clone(), actor_closed).await;
+                                return Err(err);
+                            }
+                            AcceptProbeVerdict::CheckPendingOnly => {
+                                pending.rollback_now(err.clone(), false).await;
+                                return Err(err);
+                            }
                         }
-                        pending.rollback_now(err.clone(), false).await;
-                        return Err(err);
                     }
 
                     enum WakeAcceptOutcome {
@@ -6588,46 +6790,81 @@ mod v2 {
                     }
 
                     let wake_outcome = {
-                        let rx = pending.accept_rx_mut().expect("rx set");
-                        let accept_res = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => Err(SubagentError::Cancelled),
-                            res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
+                        let accept_res = {
+                            let rx = pending.accept_rx_mut().expect("rx set");
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                                res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
+                            }
                         };
                         match accept_res {
-                            Ok(Ok(Ok(Ok(_)))) => WakeAcceptOutcome::Accepted {
-                                cancelled_after_accept: false,
-                            },
-                            Ok(Ok(Ok(Err(msg)))) => WakeAcceptOutcome::Rejected {
-                                err: SubagentError::Runtime(msg),
-                                purge_dead: false,
-                            },
-                            Ok(Ok(Err(_))) => WakeAcceptOutcome::Rejected {
-                                err: SubagentError::Runtime("session actor closed".into()),
-                                purge_dead: true,
-                            },
-                            Ok(Err(_)) => WakeAcceptOutcome::Rejected {
-                                err: SubagentError::Runtime(
-                                    "timed out waiting for target accept".into(),
-                                ),
-                                purge_dead: false,
-                            },
-                            Err(cancel_err) => {
-                                let mut rx = pending.take_accept_rx().expect("rx set");
-                                if check_cancelled_accept(&mut rx).is_some() {
-                                    WakeAcceptOutcome::Accepted {
-                                        cancelled_after_accept: true,
+                            Ok(Ok(Ok(Ok(_)))) => {
+                                pending.set_accept_state(AcceptRxState::ConsumedAccepted);
+                                WakeAcceptOutcome::Accepted {
+                                    cancelled_after_accept: false,
+                                }
+                            }
+                            Ok(Ok(Ok(Err(msg)))) => {
+                                let err = SubagentError::Runtime(msg);
+                                pending.set_accept_state(AcceptRxState::ConsumedRejected {
+                                    err: err.clone(),
+                                    actor_closed: false,
+                                });
+                                WakeAcceptOutcome::Rejected {
+                                    err,
+                                    purge_dead: false,
+                                }
+                            }
+                            Ok(Ok(Err(_))) => {
+                                let err = SubagentError::Runtime("session actor closed".into());
+                                pending.set_accept_state(AcceptRxState::ConsumedRejected {
+                                    err: err.clone(),
+                                    actor_closed: true,
+                                });
+                                WakeAcceptOutcome::Rejected {
+                                    err,
+                                    purge_dead: true,
+                                }
+                            }
+                            Ok(Err(_)) => match pending.probe_and_mark_accept(true) {
+                                AcceptProbeVerdict::Accepted => WakeAcceptOutcome::Accepted {
+                                    cancelled_after_accept: false,
+                                },
+                                AcceptProbeVerdict::Rejected { err, actor_closed } => {
+                                    WakeAcceptOutcome::Rejected {
+                                        err,
+                                        purge_dead: actor_closed,
                                     }
-                                } else {
+                                }
+                                AcceptProbeVerdict::CheckPendingOnly => {
+                                    WakeAcceptOutcome::Rejected {
+                                        err: SubagentError::Runtime(
+                                            "timed out waiting for target accept".into(),
+                                        ),
+                                        purge_dead: false,
+                                    }
+                                }
+                            },
+                            Err(cancel_err) => match pending.probe_and_mark_accept(true) {
+                                AcceptProbeVerdict::Accepted => WakeAcceptOutcome::Accepted {
+                                    cancelled_after_accept: true,
+                                },
+                                AcceptProbeVerdict::Rejected { actor_closed, .. } => {
+                                    WakeAcceptOutcome::Rejected {
+                                        err: cancel_err,
+                                        purge_dead: actor_closed,
+                                    }
+                                }
+                                AcceptProbeVerdict::CheckPendingOnly => {
                                     WakeAcceptOutcome::Rejected {
                                         err: cancel_err,
                                         purge_dead: false,
                                     }
                                 }
-                            }
+                            },
                         }
                     };
-                    let _ = pending.take_accept_rx();
 
                     let cancelled_after_accept = match wake_outcome {
                         WakeAcceptOutcome::Accepted {
@@ -6830,8 +7067,7 @@ mod v2 {
                         inbox_seq,
                         message_id: message_id.clone(),
                         sender_path: sender_path.to_string(),
-                        accept_rx: None,
-                        drop_probe: None,
+                        accept_state: AcceptRxState::NotSent,
                     },
                 );
 
@@ -6865,15 +7101,31 @@ mod v2 {
                     .pause_gate(SpawnPause::BeforeAcceptObserve, cancel)
                     .await
                 {
-                    let mut rx = pending.take_accept_rx().expect("rx set");
-                    let accepted = check_cancelled_accept(&mut rx).is_some()
-                        || !is_inbox_seq_still_pending(
-                            &self.shared,
-                            target_sid,
-                            resident_gen,
-                            inbox_seq,
-                        )
-                        .await;
+                    let accepted = match pending.probe_and_mark_accept(!is_target_root) {
+                        AcceptProbeVerdict::Accepted => true,
+                        AcceptProbeVerdict::Rejected {
+                            err: probe_err,
+                            actor_closed: true,
+                        } => {
+                            pending.rollback_now(probe_err, !is_target_root).await;
+                            return Err(err);
+                        }
+                        AcceptProbeVerdict::Rejected {
+                            actor_closed: false,
+                            ..
+                        }
+                        | AcceptProbeVerdict::CheckPendingOnly => {
+                            // `accept_state` is updated BEFORE this `.await` so Future drops here
+                            // still run `is_inbox_seq_still_pending` without killing live actors.
+                            !is_inbox_seq_still_pending(
+                                &self.shared,
+                                target_sid,
+                                resident_gen,
+                                inbox_seq,
+                            )
+                            .await
+                        }
+                    };
                     if accepted {
                         record_accepted_send_activity(
                             &self.shared,
@@ -6899,25 +7151,40 @@ mod v2 {
                 }
 
                 let outcome = {
-                    let rx = pending.accept_rx_mut().expect("rx set");
-                    let res = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => Err(SubagentError::Cancelled),
-                        res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
+                    let res = {
+                        let rx = pending.accept_rx_mut().expect("rx set");
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                            res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
+                        }
                     };
                     match res {
-                        Ok(Ok(Ok(Ok(_)))) => NoteOutcome::Accepted {
-                            cancelled_after_accept: false,
-                        },
+                        Ok(Ok(Ok(Ok(_)))) => {
+                            pending.set_accept_state(AcceptRxState::ConsumedAccepted);
+                            NoteOutcome::Accepted {
+                                cancelled_after_accept: false,
+                            }
+                        }
                         Ok(Ok(Ok(Err(msg)))) => {
                             let is_closed =
                                 msg.contains("session actor closed") || msg.contains("shut down");
+                            let actor_closed = is_closed && !is_target_root;
+                            let runtime_err = SubagentError::Runtime(msg);
+                            pending.set_accept_state(AcceptRxState::ConsumedRejected {
+                                err: runtime_err.clone(),
+                                actor_closed,
+                            });
                             if is_closed {
                                 NoteOutcome::Rejected {
-                                    err: SubagentError::Runtime(msg),
+                                    err: runtime_err,
                                     purge_dead: !is_target_root,
                                 }
                             } else {
+                                // `accept_rx` is already consumed and `accept_state` is now
+                                // `ConsumedRejected { actor_closed: false }` BEFORE `.await`:
+                                // dropping here checks `is_inbox_seq_still_pending` and never
+                                // re-probes `oneshot` or purges a healthy child runtime.
                                 let delivered = !is_inbox_seq_still_pending(
                                     &self.shared,
                                     target_sid,
@@ -6926,66 +7193,124 @@ mod v2 {
                                 )
                                 .await;
                                 if delivered {
+                                    pending.set_accept_state(AcceptRxState::ConsumedAccepted);
                                     NoteOutcome::Accepted {
                                         cancelled_after_accept: false,
                                     }
                                 } else {
                                     NoteOutcome::Rejected {
-                                        err: SubagentError::Runtime(msg),
+                                        err: runtime_err,
                                         purge_dead: false,
                                     }
                                 }
                             }
                         }
-                        Ok(Ok(Err(_))) => NoteOutcome::Rejected {
-                            err: SubagentError::Runtime("session actor closed".into()),
-                            purge_dead: !is_target_root,
-                        },
-                        Ok(Err(_)) => {
-                            let delivered = !is_inbox_seq_still_pending(
-                                &self.shared,
-                                target_sid,
-                                resident_gen,
-                                inbox_seq,
-                            )
-                            .await;
-                            if delivered {
-                                NoteOutcome::Accepted {
-                                    cancelled_after_accept: false,
-                                }
-                            } else {
-                                NoteOutcome::Rejected {
-                                    err: SubagentError::Runtime(
-                                        "timed out waiting for idle note flush".into(),
-                                    ),
-                                    purge_dead: false,
-                                }
+                        Ok(Ok(Err(_))) => {
+                            let err = SubagentError::Runtime("session actor closed".into());
+                            pending.set_accept_state(AcceptRxState::ConsumedRejected {
+                                err: err.clone(),
+                                actor_closed: !is_target_root,
+                            });
+                            NoteOutcome::Rejected {
+                                err,
+                                purge_dead: !is_target_root,
                             }
                         }
-                        Err(cancel_err) => {
-                            let mut rx = pending.take_accept_rx().expect("rx set");
-                            let delivered = check_cancelled_accept(&mut rx).is_some()
-                                || !is_inbox_seq_still_pending(
+                        Ok(Err(_)) => match pending.probe_and_mark_accept(!is_target_root) {
+                            AcceptProbeVerdict::Accepted => NoteOutcome::Accepted {
+                                cancelled_after_accept: false,
+                            },
+                            AcceptProbeVerdict::Rejected {
+                                err,
+                                actor_closed: true,
+                            } => NoteOutcome::Rejected {
+                                err,
+                                purge_dead: !is_target_root,
+                            },
+                            AcceptProbeVerdict::Rejected {
+                                err,
+                                actor_closed: false,
+                            } => {
+                                let delivered = !is_inbox_seq_still_pending(
                                     &self.shared,
                                     target_sid,
                                     resident_gen,
                                     inbox_seq,
                                 )
                                 .await;
-                            if delivered {
-                                NoteOutcome::Accepted {
-                                    cancelled_after_accept: true,
-                                }
-                            } else {
-                                NoteOutcome::Rejected {
-                                    err: cancel_err,
-                                    purge_dead: false,
+                                if delivered {
+                                    pending.set_accept_state(AcceptRxState::ConsumedAccepted);
+                                    NoteOutcome::Accepted {
+                                        cancelled_after_accept: false,
+                                    }
+                                } else {
+                                    NoteOutcome::Rejected {
+                                        err,
+                                        purge_dead: false,
+                                    }
                                 }
                             }
-                        }
+                            AcceptProbeVerdict::CheckPendingOnly => {
+                                let delivered = !is_inbox_seq_still_pending(
+                                    &self.shared,
+                                    target_sid,
+                                    resident_gen,
+                                    inbox_seq,
+                                )
+                                .await;
+                                if delivered {
+                                    pending.set_accept_state(AcceptRxState::ConsumedAccepted);
+                                    NoteOutcome::Accepted {
+                                        cancelled_after_accept: false,
+                                    }
+                                } else {
+                                    NoteOutcome::Rejected {
+                                        err: SubagentError::Runtime(
+                                            "timed out waiting for idle note flush".into(),
+                                        ),
+                                        purge_dead: false,
+                                    }
+                                }
+                            }
+                        },
+                        Err(cancel_err) => match pending.probe_and_mark_accept(!is_target_root) {
+                            AcceptProbeVerdict::Accepted => NoteOutcome::Accepted {
+                                cancelled_after_accept: true,
+                            },
+                            AcceptProbeVerdict::Rejected {
+                                actor_closed: true,
+                                ..
+                            } => NoteOutcome::Rejected {
+                                err: cancel_err,
+                                purge_dead: !is_target_root,
+                            },
+                            AcceptProbeVerdict::Rejected {
+                                actor_closed: false,
+                                ..
+                            }
+                            | AcceptProbeVerdict::CheckPendingOnly => {
+                                let delivered = !is_inbox_seq_still_pending(
+                                    &self.shared,
+                                    target_sid,
+                                    resident_gen,
+                                    inbox_seq,
+                                )
+                                .await;
+                                if delivered {
+                                    pending.set_accept_state(AcceptRxState::ConsumedAccepted);
+                                    NoteOutcome::Accepted {
+                                        cancelled_after_accept: true,
+                                    }
+                                } else {
+                                    NoteOutcome::Rejected {
+                                        err: cancel_err,
+                                        purge_dead: false,
+                                    }
+                                }
+                            }
+                        },
                     }
                 };
-                let _ = pending.take_accept_rx();
 
                 match outcome {
                     NoteOutcome::Accepted {
@@ -8321,6 +8646,9 @@ mod v2 {
         expected_gen: Option<u64>,
         inbox_seq: u64,
     ) -> bool {
+        #[cfg(test)]
+        park_optional_gate(&shared.pending_check_gate).await;
+
         let drain_lock = {
             let handles = shared
                 .live_handles
@@ -8347,7 +8675,8 @@ mod v2 {
             })
     }
 
-    fn rollback_uncommitted_idle_send(
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_or_handoff_idle_send(
         shared: &Arc<SharedTree>,
         target_sid: &str,
         runtime_gen: u64,
@@ -8355,13 +8684,121 @@ mod v2 {
         prev_status: AgentStatus,
         inbox_seq: u64,
         message_id: &str,
-    ) {
+        allow_handoff: bool,
+    ) -> Option<NextAgentTurn> {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-        state.rollback_unstarted_turn(target_sid, runtime_gen, turn_id, prev_status);
         if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
             node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
             node.sampled_before_push.remove(message_id);
             node.inbox.commit_delivered(&[inbox_seq]);
+        }
+        state.rollback_or_handoff_unstarted_turn(
+            target_sid,
+            runtime_gen,
+            turn_id,
+            prev_status,
+            allow_handoff,
+        )
+    }
+
+    async fn dispatch_handoff_wake(
+        shared: Arc<SharedTree>,
+        pin: Option<OwnedRwLockReadGuard<()>>,
+        target_sid: String,
+        runtime_gen: u64,
+        prev_status: AgentStatus,
+        next_turn: NextAgentTurn,
+    ) {
+        let target_ref = {
+            let handles = shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            handles
+                .get(&target_sid)
+                .filter(|live| {
+                    live.runtime_gen == runtime_gen || target_sid == shared.root_session_id
+                })
+                .map(|live| live.session_ref.clone())
+        };
+        let Some(target_ref) = target_ref else {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state.rollback_unstarted_turn(
+                &target_sid,
+                runtime_gen,
+                &next_turn.turn_id,
+                prev_status,
+            );
+            drop(pin);
+            return;
+        };
+
+        let (accept_tx, mut accept_rx) = oneshot::channel();
+        if target_ref
+            .command_sender()
+            .send(SessionCommand::DrainAgentInbox {
+                wake_if_idle: true,
+                turn_id: Some(next_turn.turn_id.clone()),
+                origin_message_id: next_turn.origin_message_id.clone(),
+                execution_permit: next_turn
+                    .execution_permit
+                    .as_ref()
+                    .map(|p| Arc::clone(p) as Arc<dyn Any + Send + Sync>),
+                accept: accept_tx,
+            })
+            .is_err()
+        {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state.rollback_unstarted_turn(
+                &target_sid,
+                runtime_gen,
+                &next_turn.turn_id,
+                prev_status,
+            );
+            drop(state);
+            drop(pin);
+            drop(next_turn.execution_permit);
+            purge_dead_child_runtime(&shared, &target_sid, runtime_gen);
+            return;
+        }
+
+        match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx).await {
+            Ok(Ok(Ok(_))) => {
+                // Target accepted the replacement wake turn; permit lives in RunningTurn/QueuedPrompt.
+            }
+            Ok(Err(_)) => {
+                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.rollback_unstarted_turn(
+                    &target_sid,
+                    runtime_gen,
+                    &next_turn.turn_id,
+                    prev_status,
+                );
+                drop(state);
+                drop(pin);
+                drop(next_turn.execution_permit);
+                purge_dead_child_runtime(&shared, &target_sid, runtime_gen);
+            }
+            Ok(Ok(Err(_msg))) => {
+                let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.rollback_unstarted_turn(
+                    &target_sid,
+                    runtime_gen,
+                    &next_turn.turn_id,
+                    prev_status,
+                );
+            }
+            Err(_) => {
+                if check_cancelled_accept(&mut accept_rx).is_none() {
+                    let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    state.rollback_unstarted_turn(
+                        &target_sid,
+                        runtime_gen,
+                        &next_turn.turn_id,
+                        prev_status,
+                    );
+                }
+            }
         }
     }
 

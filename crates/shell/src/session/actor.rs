@@ -1688,11 +1688,11 @@ impl SessionActor {
         shutting_down: bool,
     ) {
         if !wake_if_idle {
-            if nested_busy || shutting_down || self.running.is_some() {
-                let _ = accept.send(Ok(String::new()));
+            if accept.is_closed() {
                 return;
             }
-            if accept.is_closed() {
+            if nested_busy || shutting_down || self.running.is_some() {
+                let _ = accept.send(Ok(String::new()));
                 return;
             }
             let drain_tid = turn_id.unwrap_or_default();
@@ -1726,49 +1726,37 @@ impl SessionActor {
             let _ = accept.send(Err("agent wake requires turn_id".into()));
             return;
         };
-        if accept.is_closed() {
+        // Atomically claim and acknowledge acceptance before mutating SessionActor state so
+        // concurrent `oneshot::Receiver::close()` can never race behind turn creation without
+        // blocking `DrainAgentInbox` on any `.await` (sampling_blocked is false and
+        // `TurnRequest::AgentWake` spans are always valid, so start/enqueue cannot fail).
+        if accept.send(Ok(turn_id.clone())).is_err() {
             return;
         }
+        let request = TurnRequest::AgentWake {
+            turn_id: turn_id.clone(),
+            origin_message_id,
+            execution_permit,
+        };
+        let (dummy_tx, _) = oneshot::channel();
         if !nested_busy
             && self.running.is_none()
             && self.queued.is_empty()
             && self.queue_edit_hold.is_none()
         {
-            let (dummy_tx, _) = oneshot::channel();
             if self.start_turn_input(
-                turn_id.clone(),
+                turn_id,
                 TurnStart {
-                    request: TurnRequest::AgentWake {
-                        turn_id: turn_id.clone(),
-                        origin_message_id,
-                        execution_permit,
-                    },
+                    request,
                     persisted_prompt_index: None,
                 },
                 dummy_tx,
             ) {
-                let _ = accept.send(Ok(turn_id));
                 self.publish_queue_state();
-            } else {
-                let _ = accept.send(Err("failed to start agent wake turn".into()));
             }
             return;
         }
-        let (dummy_tx, _) = oneshot::channel();
-        if self.enqueue_prompt(
-            turn_id.clone(),
-            TurnRequest::AgentWake {
-                turn_id: turn_id.clone(),
-                origin_message_id,
-                execution_permit,
-            },
-            dummy_tx,
-            None,
-        ) {
-            let _ = accept.send(Ok(turn_id));
-        } else {
-            let _ = accept.send(Err("failed to queue agent wake turn".into()));
-        }
+        let _ = self.enqueue_prompt(turn_id, request, dummy_tx, None);
     }
 
     async fn answer_mark_subagent_taint(
