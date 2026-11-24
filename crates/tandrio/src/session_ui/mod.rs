@@ -74,12 +74,15 @@ pub use overlay_build::{rewind_picks_from_items, rewind_preview};
 #[allow(unused_imports)]
 pub(crate) use runtime::{AfterCancel, CancelWait, RouteMemory, SessionRuntime, StatusSnapshot};
 pub(crate) use session_ops::subagent_failure_target;
+#[cfg(test)]
+pub(crate) use session_ops::drop_agent_permission_asks;
 #[allow(unused_imports)]
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
     bind_view_session_images, confirm_delete, current_agent_should_drop_permissions,
-    drop_agent_permission_asks, host_session_factory, install_prepared_session,
-    queue_permission_ask, reject_compact_message, session_busy, settle_idle_permissions,
+    drop_agent_permission_asks_for_session, host_session_factory,
+    install_prepared_session, permission_should_drop, queue_permission_ask,
+    reject_compact_message, session_busy, settle_idle_permissions,
     show_queued_permission, start_session_replace, PreparedSession, ReplaceBusy,
     SessionCreateFuture, SessionFactory, SessionReplacePhase, SessionReplaceRequest,
     UninstalledHandleGuard,

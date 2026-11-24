@@ -88,10 +88,12 @@ pub enum InputEvent {
     CycleSetting(SettingId),
     OpenTasks,
     TasksSelectPage {
+        owner_session_id: Option<String>,
         task_id: String,
         offset: u64,
     },
     TasksKill {
+        owner_session_id: Option<String>,
         task_id: String,
     },
     BackgroundActiveBash,

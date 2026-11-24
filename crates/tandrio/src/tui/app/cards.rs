@@ -42,7 +42,7 @@ impl TuiView {
                 .as_ref()
                 .map(|state| {
                     card_title = permission_title(screen.card.width).to_string();
-                    card_header_lines = vec![tool_label(&state.tool_name).to_string()];
+                    card_header_lines = vec![state.header_tool_line()];
                     card_body_lines = permission_overlay::body_rows(state, perm_inner);
                     card_selected = Some(state.selected);
                     card_hovered = state.hovered;

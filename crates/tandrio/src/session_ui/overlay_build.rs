@@ -1263,9 +1263,15 @@ pub(crate) fn open_mcps_overlay(
 }
 
 pub(crate) async fn open_tasks_overlay(handle: &SessionHandle, view: &mut dyn SessionView) {
-    let tasks = match handle.list_tasks().await {
+    let tasks = match handle.list_tree_tasks().await {
         Ok(tasks) => tasks,
-        Err(err) => { view.system(&format!("failed to list background tasks: {err}"), SystemKind::Error); return; }
+        Err(err) => {
+            view.system(
+                &format!("failed to list background tasks: {err}"),
+                SystemKind::Error,
+            );
+            return;
+        }
     };
     if view.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
         tasks: tasks.clone(),
@@ -1276,8 +1282,13 @@ pub(crate) async fn open_tasks_overlay(handle: &SessionHandle, view: &mut dyn Se
         } else {
             for t in &tasks {
                 let desc = t.description.as_deref().unwrap_or(&t.command);
+                let owner = t
+                    .owner_agent_path
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/root");
                 view.system(
-                    &format!("{}: {} [{:?}]", t.id, desc, t.phase),
+                    &format!("{} [{}]: {} [{:?}]", t.id, owner, desc, t.phase),
                     SystemKind::Info,
                 );
             }

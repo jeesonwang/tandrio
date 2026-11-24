@@ -24,6 +24,40 @@ impl PermissionAsk {
             _ => self.name.clone(),
         }
     }
+
+    pub fn source_agent_path(&self) -> Option<&str> {
+        self.preview
+            .as_ref()
+            .and_then(|preview| preview.source_agent_path.as_deref())
+    }
+
+    pub fn source_session_id(&self) -> Option<&str> {
+        self.preview
+            .as_ref()
+            .and_then(|preview| preview.source_session_id.as_deref())
+    }
+
+    pub fn matches_session(&self, session_id: &str, agent_path: Option<&str>) -> bool {
+        let Some(preview) = self.preview.as_ref() else {
+            return false;
+        };
+        if let Some(source_sid) = preview.source_session_id.as_deref() {
+            return source_sid == session_id;
+        }
+        agent_path.is_some_and(|path| {
+            preview.source_agent_path.as_deref() == Some(path)
+                || preview.source_agent_id.as_deref() == Some(path)
+        }) || preview.source_agent_id.as_deref() == Some(session_id)
+    }
+
+    pub fn matches_agent_key(&self, key: &str) -> bool {
+        let Some(preview) = self.preview.as_ref() else {
+            return false;
+        };
+        preview.source_session_id.as_deref() == Some(key)
+            || preview.source_agent_path.as_deref() == Some(key)
+            || preview.source_agent_id.as_deref() == Some(key)
+    }
 }
 
 impl fmt::Debug for PermissionAsk {

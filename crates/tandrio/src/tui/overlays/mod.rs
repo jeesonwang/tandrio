@@ -290,9 +290,12 @@ impl OverlayHost {
                 }
                 OverlayAck::Hosted
             }
-            OverlayRefresh::TaskLogPage(page) => {
+            OverlayRefresh::TaskLogPage {
+                owner_session_id,
+                page,
+            } => {
                 if let Some(state) = self.tasks.as_mut() {
-                    state.receive_log_page(page);
+                    state.receive_log_page(owner_session_id, page);
                 }
                 OverlayAck::Hosted
             }

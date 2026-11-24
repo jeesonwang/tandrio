@@ -94,7 +94,7 @@ use super::todo_list::{
 use super::turn_status::TurnStatus;
 use super::{
     compose_status_line, shorten_cwd, slash_argument_ghost, slash_ghost, slash_matches_with,
-    tool_label, AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation,
+    AnchorPoint, BranchCache, BranchSegment, EntryId, Focus, HeaderPresentation,
     InputBox, LineStyle, PaintedLine, ScrollAnchor, SessionView, SkillSlashEntry, SpanRole,
     SpanStyle, StatusLineInput, SystemKind, TerminalColor, ToastKind, ToolFrame, ToolLineBg,
     ToolStatus, TranscriptEntry, TranscriptModel, WordStyle, ACCENT_ERROR, ACCENT_PRIMARY,

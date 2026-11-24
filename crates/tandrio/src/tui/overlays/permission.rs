@@ -16,7 +16,7 @@ use crate::tui::text_selection::{
     point_for_column, selected_cell_range, selected_text, SelectableLine, SelectionJoiner,
     TextPoint, TextSelection,
 };
-use crate::tui::{tool_label, LineStyle, ACCENT_PRIMARY, FG};
+use crate::tui::{LineStyle, ACCENT_PRIMARY, FG};
 use crate::ui::{InputEvent, SessionView, ToastKind};
 
 #[derive(Clone, Debug)]
@@ -214,7 +214,7 @@ pub(crate) fn selectable_lines(view: &TuiView) -> Option<(Rect, Vec<Option<Selec
         insert(
             layout.header,
             1,
-            truncate_cols(tool_label(&state.tool_name), layout.header.width as usize),
+            truncate_cols(&state.header_tool_line(), layout.header.width as usize),
             SelectionJoiner::Newline,
         );
     }

@@ -409,16 +409,10 @@ pub(crate) async fn install_prepared_session(
         clear_replace_ui(view);
         return;
     };
-    match handle.shutdown_with_report().await {
+    match handle.shutdown_tree_with_report().await {
         Ok(report) => {
-            if !report.cleanup_unconfirmed_task_ids.is_empty() {
-                view.system(
-                    &format!(
-                        "background task cleanup unconfirmed: {}",
-                        report.cleanup_unconfirmed_task_ids.join(", ")
-                    ),
-                    SystemKind::Error,
-                );
+            for warning in format_tree_cleanup_warnings(&report) {
+                view.system(&warning, SystemKind::Error);
             }
         }
         Err(err) => {
@@ -582,13 +576,10 @@ where
     let new_handle = guard
         .take()
         .ok_or_else(|| "replacement handle missing".to_string())?;
-    match handle.shutdown_with_report().await {
+    match handle.shutdown_tree_with_report().await {
         Ok(report) => {
-            if !report.cleanup_unconfirmed_task_ids.is_empty() {
-                eprintln!(
-                    "background task cleanup unconfirmed: {}",
-                    report.cleanup_unconfirmed_task_ids.join(", ")
-                );
+            for warning in format_tree_cleanup_warnings(&report) {
+                eprintln!("{warning}");
             }
         }
         Err(err) => {
@@ -604,11 +595,54 @@ pub async fn handle_exit(handle: &SessionHandle, turn_running: bool) {
     }
     if session_is_empty(handle).await {
         let _ = handle.delete().await;
-        let _ = handle.shutdown().await;
+        if let Ok(report) = handle.shutdown_tree_with_report().await {
+            for warning in format_tree_cleanup_warnings(&report) {
+                eprintln!("{warning}");
+            }
+        }
         return;
     }
-    let _ = handle.shutdown_subagents().await;
-    let _ = handle.shutdown().await;
+    match handle.shutdown_tree_with_report().await {
+        Ok(report) => {
+            for warning in format_tree_cleanup_warnings(&report) {
+                eprintln!("{warning}");
+            }
+        }
+        Err(err) => {
+            eprintln!("session shutdown failed: {err}");
+        }
+    }
+}
+
+fn format_tree_cleanup_warnings(report: &tools::TreeCleanupReport) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if !report.unconfirmed_agent_paths.is_empty() {
+        warnings.push(format!(
+            "subagent cleanup unconfirmed: {}",
+            report.unconfirmed_agent_paths.join(", ")
+        ));
+    }
+    if !report.cleanup_unconfirmed_task_ids.is_empty() {
+        warnings.push(format!(
+            "background task cleanup unconfirmed: {}",
+            report.cleanup_unconfirmed_task_ids.join(", ")
+        ));
+    }
+    if !report.errors.is_empty() {
+        let detail = report
+            .errors
+            .iter()
+            .map(|(path, err)| format!("{path}: {err}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        warnings.push(format!("session shutdown failed: {detail}"));
+    } else if report.timed_out
+        && report.unconfirmed_agent_paths.is_empty()
+        && report.cleanup_unconfirmed_task_ids.is_empty()
+    {
+        warnings.push("session shutdown timed out".to_string());
+    }
+    warnings
 }
 
 pub(crate) async fn session_is_empty(handle: &SessionHandle) -> bool {
@@ -804,15 +838,12 @@ pub(crate) fn settle_idle_permissions(rt: &mut SessionRuntime, view: &mut dyn Se
     }
 }
 
-pub(crate) fn drop_agent_permission_asks(
+fn drop_matching_permission_asks(
     rt: &mut SessionRuntime,
     view: &mut dyn SessionView,
-    agent_id: &str,
+    matches: impl Fn(&PermissionAsk) -> bool,
 ) -> bool {
-    let matches_active = match rt.active_ask.as_ref() {
-        Some(ask) => permission_matches_agent(ask, agent_id),
-        None => false,
-    };
+    let matches_active = rt.active_ask.as_ref().is_some_and(&matches);
     let mut dropped_active = false;
     if matches_active {
         if let Some(ask) = rt.active_ask.take() {
@@ -822,7 +853,7 @@ pub(crate) fn drop_agent_permission_asks(
     }
     let mut kept = VecDeque::new();
     while let Some(ask) = rt.queued_asks.pop_front() {
-        if permission_matches_agent(&ask, agent_id) {
+        if matches(&ask) {
             let _ = ask.reply.send(PermissionDecision::Cancelled);
         } else {
             kept.push_back(ask);
@@ -835,8 +866,33 @@ pub(crate) fn drop_agent_permission_asks(
     dropped_active
 }
 
+#[cfg(test)]
+pub(crate) fn drop_agent_permission_asks(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    agent_id: &str,
+) -> bool {
+    drop_matching_permission_asks(rt, view, |ask| ask.matches_agent_key(agent_id))
+}
+
+pub(crate) fn drop_agent_permission_asks_for_session(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+    session_id: &str,
+    agent_path: Option<&str>,
+) -> bool {
+    drop_matching_permission_asks(rt, view, |ask| ask.matches_session(session_id, agent_path))
+}
+
 pub(crate) fn permission_should_drop(status: AgentStatus, resident: bool) -> bool {
-    !resident || matches!(status, AgentStatus::Shutdown | AgentStatus::Interrupted)
+    !resident
+        || matches!(
+            status,
+            AgentStatus::Interrupted
+                | AgentStatus::Completed
+                | AgentStatus::Errored
+                | AgentStatus::Shutdown
+        )
 }
 
 /// Drop permission asks only when the manager's current row says this agent
@@ -873,14 +929,6 @@ fn drop_closed_queued(rt: &mut SessionRuntime) {
         }
     }
     rt.queued_asks = kept;
-}
-
-fn permission_matches_agent(ask: &PermissionAsk, agent_id: &str) -> bool {
-    ask.preview.as_ref().is_some_and(|preview| {
-        preview.source_agent_path.as_deref() == Some(agent_id)
-            || preview.source_session_id.as_deref() == Some(agent_id)
-            || preview.source_agent_id.as_deref() == Some(agent_id)
-    })
 }
 
 pub(crate) fn start_delete(

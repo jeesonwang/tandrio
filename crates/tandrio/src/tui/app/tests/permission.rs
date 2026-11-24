@@ -1527,3 +1527,126 @@ fn shift_tab_emits_cycle_permission_for_all_encodings() {
         );
     }
 }
+
+#[tokio::test]
+async fn tui_permission_card_displays_grandchild_path_and_allow_session_isolates_grants() {
+    use crate::permission_ui::PermissionAsk;
+    use crate::session_ui::{
+        drop_agent_permission_asks, permission_should_drop, queue_permission_ask,
+    };
+    use tokio::sync::oneshot;
+    use tools::{AgentStatus, PermissionDecision, PermissionGrant, PermissionPreview};
+
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = TuiView::headless_for_test(90, 24);
+    let grant = PermissionGrant::Command {
+        command: "cargo test".into(),
+    };
+
+    let (reply1, mut rx1) = oneshot::channel();
+    let ask1 = PermissionAsk {
+        name: "bash".into(),
+        summary: "run workspace tests".into(),
+        preview: Some(PermissionPreview {
+            call_id: "call-rec-1".into(),
+            summary: "run workspace tests".into(),
+            display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "cargo test".into(),
+                task_id: None,
+            })),
+            source_agent_id: None,
+            source_agent_path: Some("/root/build/recovery".into()),
+            source_session_id: Some("sess-rec".into()),
+        }),
+        grant: Some(grant.clone()),
+        reply: reply1,
+    };
+
+    queue_permission_ask(&mut rt, &mut v, ask1);
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "/root/build/recovery"),
+        "permission card header must display grandchild path:\n{}",
+        v.test_backend()
+    );
+    let header = v
+        .geometry
+        .card_layout
+        .as_ref()
+        .expect("permission card layout")
+        .header;
+    let header_text: String = (header.y..header.bottom())
+        .map(|y| buffer_row(&v, y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        header_text.contains("/root/build/recovery"),
+        "source_agent_path must be rendered in card header: {header_text}"
+    );
+
+    rt.handle_line("a".into(), &mut v).await;
+    assert_eq!(
+        rx1.try_recv().expect("permission reply"),
+        PermissionDecision::AllowSession
+    );
+    assert!(
+        !rt.permission.is_granted(&grant),
+        "AllowSession from UI must not poison root InteractivePermission grants"
+    );
+
+    let (reply_rev, mut rx_rev) = oneshot::channel();
+    let ask_rev = PermissionAsk {
+        name: "read_file".into(),
+        summary: "read Cargo.toml".into(),
+        preview: Some(PermissionPreview {
+            call_id: "call-rev-1".into(),
+            summary: "read Cargo.toml".into(),
+            display: None,
+            source_agent_id: None,
+            source_agent_path: Some("/root/review".into()),
+            source_session_id: Some("sess-rev".into()),
+        }),
+        grant: None,
+        reply: reply_rev,
+    };
+    let (reply_rec2, mut rx_rec2) = oneshot::channel();
+    let ask_rec2 = PermissionAsk {
+        name: "bash".into(),
+        summary: "retry test".into(),
+        preview: Some(PermissionPreview {
+            call_id: "call-rec-2".into(),
+            summary: "retry test".into(),
+            display: None,
+            source_agent_id: None,
+            source_agent_path: Some("/root/build/recovery".into()),
+            source_session_id: Some("sess-rec".into()),
+        }),
+        grant: None,
+        reply: reply_rec2,
+    };
+
+    queue_permission_ask(&mut rt, &mut v, ask_rev);
+    queue_permission_ask(&mut rt, &mut v, ask_rec2);
+    let _ = drop_agent_permission_asks(&mut rt, &mut v, "sess-rec");
+    assert_eq!(
+        rx_rec2.try_recv().expect("dropped sess-rec ask"),
+        PermissionDecision::Cancelled
+    );
+    assert!(
+        rx_rev.try_recv().is_err(),
+        "sibling sess-rev ask must remain active"
+    );
+    assert_eq!(
+        v.permission
+            .as_ref()
+            .and_then(|c| c.source_agent_id.as_deref()),
+        Some("/root/review")
+    );
+
+    assert!(permission_should_drop(AgentStatus::Completed, true));
+    assert!(permission_should_drop(AgentStatus::Errored, true));
+    assert!(permission_should_drop(AgentStatus::Interrupted, true));
+    assert!(permission_should_drop(AgentStatus::Shutdown, true));
+    assert!(permission_should_drop(AgentStatus::Running, false));
+    assert!(!permission_should_drop(AgentStatus::Running, true));
+}

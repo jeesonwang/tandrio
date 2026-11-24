@@ -103,5 +103,8 @@ pub enum OverlayRefresh {
     Resume { entries: Vec<SessionPickerEntry> },
     Settings { snapshot: SettingsSnapshot },
     Tasks { tasks: Vec<tools::TaskRecordSnapshot> },
-    TaskLogPage(tools::TaskLogPage),
+    TaskLogPage {
+        owner_session_id: Option<String>,
+        page: tools::TaskLogPage,
+    },
 }

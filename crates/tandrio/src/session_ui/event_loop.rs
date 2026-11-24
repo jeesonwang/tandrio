@@ -31,7 +31,7 @@ use super::runtime::{
 use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
     current_agent_should_drop_permissions, delete_pending, dismiss_delete_overlay,
-    drop_agent_permission_asks, finish_session_loop, handle_exit, host_session_factory,
+    drop_agent_permission_asks_for_session, finish_session_loop, handle_exit, host_session_factory,
     install_prepared_session, maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
     queue_permission_ask, remember_exit_after_cancel, settle_idle_permissions,
     take_turn_ended_restore, SessionFactory, SessionReplacePhase, TurnEndedRestore,
@@ -373,7 +373,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                     rows.retain(|row| row.canonical_path != "/root");
                                     let drop = current_agent_should_drop_permissions(
                                         &rows,
-                                        &snapshot.canonical_path,
+                                        &snapshot.session_id,
                                     );
                                     view.set_subagents(&rows);
                                     drop
@@ -384,14 +384,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                                 }
                             };
                             if drop_permissions {
-                                let dropped = drop_agent_permission_asks(
-                                    &mut rt,
-                                    view,
-                                    &snapshot.canonical_path,
-                                ) || drop_agent_permission_asks(
+                                let dropped = drop_agent_permission_asks_for_session(
                                     &mut rt,
                                     view,
                                     &snapshot.session_id,
+                                    Some(&snapshot.canonical_path),
                                 );
                                 if !dropped && rt.active_ask.is_none() {
                                     settle_idle_permissions(&mut rt, view);

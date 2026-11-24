@@ -362,21 +362,37 @@ impl SessionRuntime {
                 None
             }
             InputEvent::OpenTasks => {
-                match self.handle.list_tasks().await {
-                    Ok(tasks) => { let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks })); }
-                    Err(err) => view.system(&format!("failed to list background tasks: {err}"), SystemKind::Error),
+                match self.handle.list_tree_tasks().await {
+                    Ok(tasks) => {
+                        let _ = view.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks }));
+                    }
+                    Err(err) => view.system(
+                        &format!("failed to list background tasks: {err}"),
+                        SystemKind::Error,
+                    ),
                 }
                 None
             }
-            InputEvent::TasksSelectPage { task_id, offset } => {
+            InputEvent::TasksSelectPage {
+                owner_session_id,
+                task_id,
+                offset,
+            } => {
                 match self
                     .handle
-                    .read_task_log_page(&task_id, offset, tools::MAX_LOG_PAGE_BYTES)
+                    .read_tree_task_log_page(
+                        owner_session_id.as_deref(),
+                        &task_id,
+                        offset,
+                        tools::MAX_LOG_PAGE_BYTES,
+                    )
                     .await
                 {
                     Ok(page) => {
-                        let _ = view
-                            .overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page)));
+                        let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+                            owner_session_id,
+                            page,
+                        }));
                     }
                     Err(err) => {
                         view.system(&format!("task log page error: {err}"), SystemKind::Error);
@@ -384,13 +400,23 @@ impl SessionRuntime {
                 }
                 None
             }
-            InputEvent::TasksKill { task_id } => {
-                match self.handle.kill_task_from_ui(&task_id).await {
+            InputEvent::TasksKill {
+                owner_session_id,
+                task_id,
+            } => {
+                match self
+                    .handle
+                    .kill_tree_task(owner_session_id.as_deref(), &task_id)
+                    .await
+                {
                     Ok(tools::KillOutcome::Unconfirmed) => {
-                        view.system("task stop requested, but cleanup is not yet confirmed", SystemKind::Error);
+                        view.system(
+                            "task stop requested, but cleanup is not yet confirmed",
+                            SystemKind::Error,
+                        );
                     }
                     Ok(_outcome) => {
-                        if let Ok(tasks) = self.handle.list_tasks().await {
+                        if let Ok(tasks) = self.handle.list_tree_tasks().await {
                             let _ = view
                                 .overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
                         }

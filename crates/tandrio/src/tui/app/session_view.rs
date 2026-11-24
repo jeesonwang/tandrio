@@ -317,6 +317,7 @@ impl SessionView for TuiView {
         }
         let mut state = PermissionCardState::new(name, &preview.summary);
         state.source_agent_id = source_agent.clone();
+        state.source_agent_path = preview.source_agent_path.clone();
         state.command = match &preview.display {
             Some(tools::ToolDisplayData::Execute(display)) => Some(display.command.clone()),
             Some(tools::ToolDisplayData::Mcp(mcp)) if !mcp.arguments_preview.is_empty() => {

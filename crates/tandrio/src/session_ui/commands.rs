@@ -363,15 +363,9 @@ impl SessionRuntime {
 
         if self.active_ask.is_some() {
             dismiss_delete_overlay(&mut self.pending_delete, view);
-            let grant = self.active_ask.as_ref().and_then(|ask| ask.grant.clone());
             let decision = match line.trim() {
                 "y" | "Y" => PermissionDecision::Allow,
-                "a" | "A" => {
-                    if let Some(g) = grant {
-                        self.permission.grant(g);
-                    }
-                    PermissionDecision::Allow
-                }
+                "a" | "A" => PermissionDecision::AllowSession,
                 "w" | "W" => {
                     self.permission.set_bypass(true);
                     view.set_permission_mode(

@@ -339,7 +339,7 @@ impl SessionView for RecordingView {
                     .push(tasks);
                 OverlayAck::Hosted
             }
-            OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page)) => {
+            OverlayCommand::Refresh(OverlayRefresh::TaskLogPage { page, .. }) => {
                 self.task_log_pages
                     .lock()
                     .expect("task_log_pages")
@@ -8667,12 +8667,28 @@ async fn tasks_panel_reflects_session_isolation_only_showing_active_session_task
     }
 
     // 3. Verify kill task from ui only targets active session tasks
-    let kill_res = rt.dispatch_input(InputEvent::TasksKill { task_id: "subagent-task".into() }, &mut view).await;
+    let kill_res = rt
+        .dispatch_input(
+            InputEvent::TasksKill {
+                owner_session_id: None,
+                task_id: "subagent-task".into(),
+            },
+            &mut view,
+        )
+        .await;
     assert_eq!(kill_res, None);
     assert!(killed_tasks.lock().unwrap().contains(&"subagent-task".to_string()));
     assert!(view.systems.lock().unwrap().iter().any(|s| s.contains("kill task error")));
 
-    let kill_active = rt.dispatch_input(InputEvent::TasksKill { task_id: "task-active-1".into() }, &mut view).await;
+    let kill_active = rt
+        .dispatch_input(
+            InputEvent::TasksKill {
+                owner_session_id: None,
+                task_id: "task-active-1".into(),
+            },
+            &mut view,
+        )
+        .await;
     assert_eq!(kill_active, None);
     assert!(killed_tasks.lock().unwrap().contains(&"task-active-1".to_string()));
 
@@ -8805,10 +8821,27 @@ async fn ctrl_b_keystroke_to_session_transfer_and_tasks_overlay_inspect_and_kill
     assert!(view.overlay_open(OverlayKind::Tasks));
 
     // 5. Select log page
-    let _ = rt.dispatch_input(InputEvent::TasksSelectPage { task_id: "task-ctrl-b-1".into(), offset: 0 }, &mut view).await;
+    let _ = rt
+        .dispatch_input(
+            InputEvent::TasksSelectPage {
+                owner_session_id: None,
+                task_id: "task-ctrl-b-1".into(),
+                offset: 0,
+            },
+            &mut view,
+        )
+        .await;
 
     // 6. Kill task from overlay
-    let _ = rt.dispatch_input(InputEvent::TasksKill { task_id: "task-ctrl-b-1".into() }, &mut view).await;
+    let _ = rt
+        .dispatch_input(
+            InputEvent::TasksKill {
+                owner_session_id: None,
+                task_id: "task-ctrl-b-1".into(),
+            },
+            &mut view,
+        )
+        .await;
     assert!(killed.lock().unwrap().contains(&"task-ctrl-b-1".to_string()));
 }
 
@@ -8825,4 +8858,319 @@ async fn opening_tasks_surfaces_actor_failure_instead_of_empty_list() {
     rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
     assert!(view.tasks_overlays.lock().unwrap().is_empty());
     assert!(view.systems.lock().unwrap().iter().any(|text| text.contains("failed to list background tasks")));
+}
+
+fn test_active_route() -> shell::RouteSnapshot {
+    shell::RouteSnapshot {
+        route_name: "test".into(),
+        model_id: "grok-4".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: Some("k".into()),
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::Bearer,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: "grok-4".into(),
+            context_window: 256_000,
+            max_completion_tokens: 8_192,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            parallel_tool_calls: None,
+            parallel_tool_calls_overridden: false,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: true,
+            accepts_images: true,
+        },
+        parallel_tool_calls: None,
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: std::collections::BTreeMap::new(),
+    }
+}
+
+struct NoopChildConfigResolver;
+
+#[async_trait::async_trait]
+impl shell::ChildConfigResolver for NoopChildConfigResolver {
+    async fn resolve(
+        &self,
+        _saved: &shell::PersistedChildConfig,
+    ) -> Result<shell::ChildSessionConfig, shell::ReloadConfigError> {
+        Err(shell::ReloadConfigError::ConfigChanged)
+    }
+}
+
+fn seed_session_file(path: &std::path::Path) {
+    let line = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+    std::fs::write(path, format!("{line}\n")).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_ui_tree_tasks_lists_reads_and_kills_child_task_by_owner() {
+    let dir = tempfile::tempdir().expect("dir");
+    let session_path = dir.path().join("11111111-1111-4111-8111-111111111111.jsonl");
+    seed_session_file(&session_path);
+    let (parent_sampler, _parent_probe) = scripted_handle(vec![completed_text("ok")]);
+    let child_plan = vec![
+        completed_with_calls(
+            "",
+            vec![tool_call(
+                "call-child-bg",
+                "bash",
+                r#"{"command":"echo tree-log-marker; sleep 30","description":"child bg","block_until_ms":0}"#,
+            )],
+        ),
+        completed_text("child bg started"),
+    ];
+    let plans = Arc::new(Mutex::new(std::collections::VecDeque::from([child_plan])));
+    let wiring = test_wiring()
+        .with_active_route(test_active_route())
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_child_sampler_factory(move |_cfg| {
+            let plan = plans
+                .lock()
+                .expect("plans")
+                .pop_front()
+                .unwrap_or_else(|| vec![ScriptedResponse::HangUntilCancel]);
+            scripted_handle(plan).0
+        })
+        .with_sampler_override(parent_sampler);
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(session_path),
+        None,
+        wiring,
+    )
+    .await
+    .expect("parent session");
+
+    handle.begin_idle_checkpoint_for_test(1);
+    let control = handle.agent_control().expect("control");
+    let spawned = control
+        .spawn_agent(
+            "build",
+            "start background task".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-build",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("spawn build");
+    assert_eq!(spawned.task_name, "/root/build");
+
+    let mut child_task = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        let tasks = handle.list_tree_tasks().await.expect("list_tree_tasks");
+        if let Some(found) = tasks
+            .into_iter()
+            .find(|t| t.owner_agent_path.as_deref() == Some("/root/build"))
+        {
+            child_task = Some(found);
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let child_task = child_task.expect("child task should appear in list_tree_tasks");
+    let owner_sid = child_task
+        .owner_session_id
+        .clone()
+        .expect("owner_session_id");
+    let task_id = child_task.id.clone();
+
+    let mut rt = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
+    let opens = view.tasks_overlays.lock().unwrap().clone();
+    assert!(
+        opens.last().is_some_and(|rows| rows.iter().any(|r| {
+            r.id == task_id
+                && r.owner_session_id.as_deref() == Some(owner_sid.as_str())
+                && r.owner_agent_path.as_deref() == Some("/root/build")
+        })),
+        "OpenTasks must surface child task with owner_session_id and owner_agent_path: {opens:?}"
+    );
+
+    // Wait briefly until log contains marker, then read via TasksSelectPage
+    let log_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.dispatch_input(
+            InputEvent::TasksSelectPage {
+                owner_session_id: Some(owner_sid.clone()),
+                task_id: task_id.clone(),
+                offset: 0,
+            },
+            &mut view,
+        )
+        .await;
+        if view
+            .task_log_pages
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|p| p.task_id == task_id && p.content.contains("tree-log-marker"))
+        {
+            break;
+        }
+        if std::time::Instant::now() >= log_deadline {
+            panic!(
+                "timed out waiting for child task log page: {:?}",
+                view.task_log_pages.lock().unwrap()
+            );
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // Kill via TasksKill with composite key
+    rt.dispatch_input(
+        InputEvent::TasksKill {
+            owner_session_id: Some(owner_sid.clone()),
+            task_id: task_id.clone(),
+        },
+        &mut view,
+    )
+    .await;
+    let refreshed = view.tasks_overlays.lock().unwrap().last().cloned().unwrap();
+    let killed_row = refreshed
+        .iter()
+        .find(|r| r.id == task_id && r.owner_session_id.as_deref() == Some(owner_sid.as_str()))
+        .expect("refreshed child task row");
+    assert_eq!(killed_row.phase, tools::TaskPhase::Terminal);
+
+    let _ = rt.handle.shutdown_tree_with_report().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn install_prepared_session_reports_unconfirmed_agent_paths() {
+    let dir = tempfile::tempdir().expect("dir");
+    let old_path = dir.path().join("22222222-2222-4222-8222-222222222221.jsonl");
+    let new_path = dir.path().join("22222222-2222-4222-8222-222222222222.jsonl");
+    seed_session_file(&old_path);
+    seed_session_file(&new_path);
+
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let old_wiring = test_wiring()
+        .with_active_route(test_active_route())
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_sampler_override(scripted_handle(vec![completed_text("ok")]).0)
+        .with_child_sampler_factory(|_| scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0)
+        .with_child_observer({
+            let release = Arc::clone(&release);
+            move |child| {
+                child.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                    started: Arc::new(Notify::new()),
+                    release: Arc::clone(&release),
+                    fail_with: Some("child cleanup failed".into()),
+                }));
+            }
+        });
+    let mut old_handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(old_path),
+        None,
+        old_wiring,
+    )
+    .await
+    .expect("old handle");
+    old_handle.begin_idle_checkpoint_for_test(1);
+    let control = old_handle.agent_control().expect("control");
+    control
+        .spawn_agent(
+            "worker",
+            "stay running".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-worker",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("spawn worker");
+
+    let new_handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::deny_by_default()),
+        Some(new_path),
+        None,
+        test_wiring().with_sampler_override(scripted_handle(vec![completed_text("ok")]).0),
+    )
+    .await
+    .expect("new handle");
+    let new_events = new_handle.subscribe().expect("subscribe");
+    let prepared = PreparedSession {
+        guard: crate::session_ui::UninstalledHandleGuard::capture(new_handle),
+        events: new_events,
+        items: vec![],
+    };
+
+    let mut view = RecordingView::new();
+    let (_asks_tx, mut asks_rx) = mpsc::unbounded_channel();
+    let mut queue = PromptQueueView::default();
+    let mut active_ask = None;
+    let mut cancel_ack = None;
+    let mut compact_rx = None;
+    let mut rewind_rx = None;
+    let mut mcp_rx = None;
+    let mut mcp_cache = Vec::new();
+    let mut skills_rx = None;
+    let mut skill_toggle_rx = None;
+    let mut skills_cache = Vec::new();
+    let mut delete_rx = None;
+    let mut pending_line = None;
+    let mut pending_rewind = None;
+    let mut after_cancel = AfterCancel::None;
+    let (_ev_tx, mut events) = session_event_channel();
+
+    crate::session_ui::install_prepared_session(
+        &mut old_handle,
+        &mut events,
+        &mut asks_rx,
+        &mut queue,
+        &mut active_ask,
+        &mut cancel_ack,
+        &mut compact_rx,
+        &mut rewind_rx,
+        &mut mcp_rx,
+        &mut mcp_cache,
+        &mut skills_rx,
+        &mut skill_toggle_rx,
+        &mut skills_cache,
+        &mut delete_rx,
+        &mut pending_line,
+        &mut pending_rewind,
+        &mut after_cancel,
+        &mut view,
+        prepared,
+        None,
+    )
+    .await;
+
+    let systems = view.systems.lock().unwrap().clone();
+    assert!(
+        systems
+            .iter()
+            .any(|s| s.contains("subagent cleanup unconfirmed:") && s.contains("/root/worker")),
+        "expected unconfirmed agent path warning, got {systems:?}"
+    );
+    let _ = old_handle.shutdown_tree_with_report().await;
 }

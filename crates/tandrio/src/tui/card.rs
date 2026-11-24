@@ -113,6 +113,7 @@ pub(crate) struct PermissionCardState {
     pub(crate) tool_name: String,
     pub(crate) summary: String,
     pub(crate) source_agent_id: Option<String>,
+    pub(crate) source_agent_path: Option<String>,
     pub(crate) command: Option<String>,
     pub(crate) expanded: bool,
     pub(crate) edit_preview: bool,
@@ -127,12 +128,25 @@ impl PermissionCardState {
             tool_name: tool_name.to_string(),
             summary: summary.to_string(),
             source_agent_id: None,
+            source_agent_path: None,
             command: (tool_name == "bash").then(|| summary.to_string()),
             expanded: false,
             edit_preview: false,
             body_scroll: 0,
             selected: 0,
             hovered: None,
+        }
+    }
+
+    pub(crate) fn header_tool_line(&self) -> String {
+        let tool = crate::tui::tool_label(&self.tool_name);
+        match self
+            .source_agent_path
+            .as_deref()
+            .or(self.source_agent_id.as_deref())
+        {
+            Some(agent) if !agent.is_empty() => format!("{tool} · {agent}"),
+            _ => tool.to_string(),
         }
     }
 

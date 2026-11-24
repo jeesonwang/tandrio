@@ -16,6 +16,7 @@ use crate::ui::InputEvent;
 pub enum TasksViewMode {
     List,
     LogPage {
+        owner_session_id: Option<String>,
         task_id: String,
         page: Option<TaskLogPage>,
         scroll: usize,
@@ -54,11 +55,17 @@ impl TasksState {
     }
 
     pub fn refresh_tasks(&mut self, mut new_tasks: Vec<TaskRecordSnapshot>) {
-        let selected_id = self.selected_task().map(|t| t.id.clone());
+        let selected_key = self
+            .selected_task()
+            .map(|t| (t.owner_session_id.clone(), t.id.clone()));
         sort_grouped_tasks(&mut new_tasks);
         self.tasks = new_tasks;
-        if let Some(id) = selected_id {
-            if let Some(idx) = self.tasks.iter().position(|t| t.id == id) {
+        if let Some((owner, id)) = selected_key {
+            if let Some(idx) = self
+                .tasks
+                .iter()
+                .position(|t| t.owner_session_id == owner && t.id == id)
+            {
                 self.selected = idx;
             } else {
                 self.selected = self.selected.min(self.tasks.len().saturating_sub(1));
@@ -68,14 +75,15 @@ impl TasksState {
         }
     }
 
-    pub fn receive_log_page(&mut self, page: TaskLogPage) {
+    pub fn receive_log_page(&mut self, owner_session_id: Option<String>, page: TaskLogPage) {
         if let TasksViewMode::LogPage {
+            owner_session_id: current_owner,
             task_id,
             page: current_page,
             scroll,
         } = &mut self.mode
         {
-            if page.task_id == *task_id {
+            if page.task_id == *task_id && owner_session_id == *current_owner {
                 if let Some(old) = current_page.as_ref() {
                     if page.offset > old.offset {
                         self.page_history.push(old.offset);
@@ -96,6 +104,16 @@ impl TasksState {
     }
 }
 
+fn find_task<'a>(
+    tasks: &'a [TaskRecordSnapshot],
+    owner_session_id: Option<&str>,
+    task_id: &str,
+) -> Option<&'a TaskRecordSnapshot> {
+    tasks
+        .iter()
+        .find(|t| t.id == task_id && t.owner_session_id.as_deref() == owner_session_id)
+}
+
 pub(crate) fn sort_grouped_tasks(tasks: &mut [TaskRecordSnapshot]) {
     tasks.sort_by(|a, b| {
         let phase_order = |p: TaskPhase| match p {
@@ -106,6 +124,8 @@ pub(crate) fn sort_grouped_tasks(tasks: &mut [TaskRecordSnapshot]) {
         phase_order(a.phase)
             .cmp(&phase_order(b.phase))
             .then_with(|| a.started_at_ms.cmp(&b.started_at_ms))
+            .then_with(|| a.owner_agent_path.cmp(&b.owner_agent_path))
+            .then_with(|| a.owner_session_id.cmp(&b.owner_session_id))
             .then_with(|| a.id.cmp(&b.id))
     });
 }
@@ -121,6 +141,7 @@ pub(crate) fn handle_key(
     match &mut state.mode {
         TasksViewMode::List => handle_list_key(state, key, ctx),
         TasksViewMode::LogPage {
+            owner_session_id,
             task_id,
             page,
             scroll,
@@ -134,6 +155,7 @@ pub(crate) fn handle_key(
             } else {
                 handle_log_page_key(
                     state.tasks.as_slice(),
+                    owner_session_id.as_deref(),
                     task_id,
                     page,
                     scroll,
@@ -186,14 +208,20 @@ fn handle_list_key(
         }
         KeyCode::Enter => {
             if let Some(task) = state.selected_task() {
+                let owner_session_id = task.owner_session_id.clone();
                 let task_id = task.id.clone();
                 state.page_history.clear();
                 state.mode = TasksViewMode::LogPage {
+                    owner_session_id: owner_session_id.clone(),
                     task_id: task_id.clone(),
                     page: None,
                     scroll: 0,
                 };
-                Some(InputEvent::TasksSelectPage { task_id, offset: 0 })
+                Some(InputEvent::TasksSelectPage {
+                    owner_session_id,
+                    task_id,
+                    offset: 0,
+                })
             } else {
                 None
             }
@@ -205,6 +233,7 @@ fn handle_list_key(
                     TaskPhase::Starting | TaskPhase::Running | TaskPhase::Draining
                 ) {
                     Some(InputEvent::TasksKill {
+                        owner_session_id: task.owner_session_id.clone(),
                         task_id: task.id.clone(),
                     })
                 } else {
@@ -219,8 +248,10 @@ fn handle_list_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_log_page_key(
     tasks: &[TaskRecordSnapshot],
+    owner_session_id: Option<&str>,
     task_id: &str,
     page: &mut Option<TaskLogPage>,
     scroll: &mut usize,
@@ -275,6 +306,7 @@ fn handle_log_page_key(
             if let Some(p) = page.as_ref() {
                 if !p.eof {
                     return Some(InputEvent::TasksSelectPage {
+                        owner_session_id: owner_session_id.map(str::to_string),
                         task_id: p.task_id.clone(),
                         offset: p.next_offset,
                     });
@@ -287,6 +319,7 @@ fn handle_log_page_key(
                 if p.offset > 0 {
                     let prev_offset = page_history.last().copied().unwrap_or(0);
                     return Some(InputEvent::TasksSelectPage {
+                        owner_session_id: owner_session_id.map(str::to_string),
                         task_id: p.task_id.clone(),
                         offset: prev_offset,
                     });
@@ -295,9 +328,7 @@ fn handle_log_page_key(
             None
         }
         KeyCode::Char('x' | 'X' | 's' | 'S') | KeyCode::Delete => {
-            let active = tasks
-                .iter()
-                .find(|t| t.id == task_id)
+            let active = find_task(tasks, owner_session_id, task_id)
                 .map(|t| {
                     matches!(
                         t.phase,
@@ -307,6 +338,7 @@ fn handle_log_page_key(
                 .unwrap_or_else(|| page.as_ref().map(|p| !p.completed).unwrap_or(true));
             if active {
                 Some(InputEvent::TasksKill {
+                    owner_session_id: owner_session_id.map(str::to_string),
                     task_id: task_id.to_string(),
                 })
             } else {
@@ -383,7 +415,12 @@ pub(crate) fn paint_task_row(
     width: usize,
 ) -> Line<'static> {
     let desc = task.description.as_deref().unwrap_or(&task.command);
-    let label = format!("{} {}", task.id, desc);
+    let owner = task
+        .owner_agent_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/root");
+    let label = format!("{} [{}] {}", task.id, owner, desc);
     let duration = format_duration(task.started_at_ms, task.finished_at_ms);
     let status = format_status(
         task.phase,
@@ -420,14 +457,13 @@ pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state
             render_list_view(frame.buffer_mut(), content_area.content, state);
         }
         TasksViewMode::LogPage {
+            owner_session_id,
             task_id,
             page,
             scroll,
         } => {
-            let active = state
-                .tasks
-                .iter()
-                .find(|t| t.id == *task_id)
+            let matched = find_task(state.tasks.as_slice(), owner_session_id.as_deref(), task_id);
+            let active = matched
                 .map(|t| {
                     matches!(
                         t.phase,
@@ -435,7 +471,10 @@ pub(crate) fn render(frame: &mut Frame<'_>, chrome: &mut ModalWindowState, state
                     )
                 })
                 .unwrap_or_else(|| page.as_ref().map(|p| !p.completed).unwrap_or(true));
-            let title = format!("Task {task_id} Log");
+            let title = match matched.and_then(|t| t.owner_agent_path.as_deref()) {
+                Some(path) if !path.is_empty() => format!("Task {task_id} [{path}] Log"),
+                _ => format!("Task {task_id} Log"),
+            };
             let shortcuts: &[&str] = if active {
                 &["↑/↓ scroll", "n next", "p prev", "x stop", "Esc back"]
             } else {
@@ -683,13 +722,14 @@ mod regression_tests {
     fn previous_page_uses_actual_utf8_boundaries() {
         let mut state = TasksState::new(vec![]);
         state.mode = TasksViewMode::LogPage {
+            owner_session_id: None,
             task_id: "t".into(),
             page: None,
             scroll: 0,
         };
-        state.receive_log_page(page(0, 65535, "中"));
-        state.receive_log_page(page(65535, 131070, "中"));
-        state.receive_log_page(page(131070, 150000, "中"));
+        state.receive_log_page(None, page(0, 65535, "中"));
+        state.receive_log_page(None, page(65535, 131070, "中"));
+        state.receive_log_page(None, page(131070, 150000, "中"));
         let result = handle_key(
             &mut state,
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
@@ -698,11 +738,12 @@ mod regression_tests {
         assert_eq!(
             result,
             Some(InputEvent::TasksSelectPage {
+                owner_session_id: None,
                 task_id: "t".into(),
                 offset: 65535
             })
         );
-        state.receive_log_page(page(65535, 131070, "中"));
+        state.receive_log_page(None, page(65535, 131070, "中"));
         let result = handle_key(
             &mut state,
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
@@ -711,6 +752,7 @@ mod regression_tests {
         assert_eq!(
             result,
             Some(InputEvent::TasksSelectPage {
+                owner_session_id: None,
                 task_id: "t".into(),
                 offset: 0
             })
@@ -720,12 +762,13 @@ mod regression_tests {
     fn long_log_lines_wrap_and_scroll_to_tail() {
         let mut state = TasksState::new(vec![]);
         state.mode = TasksViewMode::LogPage {
+            owner_session_id: None,
             task_id: "t".into(),
             page: None,
             scroll: 0,
         };
         state.log_wrap_width.set(20);
-        state.receive_log_page(page(0, 60, &format!("{}TAILMARK", "a".repeat(60))));
+        state.receive_log_page(None, page(0, 60, &format!("{}TAILMARK", "a".repeat(60))));
         for _ in 0..3 {
             handle_key(
                 &mut state,

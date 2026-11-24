@@ -165,7 +165,7 @@ impl TuiView {
                     OverlayRefresh::Skills { .. } => self.overlays.skills.is_some(),
                     OverlayRefresh::Resume { .. } => self.overlays.resume.is_some(),
                     OverlayRefresh::Settings { .. } => self.overlays.settings.is_some(),
-                    OverlayRefresh::Tasks { .. } | OverlayRefresh::TaskLogPage(_) => {
+                    OverlayRefresh::Tasks { .. } | OverlayRefresh::TaskLogPage { .. } => {
                         self.overlays.tasks.is_some()
                     }
                 };

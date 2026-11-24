@@ -4672,6 +4672,7 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
     assert_eq!(
         ev,
         Some(InputEvent::TasksSelectPage {
+            owner_session_id: None,
             task_id: "task-live-1".into(),
             offset: 0,
         })
@@ -4690,7 +4691,10 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
         log_availability: LogAvailability::Available,
         integrity_note: Some("integrity verified".into()),
     };
-    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page1)));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+        owner_session_id: None,
+        page: page1,
+    }));
     v.draw().unwrap();
 
     assert!(buffer_has(&v, "PAGE 1 LOG OUTPUT LINE"));
@@ -4701,6 +4705,7 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
     assert_eq!(
         next_ev,
         Some(InputEvent::TasksSelectPage {
+            owner_session_id: None,
             task_id: "task-live-1".into(),
             offset: 65536,
         })
@@ -4719,7 +4724,10 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
         log_availability: LogAvailability::Available,
         integrity_note: None,
     };
-    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage(page2)));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+        owner_session_id: None,
+        page: page2,
+    }));
     v.draw().unwrap();
     assert!(buffer_has(&v, "PAGE 2 TAIL OUTPUT LINE"));
 
@@ -4728,6 +4736,7 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
     assert_eq!(
         prev_ev,
         Some(InputEvent::TasksSelectPage {
+            owner_session_id: None,
             task_id: "task-live-1".into(),
             offset: 0,
         })
@@ -4738,6 +4747,7 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
     assert_eq!(
         kill_ev,
         Some(InputEvent::TasksKill {
+            owner_session_id: None,
             task_id: "task-live-1".into(),
         })
     );
@@ -4751,4 +4761,170 @@ fn tasks_panel_pages_bounded_output_and_kills_through_unified_path() {
     // Press Esc in list view closes overlay
     assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
     assert!(!v.overlay_open(OverlayKind::Tasks));
+}
+
+#[test]
+fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
+    use crate::tui::overlays::tasks::TasksViewMode;
+    use tools::{LogAvailability, TaskLogPage, TaskPhase, TaskRecordSnapshot};
+
+    let mut v = TuiView::headless_for_test(110, 30);
+    let t1 = TaskRecordSnapshot {
+        id: "t1".into(),
+        tool_call_id: None,
+        owner_session_id: Some("sess-root".into()),
+        owner_agent_path: Some("/root".into()),
+        command: "cargo test".into(),
+        description: Some("Run tests".into()),
+        cwd: None,
+        started_at_ms: 1000,
+        finished_at_ms: None,
+        phase: TaskPhase::Running,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Available,
+        output_bytes: 10,
+        tail_preview: String::new(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+    let t2 = TaskRecordSnapshot {
+        id: "t2".into(),
+        tool_call_id: None,
+        owner_session_id: Some("sess-build".into()),
+        owner_agent_path: Some("/root/build".into()),
+        command: "cargo test".into(),
+        description: Some("Run tests".into()),
+        cwd: None,
+        started_at_ms: 2000,
+        finished_at_ms: None,
+        phase: TaskPhase::Running,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: LogAvailability::Available,
+        output_bytes: 20,
+        tail_preview: String::new(),
+        needs_model_delivery: false,
+        origin_branch_active: true,
+    };
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: vec![t1.clone(), t2.clone()],
+    }));
+    v.draw().unwrap();
+    assert!(
+        buffer_has(&v, "[/root]"),
+        "root owner badge missing:\n{}",
+        v.test_backend()
+    );
+    assert!(
+        buffer_has(&v, "[/root/build]"),
+        "child owner badge missing:\n{}",
+        v.test_backend()
+    );
+
+    // Move selection to t2 and open its log page
+    assert!(v.handle_crossterm(key('j')).is_none());
+    let ev = v.handle_crossterm(key_code(KeyCode::Enter));
+    assert_eq!(
+        ev,
+        Some(InputEvent::TasksSelectPage {
+            owner_session_id: Some("sess-build".into()),
+            task_id: "t2".into(),
+            offset: 0,
+        })
+    );
+    match &v.overlays.tasks.as_ref().expect("tasks state").mode {
+        TasksViewMode::LogPage {
+            owner_session_id,
+            task_id,
+            ..
+        } => {
+            assert_eq!(owner_session_id.as_deref(), Some("sess-build"));
+            assert_eq!(task_id, "t2");
+        }
+        other => panic!("expected LogPage, got {other:?}"),
+    }
+
+    // Mismatched owner_session_id log page must be ignored
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+        owner_session_id: Some("sess-root".into()),
+        page: TaskLogPage {
+            task_id: "t2".into(),
+            offset: 0,
+            next_offset: 10,
+            total_log_bytes: 10,
+            total_stream_bytes: 10,
+            content: "WRONG OWNER LOG".into(),
+            eof: true,
+            completed: false,
+            log_availability: LogAvailability::Available,
+            integrity_note: None,
+        },
+    }));
+    if let TasksViewMode::LogPage { page, .. } = &v.overlays.tasks.as_ref().unwrap().mode {
+        assert!(page.is_none(), "mismatched owner log page must be ignored");
+    }
+
+    // Matching owner_session_id updates the log page
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+        owner_session_id: Some("sess-build".into()),
+        page: TaskLogPage {
+            task_id: "t2".into(),
+            offset: 0,
+            next_offset: 16,
+            total_log_bytes: 16,
+            total_stream_bytes: 16,
+            content: "BUILD OWNER LOG".into(),
+            eof: true,
+            completed: false,
+            log_availability: LogAvailability::Available,
+            integrity_note: None,
+        },
+    }));
+    v.draw().unwrap();
+    assert!(buffer_has(&v, "BUILD OWNER LOG"));
+
+    // Pressing 'x' kills (Some("sess-build"), "t2")
+    let kill_ev = v.handle_crossterm(key('x'));
+    assert_eq!(
+        kill_ev,
+        Some(InputEvent::TasksKill {
+            owner_session_id: Some("sess-build".into()),
+            task_id: "t2".into(),
+        })
+    );
+
+    // Refreshing tasks with duplicate task IDs across owners preserves composite selection
+    let dup_root = TaskRecordSnapshot {
+        id: "shared-id".into(),
+        owner_session_id: Some("sess-root".into()),
+        owner_agent_path: Some("/root".into()),
+        started_at_ms: 500,
+        ..t1
+    };
+    let dup_build = TaskRecordSnapshot {
+        id: "shared-id".into(),
+        owner_session_id: Some("sess-build".into()),
+        owner_agent_path: Some("/root/build".into()),
+        started_at_ms: 1500,
+        ..t2
+    };
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: vec![dup_root.clone(), dup_build.clone()],
+    }));
+    assert!(v.handle_crossterm(key('j')).is_none());
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks {
+        tasks: vec![dup_root, dup_build],
+    }));
+    let selected = v
+        .overlays
+        .tasks
+        .as_ref()
+        .and_then(|s| s.selected_task())
+        .expect("selected task");
+    assert_eq!(selected.owner_session_id.as_deref(), Some("sess-build"));
+    assert_eq!(selected.id, "shared-id");
 }

@@ -414,9 +414,15 @@ impl SessionRuntime {
             SessionEvent::TaskStarted { .. } | SessionEvent::TaskCompleted { .. }
         ) {
             if view.overlay_open(OverlayKind::Tasks) {
-                match self.handle.list_tasks().await {
-                    Ok(tasks) => { let _ = view.overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks })); }
-                    Err(err) => view.system(&format!("failed to refresh background tasks: {err}"), SystemKind::Error),
+                match self.handle.list_tree_tasks().await {
+                    Ok(tasks) => {
+                        let _ = view
+                            .overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
+                    }
+                    Err(err) => view.system(
+                        &format!("failed to refresh background tasks: {err}"),
+                        SystemKind::Error,
+                    ),
                 }
             }
         }
