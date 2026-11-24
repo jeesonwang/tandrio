@@ -4272,6 +4272,8 @@ mod v2 {
         #[cfg(test)]
         rollback_taint_gate: Mutex<Option<SpawnTestGate>>,
         #[cfg(test)]
+        interrupt_gate: Mutex<Option<SpawnTestGate>>,
+        #[cfg(test)]
         inject_note_drain_error: Mutex<Option<String>>,
         wait_hooks: Mutex<WaitTestHooks>,
     }
@@ -5551,6 +5553,8 @@ mod v2 {
                 #[cfg(test)]
                 rollback_taint_gate: Mutex::new(None),
                 #[cfg(test)]
+                interrupt_gate: Mutex::new(None),
+                #[cfg(test)]
                 inject_note_drain_error: Mutex::new(None),
                 wait_hooks: Mutex::new(WaitTestHooks::default()),
             });
@@ -5639,6 +5643,15 @@ mod v2 {
             *self
                 .shared
                 .rollback_taint_gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = gate;
+        }
+
+        #[cfg(test)]
+        pub fn set_interrupt_test_gate(&self, gate: Option<SpawnTestGate>) {
+            *self
+                .shared
+                .interrupt_gate
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = gate;
         }
@@ -6049,8 +6062,10 @@ mod v2 {
                 return Err(err);
             }
 
-            let mut spawn_excluded = HashSet::new();
-            spawn_excluded.insert(caller_session_id.to_string());
+            let spawn_excluded = {
+                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                state.collect_ancestors_and_self(&[caller_session_id])
+            };
             let slot_guard = match reserve_residency_slot_with_eviction(
                 &self.shared,
                 &spawn_excluded,
@@ -6724,7 +6739,12 @@ mod v2 {
 
             // Steer / Queue: ensure target is resident & pinned (reloading with double-check if unloaded).
             let (pin, runtime_gen) = match self
-                .ensure_resident_and_pinned(&target_sid, &reload_lock, cancel)
+                .ensure_resident_and_pinned(
+                    Some(caller_session_id),
+                    &target_sid,
+                    &reload_lock,
+                    cancel,
+                )
                 .await
             {
                 Ok(pinned) => pinned,
@@ -7586,6 +7606,7 @@ mod v2 {
 
         async fn ensure_resident_and_pinned(
             &self,
+            caller_session_id: Option<&str>,
             target_sid: &str,
             reload_lock: &Arc<tokio::sync::Mutex<()>>,
             cancel: &CancellationToken,
@@ -7641,8 +7662,13 @@ mod v2 {
                 }
 
                 // Still unloaded: reserve a residency slot (with LRU eviction loop) and reload!
-                let mut reload_excluded = HashSet::new();
-                reload_excluded.insert(target_sid.to_string());
+                let reload_excluded = {
+                    let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    match caller_session_id {
+                        Some(caller_sid) => state.collect_ancestors_and_self(&[caller_sid, target_sid]),
+                        None => state.collect_ancestors_and_self(&[target_sid]),
+                    }
+                };
                 let slot_guard = reserve_residency_slot_with_eviction(
                     &self.shared,
                     &reload_excluded,
@@ -8075,10 +8101,10 @@ mod v2 {
                         })();
                         match check_res {
                             Ok(ActiveOrNoOp::NoOp(res)) => {
-                                state.rollback_op(
+                                state.finish_op_ephemeral_ok(
                                     &token.key,
                                     token.attempt_id,
-                                    SubagentError::Cancelled,
+                                    CachedOpResult::Interrupt(res.clone()),
                                 );
                                 InterruptSetup::NoOp(res)
                             }
@@ -8170,6 +8196,11 @@ mod v2 {
                 }
             };
 
+            #[cfg(test)]
+            {
+                park_optional_gate(&self.shared.interrupt_gate).await;
+            }
+
             // Re-verify target is still running on the same generation after async taint setup.
             let still_running = {
                 let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -8190,12 +8221,7 @@ mod v2 {
                 (rt_ok, cur_status)
             };
             if !still_running.0 {
-                drop(pin);
-                let _ = taint_guard.rollback_pre_accept().await;
-                op_guard.rollback(SubagentError::Cancelled);
-                return Ok(AgentInterruptResult {
-                    previous_status: still_running.1,
-                });
+                return finish_noop_interrupt(pin, taint_guard, op_guard, still_running.1).await;
             }
 
             let (tx, rx) = oneshot::channel();
@@ -8280,14 +8306,10 @@ mod v2 {
                 (!finished_normally_before_cancel && status != AgentStatus::Shutdown, status)
             };
 
-            drop(pin);
             if !effective {
-                let _ = taint_guard.rollback_pre_accept().await;
-                op_guard.rollback(SubagentError::Cancelled);
-                return Ok(AgentInterruptResult {
-                    previous_status: observed_status,
-                });
+                return finish_noop_interrupt(pin, taint_guard, op_guard, observed_status).await;
             }
+            drop(pin);
 
             let _ = taint_guard.finalize().await;
             let result = AgentInterruptResult {
@@ -8357,6 +8379,7 @@ mod v2 {
                     }
                     node.status = AgentStatus::Shutdown;
                     node.resumable = false;
+                    node.inbox.clear_pending_followups();
                     node.updated_at = utc_now();
                     matched.push((
                         node_path.depth(),
@@ -9124,6 +9147,7 @@ mod v2 {
             state.nodes_by_session.get_mut(sid).and_then(|node| {
                 node.status = AgentStatus::Shutdown;
                 node.resumable = false;
+                node.inbox.clear_pending_followups();
                 node.updated_at = utc_now();
                 node_to_record_v2(node, resident).ok()
             })
@@ -9135,6 +9159,19 @@ mod v2 {
                     .push((canonical_path.to_string(), err.to_string()));
             }
         }
+    }
+
+    async fn finish_noop_interrupt(
+        pin: OwnedRwLockReadGuard<()>,
+        taint_guard: ProvisionalTaintGuard,
+        op_guard: OpGuard,
+        previous_status: AgentStatus,
+    ) -> Result<AgentInterruptResult, SubagentError> {
+        drop(pin);
+        let _ = taint_guard.rollback_pre_accept().await;
+        let result = AgentInterruptResult { previous_status };
+        op_guard.finish_ephemeral_ok(CachedOpResult::Interrupt(result.clone()));
+        Ok(result)
     }
 
     async fn reserve_residency_slot_with_eviction(

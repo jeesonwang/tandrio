@@ -5332,4 +5332,387 @@ mod v2_tests {
         h.manager.on_host_shutdown_flush().await.unwrap();
         h.root_handle.shutdown().await.unwrap();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminate_agent_with_queued_followup_clears_open_agents() {
+        use tools::AgentControl;
+
+        use crate::subagents::root_control;
+
+        let worker_started = Arc::new(Notify::new());
+        let worker_release = Arc::new(Notify::new());
+        let h = V2Harness::new_with_actor_batches(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "default",
+                vec![vec![
+                    ScriptedResponse::Gated {
+                        started: Arc::clone(&worker_started),
+                        release: Arc::clone(&worker_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("turn-1-never-finishes", vec![]),
+                            ]),
+                        }],
+                    },
+                    completed_text_response("followup-must-not-run"),
+                ]],
+            )],
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let root_ctrl = root_control(&h.manager);
+
+        h.begin_root_checkpoint(1);
+        root_ctrl
+            .spawn_agent(
+                "worker",
+                "initial long turn".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("user-1"),
+                "c-term-q-spawn",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        worker_started.notified().await;
+        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+
+        let queued = root_ctrl
+            .send_agent_message(
+                "/root/worker",
+                "queued followup while running".to_string(),
+                AgentMessageMode::Queue,
+                Some("user-1"),
+                "c-term-q-msg",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(queued.accepted);
+        assert!(h.manager.pending_inbox_len(&worker_sid) > 0);
+        assert!(root_ctrl.has_open_agents());
+
+        let report = root_ctrl.terminate_agent("/root/worker").await.unwrap();
+        assert!(report.is_clean(), "terminate errors: {report:?}");
+
+        let snap = h.manager.snapshot(&worker_sid).unwrap();
+        assert_eq!(snap.status, AgentStatus::Shutdown);
+        assert!(!snap.resident);
+        assert_eq!(h.manager.pending_inbox_len(&worker_sid), 0);
+        assert!(!root_ctrl.has_open_agents());
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn child_reload_and_spawn_exclude_caller_and_target_ancestors_from_eviction() {
+        use std::collections::HashSet;
+
+        use tools::AgentControl;
+
+        use crate::subagents::root_control;
+
+        let caller_started = Arc::new(Notify::new());
+        let caller_release = Arc::new(Notify::new());
+        let dormant_reload_started = Arc::new(Notify::new());
+        let dormant_reload_release = Arc::new(Notify::new());
+
+        let h = V2Harness::new_with_actor_batches(
+            3,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "default",
+                vec![
+                    // 0: /root/parent
+                    vec![completed_text_response("parent-ok")],
+                    // 1: /root/parent/dormant
+                    vec![completed_text_response("dormant-init-ok")],
+                    // 2: /root/parent/caller (gated so caller remains Running)
+                    vec![ScriptedResponse::Gated {
+                        started: Arc::clone(&caller_started),
+                        release: Arc::clone(&caller_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("caller-ok", vec![]),
+                            ]),
+                        }],
+                    }],
+                    // 3: /root/other
+                    vec![completed_text_response("other-ok")],
+                    // 4: reload /root/parent/dormant (gated so it stays Running)
+                    vec![ScriptedResponse::Gated {
+                        started: Arc::clone(&dormant_reload_started),
+                        release: Arc::clone(&dormant_reload_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("dormant-reloaded-ok", vec![]),
+                            ]),
+                        }],
+                    }],
+                ],
+            )],
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let root_ctrl = root_control(&h.manager);
+
+        h.begin_root_checkpoint(1);
+        root_ctrl
+            .spawn_agent(
+                "parent",
+                "parent init".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("user-1"),
+                "c-anc-parent",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/parent", AgentStatus::Completed).await;
+        let parent_sid = h.manager.resolve_target(&h.root_id, "/root/parent").unwrap();
+        let parent_ctrl = h.manager.control_for_session(&parent_sid).unwrap();
+
+        parent_ctrl
+            .spawn_agent(
+                "dormant",
+                "dormant init".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("p-1"),
+                "c-anc-dormant",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/parent/dormant",
+            AgentStatus::Completed,
+        )
+        .await;
+        let dormant_sid = h
+            .manager
+            .resolve_target(&h.root_id, "/root/parent/dormant")
+            .unwrap();
+
+        // Evict /root/parent/dormant while keeping /root/parent resident.
+        let mut keep_parent = HashSet::new();
+        keep_parent.insert(parent_sid.clone());
+        assert!(h.manager.evict_lru_victim(&keep_parent, &cancel).await.unwrap());
+        assert!(!h.manager.snapshot(&dormant_sid).unwrap().resident);
+
+        // Spawn /root/parent/caller (Running) and then /root/other (Completed, newer LRU than /root/parent).
+        parent_ctrl
+            .spawn_agent(
+                "caller",
+                "caller run".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("p-2"),
+                "c-anc-caller",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        caller_started.notified().await;
+        let caller_sid = h
+            .manager
+            .resolve_target(&h.root_id, "/root/parent/caller")
+            .unwrap();
+        let caller_ctrl = h.manager.control_for_session(&caller_sid).unwrap();
+
+        h.begin_root_checkpoint(2);
+        root_ctrl
+            .spawn_agent(
+                "other",
+                "other init".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("user-2"),
+                "c-anc-other",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/other", AgentStatus::Completed).await;
+        let other_sid = h.manager.resolve_target(&h.root_id, "/root/other").unwrap();
+
+        assert!(
+            h.manager.last_used_seq_for_test(&parent_sid)
+                < h.manager.last_used_seq_for_test(&other_sid),
+            "parent must have older last_used_seq than other"
+        );
+
+        // Child reload of /root/parent/dormant at 3/3 capacity must exclude /root/parent and evict /root/other.
+        let wake = caller_ctrl
+            .send_agent_message(
+                "/root/parent/dormant",
+                "wake dormant".to_string(),
+                AgentMessageMode::Queue,
+                Some("caller-t1"),
+                "c-anc-reload",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert!(wake.accepted);
+        dormant_reload_started.notified().await;
+        assert!(
+            h.manager.snapshot(&parent_sid).unwrap().resident,
+            "caller/target ancestor /root/parent must NOT be evicted during reload"
+        );
+        assert!(
+            !h.manager.snapshot(&other_sid).unwrap().resident,
+            "unrelated /root/other must be evicted instead of /root/parent"
+        );
+        assert!(h.manager.snapshot(&dormant_sid).unwrap().resident);
+
+        // Now slots are 3/3 full with {/root/parent (Idle ancestor), /root/parent/caller (Running),
+        // /root/parent/dormant (Running)}: child spawn must exclude /root/parent and fail with CapacityExceeded.
+        assert!(matches!(
+            caller_ctrl
+                .spawn_agent(
+                    "leaf",
+                    "leaf work".to_string(),
+                    None,
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("caller-t1"),
+                    "c-anc-spawn-cap",
+                    &cancel,
+                )
+                .await,
+            Err(SubagentError::CapacityExceeded)
+        ));
+        assert!(h.manager.snapshot(&parent_sid).unwrap().resident);
+
+        caller_release.notify_waiters();
+        dormant_reload_release.notify_waiters();
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_noop_interrupt_wakes_waiter_without_error_or_taint() {
+        use tools::AgentControl;
+
+        use crate::subagents::root_control;
+
+        let worker_started = Arc::new(Notify::new());
+        let worker_release = Arc::new(Notify::new());
+        let h = V2Harness::new_with_actor_batches(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "default",
+                vec![vec![ScriptedResponse::Gated {
+                    started: Arc::clone(&worker_started),
+                    release: Arc::clone(&worker_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("worker-finished-before-cancel", vec![]),
+                        ]),
+                    }],
+                }]],
+            )],
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        let root_ctrl = root_control(&h.manager);
+
+        h.begin_root_checkpoint(1);
+        root_ctrl
+            .spawn_agent(
+                "worker",
+                "run worker".to_string(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("user-1"),
+                "c-ov-spawn",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        worker_started.notified().await;
+
+        let int_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+        h.manager.set_interrupt_test_gate(Some(int_gate.clone()));
+        h.begin_root_checkpoint(2);
+
+        let ctrl1 = root_ctrl.clone();
+        let int1_task = tokio::spawn(async move {
+            ctrl1
+                .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int")
+                .await
+        });
+
+        int_gate.entered.notified().await;
+        h.manager.set_interrupt_test_gate(None);
+
+        let ctrl2 = root_ctrl.clone();
+        let int2_task = tokio::spawn(async move {
+            ctrl2
+                .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int")
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !int2_task.is_finished(),
+            "concurrent overlapping interrupt must wait on OpWaiter"
+        );
+
+        // Complete the worker normally before the owner resumes to verify `!still_running`.
+        worker_release.notify_waiters();
+        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+
+        int_gate.release.notify_waiters();
+        let res1 = int1_task.await.unwrap().unwrap();
+        let res2 = int2_task.await.unwrap().unwrap();
+        assert_eq!(res1.previous_status, AgentStatus::Completed);
+        assert_eq!(res2.previous_status, AgentStatus::Completed);
+
+        assert!(
+            h.root_handle
+                .open_checkpoint_taints()
+                .unwrap_or_default()
+                .is_empty(),
+            "no-op overlapping interrupt must record zero caller taint"
+        );
+
+        // Transient ops_table entry was removed cleanly (retrying call_id succeeds without mismatch).
+        let res3 = root_ctrl
+            .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int")
+            .await
+            .unwrap();
+        assert_eq!(res3.previous_status, AgentStatus::Completed);
+
+        h.manager.on_host_shutdown_flush().await.unwrap();
+        h.root_handle.shutdown().await.unwrap();
+    }
 }

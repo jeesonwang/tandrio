@@ -119,6 +119,12 @@ impl NodeInbox {
             .find(|env| env.draft.kind == AgentMessageKind::Followup)
     }
 
+    /// Drops queued `Followup` envelopes when an agent enters `Shutdown` and can no longer chain turns.
+    pub fn clear_pending_followups(&mut self) {
+        self.pending
+            .retain(|env| env.draft.kind != AgentMessageKind::Followup);
+    }
+
     pub fn pending_envelopes(&self) -> Vec<AgentEnvelope> {
         self.pending.iter().cloned().collect()
     }

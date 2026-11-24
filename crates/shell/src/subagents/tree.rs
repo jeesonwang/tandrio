@@ -463,6 +463,22 @@ impl OpGuard {
         self.settled = true;
         tree.rollback_op(&self.key, self.attempt_id, err);
     }
+
+    /// Wakes any concurrent `OpWaiter`s with an `Ok(result)` without persisting an `Accepted`
+    /// receipt in `ops_table` (used when an operation turns out to be a side-effect-free no-op).
+    pub fn finish_ephemeral_ok(mut self, result: CachedOpResult) {
+        let tree = Arc::clone(&self.tree);
+        let mut guard = tree.lock().unwrap_or_else(|p| p.into_inner());
+        self.finish_ephemeral_ok_in_lock(&mut guard, result);
+    }
+
+    pub fn finish_ephemeral_ok_in_lock(&mut self, tree: &mut TreeState, result: CachedOpResult) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        tree.finish_op_ephemeral_ok(&self.key, self.attempt_id, result);
+    }
 }
 
 impl Drop for OpGuard {
@@ -863,12 +879,35 @@ impl TreeState {
         {
             return true;
         }
-        self.nodes_by_session.values().any(|node| {
-            !node.is_root()
-                && (matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running)
-                    || node.inbox.has_pending_followup()
-                    || node.in_flight_delivery_count > 0)
+        self.nodes_by_session.iter().any(|(sid, node)| {
+            if node.is_root() {
+                return false;
+            }
+            if node.status == AgentStatus::Shutdown {
+                return self.runtimes_by_session.contains_key(sid);
+            }
+            matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running)
+                || node.inbox.has_pending_followup()
+                || node.in_flight_delivery_count > 0
         })
+    }
+
+    /// Collects `seed_ids` and all of their `parent_session_id` ancestors upward (cycle-safe).
+    pub fn collect_ancestors_and_self(&self, seed_ids: &[&str]) -> HashSet<String> {
+        let mut excluded = HashSet::new();
+        for &seed in seed_ids {
+            let mut cursor = Some(seed.to_string());
+            while let Some(sid) = cursor {
+                if !excluded.insert(sid.clone()) {
+                    break;
+                }
+                cursor = self
+                    .nodes_by_session
+                    .get(&sid)
+                    .and_then(|node| node.parent_session_id.clone());
+            }
+        }
+        excluded
     }
 
     pub fn resident_subagent_count(&self) -> usize {
@@ -1505,6 +1544,26 @@ impl TreeState {
         attempt_id: u64,
         err: SubagentError,
     ) -> bool {
+        self.resolve_in_flight_op(key, attempt_id, Err(err))
+    }
+
+    /// Resolves any waiting `OpWaiter`s with `Ok(result)` while removing the transient
+    /// `ops_table` entry so side-effect-free no-ops leave no `Accepted` receipt behind.
+    pub fn finish_op_ephemeral_ok(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt_id: u64,
+        result: CachedOpResult,
+    ) -> bool {
+        self.resolve_in_flight_op(key, attempt_id, Ok(result))
+    }
+
+    fn resolve_in_flight_op(
+        &mut self,
+        key: &IdempotencyKey,
+        attempt_id: u64,
+        outcome: Result<CachedOpResult, SubagentError>,
+    ) -> bool {
         let matches = matches!(
             self.ops_table.get(key),
             Some(OpEntry::InFlight {
@@ -1518,7 +1577,7 @@ impl TreeState {
         let Some(OpEntry::InFlight { tx, .. }) = self.ops_table.remove(key) else {
             return false;
         };
-        let _ = tx.send(Some(Err(err)));
+        let _ = tx.send(Some(outcome));
         true
     }
 
