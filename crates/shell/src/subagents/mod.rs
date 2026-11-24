@@ -28,6 +28,10 @@ pub use factory::{
 #[allow(unused_imports)]
 pub use inbox::{ActivityEvent, AgentEnvelope, DeliveryTiming, NodeActivityLog, NodeInbox};
 pub(crate) use manager::SUBAGENT_TAINT_REASON;
+#[allow(unused_imports)]
+pub use manager::{
+    AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, PendingSpawnGuard,
+};
 pub use manager::{SubagentBoot, SubagentManager, SubagentParent, WaitTestHooks};
 pub use permission::ChildPermissionHandle;
 #[allow(unused_imports)]

@@ -394,6 +394,9 @@ impl ChildSessionFactory {
         let persisted_config = config.clone();
         config.initial_items = Some(initial_items);
 
+        let caller_taint = req
+            .caller_taint
+            .or_else(|| Some(Arc::new(CallerTaintSession::new(child_session_id.clone()))));
         let handle = self
             .start_v2(
                 &mut config,
@@ -405,7 +408,7 @@ impl ChildSessionFactory {
                 req.parent_session_id,
                 &req.role_catalog,
                 req.live_root_policy,
-                req.caller_taint,
+                caller_taint,
                 req.inbox_drainer,
                 req.waiting_counter,
                 req.child_control_slot,

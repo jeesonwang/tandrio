@@ -38,6 +38,7 @@ pub use events::{
     session_event_channel, AgentEventCorrelation, QueuedKind, QueuedPromptView, SessionEvent,
     SessionEventReceiver, SessionEventSender, SessionOperation, SubscribeError,
 };
+pub(crate) use handle::SessionRef;
 pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
 };

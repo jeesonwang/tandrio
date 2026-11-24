@@ -89,7 +89,8 @@ pub(crate) fn prepare_session(
     .with_hub(hub.clone())
     .with_tasks_coordinator(Arc::clone(&turn_ctx.tasks_coordinator))
     .with_changes(turn_ctx.changes.clone())
-    .with_live_root_policy(turn_ctx.live_root_policy.clone());
+    .with_live_root_policy(turn_ctx.live_root_policy.clone())
+    .with_caller_taint(turn_ctx.caller_taint.clone());
     let (task_sink, task_event_rx) = tools::TaskEventSink::channel();
     turn_ctx.bridge.tasks.set_event_sink(task_sink.clone());
     turn_ctx.bridge.bash.set_event_sink(task_sink);

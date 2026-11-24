@@ -73,6 +73,7 @@ pub struct SessionWiring {
     prepared_subagent_boot: Arc<Mutex<Option<SubagentBoot>>>,
     /// Test seam. Production startup leaves this false.
     fail_subagent_bind: bool,
+    inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
 }
 
 impl SessionWiring {
@@ -104,7 +105,14 @@ impl SessionWiring {
             sampler_override: Arc::new(Mutex::new(None)),
             prepared_subagent_boot: Arc::new(Mutex::new(None)),
             fail_subagent_bind: false,
+            inbox_drainer: None,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_inbox_drainer(mut self, drainer: Arc<dyn AgentInboxDrainer>) -> Self {
+        self.inbox_drainer = Some(drainer);
+        self
     }
 
     pub fn with_child_config_resolver(mut self, resolver: Arc<dyn ChildConfigResolver>) -> Self {
@@ -429,7 +437,7 @@ fn finish_session(
         change_turn: TurnCtx::idle_change_turn(),
         background_task_auto_wake: wiring.background_task_auto_wake,
         tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
-        inbox_drainer: None,
+        inbox_drainer: wiring.inbox_drainer,
         current_turn_id: TurnCtx::idle_current_turn_id(),
         live_root_policy: None,
         caller_taint: None,
