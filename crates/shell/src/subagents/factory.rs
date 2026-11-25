@@ -9,9 +9,10 @@ use tokio::sync::Notify;
 use tools::{AgentControl, FileOpLock, ForkTurns, PermissionHandle, SessionPolicy, SubagentError};
 
 use super::fork::{
-    build_child_config_for_spawn, build_child_initial_items, copy_inherited_images_nofollow,
-    preflight_child_request, preview_child_agent_surface, resolve_child_route_and_effort,
-    resolve_role, tighten_session_policy, PreflightBudgetReport,
+    build_child_config_for_spawn, build_child_initial_items,
+    copy_inherited_images_nofollow_with_roots, items_have_path_images, preflight_child_request,
+    preview_child_agent_surface, resolve_child_route_and_effort, resolve_role,
+    tighten_session_policy, PreflightBudgetReport,
 };
 use super::permission::ChildPermissionHandle;
 use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy};
@@ -384,11 +385,37 @@ impl ChildSessionFactory {
             &req.parent_items,
             req.parent_is_mid_turn,
         )?;
-        copy_inherited_images_nofollow(
-            &mut initial_items,
-            &req.parent_session_path,
-            &child_images_dir,
-        )?;
+        if items_have_path_images(&initial_items) {
+            let parent_session_path = req.parent_session_path.clone();
+            let child_images_dir_for_copy = child_images_dir.clone();
+            let mut allowed_roots = Vec::new();
+            if let Some(parent_dir) = parent_session_path.parent() {
+                if !parent_dir.as_os_str().is_empty() {
+                    allowed_roots.push(parent_dir.to_path_buf());
+                }
+            }
+            allowed_roots.push(self.sessions_dir.clone());
+            allowed_roots.push(config.cwd.clone());
+            if req.parent_config.cwd != config.cwd {
+                allowed_roots.push(req.parent_config.cwd.clone());
+            }
+            allowed_roots.extend(config.policy.writable_roots.iter().cloned());
+            let (updated_items, returned_guard) = tokio::task::spawn_blocking(move || {
+                copy_inherited_images_nofollow_with_roots(
+                    &mut initial_items,
+                    &parent_session_path,
+                    &allowed_roots,
+                    &child_images_dir_for_copy,
+                )?;
+                Ok::<_, SubagentError>((initial_items, files_guard))
+            })
+            .await
+            .map_err(|err| {
+                SubagentError::Runtime(format!("inherited image copy task failed: {err}"))
+            })??;
+            initial_items = updated_items;
+            files_guard = returned_guard;
+        }
         let preflight = preflight_child_request(
             &initial_items,
             req.fork_turns,
@@ -1429,5 +1456,118 @@ mod tests {
             assert!(prev_some_sys.contains(coord));
         }
         handle_some.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_factory_copies_workspace_image_via_spawn_blocking_and_rejects_cwd_symlink_escape() {
+        let cwd_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let sessions_root = tempfile::Builder::new()
+            .prefix("tandrio-factory-sess-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sessions_dir = sessions_root.path().join("subagents").join("root-1");
+        let parent_jsonl = sessions_root.path().join("root-1.jsonl");
+
+        let tiny_png: [u8; 69] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 224, 81,
+            178, 0, 0, 0, 164, 0, 103, 152, 208, 224, 152, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96,
+            130,
+        ];
+        let real_ws_dir = cwd_dir.path().join("assets");
+        std::fs::create_dir_all(&real_ws_dir).unwrap();
+        let real_ws_img = real_ws_dir.join("diagram.png");
+        std::fs::write(&real_ws_img, &tiny_png).unwrap();
+
+        let outside_nested = outside_dir.path().join("secret_dir");
+        std::fs::create_dir_all(&outside_nested).unwrap();
+        let outside_img = outside_nested.join("secret.png");
+        std::fs::write(&outside_img, &tiny_png).unwrap();
+
+        let evil_link = cwd_dir.path().join("sub_link");
+        std::os::unix::fs::symlink(outside_dir.path(), &evil_link).unwrap();
+        let escaped_ws_img = evil_link.join("secret_dir").join("secret.png");
+
+        let perm = Arc::new(RecordingPermission::new());
+        let factory = ChildSessionFactory::new(perm, sessions_dir);
+
+        // 1. Symlinked intermediate directory inside `cwd` must be rejected!
+        let err = match factory
+            .create_v2(V2SpawnRequest {
+                parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
+                parent_items: vec![ConversationItem::User(UserItem {
+                    content: "look at escaped image".to_string(),
+                    images: vec![ImageRef::path(escaped_ws_img.to_string_lossy().into_owned())],
+                    prompt_index: Some(1),
+                    skill_invocation: None,
+                    created_at: None,
+                    interjection: false,
+                })],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl.clone(),
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/evil".to_string(),
+                initial_task: "inspect".to_string(),
+                agent_type: Some("explorer".to_string()),
+                fork_turns: ForkTurns::All,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+        {
+            Ok((h, _)) => {
+                let _ = h.shutdown().await;
+                panic!("cwd symlink escape must fail create_v2");
+            }
+            Err(err) => err,
+        };
+        assert!(matches!(err, SubagentError::Persistence(_)), "got {err:?}");
+
+        // 2. Real workspace image under `cwd` succeeds across separate roots (`/var` vs `/tmp`).
+        let (handle, spawned) = factory
+            .create_v2(V2SpawnRequest {
+                parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
+                parent_items: vec![ConversationItem::User(UserItem {
+                    content: "look at workspace image".to_string(),
+                    images: vec![ImageRef::path(real_ws_img.to_string_lossy().into_owned())],
+                    prompt_index: Some(1),
+                    skill_invocation: None,
+                    created_at: None,
+                    interjection: false,
+                })],
+                parent_is_mid_turn: false,
+                parent_session_path: parent_jsonl,
+                parent_session_id: "root-1".to_string(),
+                parent_path: "/root".to_string(),
+                root_session_id: "root-1".to_string(),
+                agent_path: "/root/ok".to_string(),
+                initial_task: "inspect".to_string(),
+                agent_type: Some("explorer".to_string()),
+                fork_turns: ForkTurns::All,
+                model: None,
+                reasoning_effort: None,
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                live_root_policy: None,
+                caller_taint: None,
+                inbox_drainer: None,
+                waiting_counter: None,
+                child_control_slot: None,
+            })
+            .await
+            .expect("real workspace image under cwd must copy cleanly");
+        assert!(spawned.artifacts.images_dir.join("diagram.png").is_file());
+        handle.shutdown().await.unwrap();
     }
 }

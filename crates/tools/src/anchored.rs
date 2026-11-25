@@ -108,6 +108,135 @@ pub enum SnapshotOpen {
     Unsupported(String),
 }
 
+/// Result of reading a bounded regular file under an anchored `root` without
+/// following intermediate or leaf symlinks or blocking on FIFOs/devices.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BoundedRegularRead {
+    Bytes(Vec<u8>),
+    NotUnderRoot,
+    NotRegularFile,
+    TooLarge { limit: usize },
+}
+
+/// Read up to `max_bytes` from a regular file under `root` without following
+/// intermediate or leaf symlinks or blocking on FIFOs/device nodes.
+pub fn read_regular_bounded_nofollow(
+    root: &Path,
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<BoundedRegularRead> {
+    #[cfg(not(unix))]
+    {
+        let _ = (root, path, max_bytes);
+        Err(unsupported())
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+
+        let path_norm = if path.is_absolute() {
+            normalize_lexically(path)
+        } else {
+            normalize_lexically(&root.join(path))
+        };
+        let root_norm = normalize_lexically(root);
+        if root_norm.parent().is_some_and(|p| p != Path::new("/")) {
+            match std::fs::symlink_metadata(&root_norm) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "trusted root is a symlink",
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    if path_norm.strip_prefix(&root_norm).is_ok() {
+                        return Err(err);
+                    }
+                    return Ok(BoundedRegularRead::NotUnderRoot);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let canon_root = match std::fs::canonicalize(&root_norm) {
+            Ok(canon) => canon,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if path_norm.strip_prefix(&root_norm).is_ok() {
+                    return Err(err);
+                }
+                return Ok(BoundedRegularRead::NotUnderRoot);
+            }
+            Err(err) => return Err(err),
+        };
+
+        let rel_candidate = path_norm
+            .strip_prefix(&root_norm)
+            .ok()
+            .or_else(|| path_norm.strip_prefix(&canon_root).ok())
+            .or_else(|| {
+                let os_rel = canon_root.strip_prefix("/private").ok()?;
+                let os_alias = Path::new("/").join(os_rel);
+                if std::fs::canonicalize(&os_alias).ok().as_ref() == Some(&canon_root) {
+                    path_norm.strip_prefix(&os_alias).ok().map(Path::to_path_buf)
+                } else {
+                    None
+                }
+                .as_deref()
+                .map(|_| {
+                    // Re-borrow from `path_norm` via component count of `os_alias`.
+                    let skip = os_alias.components().count();
+                    let mut comps = path_norm.components();
+                    for _ in 0..skip {
+                        let _ = comps.next();
+                    }
+                    comps.as_path()
+                })
+            });
+        let Some(rel_raw) = rel_candidate else {
+            return Ok(BoundedRegularRead::NotUnderRoot);
+        };
+        let rel = require_rel_leaf(rel_raw)?;
+
+        let root_fd = open_root_dir_nofollow(&canon_root)?;
+        let (parent, leaf) = walk_rel_from_fd(root_fd, &rel, Mkdir::No)?;
+        let mut file = match openat_regular_nonblock(&parent, &leaf)? {
+            Some(file) => file,
+            None => return Ok(BoundedRegularRead::NotRegularFile),
+        };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Ok(BoundedRegularRead::NotRegularFile);
+        }
+        if meta.len() > max_bytes as u64 {
+            return Ok(BoundedRegularRead::TooLarge { limit: max_bytes });
+        }
+        clear_nonblock(&file)?;
+
+        let cap = max_bytes.saturating_add(1);
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+        let mut chunk = [0u8; 8192];
+        while buf.len() < cap {
+            let n = match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            let room = cap - buf.len();
+            if n > room {
+                buf.extend_from_slice(&chunk[..room]);
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        if buf.len() > max_bytes {
+            return Ok(BoundedRegularRead::TooLarge { limit: max_bytes });
+        }
+        Ok(BoundedRegularRead::Bytes(buf))
+    }
+}
+
 /// Open `path` by walking from an already-approved `root` with `O_NOFOLLOW`.
 ///
 /// Intermediate and leaf symlinks are never followed. `Absent` is returned
@@ -246,6 +375,16 @@ fn walk_under_root(
 
 #[cfg(unix)]
 fn walk_rel(root: &Path, rel: &Path, mkdir: Mkdir) -> io::Result<(File, std::ffi::CString)> {
+    let root_fd = open_root_dir(root)?;
+    walk_rel_from_fd(root_fd, rel, mkdir)
+}
+
+#[cfg(unix)]
+fn walk_rel_from_fd(
+    mut current: File,
+    rel: &Path,
+    mkdir: Mkdir,
+) -> io::Result<(File, std::ffi::CString)> {
     use std::os::unix::ffi::OsStrExt;
 
     if rel.as_os_str().is_empty() {
@@ -266,7 +405,6 @@ fn walk_rel(root: &Path, rel: &Path, mkdir: Mkdir) -> io::Result<(File, std::ffi
             ));
         }
     };
-    let mut current = open_root_dir(root)?;
     for component in components {
         match component {
             Component::Normal(name) => {
@@ -312,6 +450,52 @@ fn open_root_dir(root: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(root)
+}
+
+#[cfg(unix)]
+fn open_root_dir_nofollow(root: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root)
+}
+
+#[cfg(unix)]
+fn openat_regular_nonblock(parent: &File, leaf: &std::ffi::CStr) -> io::Result<Option<File>> {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), flags) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        // Opening a Unix domain socket via openat returns EOPNOTSUPP / ENXIO on BSD/macOS/Linux.
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::EOPNOTSUPP) | Some(libc::ENXIO) | Some(libc::EISDIR)
+        ) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some(File::from(unsafe { OwnedFd::from_raw_fd(fd) })))
+}
+
+#[cfg(unix)]
+fn clear_nonblock(file: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let cleared = flags & !libc::O_NONBLOCK;
+    if cleared != flags {
+        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, cleared) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
@@ -721,6 +905,44 @@ mod tests {
             leaf.symlink_metadata()
                 .is_ok_and(|meta| meta.file_type().is_symlink()),
             "fail closed must not unlink the swapped leaf"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_regular_bounded_nofollow_validates_regular_size_and_symlinks() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ok_file = dir.path().join("ok.bin");
+        fs::write(&ok_file, b"hello").unwrap();
+        assert_eq!(
+            read_regular_bounded_nofollow(dir.path(), &ok_file, 10).unwrap(),
+            BoundedRegularRead::Bytes(b"hello".to_vec())
+        );
+        assert_eq!(
+            read_regular_bounded_nofollow(dir.path(), &ok_file, 4).unwrap(),
+            BoundedRegularRead::TooLarge { limit: 4 }
+        );
+
+        let outside_file = outside.path().join("out.bin");
+        fs::write(&outside_file, b"out").unwrap();
+        assert_eq!(
+            read_regular_bounded_nofollow(dir.path(), &outside_file, 10).unwrap(),
+            BoundedRegularRead::NotUnderRoot
+        );
+
+        let sub_link = dir.path().join("sub_link");
+        std::os::unix::fs::symlink(outside.path(), &sub_link).unwrap();
+        assert!(read_regular_bounded_nofollow(dir.path(), &sub_link.join("out.bin"), 10).is_err());
+
+        let fifo_path = dir.path().join("pipe.bin");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_regular_bounded_nofollow(dir.path(), &fifo_path, 10).unwrap(),
+            BoundedRegularRead::NotRegularFile
         );
     }
 }

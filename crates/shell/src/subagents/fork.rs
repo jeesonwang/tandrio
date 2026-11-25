@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent::{Agent, AgentBuilder, AgentCapabilities, AgentRole, ModelOptionInfo, RoleCatalog};
@@ -477,12 +477,8 @@ pub fn build_child_initial_items(
     Ok(items)
 }
 
-pub fn copy_inherited_images_nofollow(
-    items: &mut [ConversationItem],
-    parent_session_path: &Path,
-    child_images_dir: &Path,
-) -> Result<(), SubagentError> {
-    let has_path_images = items.iter().any(|item| match item {
+pub fn items_have_path_images(items: &[ConversationItem]) -> bool {
+    items.iter().any(|item| match item {
         ConversationItem::User(user) => user
             .images
             .iter()
@@ -492,8 +488,36 @@ pub fn copy_inherited_images_nofollow(
             .iter()
             .any(|img| matches!(img, ImageRef::Path { .. })),
         _ => false,
-    });
-    if !has_path_images {
+    })
+}
+
+#[allow(dead_code)]
+pub fn copy_inherited_images_nofollow(
+    items: &mut [ConversationItem],
+    parent_session_path: &Path,
+    child_images_dir: &Path,
+) -> Result<(), SubagentError> {
+    let mut allowed_roots = Vec::new();
+    if let Some(parent_dir) = parent_session_path.parent() {
+        if !parent_dir.as_os_str().is_empty() {
+            allowed_roots.push(parent_dir.to_path_buf());
+        }
+    }
+    copy_inherited_images_nofollow_with_roots(
+        items,
+        parent_session_path,
+        &allowed_roots,
+        child_images_dir,
+    )
+}
+
+pub fn copy_inherited_images_nofollow_with_roots(
+    items: &mut [ConversationItem],
+    parent_session_path: &Path,
+    allowed_roots: &[PathBuf],
+    child_images_dir: &Path,
+) -> Result<(), SubagentError> {
+    if !items_have_path_images(items) {
         return Ok(());
     }
 
@@ -525,7 +549,7 @@ pub fn copy_inherited_images_nofollow(
                     })?;
                 let target_name = allocate_unique_filename(file_name, &mut used_names);
                 let dst = child_images_dir.join(target_name);
-                copy_image_file_nofollow(&src, &dst)?;
+                copy_image_file_nofollow(&src, allowed_roots, child_images_dir, &dst)?;
                 copied.insert(src, dst.clone());
                 dst
             };
@@ -598,93 +622,48 @@ fn ensure_private_real_dir(dir: &Path) -> Result<(), SubagentError> {
     }
 }
 
-fn copy_image_file_nofollow(src: &Path, dst: &Path) -> Result<(), SubagentError> {
-    let common = common_lexical_ancestor(src, dst);
-    if let Some(root) = common.filter(|path| has_normal_component(path)) {
-        return tools::copy_nofollow(&root, src, dst)
-            .map_err(|err| SubagentError::Persistence(err.to_string()));
-    }
-
-    // Fallback when `src` and `dst` live under separate filesystem roots (e.g. `/tmp` vs `/var` on macOS).
-    let src_parent = src
-        .parent()
-        .ok_or_else(|| SubagentError::Persistence("inherited image has no parent dir".into()))?;
-    let parent_meta = std::fs::symlink_metadata(src_parent)
-        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err(SubagentError::Persistence(format!(
-            "inherited image parent directory is a symlink or not a directory: {}",
-            src_parent.display()
-        )));
-    }
-    let dst_parent = dst
-        .parent()
-        .ok_or_else(|| SubagentError::Persistence("destination image has no parent dir".into()))?;
-    let mut file = match tools::open_snapshot_nofollow(src_parent, src)
-        .map_err(|err| SubagentError::Persistence(err.to_string()))?
-    {
-        tools::SnapshotOpen::File(file) => file,
-        tools::SnapshotOpen::Absent => {
-            return Err(SubagentError::Persistence(format!(
-                "inherited image not found: {}",
-                src.display()
-            )));
-        }
-        tools::SnapshotOpen::Unsupported(reason) => {
-            return Err(SubagentError::Persistence(format!(
-                "inherited image rejected ({reason}): {}",
-                src.display()
-            )));
-        }
-    };
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes)
-        .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-    tools::write_nofollow_with_mode(dst_parent, dst, &bytes, Some(0o600))
-        .map_err(|err| SubagentError::Persistence(err.to_string()))
-}
-
-fn normalize_path_lexically(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    if !path.is_absolute() {
-                        out.push(component);
-                    }
-                } else {
-                    out.pop();
-                }
+fn copy_image_file_nofollow(
+    src: &Path,
+    allowed_roots: &[PathBuf],
+    child_images_dir: &Path,
+    dst: &Path,
+) -> Result<(), SubagentError> {
+    let mut bytes_opt = None;
+    for root in allowed_roots {
+        match tools::read_regular_bounded_nofollow(root, src, protocol::MAX_RAW_IMAGE_BYTES) {
+            Ok(tools::BoundedRegularRead::Bytes(bytes)) => {
+                bytes_opt = Some(bytes);
+                break;
             }
-            other => out.push(other),
+            Ok(tools::BoundedRegularRead::NotUnderRoot) => continue,
+            Ok(tools::BoundedRegularRead::NotRegularFile) => {
+                return Err(SubagentError::Persistence(format!(
+                    "inherited image is not a regular file: {}",
+                    src.display()
+                )));
+            }
+            Ok(tools::BoundedRegularRead::TooLarge { limit }) => {
+                return Err(SubagentError::Persistence(format!(
+                    "inherited image exceeds maximum size ({limit} bytes): {}",
+                    src.display()
+                )));
+            }
+            Err(err) => {
+                return Err(SubagentError::Persistence(format!(
+                    "failed to read inherited image {}: {err}",
+                    src.display()
+                )));
+            }
         }
     }
-    out
-}
-
-fn common_lexical_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {
-    let a_norm = normalize_path_lexically(a);
-    let b_norm = normalize_path_lexically(b);
-    let mut common = PathBuf::new();
-    for (ca, cb) in a_norm.components().zip(b_norm.components()) {
-        if ca == cb {
-            common.push(ca.as_os_str());
-        } else {
-            break;
-        }
-    }
-    if common.as_os_str().is_empty() {
-        None
-    } else {
-        Some(common)
-    }
-}
-
-fn has_normal_component(path: &Path) -> bool {
-    path.components()
-        .any(|component| matches!(component, Component::Normal(_)))
+    let Some(bytes) = bytes_opt else {
+        return Err(SubagentError::Persistence(format!(
+            "inherited image path is outside trusted roots: {}",
+            src.display()
+        )));
+    };
+    tools::write_nofollow_with_mode(child_images_dir, dst, &bytes, Some(0o600))
+        .map_err(|err| SubagentError::Persistence(err.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1767,5 +1746,129 @@ mod tests {
         assert!(zero_agent
             .system_prompt
             .contains("# Multi-Agent Coordination (V2)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_inherited_images_rejects_fifo_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent_jsonl = dir.path().join("parent-fifo.jsonl");
+        let parent_img_dir = chat::image_dir_for(&parent_jsonl);
+        std::fs::create_dir_all(&parent_img_dir).unwrap();
+        let fifo_path = parent_img_dir.join("hang.png");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let child_img_dir = dir.path().join("child-fifo.jsonl.images");
+        let mut items = vec![ConversationItem::User(UserItem {
+            content: "fifo".to_string(),
+            images: vec![ImageRef::path(fifo_path.to_string_lossy().into_owned())],
+            prompt_index: None,
+            skill_invocation: None,
+            created_at: None,
+            interjection: false,
+        })];
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let parent_jsonl_bg = parent_jsonl.clone();
+        let child_img_dir_bg = child_img_dir.clone();
+        let join = std::thread::spawn(move || {
+            let res =
+                copy_inherited_images_nofollow(&mut items, &parent_jsonl_bg, &child_img_dir_bg);
+            let _ = tx.send(res);
+        });
+
+        match rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(res) => {
+                join.join().unwrap();
+                let err = res.expect_err("FIFO image must be rejected");
+                assert!(
+                    matches!(err, SubagentError::Persistence(_)),
+                    "expected SubagentError::Persistence, got {err:?}"
+                );
+            }
+            Err(_) => {
+                // Unblock the hung open(O_RDONLY) in RED phase so the test process exits cleanly.
+                let _ = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo_path);
+                let _ = join.join();
+                panic!("copy_inherited_images_nofollow blocked on FIFO open");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_inherited_images_rejects_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_jsonl = dir.path().join("parent-huge.jsonl");
+        let parent_img_dir = chat::image_dir_for(&parent_jsonl);
+        std::fs::create_dir_all(&parent_img_dir).unwrap();
+        let huge_path = parent_img_dir.join("oversized.png");
+        let oversized = vec![0u8; protocol::MAX_RAW_IMAGE_BYTES + 1];
+        std::fs::write(&huge_path, &oversized).unwrap();
+
+        let child_img_dir = dir.path().join("child-huge.jsonl.images");
+        let mut items = vec![ConversationItem::User(UserItem {
+            content: "huge".to_string(),
+            images: vec![ImageRef::path(huge_path.to_string_lossy().into_owned())],
+            prompt_index: None,
+            skill_invocation: None,
+            created_at: None,
+            interjection: false,
+        })];
+
+        let err = copy_inherited_images_nofollow(&mut items, &parent_jsonl, &child_img_dir)
+            .expect_err("oversized inherited image must be rejected");
+        assert!(
+            matches!(err, SubagentError::Persistence(_)),
+            "expected SubagentError::Persistence, got {err:?}"
+        );
+        assert!(!child_img_dir.join("oversized.png").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_inherited_images_rejects_symlinked_intermediate_dir_across_separate_roots() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_nested = outside_dir.path().join("nested");
+        std::fs::create_dir_all(&outside_nested).unwrap();
+        let secret_img = outside_nested.join("img.png");
+        std::fs::write(&secret_img, b"OUTSIDE-IMAGE-SECRET").unwrap();
+
+        let sub_link = src_dir.path().join("sub_link");
+        std::os::unix::fs::symlink(outside_dir.path(), &sub_link).unwrap();
+        let escaped_img = sub_link.join("nested").join("img.png");
+
+        let parent_jsonl = src_dir.path().join("parent.jsonl");
+        // Separate filesystem root (`/tmp` vs `tempfile::tempdir()` `/var/folders/...` on macOS).
+        let dst_root = tempfile::Builder::new()
+            .prefix("tandrio-fork-dst-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let child_img_dir = dst_root.path().join("child.jsonl.images");
+
+        let mut items = vec![ConversationItem::User(UserItem {
+            content: "escaped".to_string(),
+            images: vec![ImageRef::path(escaped_img.to_string_lossy().into_owned())],
+            prompt_index: None,
+            skill_invocation: None,
+            created_at: None,
+            interjection: false,
+        })];
+
+        let err = copy_inherited_images_nofollow(&mut items, &parent_jsonl, &child_img_dir)
+            .expect_err("symlinked intermediate directory must be rejected across roots");
+        assert!(
+            matches!(err, SubagentError::Persistence(_)),
+            "expected SubagentError::Persistence, got {err:?}"
+        );
+        assert!(!child_img_dir.join("img.png").exists());
     }
 }

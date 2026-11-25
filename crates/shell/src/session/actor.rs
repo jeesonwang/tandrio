@@ -380,7 +380,12 @@ impl SessionActor {
             .filter(|run| run.admission_open)
             .map(|run| run.key.clone());
         let running_prompt_id = self.running.as_ref().map(|run| run.prompt_id.clone());
-        let queued: Vec<_> = self.queued.iter().map(queued_prompt_view).collect();
+        let queued: Vec<_> = self
+            .queued
+            .iter()
+            .filter(|row| is_user_queued(row))
+            .map(queued_prompt_view)
+            .collect();
         let parent_input_pending = queued.iter().any(|row| !row.leased);
         self.hub.parent_input.set_pending(parent_input_pending);
         let _ = self.turn_ctx.events.send(SessionEvent::PromptQueueState {
@@ -507,7 +512,7 @@ impl SessionActor {
         else {
             return;
         };
-        if row.lease_id.is_some() || row.inject_target.is_some() {
+        if !is_user_queued(row) || row.lease_id.is_some() || row.inject_target.is_some() {
             return;
         }
         row.inject_target = Some(expected_target);
@@ -668,6 +673,30 @@ impl SessionActor {
         }
     }
 
+    fn settle_dropped_queued_turn(&mut self, queued: QueuedPrompt, outcome: TurnOutcome) {
+        if let TurnRequest::AgentWake {
+            turn_id,
+            execution_permit,
+            ..
+        } = queued.request
+        {
+            let settled = Self::reject_steered_turn_ended(outcome.clone());
+            if let Some(taint) = &self.turn_ctx.caller_taint {
+                taint.note_turn_finished(&turn_id);
+            }
+            let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+                prompt_id: turn_id.clone(),
+                outcome: settled.clone(),
+            });
+            self.emit_turn_ended_hook(&turn_id, &settled);
+            if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+                let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &settled, false);
+            }
+            drop(execution_permit);
+        }
+        let _ = queued.respond_to.send(outcome);
+    }
+
     fn complete_queued(&mut self, queued: QueuedPrompt, outcome: TurnOutcome) {
         if let TurnRequest::Skill { .. } = &queued.request {
             let invocation = match &outcome {
@@ -689,7 +718,7 @@ impl SessionActor {
                     }),
                 });
         }
-        let _ = queued.respond_to.send(outcome);
+        self.settle_dropped_queued_turn(queued, outcome);
     }
 
     fn fail_queue(&mut self, outcome: TurnOutcome) {
@@ -725,12 +754,14 @@ impl SessionActor {
         let drained: Vec<_> = self.queued.drain(..).collect();
         let mut restored = Vec::with_capacity(drained.len());
         for queued in drained {
-            restored.push(RestoredQueueItem {
-                prompt_id: queued.prompt_id.clone(),
-                text: queued_text(&queued),
-                image_spans: queued_image_spans(&queued),
-            });
-            let _ = queued.respond_to.send(TurnOutcome::Cancelled);
+            if is_user_queued(&queued) {
+                restored.push(RestoredQueueItem {
+                    prompt_id: queued.prompt_id.clone(),
+                    text: queued_text(&queued),
+                    image_spans: queued_image_spans(&queued),
+                });
+            }
+            self.settle_dropped_queued_turn(queued, TurnOutcome::Cancelled);
         }
         restored
     }
@@ -990,6 +1021,22 @@ impl SessionActor {
         self.max_turns_exhausted
     }
 
+    async fn flush_idle_agent_inbox(&self) {
+        if self.running.is_some()
+            || self
+                .queued
+                .iter()
+                .any(|row| matches!(row.request, TurnRequest::AgentWake { .. }))
+            || self.shutdown_finished
+            || self.exit_after_transition
+        {
+            return;
+        }
+        if let Some(drainer) = &self.turn_ctx.inbox_drainer {
+            let _ = drainer.drain_ready(false, false, "").await;
+        }
+    }
+
     async fn flush_pending_task_notices_before_user_turn(&mut self) {
         self.drain_task_events();
         self.max_turns_exhausted = false;
@@ -1090,16 +1137,19 @@ impl SessionActor {
             });
             return false;
         }
-        let preview = match &request {
-            TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
-            TurnRequest::Skill { original_input, .. } => first_line_truncated(original_input, 80),
-            TurnRequest::BackgroundWake => "Background task wake".to_string(),
-            TurnRequest::AgentWake { .. } => "Agent wake".to_string(),
-        };
-        let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
-            prompt_id: prompt_id.clone(),
-            preview,
-        });
+        if is_user_queued_request(&request) {
+            let preview = match &request {
+                TurnRequest::Prompt { text, .. } => first_line_truncated(text, 80),
+                TurnRequest::Skill { original_input, .. } => {
+                    first_line_truncated(original_input, 80)
+                }
+                TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. } => String::new(),
+            };
+            let _ = self.turn_ctx.events.send(SessionEvent::PromptQueued {
+                prompt_id: prompt_id.clone(),
+                preview,
+            });
+        }
         let is_agent_wake = matches!(request, TurnRequest::AgentWake { .. });
         let prompt = QueuedPrompt {
             prompt_id,
@@ -1139,7 +1189,12 @@ impl SessionActor {
     }
 
     async fn queue_remove(&mut self, prompt_id: String) {
-        if self.row_is_leased(&prompt_id) {
+        if self.row_is_leased(&prompt_id)
+            || !self
+                .queued
+                .iter()
+                .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
+        {
             return;
         }
         let was_held = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
@@ -1154,7 +1209,12 @@ impl SessionActor {
     }
 
     async fn queue_take(&mut self, prompt_id: String, respond_to: oneshot::Sender<Option<String>>) {
-        if self.row_is_leased(&prompt_id) {
+        if self.row_is_leased(&prompt_id)
+            || !self
+                .queued
+                .iter()
+                .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
+        {
             let _ = respond_to.send(None);
             return;
         }
@@ -1184,12 +1244,18 @@ impl SessionActor {
         else {
             return;
         };
+        if !is_user_queued(&self.queued[idx]) {
+            return;
+        }
         let step = delta.clamp(-1, 1);
         if step == 0 {
             return;
         }
         let target = idx as i32 + step;
-        if target < 0 || target >= self.queued.len() as i32 {
+        if target < 0
+            || target >= self.queued.len() as i32
+            || !is_user_queued(&self.queued[target as usize])
+        {
             return;
         }
         self.queued.swap(idx, target as usize);
@@ -1222,7 +1288,7 @@ impl SessionActor {
         if !self
             .queued
             .iter()
-            .any(|prompt| prompt.prompt_id == prompt_id)
+            .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
         {
             return;
         }
@@ -1247,7 +1313,7 @@ impl SessionActor {
         let exists = self
             .queued
             .iter()
-            .any(|prompt| prompt.prompt_id == prompt_id);
+            .any(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt));
         if exists && !self.row_is_leased(&prompt_id) {
             self.queue_edit_hold = Some(prompt_id);
         }
@@ -1291,7 +1357,7 @@ impl SessionActor {
         let Some(row) = self
             .queued
             .iter_mut()
-            .find(|prompt| prompt.prompt_id == prompt_id)
+            .find(|prompt| prompt.prompt_id == prompt_id && is_user_queued(prompt))
         else {
             let released_hold = self.queue_edit_hold.as_deref() == Some(prompt_id.as_str());
             if released_hold {
@@ -3390,6 +3456,7 @@ impl SessionActor {
             return (true, report);
         }
         self.drain_task_events();
+        self.flush_idle_agent_inbox().await;
         self.maybe_start_next().await;
         self.publish_queue_state();
         (false, report)
@@ -3717,6 +3784,9 @@ impl SessionActor {
             Ok(CompactOutcome::Failed { message, .. }) => Err(message),
             Err(error) => Err(error.to_string()),
         };
+        if !shutting_down {
+            self.flush_idle_agent_inbox().await;
+        }
         let _ = respond_to.send(command_result);
         let batch = quiet_cancel_batch.unwrap_or_default();
         for ack in cancel_acks {
@@ -4188,6 +4258,14 @@ async fn await_rewind_test_hold(ctx: &super::TurnCtx) {
     }
 }
 
+fn is_user_queued_request(request: &TurnRequest) -> bool {
+    matches!(request, TurnRequest::Prompt { .. } | TurnRequest::Skill { .. })
+}
+
+fn is_user_queued(prompt: &QueuedPrompt) -> bool {
+    is_user_queued_request(&prompt.request)
+}
+
 fn queued_text(prompt: &QueuedPrompt) -> String {
     match &prompt.request {
         TurnRequest::Prompt { text, .. } => text.clone(),
@@ -4368,14 +4446,25 @@ impl Drop for SessionActor {
             let outcome = TurnOutcome::Error {
                 message: "session actor exited mid-turn".into(),
             };
+            let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
+                prompt_id: turn_id.clone(),
+                outcome: outcome.clone(),
+            });
             self.emit_turn_ended_hook(&turn_id, &outcome);
             if let Some(drainer) = &self.turn_ctx.inbox_drainer {
                 let _ = drainer.on_turn_finished_and_claim_next(&turn_id, &outcome, false);
             }
-            let _ = self.turn_ctx.events.send(SessionEvent::TurnEnded {
-                prompt_id: turn_id,
-                outcome,
-            });
+        }
+        let remaining: Vec<_> = self.queued.drain(..).collect();
+        for queued in remaining {
+            if matches!(queued.request, TurnRequest::AgentWake { .. }) {
+                self.settle_dropped_queued_turn(
+                    queued,
+                    TurnOutcome::Error {
+                        message: "session actor exited before queued turn started".into(),
+                    },
+                );
+            }
         }
     }
 }
@@ -4669,5 +4758,180 @@ mod tests {
             assert_eq!(corr.root_session_id, "root-1");
             assert_eq!(corr.agent_path, "/root/worker");
         }
+    }
+
+    #[tokio::test]
+    async fn fail_blocked_queue_and_actor_drop_settle_queued_agent_wake() {
+        struct RecordingDrainer {
+            finished: Mutex<Vec<(String, TurnOutcome, bool)>>,
+        }
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for RecordingDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                Ok(0)
+            }
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+            fn on_turn_finished_and_claim_next(
+                &self,
+                finished_turn_id: &str,
+                outcome: &TurnOutcome,
+                allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                self.finished.lock().unwrap().push((
+                    finished_turn_id.to_string(),
+                    outcome.clone(),
+                    allow_chain,
+                ));
+                None
+            }
+        }
+        struct PermitDropCounter(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for PermitDropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("drop_wake.jsonl");
+        let chat = chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _) = sampler::scripted_handle(vec![]);
+        let (event_tx, mut event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (_task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let drainer = Arc::new(RecordingDrainer {
+            finished: Mutex::new(Vec::new()),
+        });
+        let permits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mint = || -> Arc<dyn std::any::Any + Send + Sync> {
+            permits.fetch_add(1, Ordering::SeqCst);
+            Arc::new(PermitDropCounter(Arc::clone(&permits)))
+        };
+
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(super::super::RewindState::new(jsonl)),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-drop".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+        };
+        let agent = agent::AgentBuilder::new(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+        )
+        .tools(bridge)
+        .build();
+        let mut actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx,
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+
+        let (tx1, _) = oneshot::channel();
+        assert!(actor.enqueue_prompt(
+            "wake-blocked".into(),
+            TurnRequest::AgentWake {
+                turn_id: "wake-blocked".into(),
+                origin_message_id: None,
+                execution_permit: Some(mint()),
+            },
+            tx1,
+            None,
+        ));
+        assert!(!actor.hub.parent_input.is_pending());
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+
+        actor.fail_blocked_queue();
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+
+        let (tx2, _) = oneshot::channel();
+        assert!(actor.enqueue_prompt(
+            "wake-on-drop".into(),
+            TurnRequest::AgentWake {
+                turn_id: "wake-on-drop".into(),
+                origin_message_id: None,
+                execution_permit: Some(mint()),
+            },
+            tx2,
+            None,
+        ));
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+        drop(actor);
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+
+        let calls = drainer.finished.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "wake-blocked");
+        assert!(matches!(calls[0].1, TurnOutcome::Error { .. }));
+        assert!(!calls[0].2);
+        assert_eq!(calls[1].0, "wake-on-drop");
+        assert!(matches!(calls[1].1, TurnOutcome::Error { .. }));
+        assert!(!calls[1].2);
+
+        let mut ended_ids = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            if let SessionEvent::TurnEnded { prompt_id, .. } = ev {
+                ended_ids.push(prompt_id);
+            }
+        }
+        assert_eq!(ended_ids, vec!["wake-blocked", "wake-on-drop"]);
     }
 }

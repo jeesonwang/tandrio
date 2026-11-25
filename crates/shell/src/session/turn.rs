@@ -618,6 +618,11 @@ pub(crate) async fn process_conversation_turn(
     exec: TurnExecution,
     target: TurnKey,
 ) -> TurnOutcome {
+    if !input.is_background_wake {
+        if let Some(drainer) = ctx.inbox_drainer.as_ref() {
+            let _ = drainer.drain_ready(false, false, "").await;
+        }
+    }
     let prompt_index = if input.is_background_wake {
         input.persisted_prompt_index
     } else {
@@ -3178,8 +3183,12 @@ mod tests {
         );
         compact_release.notify_one();
         assert!(timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap().unwrap());
+        assert!(
+            !drainer.remaining_ids().contains(&"m-nested-hold".to_string()),
+            "idle inbox must flush upon returning to idle after compact"
+        );
 
-        // 4. DrainAgentInbox { wake_if_idle: false } during poll_rewind -> strict Ok("") no-op
+        // 4. DrainAgentInbox { wake_if_idle: false } during poll_rewind -> strict Ok("") no-op, flushed on return to idle
         let rw_started = Arc::new(Notify::new());
         let rw_release = Arc::new(Notify::new());
         handle.set_rewind_test_hold(Some(crate::session::RewindTestHold {
@@ -3194,14 +3203,19 @@ mod tests {
         timeout(Duration::from_secs(2), rw_started.notified())
             .await
             .unwrap();
+        drainer.push(MockTiming::Note, "m-rewind-hold", "hold during rewind");
         let rw_noop = handle
             .drain_agent_inbox(false, None, None, None)
             .await
             .unwrap();
         assert_eq!(rw_noop, "");
-        assert!(drainer.remaining_ids().contains(&"m-nested-hold".to_string()));
+        assert!(drainer.remaining_ids().contains(&"m-rewind-hold".to_string()));
         rw_release.notify_one();
         let _ = timeout(Duration::from_secs(2), rw_rx).await.unwrap().unwrap();
+        assert!(
+            !drainer.remaining_ids().contains(&"m-rewind-hold".to_string()),
+            "idle inbox must flush upon returning to idle after rewind"
+        );
         handle.set_rewind_test_hold(None);
 
         // 5. BackgroundActiveBash respects live_root_policy tightening
@@ -3240,18 +3254,20 @@ mod tests {
         timeout(Duration::from_secs(2), del_started.notified())
             .await
             .unwrap();
+        drainer.push(MockTiming::Note, "m-delete-hold", "hold during delete");
         let del_noop = handle
             .drain_agent_inbox(false, None, None, None)
             .await
             .unwrap();
         assert_eq!(del_noop, "");
-        assert!(drainer.remaining_ids().contains(&"m-nested-hold".to_string()));
+        assert!(drainer.remaining_ids().contains(&"m-delete-hold".to_string()));
         del_release.notify_one();
         timeout(Duration::from_secs(2), del_rx)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        assert!(drainer.remaining_ids().contains(&"m-delete-hold".to_string()));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3425,5 +3441,531 @@ mod tests {
         assert_eq!(out3, TurnOutcome::MaxTurnsReached { limit: 2 });
         assert_eq!(submits3, 2);
         assert_eq!(remaining3, vec!["auto-steer-2"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_agent_wake_isolates_parent_input_and_settles_on_compact_cancel_and_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("i1_wake_queue.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+
+        let compact_started = Arc::new(Notify::new());
+        let compact_release = Arc::new(Notify::new());
+        let turn_started = Arc::new(Notify::new());
+        let turn_release = Arc::new(Notify::new());
+        let (sampler, _probe) = scripted_handle(vec![
+            completed_text("seed-reply"),
+            ScriptedResponse::Gated {
+                started: Arc::clone(&compact_started),
+                release: Arc::clone(&compact_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        &compacted_summary("compact-i1"),
+                        vec![],
+                    ),
+                }],
+            },
+            ScriptedResponse::Gated {
+                started: Arc::clone(&turn_started),
+                release: Arc::clone(&turn_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("turn-reply", vec![]),
+                }],
+            },
+        ]);
+        let (ev_tx, ev_rx) = crate::session::session_event_channel();
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl)),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-i1".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+        };
+        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx.bridge.clone())
+            .build();
+        let handle = crate::session::spawn(
+            agent,
+            ctx,
+            ev_rx,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+        let mut ev = handle.subscribe().unwrap();
+
+        // Seed one turn so manual Compact enters sampling gate.
+        let (seed_tx, seed_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "seed-1".into(),
+            text: "seed turn".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: seed_tx,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), seed_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+        while ev.try_recv().is_ok() {}
+
+        // Start manual Compact and pause inside compact sampling.
+        let (cmp_tx, cmp_rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: cmp_tx,
+        });
+        timeout(Duration::from_secs(2), compact_started.notified())
+            .await
+            .unwrap();
+
+        // Enqueue AgentWake("t-queued") while manual Compact is running.
+        drainer.push(MockTiming::Steer, "m-q1", "followup while compacting");
+        let permit1 = drainer.mint_permit();
+        let ack = handle
+            .drain_agent_inbox(
+                true,
+                Some("t-queued".into()),
+                Some("m-q1".into()),
+                Some(permit1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack, "t-queued");
+        let _ = handle.snapshot_for_fork().await.unwrap();
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+
+        // Bug B check: AgentWake in queue must NOT mark parent_input pending or appear in PromptQueueState.
+        assert!(
+            !handle.hub().parent_input.is_pending(),
+            "synthetic AgentWake must not flag parent_input pending"
+        );
+        let mut saw_synthetic_in_queue_view = false;
+        while let Ok(event) = ev.try_recv() {
+            if let SessionEvent::PromptQueueState { queued, .. } = event {
+                if queued.iter().any(|row| row.prompt_id == "t-queued" || row.text.is_empty()) {
+                    saw_synthetic_in_queue_view = true;
+                }
+            }
+        }
+        assert!(
+            !saw_synthetic_in_queue_view,
+            "PromptQueueState must not expose synthetic AgentWake as a blank user prompt"
+        );
+
+        // Bug C check: QueueTake on synthetic wake id must return None without dropping it.
+        let (take_tx, take_rx) = oneshot::channel();
+        handle.send(SessionCommand::QueueTake {
+            prompt_id: "t-queued".into(),
+            respond_to: take_tx,
+        });
+        assert_eq!(timeout(Duration::from_secs(1), take_rx).await.unwrap().unwrap(), None);
+        assert_eq!(permits.load(Ordering::SeqCst), 1);
+
+        // Also queue a real user prompt alongside AgentWake, then quiet-drop cancel during Compact.
+        let (u_tx, _u_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "u-real".into(),
+            text: "real user followup".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: u_tx,
+        });
+        let _ = handle.snapshot_for_fork().await.unwrap();
+        assert!(handle.hub().parent_input.is_pending());
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        handle.send(SessionCommand::Cancel {
+            drop_queue: true,
+            quiet_drop: true,
+            respond_to: cancel_tx,
+        });
+        let cmp_res = timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap();
+        assert!(cmp_res.is_err(), "cancelled compact must return Err");
+        let restored = timeout(Duration::from_secs(2), cancel_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.len(), 1, "restored items: {restored:?}");
+        assert_eq!(restored[0].prompt_id, "u-real");
+        assert_eq!(restored[0].text, "real user followup");
+
+        // Bug A check: on_turn_finished_and_claim_next("t-queued", Cancelled, false), TurnEnded emitted, permit released!
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+        let finished = drainer.finished_calls.lock().unwrap().clone();
+        assert!(
+            finished
+                .iter()
+                .any(|(tid, out, chain)| tid == "t-queued" && *out == TurnOutcome::Cancelled && !*chain),
+            "expected on_turn_finished_and_claim_next for t-queued, got {finished:?}"
+        );
+        let mut saw_turn_ended = false;
+        while let Ok(event) = ev.try_recv() {
+            if matches!(
+                event,
+                SessionEvent::TurnEnded {
+                    ref prompt_id,
+                    outcome: TurnOutcome::Cancelled,
+                } if prompt_id == "t-queued"
+            ) {
+                saw_turn_ended = true;
+            }
+        }
+        assert!(saw_turn_ended, "TurnEnded must be emitted for dropped AgentWake");
+
+        // Also verify Shutdown while AgentWake("t-shutdown") is queued behind an active turn settles it cleanly.
+        let (run_tx, _run_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "u-active".into(),
+            text: "hold active".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: run_tx,
+        });
+        timeout(Duration::from_secs(2), turn_started.notified())
+            .await
+            .unwrap();
+        let permit2 = drainer.mint_permit();
+        let ack2 = handle
+            .drain_agent_inbox(
+                true,
+                Some("t-shutdown".into()),
+                None,
+                Some(permit2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack2, "t-shutdown");
+        assert!(!handle.hub().parent_input.is_pending());
+        handle.shutdown().await.unwrap();
+        assert_eq!(permits.load(Ordering::SeqCst), 0);
+        let finished_after_shutdown = drainer.finished_calls.lock().unwrap().clone();
+        assert!(
+            finished_after_shutdown
+                .iter()
+                .any(|(tid, out, chain)| tid == "t-shutdown" && *out == TurnOutcome::Cancelled && !*chain),
+            "expected on_turn_finished_and_claim_next for t-shutdown, got {finished_after_shutdown:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_agent_inbox_flushes_after_compact_and_before_new_user_checkpoint_for_rewind() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+        use tokio::sync::Notify;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("i5_root_flush.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+
+        let compact_started = Arc::new(Notify::new());
+        let compact_release = Arc::new(Notify::new());
+        let (sampler, _probe) = scripted_handle(vec![
+            completed_text("reply-1"),
+            ScriptedResponse::Gated {
+                started: Arc::clone(&compact_started),
+                release: Arc::clone(&compact_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant(
+                        &compacted_summary("compact-i5"),
+                        vec![],
+                    ),
+                }],
+            },
+            completed_text("reply-after-compact"),
+            completed_text("reply-2"),
+        ]);
+        let (ev_tx, ev_rx) = crate::session::session_event_channel();
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl.clone())),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "root-i5".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+        };
+        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx.bridge.clone())
+            .build();
+        let handle = crate::session::spawn(
+            agent,
+            ctx,
+            ev_rx,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+
+        // Seed Turn 1.
+        let (p1_tx, p1_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "p1".into(),
+            text: "prompt one".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: p1_tx,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), p1_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+
+        // Part 1: During manual `/compact`, DrainAgentInbox(false) is Ok("") no-op, and
+        // once `/compact` completes, the pending AgentMessage is flushed while idle!
+        let (cmp_tx, cmp_rx) = oneshot::channel();
+        handle.send(SessionCommand::Compact {
+            focus: None,
+            respond_to: cmp_tx,
+        });
+        timeout(Duration::from_secs(2), compact_started.notified())
+            .await
+            .unwrap();
+        drainer.push(MockTiming::Note, "m-during-compact", "child note during compact");
+        let noop = handle
+            .drain_agent_inbox(false, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(noop, "");
+        assert_eq!(drainer.remaining_ids(), vec!["m-during-compact"]);
+
+        compact_release.notify_one();
+        assert!(timeout(Duration::from_secs(2), cmp_rx).await.unwrap().unwrap().unwrap());
+
+        assert!(
+            drainer.remaining_ids().is_empty(),
+            "pending inbox note must be flushed upon returning to idle after compact"
+        );
+        let post_compact_items = chat.items().await.unwrap();
+        assert!(
+            post_compact_items.iter().any(|it| matches!(
+                it,
+                ConversationItem::AgentMessage(m) if m.message_id == "m-during-compact"
+            )),
+            "AgentMessage must be persisted to chat/jsonl while idle after compact"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_agent_inbox_flushes_before_new_user_checkpoint_preserving_note_across_rewind() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+        use mock_inbox::{MockDrainer, MockTiming};
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("i5_pre_checkpoint.jsonl");
+        let chat = ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let permits = Arc::new(AtomicUsize::new(0));
+        let drainer = Arc::new(MockDrainer::new(chat.clone(), Arc::clone(&permits)));
+
+        let (sampler, _probe) = scripted_handle(vec![
+            completed_text("reply-A"),
+            completed_text("reply-B"),
+        ]);
+        let (ev_tx, ev_rx) = crate::session::session_event_channel();
+        let ctx = crate::session::TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat: chat.clone(),
+            bridge: Arc::new(tools::ToolBridge::mvp()),
+            permission: Arc::new(AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: scope(ApiBackend::ChatCompletions, "test", "grok-4"),
+            policy: tools::SessionPolicy::default(),
+            events: ev_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(crate::session::RewindState::new(jsonl.clone())),
+            compact: crate::session::CompactPolicy::new(),
+            extensions: crate::session::ExtensionOps::disabled(),
+            cmd_tx: tokio::sync::mpsc::unbounded_channel().0,
+            inject_pause: crate::session::TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: crate::session::TurnCtx::idle_thinking_level(),
+            thinking_map: std::collections::BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: crate::session::TurnCtx::idle_rewind_hold(),
+            steer_note: crate::session::INTERJECTION_NOTE,
+            resume_queue_after_cancel: true,
+            changes: None,
+            executor_session_id: "root-i5-b".into(),
+            change_turn: crate::session::TurnCtx::idle_change_turn(),
+            background_task_auto_wake: false,
+            tasks_coordinator: crate::session::TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: Some(drainer.clone()),
+            current_turn_id: crate::session::TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+        };
+        let agent = agent::AgentBuilder::new(dir.path().to_path_buf(), AgentDefinition::builtin())
+            .tools(ctx.bridge.clone())
+            .build();
+        let handle = crate::session::spawn(
+            agent,
+            ctx,
+            ev_rx,
+            std::collections::BTreeMap::new(),
+            None,
+            false,
+        );
+
+        let (pa_tx, pa_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "pA".into(),
+            text: "prompt A".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: pa_tx,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), pa_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+
+        drainer.push(MockTiming::Note, "m-before-pB", "child result before prompt B");
+        let (pb_tx, pb_rx) = oneshot::channel();
+        handle.send(SessionCommand::Prompt {
+            prompt_id: "pB".into(),
+            text: "prompt B".into(),
+            image_spans: Vec::new(),
+            route: FollowUpRoute::Queue,
+            respond_to: pb_tx,
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), pb_rx).await.unwrap().unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+
+        let items_before_rewind = chat.items().await.unwrap();
+        let note_idx = items_before_rewind
+            .iter()
+            .position(|it| matches!(it, ConversationItem::AgentMessage(m) if m.message_id == "m-before-pB"))
+            .expect("m-before-pB must be persisted");
+        let user_pb_idx = items_before_rewind
+            .iter()
+            .position(|it| matches!(it, ConversationItem::User(u) if u.content == "prompt B"))
+            .expect("UserItem(prompt B) must be persisted");
+        assert!(
+            note_idx < user_pb_idx,
+            "pending AgentMessage ({note_idx}) must be persisted BEFORE UserItem(prompt B) ({user_pb_idx})"
+        );
+
+        let (rw_tx, rw_rx) = oneshot::channel();
+        handle.send(SessionCommand::Rewind {
+            target: None,
+            respond_to: rw_tx,
+        });
+        let rw_report = timeout(Duration::from_secs(2), rw_rx).await.unwrap().unwrap();
+        assert_eq!(rw_report.message, "rewound");
+
+        let items_after_rewind = chat.items().await.unwrap();
+        assert!(
+            !items_after_rewind
+                .iter()
+                .any(|it| matches!(it, ConversationItem::User(u) if u.content == "prompt B")),
+            "UserItem(prompt B) must be removed by rewind"
+        );
+        assert!(
+            items_after_rewind
+                .iter()
+                .any(|it| matches!(it, ConversationItem::AgentMessage(m) if m.message_id == "m-before-pB")),
+            "AgentMessage committed before Prompt B must survive rewinding Prompt B"
+        );
+
+        handle.shutdown().await.unwrap();
     }
 }

@@ -27,8 +27,9 @@ pub use agents_md::{
     parse_agents_md_discovery_reminder, startup_dir_chain, AgentsMdTracker, AGENTS_MD_FILENAME,
 };
 pub use anchored::{
-    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow, relative_to_root,
-    rename_nofollow, unlink_nofollow, write_nofollow, write_nofollow_with_mode, SnapshotOpen,
+    copy_nofollow, filesystem_available_bytes, open_snapshot_nofollow,
+    read_regular_bounded_nofollow, relative_to_root, rename_nofollow, unlink_nofollow,
+    write_nofollow, write_nofollow_with_mode, BoundedRegularRead, SnapshotOpen,
 };
 pub use bridge::{
     ActiveBashCallState, BashRegistry, ForegroundBashGuard, ToolBridge, TransferError,
