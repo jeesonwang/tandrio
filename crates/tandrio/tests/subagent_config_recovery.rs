@@ -195,6 +195,7 @@ fn seed_completed_record(
         updated_at: "2026-10-08T00:00:00Z".into(),
         last_used_seq: 0,
         persist_seq: 0,
+        uninitialized_tombstone: false,
     };
     let meta_path = store.directory().join(format!("{session_id}.meta.json"));
     std::fs::write(&meta_path, serde_json::to_vec(&record).unwrap()).unwrap();

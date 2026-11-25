@@ -36,6 +36,8 @@ pub struct AgentRecordV2 {
     pub last_used_seq: u64,
     #[serde(default)]
     pub persist_seq: u64,
+    #[serde(default)]
+    pub uninitialized_tombstone: bool,
 }
 
 #[derive(Clone)]
@@ -730,6 +732,7 @@ mod tests {
             updated_at: "2026-11-24T00:00:00.000Z".to_string(),
             last_used_seq: 1,
             persist_seq: 0,
+            uninitialized_tombstone: false,
         }
     }
 

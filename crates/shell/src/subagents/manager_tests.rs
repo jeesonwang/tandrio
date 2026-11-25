@@ -7961,7 +7961,7 @@ mod v2_tests {
         tokio::time::timeout(Duration::from_secs(2), parked.notified())
             .await
             .expect("wait_agent should park because compacted activity was already marked seen");
-        fire_timeout.notify_waiters();
+        fire_timeout.notify_one();
         let wait_res = wait_task.await.unwrap().unwrap();
         assert!(
             wait_res.timed_out && wait_res.message.contains("no new agent activity"),
@@ -8284,5 +8284,374 @@ mod v2_tests {
 
         custom_handle.shutdown().await.unwrap();
         f.root_handle.delete().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_init_staged_tombstone_stays_unresumable_across_host_shutdown_flush_and_reboot() {
+        let h = V2Harness::new(
+            4,
+            WaitBounds::default(),
+            vec![],
+            vec![("default", vec![completed_text_response("ok")])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+
+        // Spawn one real child just to capture a valid PersistedChildConfig template.
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "template_child",
+                "seed".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-i3-seed",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let template_sid = h
+            .manager
+            .resolve_target(&h.root_id, "/root/template_child")
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/template_child",
+            AgentStatus::Completed,
+        )
+        .await;
+        let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
+        let template_rec = store.read_record_v2(&template_sid).unwrap();
+        h.manager.on_host_shutdown_flush().await.unwrap();
+
+        // Seed a crashed PendingInit record WITH a staged .jsonl file on disk.
+        let crash_sid = "0193a2b4-1234-7000-8000-000000000499";
+        let staged_tx = store.directory().join(format!("{crash_sid}.jsonl"));
+        std::fs::write(&staged_tx, "{\"schema_version\":4}\n").unwrap();
+        let mut crash_rec = template_rec.clone();
+        crash_rec.session_id = crash_sid.to_string();
+        crash_rec.canonical_path = "/root/crashed_pending".to_string();
+        crash_rec.task_name = "crashed_pending".to_string();
+        crash_rec.status = AgentStatus::PendingInit;
+        crash_rec.resumable = false;
+        crash_rec.reload_failure = None;
+        crash_rec.persist_seq = 1;
+        crash_rec.uninitialized_tombstone = false;
+        crash_rec.snapshot.session_id = crash_sid.to_string();
+        crash_rec.snapshot.canonical_path = "/root/crashed_pending".to_string();
+        crash_rec.snapshot.task_name = "crashed_pending".to_string();
+        crash_rec.snapshot.status = AgentStatus::PendingInit;
+        crash_rec.snapshot.resident = false;
+        crash_rec.snapshot.resumable = false;
+        crash_rec.snapshot.session_path = Some(staged_tx.display().to_string());
+        crash_rec.snapshot.reload_failure = None;
+        store.write_record_v2(&crash_rec).unwrap();
+
+        // Boot 1 -> AgentTreeManager -> on_host_shutdown_flush -> Boot 2!
+        let boot1 = SubagentBootV2::load(h.root_handle.session_path(), h.resolver.as_ref())
+            .await
+            .unwrap();
+        let boot1_rec = boot1
+            .records
+            .iter()
+            .find(|r| r.session_id == crash_sid)
+            .unwrap();
+        assert!(boot1_rec.uninitialized_tombstone);
+        assert!(!boot1_rec.resumable);
+
+        let mgr1 = AgentTreeManager::new(
+            &h.root_handle,
+            h.factory.clone(),
+            boot1,
+            Arc::clone(&h.resolver) as Arc<dyn ChildConfigResolver>,
+            AgentTreeManagerConfig::default(),
+        );
+        mgr1.on_host_shutdown_flush().await.unwrap();
+
+        let disk_after_flush = store.read_record_v2(crash_sid).unwrap();
+        assert!(
+            disk_after_flush.uninitialized_tombstone && !disk_after_flush.resumable,
+            "on_host_shutdown_flush must NOT promote uninitialized PendingInit tombstone to resumable=true: {disk_after_flush:?}"
+        );
+
+        let boot2 = SubagentBootV2::load(h.root_handle.session_path(), h.resolver.as_ref())
+            .await
+            .unwrap();
+        let boot2_rec = boot2
+            .records
+            .iter()
+            .find(|r| r.session_id == crash_sid)
+            .unwrap();
+        assert_eq!(boot2_rec.status, AgentStatus::Interrupted);
+        assert!(boot2_rec.uninitialized_tombstone);
+        assert!(!boot2_rec.resumable);
+        assert!(!boot2_rec.snapshot.resumable);
+
+        h.root_handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stall() {
+        let f = HostV2TreeFixture::new(
+            vec![
+                v2_calls_response(vec![v2_tool_call(
+                    "call-c2b-spawn",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "worker",
+                        "message": "turn 1",
+                        "fork_turns": "none"
+                    }),
+                )]),
+                completed_text_response("root-done"),
+            ],
+            vec![(
+                "default",
+                vec![vec![
+                    completed_text_response("worker-t1"),
+                    completed_text_response("worker-t2-after-barrier"),
+                ]],
+            )],
+            |w, _| w,
+        )
+        .await;
+        let root_sid = f.root_handle.session_id();
+        assert_eq!(
+            prompt_outcome(&f.root_handle, "p1", "spawn worker").await,
+            crate::TurnOutcome::Completed {
+                final_text: "root-done".into()
+            }
+        );
+        let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
+        wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+
+        f.root_handle.rewind_state().unwrap().begin_prompt(99);
+
+        // 1. Park WakeIdle #1 at BeforeInitialSubmit so it holds active_turn_id, then enqueue an
+        // accepted Running Followup #2 behind it.
+        let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+        f.manager.set_test_gate(Some(wake_gate.clone()));
+        let mgr_w1 = f.manager.clone();
+        let root_w1 = root_sid.clone();
+        let cancel_w1 = CancellationToken::new();
+        let cw1 = cancel_w1.clone();
+        let w1_task = tokio::spawn(async move {
+            mgr_w1
+                .send_agent_message(
+                    &root_w1,
+                    "/root/worker",
+                    AgentMessageMode::Queue,
+                    "cancelled-wake-1".into(),
+                    None,
+                    "call-c2b-w1",
+                    &cw1,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
+            .await
+            .unwrap();
+        f.manager.set_test_gate(None);
+
+        f.manager
+            .send_agent_message(
+                &root_sid,
+                "/root/worker",
+                AgentMessageMode::Queue,
+                "handoff-followup-2".into(),
+                None,
+                "call-c2b-w2",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        // 2. Park the child SessionActor inside drain_gate (via an idle non-wake drain queued on
+        // its command channel) so a subsequent DrainAgentInbox { wake_if_idle: true } sits unread
+        // in command_rx and leaves accept_rx unanswered!
+        // First enqueue a Note so drain_ready actually reaches drain_gate (drain_gate is before inbox read!).
+        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+        f.manager.set_drain_gate(Some(drain_gate.clone()));
+        let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
+        let (noop_tx, _noop_rx) = tokio::sync::oneshot::channel();
+        child_ref
+            .command_sender()
+            .send(SessionCommand::DrainAgentInbox {
+                wake_if_idle: false,
+                turn_id: None,
+                origin_message_id: None,
+                execution_permit: None,
+                accept: noop_tx,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
+            .await
+            .unwrap();
+
+        // 3. Cancel WakeIdle #1 -> spawns dispatch_handoff_wake for Followup #2, which parks on accept_rx!
+        cancel_w1.cancel();
+        wake_gate.release.notify_waiters();
+        let _ = w1_task.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // 4. Enter rewind admission barrier and call cancel_uncommitted(): MUST abort
+        // dispatch_handoff_wake immediately (< 500ms), NOT stall for 5s ACCEPT_RECEIPT_TIMEOUT!
+        let adm = f
+            .root_handle
+            .rewind_state()
+            .unwrap()
+            .admission()
+            .expect("rewind admission");
+        (adm.close)();
+        let cancel_res =
+            tokio::time::timeout(Duration::from_millis(500), (adm.cancel_uncommitted)())
+                .await
+                .expect("dispatch_handoff_wake stalled fence.wait() instead of aborting on barrier_cancel!");
+        assert!(cancel_res.is_ok(), "{cancel_res:?}");
+
+        // 5. Release drain_gate and restore barrier -> TreeBarrierScope::drop wakes Followup #2!
+        f.manager.set_drain_gate(None);
+        drain_gate.release.notify_waiters();
+        (adm.restore)();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = f.manager.snapshot(&worker_sid).unwrap();
+            if snap.message.as_deref() == Some("worker-t2-after-barrier") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected Followup #2 to wake after barrier exit: {snap:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        f.root_handle.delete().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_messages_compacted_marks_in_flight_idle_note_sampled_before_activity_push() {
+        let h = V2Harness::new(
+            4,
+            WaitBounds::default(),
+            vec![],
+            vec![("default", vec![completed_text_response("done")])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "worker",
+                "init".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                None,
+                "call-i7b-spawn",
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+        // Consume initial TurnResult activity on root; check worker's own activity_log via idle Note.
+        let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+        h.manager.set_test_gate(Some(gate.clone()));
+        let mgr_note = h.manager.clone();
+        let root_note = h.root_id.clone();
+        let note_task = tokio::spawn(async move {
+            mgr_note
+                .send_agent_message(
+                    &root_note,
+                    "/root/worker",
+                    AgentMessageMode::Note,
+                    "compacted-before-activity-push".into(),
+                    None,
+                    "call-i7b-note",
+                    &CancellationToken::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+            .await
+            .unwrap();
+
+        // Wait until DrainAgentInbox { wake_if_idle: false } has persisted the Note to worker's .jsonl
+        // while send_agent_message is still paused BEFORE record_accepted_send_activity!
+        let worker_tx_path = std::path::PathBuf::from(
+            h.manager
+                .snapshot(&worker_sid)
+                .unwrap()
+                .session_path
+                .unwrap(),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let note_msg_id = loop {
+            let raw = std::fs::read_to_string(&worker_tx_path).unwrap_or_default();
+            let mut found = None;
+            for line in raw.lines() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                    if val.get("body").and_then(|v| v.as_str())
+                        == Some("compacted-before-activity-push")
+                    {
+                        found = val
+                            .get("message_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                    }
+                }
+            }
+            if let Some(id) = found {
+                break id;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(h.manager.in_flight_delivery_count(&worker_sid), 1);
+
+        // Simulate compaction summarizing `note_msg_id` BEFORE record_accepted_send_activity runs!
+        h.manager
+            .simulate_messages_compacted_for_test(&worker_sid, std::slice::from_ref(&note_msg_id));
+
+        // Now let send_agent_message finish (calling record_accepted_send_activity).
+        h.manager.set_test_gate(None);
+        gate.release.notify_waiters();
+        let send_res = note_task.await.unwrap().unwrap();
+        assert_eq!(send_res.message_id, note_msg_id);
+        assert_eq!(h.manager.sampled_before_push_len(&worker_sid), 0);
+
+        // Worker's activity_log MUST have marked `note_msg_id` seen via sampled_before_push, so
+        // wait_agent on `worker_sid` parks instead of returning a phantom unobserved note!
+        let parked = Arc::new(Notify::new());
+        let fire_timeout = Arc::new(Notify::new());
+        h.manager.set_wait_hooks(WaitTestHooks {
+            parked: Some(Arc::clone(&parked)),
+            timeout_fire: Some(Arc::clone(&fire_timeout)),
+            ..Default::default()
+        });
+        let mgr_wait = h.manager.clone();
+        let wsid = worker_sid.clone();
+        let wait_task = tokio::spawn(async move {
+            mgr_wait
+                .wait_agent(&wsid, Some(10_000), &CancellationToken::new())
+                .await
+        });
+        tokio::time::timeout(Duration::from_millis(500), parked.notified())
+            .await
+            .expect("on_messages_compacted failed to record sampled_before_push; wait_agent returned phantom unobserved note!");
+        fire_timeout.notify_one();
+        let wait_res = wait_task.await.unwrap().unwrap();
+        assert!(wait_res.timed_out);
+        h.manager.set_wait_hooks(WaitTestHooks::default());
+
+        h.manager.shutdown_descendants().await.unwrap();
     }
 }

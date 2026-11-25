@@ -1708,6 +1708,7 @@ fn sample_record_v2(
         updated_at: stamp.into(),
         last_used_seq: 0,
         persist_seq: 0,
+        uninitialized_tombstone: false,
     }
 }
 

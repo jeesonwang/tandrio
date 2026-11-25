@@ -1809,6 +1809,7 @@ fn seeded_v2(
         updated_at: "2026-10-08T00:00:00.000Z".into(),
         last_used_seq: 0,
         persist_seq: 0,
+        uninitialized_tombstone: false,
     }
 }
 

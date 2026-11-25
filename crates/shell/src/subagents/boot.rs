@@ -304,13 +304,13 @@ async fn normalize_recovered_v2(
     let original_status = record.status;
     let original_resumable = record.resumable;
     let original_failure = record.reload_failure;
+    let original_tombstone = record.uninitialized_tombstone;
 
     record.snapshot.resident = false;
 
-    let uninitialized_tombstone = original_status == AgentStatus::PendingInit
-        || (original_status == AgentStatus::Interrupted
-            && !original_resumable
-            && original_failure.is_none());
+    if original_status == AgentStatus::PendingInit {
+        record.uninitialized_tombstone = true;
+    }
 
     match record.status {
         AgentStatus::PendingInit | AgentStatus::Running => {
@@ -328,7 +328,7 @@ async fn normalize_recovered_v2(
         }
     }
 
-    if uninitialized_tombstone {
+    if record.uninitialized_tombstone {
         record.resumable = false;
         record.snapshot.resumable = false;
         record.reload_failure = None;
@@ -360,6 +360,7 @@ async fn normalize_recovered_v2(
     if record.status != original_status
         || record.resumable != original_resumable
         || record.reload_failure != original_failure
+        || record.uninitialized_tombstone != original_tombstone
     {
         record.updated_at = utc_now();
     }
@@ -583,6 +584,7 @@ mod tests {
             updated_at: "2026-11-24T00:00:00.000Z".to_string(),
             last_used_seq: 1,
             persist_seq: 0,
+            uninitialized_tombstone: false,
         }
     }
 
@@ -1124,6 +1126,100 @@ mod tests {
         assert_eq!(
             preflight.snapshot.reload_failure.as_deref(),
             Some("credential_missing")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boot_legitimate_interrupted_record_runs_resolve_and_preflight_unlike_uninitialized_tombstone() {
+        struct PreflightFailResolver;
+
+        #[async_trait]
+        impl ChildConfigResolver for PreflightFailResolver {
+            async fn resolve(
+                &self,
+                saved: &PersistedChildConfig,
+            ) -> Result<ChildSessionConfig, ReloadConfigError> {
+                Ok(child_session_config_from_saved(saved))
+            }
+
+            fn preflight_runtime(
+                &self,
+                cfg: &ChildSessionConfig,
+            ) -> Result<(), ReloadConfigError> {
+                if cfg.route.model_id == "preflight-broken" {
+                    return Err(ReloadConfigError::CredentialMissing);
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+
+        let id_intr_ok = "0193a2b4-1234-7000-8000-000000000401";
+        let id_intr_bad = "0193a2b4-1234-7000-8000-000000000402";
+
+        let tx_ok = store.directory().join(format!("{id_intr_ok}.jsonl"));
+        std::fs::write(&tx_ok, b"{}\n").unwrap();
+        let rec_intr_ok = make_record(
+            "root-1",
+            id_intr_ok,
+            "root-1",
+            "/root/intr_ok",
+            "intr_ok",
+            AgentStatus::Interrupted,
+            false,
+            Some(tx_ok),
+            dir.path(),
+            "ok-model",
+        );
+
+        let tx_bad = store.directory().join(format!("{id_intr_bad}.jsonl"));
+        std::fs::write(&tx_bad, b"{}\n").unwrap();
+        let rec_intr_bad = make_record(
+            "root-1",
+            id_intr_bad,
+            "root-1",
+            "/root/intr_bad",
+            "intr_bad",
+            AgentStatus::Interrupted,
+            false,
+            Some(tx_bad),
+            dir.path(),
+            "preflight-broken",
+        );
+
+        store.write_record_v2(&rec_intr_ok).unwrap();
+        store.write_record_v2(&rec_intr_bad).unwrap();
+
+        let boot = SubagentBootV2::load(root_path, &PreflightFailResolver)
+            .await
+            .unwrap();
+        let intr_ok = boot
+            .records
+            .iter()
+            .find(|r| r.session_id == id_intr_ok)
+            .unwrap();
+        assert!(!intr_ok.uninitialized_tombstone);
+        assert!(
+            intr_ok.resumable,
+            "legitimate Interrupted record with valid transcript and uninitialized_tombstone=false must resolve to resumable=true"
+        );
+        assert!(intr_ok.snapshot.resumable);
+        assert!(intr_ok.reload_failure.is_none());
+
+        let intr_bad = boot
+            .records
+            .iter()
+            .find(|r| r.session_id == id_intr_bad)
+            .unwrap();
+        assert!(!intr_bad.uninitialized_tombstone);
+        assert!(!intr_bad.resumable);
+        assert_eq!(
+            intr_bad.reload_failure,
+            Some(ReloadConfigError::CredentialMissing),
+            "legitimate Interrupted record failing preflight must report reload_failure"
         );
     }
 }

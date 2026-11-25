@@ -1157,13 +1157,17 @@ mod v2 {
                             // Spawn `dispatch_handoff_wake` synchronously BEFORE any `.await`
                             // (e.g. `taint.rollback_pre_accept().await`) so dropping the caller
                             // Future mid-rollback can never strand `next_turn` in `Running`.
-                            match (_token.clone(), tokio::runtime::Handle::try_current()) {
-                                (Some(tok), Ok(rt)) => {
+                            match (
+                                shared.fence.admit_start_with_barrier(),
+                                tokio::runtime::Handle::try_current(),
+                            ) {
+                                (Ok((wake_fence_tok, wake_barrier_cancel)), Ok(rt)) => {
                                     let shared_wake = Arc::clone(shared);
                                     rt.spawn(async move {
-                                        let _fence = tok;
                                         dispatch_handoff_wake(
                                             shared_wake,
+                                            wake_fence_tok,
+                                            wake_barrier_cancel,
                                             pin,
                                             target_sid,
                                             runtime_gen,
@@ -1176,6 +1180,7 @@ mod v2 {
                                 }
                                 _ => {
                                     drop(pin);
+                                    drop(next_turn.execution_permit);
                                     rollback_handoff_turn(
                                         shared,
                                         &target_sid,
@@ -1545,6 +1550,29 @@ mod v2 {
                 .and_then(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).clone())
                 .map(|a| a.session_id)
         }
+
+        fn record_observed_messages(&self, message_ids: &[String]) {
+            if message_ids.is_empty() {
+                return;
+            }
+            let Some(shared) = self.shared.upgrade() else {
+                return;
+            };
+            let Some(session_id) = self.resolve_session_id() else {
+                return;
+            };
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
+                if node.in_flight_delivery_count > 0 {
+                    for id in message_ids {
+                        if node.in_flight_message_ids.contains(id) {
+                            node.sampled_before_push.insert(id.clone());
+                        }
+                    }
+                }
+                node.activity_log.mark_delivered_seen_for_messages(message_ids);
+            }
+        }
     }
 
     #[async_trait]
@@ -1635,42 +1663,11 @@ mod v2 {
         }
 
         fn on_sampling_submitted(&self, message_ids: &[String]) {
-            if message_ids.is_empty() {
-                return;
-            }
-            let Some(shared) = self.shared.upgrade() else {
-                return;
-            };
-            let Some(session_id) = self.resolve_session_id() else {
-                return;
-            };
-            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
-                if node.in_flight_delivery_count > 0 {
-                    for id in message_ids {
-                        if node.in_flight_message_ids.contains(id) {
-                            node.sampled_before_push.insert(id.clone());
-                        }
-                    }
-                }
-                node.activity_log.mark_delivered_seen_for_messages(message_ids);
-            }
+            self.record_observed_messages(message_ids);
         }
 
         fn on_messages_compacted(&self, message_ids: &[String]) {
-            if message_ids.is_empty() {
-                return;
-            }
-            let Some(shared) = self.shared.upgrade() else {
-                return;
-            };
-            let Some(session_id) = self.resolve_session_id() else {
-                return;
-            };
-            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
-                node.activity_log.mark_delivered_seen_for_messages(message_ids);
-            }
+            self.record_observed_messages(message_ids);
         }
 
         fn on_turn_finished_and_claim_next(
@@ -1773,7 +1770,8 @@ mod v2 {
                     if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
                         node.resumable = node.session_path.is_some()
                             && node.status != AgentStatus::Shutdown
-                            && node.reload_failure.is_none();
+                            && node.reload_failure.is_none()
+                            && !node.uninitialized_tombstone;
                     }
                     None
                 };
@@ -2340,6 +2338,22 @@ mod v2 {
                 runtime_gen,
             };
             drainer.on_sampling_submitted(message_ids);
+        }
+
+        #[cfg(test)]
+        pub fn simulate_messages_compacted_for_test(
+            &self,
+            session_id: &str,
+            message_ids: &[String],
+        ) {
+            let runtime_gen = self.runtime_gen_for_test(session_id).unwrap_or(0);
+            let drainer = NodeInboxDrainer {
+                shared: Arc::downgrade(&self.shared),
+                session_id: Some(session_id.to_string()),
+                staged_slot: None,
+                runtime_gen,
+            };
+            drainer.on_messages_compacted(message_ids);
         }
 
         #[cfg(test)]
@@ -3151,6 +3165,7 @@ mod v2 {
 
                         if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
                             node.status = AgentStatus::Running;
+                            node.uninitialized_tombstone = false;
                             node.resumable = true;
                             node.updated_at = utc_now();
                         }
@@ -3180,7 +3195,8 @@ mod v2 {
                             if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
                                 node.resumable = node.session_path.is_some()
                                     && node.status != AgentStatus::Shutdown
-                                    && node.reload_failure.is_none();
+                                    && node.reload_failure.is_none()
+                                    && !node.uninitialized_tombstone;
                             }
                             let stopping_or_closed =
                                 state.admission_mode() != AdmissionMode::Open
@@ -5353,14 +5369,17 @@ mod v2 {
                     if let Some(node) = state.nodes_by_session.get_mut(&sid) {
                         if !is_resident {
                             node.inbox.clear_pending_followups();
-                            if matches!(node.status, AgentStatus::PendingInit | AgentStatus::Running)
-                            {
+                            if node.status == AgentStatus::PendingInit {
+                                node.uninitialized_tombstone = true;
+                                node.status = AgentStatus::Interrupted;
+                            } else if node.status == AgentStatus::Running {
                                 node.status = AgentStatus::Interrupted;
                             }
                         }
                         if node.status != AgentStatus::Shutdown {
-                            node.resumable =
-                                node.session_path.is_some() && node.reload_failure.is_none();
+                            node.resumable = node.session_path.is_some()
+                                && node.reload_failure.is_none()
+                                && !node.uninitialized_tombstone;
                         }
                         node.updated_at = utc_now();
                         if let Ok(rec) = node_to_record_v2(node, is_resident) {
@@ -5832,31 +5851,39 @@ mod v2 {
             // Drop fence_guard AFTER TreeState returns to Open so newly admitted ops/wakes see Open.
             let _ = self.fence_guard.take();
             for (target_sid, runtime_gen, prev_status, prev_task_line, pin, next_turn) in wakes {
-                let fence_tok = self.shared.fence.admit_start().ok();
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    let shared_wake = Arc::clone(&self.shared);
-                    rt.spawn(async move {
-                        let _fence = fence_tok;
-                        dispatch_handoff_wake(
-                            shared_wake,
-                            Some(pin),
-                            target_sid,
+                match (
+                    self.shared.fence.admit_start_with_barrier(),
+                    tokio::runtime::Handle::try_current(),
+                ) {
+                    (Ok((wake_fence_tok, wake_barrier_cancel)), Ok(rt)) => {
+                        let shared_wake = Arc::clone(&self.shared);
+                        rt.spawn(async move {
+                            dispatch_handoff_wake(
+                                shared_wake,
+                                wake_fence_tok,
+                                wake_barrier_cancel,
+                                Some(pin),
+                                target_sid,
+                                runtime_gen,
+                                prev_status,
+                                prev_task_line,
+                                next_turn,
+                            )
+                            .await;
+                        });
+                    }
+                    _ => {
+                        drop(pin);
+                        drop(next_turn.execution_permit);
+                        rollback_handoff_turn(
+                            &self.shared,
+                            &target_sid,
                             runtime_gen,
+                            &next_turn.turn_id,
                             prev_status,
                             prev_task_line,
-                            next_turn,
-                        )
-                        .await;
-                    });
-                } else {
-                    rollback_handoff_turn(
-                        &self.shared,
-                        &target_sid,
-                        runtime_gen,
-                        &next_turn.turn_id,
-                        prev_status,
-                        prev_task_line,
-                    );
+                        );
+                    }
                 }
             }
         }
@@ -6467,8 +6494,9 @@ mod v2 {
                             }
                             if let Some(node) = state.nodes_by_session.get_mut(&victim_sid_task) {
                                 if node.status != AgentStatus::Shutdown {
-                                    node.resumable =
-                                        node.session_path.is_some() && node.reload_failure.is_none();
+                                    node.resumable = node.session_path.is_some()
+                                        && node.reload_failure.is_none()
+                                        && !node.uninitialized_tombstone;
                                 }
                                 node.updated_at = utc_now();
                                 node_to_record_v2(node, false).ok()
@@ -6680,8 +6708,9 @@ mod v2 {
                     && !snode.is_root()
                     && snode.status != AgentStatus::Shutdown
                 {
-                    snode.resumable =
-                        snode.session_path.is_some() && snode.reload_failure.is_none();
+                    snode.resumable = snode.session_path.is_some()
+                        && snode.reload_failure.is_none()
+                        && !snode.uninitialized_tombstone;
                     snode.updated_at = utc_now();
                     should_write = true;
                 }
@@ -6984,7 +7013,8 @@ mod v2 {
                 if node.status != AgentStatus::Shutdown {
                     node.status = AgentStatus::Errored;
                     if node.reload_failure.is_none() {
-                        node.resumable = node.session_path.is_some();
+                        node.resumable =
+                            node.session_path.is_some() && !node.uninitialized_tombstone;
                     }
                     node.updated_at = utc_now();
                     (node_to_record_v2(node, false).ok(), true)
@@ -7207,8 +7237,11 @@ mod v2 {
         shared.turn_settled.notify_waiters();
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_handoff_wake(
         shared: Arc<SharedTree>,
+        fence_token: TaskTrackerToken,
+        barrier_cancel: CancellationToken,
         pin: Option<OwnedRwLockReadGuard<()>>,
         target_sid: String,
         runtime_gen: u64,
@@ -7216,6 +7249,7 @@ mod v2 {
         prev_task_line: Option<String>,
         next_turn: NextAgentTurn,
     ) {
+        let _fence = fence_token;
         let target_ref = {
             let handles = shared
                 .live_handles
@@ -7238,6 +7272,7 @@ mod v2 {
                 prev_task_line,
             );
             drop(pin);
+            drop(next_turn.execution_permit);
             emit_v2_subagent_updated(&shared, &target_sid);
             return;
         };
@@ -7274,13 +7309,20 @@ mod v2 {
                 return;
             }
 
-            match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx).await {
-                Ok(Ok(Ok(_))) => {
+            let accept_wait = tokio::select! {
+                biased;
+                _ = barrier_cancel.cancelled() => Err(()),
+                _ = shared.shutdown_cancel.cancelled() => Err(()),
+                res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx) => Ok(res),
+            };
+
+            match accept_wait {
+                Ok(Ok(Ok(Ok(_)))) => {
                     // Target accepted the replacement wake turn; permit lives in RunningTurn/QueuedPrompt.
                     commit_send_snapshot_and_emit(&shared, &target_sid, None, true);
                     return;
                 }
-                Ok(Err(_)) => {
+                Ok(Ok(Err(_))) => {
                     rollback_handoff_turn(
                         &shared,
                         &target_sid,
@@ -7294,7 +7336,7 @@ mod v2 {
                     purge_dead_child_runtime(&shared, &target_sid, runtime_gen);
                     return;
                 }
-                Ok(Ok(Err(msg))) => {
+                Ok(Ok(Ok(Err(msg)))) => {
                     if msg.contains("shut down") || msg.contains("closed") {
                         rollback_handoff_turn(
                             &shared,
@@ -7310,8 +7352,15 @@ mod v2 {
                         return;
                     }
                     if msg.contains("cancelled") && attempts < 10 && !shared.fence.is_closed() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        continue;
+                        let interrupted = tokio::select! {
+                            biased;
+                            _ = barrier_cancel.cancelled() => true,
+                            _ = shared.shutdown_cancel.cancelled() => true,
+                            _ = tokio::time::sleep(Duration::from_millis(10)) => false,
+                        };
+                        if !interrupted && !shared.fence.is_closed() {
+                            continue;
+                        }
                     }
                     rollback_handoff_turn(
                         &shared,
@@ -7321,10 +7370,12 @@ mod v2 {
                         prev_status,
                         prev_task_line,
                     );
+                    drop(pin);
+                    drop(next_turn.execution_permit);
                     emit_v2_subagent_updated(&shared, &target_sid);
                     return;
                 }
-                Err(_) => {
+                Ok(Err(_)) | Err(()) => {
                     if check_cancelled_accept(&mut accept_rx).is_none() {
                         rollback_handoff_turn(
                             &shared,
@@ -7334,6 +7385,8 @@ mod v2 {
                             prev_status,
                             prev_task_line,
                         );
+                        drop(pin);
+                        drop(next_turn.execution_permit);
                         emit_v2_subagent_updated(&shared, &target_sid);
                     } else {
                         commit_send_snapshot_and_emit(&shared, &target_sid, None, true);
@@ -7634,6 +7687,7 @@ mod v2 {
             updated_at: node.updated_at.clone(),
             last_used_seq: node.last_used_seq,
             persist_seq: node.persist_seq,
+            uninitialized_tombstone: node.uninitialized_tombstone,
         })
     }
 }
