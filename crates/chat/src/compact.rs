@@ -37,6 +37,40 @@ pub fn is_fork_boundary_reminder(item: &ConversationItem) -> bool {
     )
 }
 
+fn is_fork_boundary_turn_aborted(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::TurnAborted(t) if t.reason == "fork_boundary"
+    )
+}
+
+fn extract_fork_context_attr(content: &str, attr_name: &str) -> Option<String> {
+    let tag_end = content.find('>')?;
+    let mut rest = content[..tag_end].strip_prefix("<fork_context")?;
+    while !rest.is_empty() {
+        let trimmed = rest.trim_start();
+        if trimmed.len() == rest.len() {
+            break;
+        }
+        rest = trimmed;
+        let eq_quote = rest.find("=\"")?;
+        let name = &rest[..eq_quote];
+        let after_quote = &rest[eq_quote + 2..];
+        let val_end = after_quote.find('"')?;
+        let raw_val = &after_quote[..val_end];
+        if name == attr_name {
+            let unescaped = raw_val
+                .replace("&quot;", "\"")
+                .replace("&gt;", ">")
+                .replace("&lt;", "<")
+                .replace("&amp;", "&");
+            return (!unescaped.is_empty()).then_some(unescaped);
+        }
+        rest = &after_quote[val_end + 1..];
+    }
+    None
+}
+
 pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
     items.iter().rposition(|item| {
         matches!(item, ConversationItem::User(user) if !user.interjection)
@@ -45,15 +79,39 @@ pub fn last_user_index(items: &[ConversationItem]) -> Option<usize> {
 }
 
 pub fn last_turn_anchor_index(items: &[ConversationItem]) -> Option<usize> {
+    let first_fork_boundary = items.iter().find_map(|item| match item {
+        ConversationItem::SystemReminder(r) if r.content.starts_with("<fork_context") => {
+            Some(r.content.as_str())
+        }
+        _ => None,
+    });
+    let has_fork_boundary = first_fork_boundary.is_some();
+    let fork_session_id =
+        first_fork_boundary.and_then(|content| extract_fork_context_attr(content, "session_id"));
+
     let search_start = items
         .iter()
         .rposition(is_fork_boundary_reminder)
-        .map_or(0, |idx| idx + 1);
+        .map_or(0, |idx| idx + 1)
+        .max(
+            items
+                .iter()
+                .rposition(is_fork_boundary_turn_aborted)
+                .map_or(0, |idx| idx + 1),
+        );
+
     items[search_start..]
         .iter()
         .rposition(|item| match item {
-            ConversationItem::User(user) if !user.interjection => !item.is_environment_context(),
-            ConversationItem::AgentMessage(msg) => msg.kind == AgentMessageKind::Followup,
+            ConversationItem::User(user) if !user.interjection && !item.is_environment_context() => {
+                !has_fork_boundary || user.prompt_index.is_some()
+            }
+            ConversationItem::AgentMessage(msg) if msg.kind == AgentMessageKind::Followup => {
+                match fork_session_id.as_deref() {
+                    Some(sid) => msg.recipient_session_id == sid,
+                    None => true,
+                }
+            }
             _ => false,
         })
         .map(|rel| search_start + rel)
@@ -539,6 +597,15 @@ fn skip_rewind_history_item(item: &ConversationItem) -> bool {
         )
 }
 
+fn rewind_agent_message_id(item: &ConversationItem) -> Option<&str> {
+    match item {
+        ConversationItem::AgentMessage(msg) if !msg.message_id.is_empty() => {
+            Some(msg.message_id.as_str())
+        }
+        _ => None,
+    }
+}
+
 /// Merge a compact-era live snapshot into the rewind archive.
 ///
 /// First compact (empty archive) stores `live` verbatim. Later snapshots keep
@@ -554,7 +621,7 @@ pub fn merge_rewind_history(
         return live.to_vec();
     }
     let Some(last) = archive.iter().rev().find_map(rewind_user_index) else {
-        return live.to_vec();
+        return merge_rewind_history_by_agent_message(archive, live);
     };
     let Some(archive_user_pos) = archive
         .iter()
@@ -580,6 +647,76 @@ pub fn merge_rewind_history(
     };
     let live_tail = filtered_rewind_tail(&live[live_user_pos + 1..]);
     let mut out = archive[..=archive_user_pos].to_vec();
+    out.extend(merge_rewind_tails(&archive_tail, &live_tail));
+    out
+}
+
+fn merge_rewind_history_by_agent_message(
+    archive: &[ConversationItem],
+    live: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let Some(archive_msg_pos) = archive
+        .iter()
+        .rposition(|item| rewind_agent_message_id(item).is_some())
+    else {
+        return live.to_vec();
+    };
+    let last_msg_id =
+        rewind_agent_message_id(&archive[archive_msg_pos]).expect("checked Some above");
+    let archive_prefix: Vec<ConversationItem> = archive[..=archive_msg_pos]
+        .iter()
+        .filter(|item| !is_continuation_reminder(item))
+        .cloned()
+        .collect();
+    let archive_tail = filtered_rewind_tail(&archive[archive_msg_pos + 1..]);
+
+    if let Some(live_msg_pos) = live
+        .iter()
+        .rposition(|item| rewind_agent_message_id(item) == Some(last_msg_id))
+    {
+        let live_tail = filtered_rewind_tail(&live[live_msg_pos + 1..]);
+        let mut out = archive_prefix;
+        out.extend(merge_rewind_tails(&archive_tail, &live_tail));
+        return out;
+    }
+
+    let max_archive_notice_seq = archive
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let archive_msg_ids: BTreeSet<&str> =
+        archive.iter().filter_map(rewind_agent_message_id).collect();
+    let live_after_fork = live
+        .iter()
+        .rposition(is_fork_boundary_reminder)
+        .map_or(0, |idx| idx + 1)
+        .max(
+            live.iter()
+                .rposition(is_fork_boundary_turn_aborted)
+                .map_or(0, |idx| idx + 1),
+        );
+
+    if let Some(rel) = live[live_after_fork..].iter().position(|item| match item {
+        ConversationItem::AgentMessage(msg) => {
+            (max_archive_notice_seq > 0 && msg.notice_seq > max_archive_notice_seq)
+                || (!msg.message_id.is_empty()
+                    && !archive_msg_ids.contains(msg.message_id.as_str()))
+        }
+        _ => false,
+    }) {
+        let start = live_after_fork + rel;
+        let mut out = archive_prefix;
+        out.extend(archive_tail);
+        out.extend(filtered_rewind_tail(&live[start..]));
+        return out;
+    }
+
+    let live_tail = filtered_rewind_tail(&live[live_after_fork..]);
+    let mut out = archive_prefix;
     out.extend(merge_rewind_tails(&archive_tail, &live_tail));
     out
 }

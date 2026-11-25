@@ -554,6 +554,41 @@ async fn v2_tools_validate_args_and_wait_bounds() {
         json!({"agents": [{"agent_name": "/root/build", "agent_status": "completed"}]})
     );
 
+    // list_agents with non-path V1 IDs (UUID or agent-123) returns not_found, while malformed paths return invalid_arguments.
+    let list_calls_before = fake.calls().len();
+    for non_path_prefix in ["550e8400-e29b-41d4-a716-446655440000", "agent-123"] {
+        let non_path_list = bridge
+            .call(
+                ctx(),
+                "list_agents",
+                json!({"path_prefix": non_path_prefix}),
+                "c-list-nonpath",
+            )
+            .await;
+        assert!(!non_path_list.ok, "{non_path_prefix}");
+        assert_eq!(non_path_list.summary, "not_found", "{non_path_prefix}");
+        let err_body: Value = serde_json::from_str(&non_path_list.prompt_text).unwrap();
+        assert_eq!(err_body["error"], "not_found", "{non_path_prefix}: {err_body}");
+    }
+    for malformed_prefix in ["/other/foo", "/root//bar"] {
+        let bad_list = bridge
+            .call(
+                ctx(),
+                "list_agents",
+                json!({"path_prefix": malformed_prefix}),
+                "c-list-badpath",
+            )
+            .await;
+        assert!(!bad_list.ok, "{malformed_prefix}");
+        assert_eq!(bad_list.summary, "invalid_arguments", "{malformed_prefix}");
+        let err_body: Value = serde_json::from_str(&bad_list.prompt_text).unwrap();
+        assert_eq!(
+            err_body["error"], "invalid_arguments",
+            "{malformed_prefix}: {err_body}"
+        );
+    }
+    assert_eq!(fake.calls().len(), list_calls_before);
+
     // interrupt_agent exact shape.
     let int_res = parse_success(
         &bridge

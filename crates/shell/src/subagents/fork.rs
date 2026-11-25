@@ -67,6 +67,17 @@ pub fn tighten_scope_for_background_bash(
     }
 }
 
+pub fn tighten_scope_for_max_resident(
+    scope: ToolScope,
+    max_resident_subagents: usize,
+) -> ToolScope {
+    if max_resident_subagents == 0 {
+        scope.without_tool("spawn_agent")
+    } else {
+        scope
+    }
+}
+
 pub fn tighten_session_policy(saved: &SessionPolicy, live_root: &SessionPolicy) -> SessionPolicy {
     saved.tighten_with(live_root)
 }
@@ -270,16 +281,28 @@ pub fn build_child_capabilities(
     let can_background_bash = config.can_background_bash
         && bridge.can_background_bash()
         && registered_tools.contains("bash");
+    let max_resident_subagents = config.reload_spec.max_resident_subagents;
+    let can_spawn = registered_tools.contains("spawn_agent") && max_resident_subagents > 0;
+    let available_roles = if can_spawn {
+        role_catalog.roles().into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let available_models = if can_spawn {
+        available_model_options(&config.routes, &config.route)
+    } else {
+        Vec::new()
+    };
     AgentCapabilities {
         self_path: agent_path.to_string(),
         role_name: config.role.name.clone(),
         role_instructions: config.role.instructions.clone(),
         registered_tools,
         can_background_bash,
-        max_resident_subagents: config.reload_spec.max_resident_subagents,
+        max_resident_subagents,
         wait_bounds: config.reload_spec.wait_bounds,
-        available_roles: role_catalog.roles().into_iter().cloned().collect(),
-        available_models: available_model_options(&config.routes, &config.route),
+        available_roles,
+        available_models,
     }
 }
 
@@ -294,8 +317,10 @@ pub(crate) fn build_child_config_for_spawn(
     let base_scope = resolve_child_tool_scope(&parent_config.effective_tool_scope, &role);
     let can_background_bash =
         resolve_can_background_bash(parent_config.can_background_bash, &role, &base_scope);
-    let effective_tool_scope =
-        tighten_scope_for_background_bash(base_scope, can_background_bash);
+    let effective_tool_scope = tighten_scope_for_max_resident(
+        tighten_scope_for_background_bash(base_scope, can_background_bash),
+        parent_config.reload_spec.max_resident_subagents,
+    );
     let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
         .iter()
         .any(|name| effective_tool_scope.allows(name));
@@ -354,8 +379,10 @@ pub(crate) fn build_child_tool_bridge_and_agent(
 ) -> (Agent, Arc<ToolBridge>) {
     let effective_can_bg =
         config.can_background_bash && config.effective_tool_scope.allows("bash");
-    let effective_scope =
-        tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg);
+    let effective_scope = tighten_scope_for_max_resident(
+        tighten_scope_for_background_bash(config.effective_tool_scope.clone(), effective_can_bg),
+        config.reload_spec.max_resident_subagents,
+    );
     let mut bridge = ToolBridge::mvp()
         .with_file_op_lock(file_op_lock)
         .with_can_background_bash(effective_can_bg)
@@ -1621,12 +1648,124 @@ mod tests {
 
         // 3. can_delegate == false still excludes coordination tools even when slot is Some.
         let explorer_cfg =
-            build_child_config_for_spawn(&parent_cfg, explorer, ForkTurns::None, route, None, None);
+            build_child_config_for_spawn(&parent_cfg, explorer, ForkTurns::None, route.clone(), None, None);
         let (exp_sys, _, exp_defs) =
-            preview_child_agent_surface(&explorer_cfg, "/root/e", &catalog, Some(slot));
+            preview_child_agent_surface(&explorer_cfg, "/root/e", &catalog, Some(Arc::clone(&slot)));
         for coord in V2_AGENT_COORDINATION_TOOLS {
             assert!(!exp_defs.iter().any(|t| t.name == *coord));
             assert!(!exp_sys.contains(coord));
         }
+        assert!(!exp_sys.contains("- Available roles:"), "{exp_sys}");
+        assert!(!exp_sys.contains("- Available models:"), "{exp_sys}");
+        assert!(!exp_sys.contains("# Multi-Agent Coordination (V2)"), "{exp_sys}");
+
+        // 4. worker with can_delegate = false also omits role/model catalogs and coordination section.
+        let mut non_delegating_worker = catalog.get("worker").unwrap().clone();
+        non_delegating_worker.can_delegate = false;
+        let nd_worker_cfg = build_child_config_for_spawn(
+            &parent_cfg,
+            non_delegating_worker,
+            ForkTurns::None,
+            route.clone(),
+            None,
+            None,
+        );
+        let (_, nd_bridge) = build_child_tool_bridge_and_agent(
+            &nd_worker_cfg,
+            FileOpLock::new(),
+            "/root/nd_w",
+            &catalog,
+            Some(Arc::clone(&slot)),
+        );
+        let nd_caps = build_child_capabilities(&nd_worker_cfg, "/root/nd_w", &nd_bridge, &catalog);
+        assert!(nd_caps.available_roles.is_empty());
+        assert!(nd_caps.available_models.is_empty());
+
+        // 5. Coordinator child with ["send_agent_message", "wait_agent", "list_agents"] (no spawn_agent)
+        //    omits role/model catalogs and spawn_agent, while keeping # Multi-Agent Coordination (V2).
+        let mut coord_parent_cfg = parent_cfg.clone();
+        coord_parent_cfg.effective_tool_scope = ToolScope::AllowSet(BTreeSet::from([
+            "read_file".to_string(),
+            "send_agent_message".to_string(),
+            "wait_agent".to_string(),
+            "list_agents".to_string(),
+        ]));
+        let default_role = catalog.get("default").unwrap().clone();
+        let coord_child_cfg = build_child_config_for_spawn(
+            &coord_parent_cfg,
+            default_role.clone(),
+            ForkTurns::None,
+            route.clone(),
+            None,
+            None,
+        );
+        let (coord_agent, coord_bridge) = build_child_tool_bridge_and_agent(
+            &coord_child_cfg,
+            FileOpLock::new(),
+            "/root/coord_child",
+            &catalog,
+            Some(Arc::clone(&slot)),
+        );
+        let coord_caps =
+            build_child_capabilities(&coord_child_cfg, "/root/coord_child", &coord_bridge, &catalog);
+        assert!(coord_caps.available_roles.is_empty());
+        assert!(coord_caps.available_models.is_empty());
+        assert!(!coord_agent.system_prompt.contains("- Available roles:"));
+        assert!(!coord_agent.system_prompt.contains("- Available models:"));
+        assert!(!coord_agent.system_prompt.contains("spawn_agent"));
+        assert!(!coord_agent.system_prompt.contains("interrupt_agent"));
+        assert!(coord_agent
+            .system_prompt
+            .contains("# Multi-Agent Coordination (V2)"));
+        assert!(coord_agent
+            .system_prompt
+            .contains("Target `/root` accepts only `note`"));
+
+        // 6. Child with max_resident_subagents == 0 excludes spawn_agent from bridge & prompt,
+        //    keeps remaining coordination tools, and omits catalogs + "at most 0 subagents".
+        let mut zero_parent_cfg = parent_cfg.clone();
+        zero_parent_cfg.reload_spec.max_resident_subagents = 0;
+        let zero_child_cfg = build_child_config_for_spawn(
+            &zero_parent_cfg,
+            default_role,
+            ForkTurns::None,
+            route,
+            None,
+            None,
+        );
+        assert!(!zero_child_cfg.effective_tool_scope.allows("spawn_agent"));
+        assert!(zero_child_cfg.effective_tool_scope.allows("send_agent_message"));
+        let (zero_agent, zero_bridge) = build_child_tool_bridge_and_agent(
+            &zero_child_cfg,
+            FileOpLock::new(),
+            "/root/zero_child",
+            &catalog,
+            Some(slot),
+        );
+        let zero_names: BTreeSet<String> = zero_bridge
+            .tool_definitions()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!zero_names.contains("spawn_agent"), "{zero_names:?}");
+        for kept in [
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ] {
+            assert!(zero_names.contains(kept), "missing {kept}: {zero_names:?}");
+        }
+        let zero_caps =
+            build_child_capabilities(&zero_child_cfg, "/root/zero_child", &zero_bridge, &catalog);
+        assert!(zero_caps.available_roles.is_empty());
+        assert!(zero_caps.available_models.is_empty());
+        assert!(!zero_agent.system_prompt.contains("spawn_agent"));
+        assert!(!zero_agent.system_prompt.contains("at most 0 subagents"));
+        assert!(!zero_agent.system_prompt.contains("- Available roles:"));
+        assert!(!zero_agent.system_prompt.contains("- Available models:"));
+        assert!(zero_agent
+            .system_prompt
+            .contains("# Multi-Agent Coordination (V2)"));
     }
 }

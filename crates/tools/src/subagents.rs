@@ -183,6 +183,10 @@ impl ToolScope {
         }
     }
 
+    pub fn without_tool(&self, name: &str) -> Self {
+        self.intersect(&Self::Exclude(BTreeSet::from([name.to_string()])))
+    }
+
     pub fn without_coordination(&self) -> Self {
         let coord: BTreeSet<String> = V2_AGENT_COORDINATION_TOOLS
             .iter()
@@ -717,8 +721,10 @@ impl Tool for ListAgentsTool {
 
     async fn run(&self, _ctx: &ToolContext, args: Self::Args) -> Self::Output {
         if let Some(prefix) = args.path_prefix.as_deref() {
-            if let Err(err) = AgentPath::root().resolve(prefix) {
-                return invalid_arguments(&err.to_string());
+            match AgentPath::root().resolve(prefix) {
+                Ok(_) => {}
+                Err(PathError::NonPathId) => return tool_error(SubagentError::NotFound),
+                Err(PathError::InvalidPath(msg)) => return invalid_arguments(&msg),
             }
         }
         match self.control.list_agents(args.path_prefix.as_deref()).await {

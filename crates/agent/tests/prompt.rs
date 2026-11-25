@@ -374,10 +374,10 @@ fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(!explorer_prompt.contains("block_until_ms"));
     assert!(explorer_prompt.contains("explorer"));
     assert!(!explorer_prompt.contains("worker"));
-    assert!(explorer_prompt.contains("fast-model"));
-    assert!(explorer_prompt.contains("low"));
-    assert!(explorer_prompt.contains("medium"));
-    assert!(!explorer_prompt.contains("slow-model"));
+    assert!(!explorer_prompt.contains("- Available roles:"));
+    assert!(!explorer_prompt.contains("- Available models:"));
+    assert!(!explorer_prompt.contains("fast-model"));
+    assert!(!explorer_prompt.contains("# Multi-Agent Coordination (V2)"));
 
     let worker_caps = agent::AgentCapabilities {
         self_path: "/root".to_string(),
@@ -429,9 +429,160 @@ fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(root_prompt.contains("note"));
     assert!(root_prompt.contains("/root"));
     assert!(root_prompt.contains("shared") || root_prompt.contains("Shared"));
+    assert!(root_prompt.contains("- Available roles:"));
+    assert!(root_prompt.contains("- Available models:"));
     assert!(root_prompt.contains("deep-model"));
     assert!(root_prompt.contains("explorer"));
     assert!(root_prompt.contains("worker"));
+}
+
+#[test]
+fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capacity() {
+    use std::collections::BTreeSet;
+
+    let tmp = tempdir().unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+    let catalog = agent::RoleCatalog::builtin();
+    let explorer = catalog.get("explorer").unwrap().clone();
+    let mut non_delegating_worker = catalog.get("worker").unwrap().clone();
+    non_delegating_worker.can_delegate = false;
+
+    // (a) explorer / worker (can_delegate = false) omits Available roles/models and Multi-Agent Coordination (V2).
+    for (role_name, tools) in [
+        (
+            "explorer",
+            BTreeSet::from([
+                "read_file".to_string(),
+                "list_dir".to_string(),
+                "grep".to_string(),
+            ]),
+        ),
+        (
+            "worker",
+            BTreeSet::from([
+                "read_file".to_string(),
+                "write_file".to_string(),
+                "bash".to_string(),
+            ]),
+        ),
+    ] {
+        let caps = agent::AgentCapabilities {
+            self_path: format!("/root/{role_name}_node"),
+            role_name: role_name.to_string(),
+            role_instructions: "Scoped work.".to_string(),
+            registered_tools: tools,
+            can_background_bash: false,
+            max_resident_subagents: 4,
+            wait_bounds: tools::WaitBounds::DEFAULT,
+            available_roles: vec![explorer.clone(), non_delegating_worker.clone()],
+            available_models: vec![agent::ModelOptionInfo {
+                token: "leaked-model".to_string(),
+                reasoning_efforts: vec![protocol::ThinkingLevel::High],
+            }],
+        };
+        let prompt = agent::render_v2_system_prompt(
+            tmp.path(),
+            &AgentDefinition::builtin(),
+            date,
+            Some(&caps),
+        );
+        assert!(
+            !prompt.contains("- Available roles:"),
+            "{role_name} must omit Available roles: {prompt}"
+        );
+        assert!(
+            !prompt.contains("- Available models:"),
+            "{role_name} must omit Available models: {prompt}"
+        );
+        assert!(
+            !prompt.contains("leaked-model"),
+            "{role_name} must not inject model catalog: {prompt}"
+        );
+        assert!(
+            !prompt.contains("# Multi-Agent Coordination (V2)"),
+            "{role_name} must omit Multi-Agent Coordination (V2): {prompt}"
+        );
+    }
+
+    // (b) Custom coordinator role with ["send_agent_message", "wait_agent", "list_agents"] (no spawn_agent).
+    let coord_caps = agent::AgentCapabilities {
+        self_path: "/root/coordinator".to_string(),
+        role_name: "coordinator".to_string(),
+        role_instructions: "Monitor existing agents.".to_string(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "send_agent_message".to_string(),
+            "wait_agent".to_string(),
+            "list_agents".to_string(),
+        ]),
+        can_background_bash: false,
+        max_resident_subagents: 4,
+        wait_bounds: tools::WaitBounds {
+            min_ms: 8_000,
+            default_ms: 25_000,
+            max_ms: 90_000,
+        },
+        available_roles: vec![explorer.clone()],
+        available_models: vec![agent::ModelOptionInfo {
+            token: "leaked-model".to_string(),
+            reasoning_efforts: vec![],
+        }],
+    };
+    let coord_prompt = agent::render_v2_system_prompt(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        date,
+        Some(&coord_caps),
+    );
+    assert!(!coord_prompt.contains("- Available roles:"));
+    assert!(!coord_prompt.contains("- Available models:"));
+    assert!(!coord_prompt.contains("spawn_agent"));
+    assert!(!coord_prompt.contains("interrupt_agent"));
+    assert!(coord_prompt.contains("# Multi-Agent Coordination (V2)"));
+    assert!(coord_prompt.contains("Your canonical path in this agent tree is `/root/coordinator`."));
+    assert!(coord_prompt.contains("Canonical paths start at `/root`"));
+    assert!(coord_prompt.contains("`send_agent_message`:"));
+    assert!(coord_prompt.contains("`steer`:"));
+    assert!(coord_prompt.contains("`queue`:"));
+    assert!(coord_prompt.contains("`note`:"));
+    assert!(coord_prompt.contains("Target `/root` accepts only `note`"));
+    assert!(coord_prompt.contains("`wait_agent`:"));
+    assert!(coord_prompt.contains("8000"));
+    assert!(coord_prompt.contains("25000"));
+    assert!(coord_prompt.contains("90000"));
+    assert!(coord_prompt.contains("`list_agents`:"));
+
+    // (c) max_resident_subagents == 0 omits spawn_agent, catalogs, and "at most 0 subagents".
+    let zero_cap_caps = agent::AgentCapabilities {
+        self_path: "/root".to_string(),
+        role_name: "default".to_string(),
+        role_instructions: String::new(),
+        registered_tools: BTreeSet::from([
+            "read_file".to_string(),
+            "send_agent_message".to_string(),
+            "wait_agent".to_string(),
+            "interrupt_agent".to_string(),
+            "list_agents".to_string(),
+        ]),
+        can_background_bash: false,
+        max_resident_subagents: 0,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: vec![explorer],
+        available_models: vec![],
+    };
+    let zero_prompt = agent::render_v2_system_prompt(
+        tmp.path(),
+        &AgentDefinition::builtin(),
+        date,
+        Some(&zero_cap_caps),
+    );
+    assert!(!zero_prompt.contains("- Available roles:"));
+    assert!(!zero_prompt.contains("- Available models:"));
+    assert!(!zero_prompt.contains("at most 0 subagents"));
+    assert!(!zero_prompt.contains("spawn_agent"));
+    assert!(zero_prompt.contains("# Multi-Agent Coordination (V2)"));
+    assert!(zero_prompt.contains("`send_agent_message`:"));
+    assert!(zero_prompt.contains("`list_agents`:"));
 }
 
 #[test]

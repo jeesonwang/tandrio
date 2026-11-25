@@ -1291,3 +1291,279 @@ fn child_compaction_anchors_on_followup_agent_message_for_fork_none_and_fork_all
     );
     assert!(is_compactable(&fork_all_with_child_task));
 }
+
+#[test]
+fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_ordering() {
+    let sys = ConversationItem::system("child sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+
+    // (a) Exact fork.rs mid-turn fork ordering:
+    // [System, Env, <fork_context session_id="child-1" ...>, inherited User(prompt_index=None),
+    //  inherited Followup(recipient_session_id="parent-1"), Assistant(unclosed tool call),
+    //  TurnAborted("fork_boundary")]
+    let child_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build\" session_id=\"child-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let inherited_user = ConversationItem::user("parent user prompt with prompt_index=None");
+    let inherited_parent_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "parent-f1".into(),
+        sender_session_id: "sess-other".into(),
+        sender_path: "/root/other".into(),
+        recipient_session_id: "parent-1".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("p-turn-1".into()),
+        status: None,
+        body: "inherited parent followup".into(),
+        truncated: false,
+    });
+    let unclosed_asst = ConversationItem::assistant("calling spawn", vec![call("c-spawn")]);
+    let fork_abort = ConversationItem::TurnAborted(TurnAbortedItem {
+        reason: "fork_boundary".into(),
+    });
+
+    let mut mid_turn_fork_items = vec![
+        sys.clone(),
+        env.clone(),
+        child_boundary,
+        inherited_user.clone(),
+        inherited_parent_followup,
+        unclosed_asst,
+        fork_abort,
+    ];
+    assert_eq!(
+        last_turn_anchor_index(&mid_turn_fork_items),
+        None,
+        "must not match inherited User(prompt_index=None) or inherited parent Followup before child Followup"
+    );
+
+    // Non-Followup note to child still does not create a turn anchor.
+    mid_turn_fork_items.push(ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 3,
+        message_id: "child-note-1".into(),
+        sender_session_id: "parent-1".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "child-1".into(),
+        recipient_path: "/root/build".into(),
+        kind: AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: "context note".into(),
+        truncated: false,
+    }));
+    assert_eq!(last_turn_anchor_index(&mid_turn_fork_items), None);
+
+    let child_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 4,
+        message_id: "child-f1".into(),
+        sender_session_id: "parent-1".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "child-1".into(),
+        recipient_path: "/root/build".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("c-turn-1".into()),
+        status: None,
+        body: "child initial task".into(),
+        truncated: false,
+    });
+    mid_turn_fork_items.push(child_followup.clone());
+    assert_eq!(
+        last_turn_anchor_index(&mid_turn_fork_items),
+        Some(mid_turn_fork_items.len() - 1)
+    );
+
+    // (b) Idle-parent grandchild fork (parent_is_mid_turn = false -> NO TurnAborted("fork_boundary")):
+    // [System, Env, <fork_context session_id="grandchild-1" ...>, inherited Followup(recipient_session_id="child-1"), Assistant("done")]
+    let gc_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build/gc\" session_id=\"grandchild-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let mut idle_gc_items = vec![
+        sys.clone(),
+        env.clone(),
+        gc_boundary,
+        inherited_user,
+        child_followup,
+        ConversationItem::assistant("done", Vec::new()),
+    ];
+    assert_eq!(
+        last_turn_anchor_index(&idle_gc_items),
+        None,
+        "idle-parent grandchild fork without TurnAborted must not match inherited child-1 Followup or User"
+    );
+
+    let gc_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 5,
+        message_id: "gc-f1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/build".into(),
+        recipient_session_id: "grandchild-1".into(),
+        recipient_path: "/root/build/gc".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("gc-turn-1".into()),
+        status: None,
+        body: "grandchild task".into(),
+        truncated: false,
+    });
+    idle_gc_items.push(gc_followup);
+    assert_eq!(
+        last_turn_anchor_index(&idle_gc_items),
+        Some(idle_gc_items.len() - 1)
+    );
+}
+
+#[test]
+fn multi_compaction_v2_child_merge_rewind_history_preserves_all_turns_without_continuation_leak() {
+    let sys = ConversationItem::system("child sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("worker session".into()),
+        manual: false,
+    });
+    let fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+
+    let f1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 10,
+        message_id: "turn1-followup".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t1".into()),
+        status: None,
+        body: "turn 1 task".into(),
+        truncated: false,
+    });
+    let asst1 = ConversationItem::assistant("running turn 1 tool", vec![call("c-t1")]);
+    let tool1 = ConversationItem::tool_result("c-t1", "turn 1 tool output");
+
+    let f2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 11,
+        message_id: "turn2-followup".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t2".into()),
+        status: None,
+        body: "turn 2 task".into(),
+        truncated: false,
+    });
+    let asst2 = ConversationItem::assistant("running turn 2 tool", vec![call("c-t2")]);
+    let tool2 = ConversationItem::tool_result("c-t2", "turn 2 tool output");
+
+    for with_fork_all in [false, true] {
+        let mut pre_compact_1 = vec![sys.clone(), env.clone(), meta.clone()];
+        if with_fork_all {
+            pre_compact_1.push(fork_boundary.clone());
+            pre_compact_1.push(ConversationItem::user("inherited parent prompt"));
+            pre_compact_1.push(ConversationItem::TurnAborted(TurnAbortedItem {
+                reason: "fork_boundary".into(),
+            }));
+        }
+        pre_compact_1.extend([f1.clone(), asst1.clone(), tool1.clone()]);
+
+        // Compact 1 (tail_token_budget = 0 so Turn 1's Assistant/ToolResult are dropped from live!)
+        let archive_1 = merge_rewind_history(&[], &pre_compact_1);
+        let assembled_1 = assemble_compacted_history_with(
+            &pre_compact_1,
+            "summary after turn 1",
+            CompactAssembleOptions {
+                tail_token_budget: 0,
+                extra_reminders: Vec::new(),
+            },
+        )
+        .unwrap();
+        let compacted_1 = overlay_live_envelope(assembled_1, &pre_compact_1);
+
+        // Child Turn 2 runs on top of compacted_1, then Compact 2 happens.
+        let mut pre_compact_2 = compacted_1;
+        pre_compact_2.extend([f2.clone(), asst2.clone(), tool2.clone()]);
+
+        let archive_2 = merge_rewind_history(&archive_1, &pre_compact_2);
+        let assembled_2 = assemble_compacted_history_with(
+            &pre_compact_2,
+            "summary after turn 2",
+            CompactAssembleOptions::default(),
+        )
+        .unwrap();
+        let compacted_2 = overlay_live_envelope(assembled_2, &pre_compact_2);
+        let compacted_2_no_tail = crate::drop_working_tail(compacted_2.clone());
+
+        let rewind_view = overlay_live_envelope(
+            merge_rewind_history(&archive_2, &compacted_2_no_tail),
+            &compacted_2_no_tail,
+        );
+
+        // Also check direct merge when live already compacted past archive_1's last message_id.
+        let direct_post_compact_2 =
+            overlay_live_envelope(merge_rewind_history(&archive_1, &compacted_2), &compacted_2);
+
+        for (label, history) in [
+            ("sequential", &rewind_view),
+            ("post_second_compact", &direct_post_compact_2),
+        ] {
+            let pos = |target: &ConversationItem| {
+                history
+                    .iter()
+                    .position(|item| item == target)
+                    .unwrap_or_else(|| {
+                        panic!("missing {target:?} in {label} (fork_all={with_fork_all}): {history:?}")
+                    })
+            };
+            let p_f1 = pos(&f1);
+            let p_a1 = pos(&asst1);
+            let p_t1 = pos(&tool1);
+            let p_f2 = pos(&f2);
+            let p_a2 = pos(&asst2);
+            let p_t2 = pos(&tool2);
+            assert!(
+                p_f1 < p_a1 && p_a1 < p_t1 && p_t1 < p_f2 && p_f2 < p_a2 && p_a2 < p_t2,
+                "out of order in {label} (fork_all={with_fork_all}): {history:?}"
+            );
+            assert!(
+                !history.iter().any(|item| matches!(
+                    item,
+                    ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+                )),
+                "continuation summary leaked into rewind_history ({label}, fork_all={with_fork_all}): {history:?}"
+            );
+            if with_fork_all {
+                assert_eq!(
+                    history.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+                    1,
+                    "expected 1 fork_context reminder ({label})"
+                );
+                assert_eq!(
+                    &history[0..4],
+                    &[
+                        sys.clone(),
+                        env.clone(),
+                        meta.clone(),
+                        fork_boundary.clone()
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    history.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+                    0
+                );
+                assert_eq!(&history[0..3], &[sys.clone(), env.clone(), meta.clone()]);
+            }
+        }
+    }
+}

@@ -316,9 +316,12 @@ fn build_agent_and_bridge_v2(
     agent_slot: Option<Arc<AgentControlSlot>>,
 ) -> BuiltTools {
     let effective_can_bg = wiring.can_background_bash && wiring.tool_scope.allows("bash");
-    let effective_scope = subagent_fork::tighten_scope_for_background_bash(
-        wiring.tool_scope.clone(),
-        effective_can_bg,
+    let effective_scope = subagent_fork::tighten_scope_for_max_resident(
+        subagent_fork::tighten_scope_for_background_bash(
+            wiring.tool_scope.clone(),
+            effective_can_bg,
+        ),
+        wiring.max_resident_subagents,
     );
     let mut bridge = ToolBridge::mvp()
         .with_can_background_bash(effective_can_bg)
@@ -340,16 +343,21 @@ fn build_agent_and_bridge_v2(
         .into_iter()
         .map(|spec| spec.name)
         .collect();
+    let can_spawn = registered_tools.contains("spawn_agent") && wiring.max_resident_subagents > 0;
     let fallback_route = wiring
         .active_route
         .as_ref()
         .or(wiring.startup_route.as_ref())
         .or_else(|| wiring.routes.first());
-    let available_models = match fallback_route {
-        Some(route) => subagent_fork::available_model_options(&wiring.routes, route),
-        None => Vec::new(),
+    let available_models = if can_spawn {
+        match fallback_route {
+            Some(route) => subagent_fork::available_model_options(&wiring.routes, route),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
-    let available_roles = if registered_tools.contains("spawn_agent") {
+    let available_roles = if can_spawn {
         wiring.role_catalog.roles().into_iter().cloned().collect()
     } else {
         Vec::new()
@@ -1247,7 +1255,8 @@ mod tests {
         assert!(!sys.contains("block_until_ms"));
         assert!(!sys.contains("# Multi-Agent Coordination (V2)"));
         assert!(!sys.contains("spawn_agent"));
-        assert!(sys.contains("- Available roles: (none)"));
+        assert!(!sys.contains("- Available roles:"));
+        assert!(!sys.contains("- Available models:"));
         assert!(!sys.contains("`worker`:"));
 
         // Also exercise AgentHost::new_session_with_max_turns with subagents_enabled = false.
@@ -1284,5 +1293,51 @@ mod tests {
         assert!(snap_tools.is_empty());
         assert!(!handle.snapshot_for_fork().await.unwrap().child_config.can_background_bash);
         handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn max_resident_zero_root_excludes_spawn_agent_and_preserves_remaining_coordination_tools() {
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "caller-scope",
+            "grok-4",
+        ))
+        .with_max_resident_subagents(0);
+        let slot = AgentControlSlot::new();
+        let built = build_agent_and_bridge_v2(
+            std::env::temp_dir(),
+            AgentDefinition::builtin(),
+            &wiring,
+            Some(slot),
+        );
+        let registered: BTreeSet<String> = built
+            .bridge
+            .tool_definitions()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
+        assert!(
+            !registered.contains("spawn_agent"),
+            "max_resident_subagents=0 must not register spawn_agent: {registered:?}"
+        );
+        for kept in [
+            "send_agent_message",
+            "wait_agent",
+            "interrupt_agent",
+            "list_agents",
+        ] {
+            assert!(
+                registered.contains(kept),
+                "max_resident_subagents=0 must keep {kept} for resumed tree inspection"
+            );
+        }
+        let sys = &built.agent.system_prompt;
+        assert!(!sys.contains("spawn_agent"), "{sys}");
+        assert!(!sys.contains("at most 0 subagents"), "{sys}");
+        assert!(!sys.contains("- Available roles:"), "{sys}");
+        assert!(!sys.contains("- Available models:"), "{sys}");
+        assert!(sys.contains("# Multi-Agent Coordination (V2)"), "{sys}");
+        assert!(sys.contains("`send_agent_message`:"), "{sys}");
+        assert!(sys.contains("`list_agents`:"), "{sys}");
     }
 }

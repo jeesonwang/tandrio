@@ -176,6 +176,16 @@ fn is_bare_non_path_id(raw: &str) -> bool {
     if !raw.starts_with('{') && !raw.starts_with("urn:") && uuid::Uuid::try_parse(raw).is_ok() {
         return true;
     }
+    if let Some(rest) = raw.strip_prefix("agent-") {
+        if !rest.is_empty()
+            && !rest.starts_with('-')
+            && !rest.ends_with('-')
+            && !rest.contains("--")
+            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return true;
+        }
+    }
     raw.contains('-')
         && !raw.starts_with('-')
         && !raw.ends_with('-')

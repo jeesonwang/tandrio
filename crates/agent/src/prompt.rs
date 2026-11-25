@@ -318,9 +318,18 @@ pub fn render_system_prompt(cwd: &Path, definition: &AgentDefinition, _now: Naiv
     parts.join("\n\n")
 }
 
-const MULTIAGENT_V2_TEMPLATE: &str = include_str!("../templates/multiagent-v2.md");
+fn effective_registered_tools(caps: &AgentCapabilities) -> BTreeSet<String> {
+    caps.registered_tools
+        .iter()
+        .filter(|t| t.as_str() != "spawn_agent" || caps.max_resident_subagents > 0)
+        .cloned()
+        .collect()
+}
 
-fn render_capabilities_section(caps: &AgentCapabilities) -> String {
+fn render_capabilities_section(
+    caps: &AgentCapabilities,
+    registered_tools: &BTreeSet<String>,
+) -> String {
     let mut lines = vec![
         "## Agent Capabilities".to_string(),
         String::new(),
@@ -331,18 +340,17 @@ fn render_capabilities_section(caps: &AgentCapabilities) -> String {
     if !instructions.is_empty() {
         lines.push(format!("- Role instructions: {instructions}"));
     }
-    if caps.registered_tools.is_empty() {
+    if registered_tools.is_empty() {
         lines.push("- Registered tools: (none)".to_string());
     } else {
-        let tools_list = caps
-            .registered_tools
+        let tools_list = registered_tools
             .iter()
             .map(|t| format!("`{t}`"))
             .collect::<Vec<_>>()
             .join(", ");
         lines.push(format!("- Registered tools: {tools_list}"));
     }
-    if caps.registered_tools.contains("bash") {
+    if registered_tools.contains("bash") {
         let bash_mode = if caps.can_background_bash {
             "foreground and background execution enabled"
         } else {
@@ -350,69 +358,153 @@ fn render_capabilities_section(caps: &AgentCapabilities) -> String {
         };
         lines.push(format!("- Shell execution: {bash_mode}"));
     }
-    if caps.available_roles.is_empty() {
-        lines.push("- Available roles: (none)".to_string());
-    } else {
-        lines.push("- Available roles:".to_string());
-        for role in &caps.available_roles {
-            let mut line = format!("  - `{}`: {}", role.name, role.description);
-            match (role.default_model.as_deref(), role.default_reasoning_effort) {
-                (Some(model), Some(effort)) => {
-                    line.push_str(&format!(
-                        " (default model: `{model}`, reasoning: `{}`)",
-                        effort.as_str()
-                    ));
+    if registered_tools.contains("spawn_agent") && caps.max_resident_subagents > 0 {
+        if caps.available_roles.is_empty() {
+            lines.push("- Available roles: (none)".to_string());
+        } else {
+            lines.push("- Available roles:".to_string());
+            for role in &caps.available_roles {
+                let mut line = format!("  - `{}`: {}", role.name, role.description);
+                match (role.default_model.as_deref(), role.default_reasoning_effort) {
+                    (Some(model), Some(effort)) => {
+                        line.push_str(&format!(
+                            " (default model: `{model}`, reasoning: `{}`)",
+                            effort.as_str()
+                        ));
+                    }
+                    (Some(model), None) => {
+                        line.push_str(&format!(" (default model: `{model}`)"));
+                    }
+                    (None, Some(effort)) => {
+                        line.push_str(&format!(" (default reasoning: `{}`)", effort.as_str()));
+                    }
+                    (None, None) => {}
                 }
-                (Some(model), None) => {
-                    line.push_str(&format!(" (default model: `{model}`)"));
-                }
-                (None, Some(effort)) => {
-                    line.push_str(&format!(" (default reasoning: `{}`)", effort.as_str()));
-                }
-                (None, None) => {}
+                lines.push(line);
             }
-            lines.push(line);
         }
-    }
-    if caps.available_models.is_empty() {
-        lines.push("- Available models: (none)".to_string());
-    } else {
-        lines.push("- Available models:".to_string());
-        for model in &caps.available_models {
-            let efforts = if model.reasoning_efforts.is_empty() {
-                "none".to_string()
-            } else {
-                model
-                    .reasoning_efforts
-                    .iter()
-                    .map(|e| e.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            lines.push(format!(
-                "  - `{}` (reasoning efforts: {efforts})",
-                model.token
-            ));
+        if caps.available_models.is_empty() {
+            lines.push("- Available models: (none)".to_string());
+        } else {
+            lines.push("- Available models:".to_string());
+            for model in &caps.available_models {
+                let efforts = if model.reasoning_efforts.is_empty() {
+                    "none".to_string()
+                } else {
+                    model
+                        .reasoning_efforts
+                        .iter()
+                        .map(|e| e.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                lines.push(format!(
+                    "  - `{}` (reasoning efforts: {efforts})",
+                    model.token
+                ));
+            }
         }
     }
     lines.join("\n")
 }
 
-fn render_multiagent_v2_section(caps: &AgentCapabilities) -> String {
-    MULTIAGENT_V2_TEMPLATE
-        .replace("{{SELF_PATH}}", &caps.self_path)
-        .replace(
-            "{{MAX_RESIDENT_SUBAGENTS}}",
-            &caps.max_resident_subagents.to_string(),
+fn render_multiagent_v2_section(
+    caps: &AgentCapabilities,
+    registered_tools: &BTreeSet<String>,
+) -> Option<String> {
+    let has_spawn = registered_tools.contains("spawn_agent") && caps.max_resident_subagents > 0;
+    let has_send = registered_tools.contains("send_agent_message");
+    let has_wait = registered_tools.contains("wait_agent");
+    let has_interrupt = registered_tools.contains("interrupt_agent");
+    let has_list = registered_tools.contains("list_agents");
+    if !(has_spawn || has_send || has_wait || has_interrupt || has_list) {
+        return None;
+    }
+
+    let intro = if has_spawn {
+        format!(
+            "Your canonical path in this agent tree is `{}`. You can delegate work to child agents and communicate across the tree.",
+            caps.self_path
         )
-        .replace("{{WAIT_MIN_MS}}", &caps.wait_bounds.min_ms.to_string())
-        .replace(
-            "{{WAIT_DEFAULT_MS}}",
-            &caps.wait_bounds.default_ms.to_string(),
+    } else {
+        format!(
+            "Your canonical path in this agent tree is `{}`. You can coordinate with other agents across the tree.",
+            caps.self_path
         )
-        .replace("{{WAIT_MAX_MS}}", &caps.wait_bounds.max_ms.to_string())
-        .trim()
-        .to_string()
+    };
+
+    let mut limits = vec![
+        "- Canonical paths start at `/root` (for example `/root/build`, `/root/build/tests`)."
+            .to_string(),
+        format!(
+            "- Relative `task_name` targets resolve under your path (`{}`); canonical `/root/...` paths target any agent in the tree.",
+            caps.self_path
+        ),
+    ];
+    if caps.max_resident_subagents > 0 {
+        limits.push(format!(
+            "- There is no artificial nesting depth limit beyond the resident slot capacity: at most {} subagents may remain resident at once (including reservations in flight).",
+            caps.max_resident_subagents
+        ));
+    }
+
+    let mut tool_bullets = Vec::new();
+    if has_spawn {
+        tool_bullets.push(
+            "- `spawn_agent`: starts a child under the caller with a unique `[a-z0-9_]+` `task_name` (never `root`) and returns once the path and initial task are accepted. `fork_turns` defaults to `'all'` (inherit parent context prefix up to this call) or can be `'none'` (fresh context)."
+                .to_string(),
+        );
+    }
+    if has_send {
+        tool_bullets.push(
+            "- `send_agent_message`: sends a message to any target path with an explicit required `mode` (no default):\n  \
+               - `steer`: inject into the recipient's active turn at the next safe point, or start a new turn if idle.\n  \
+               - `queue`: run in a later turn after the current turn finishes, or start a new turn if idle.\n  \
+               - `note`: deliver into the recipient's inbox without waking an idle recipient.\n  \
+               - Target `/root` accepts only `note` (`steer` and `queue` are rejected for `/root`)."
+                .to_string(),
+        );
+    }
+    if has_wait {
+        tool_bullets.push(format!(
+            "- `wait_agent`: waits for incoming agent messages, subagent turn completions, or new user input (no target list). `timeout_ms` bounds: minimum {} ms (smaller non-negative values clamp up), default {} ms, maximum {} ms. Returns an activity summary and `timed_out` without consuming message bodies.",
+            caps.wait_bounds.min_ms,
+            caps.wait_bounds.default_ms,
+            caps.wait_bounds.max_ms,
+        ));
+    }
+    if has_interrupt {
+        tool_bullets.push(
+            "- `interrupt_agent`: cancels the active turn of another non-root agent without unloading it and preserves its background shell tasks."
+                .to_string(),
+        );
+    }
+    if has_list {
+        tool_bullets.push(
+            "- `list_agents`: lists resident agent paths and statuses, optionally filtered by `path_prefix`."
+                .to_string(),
+        );
+    }
+
+    let shell_isolation = if has_wait {
+        "- Per-session shell isolation: each agent session has its own shell working state and background task namespace. `wait_agent` monitors only agent and user activity, not background shell tasks."
+    } else {
+        "- Per-session shell isolation: each agent session has its own shell working state and background task namespace."
+    };
+
+    Some(format!(
+        "# Multi-Agent Coordination (V2)\n\n\
+         {intro}\n\n\
+         ## Addressing and Tree Limits\n\n\
+         {}\n\n\
+         ## Coordination Tools\n\n\
+         {}\n\n\
+         ## Shared Workspace and Shell Isolation\n\n\
+         - Shared workspace: all agents in this tree operate in the same project directory. Assign explicit, non-overlapping file ownership when running concurrent agents so edits and builds do not conflict.\n\
+         {shell_isolation}",
+        limits.join("\n"),
+        tool_bullets.join("\n"),
+    ))
 }
 
 pub fn render_v2_system_prompt(
@@ -425,19 +517,20 @@ pub fn render_v2_system_prompt(
         return render_system_prompt(cwd, definition, now);
     };
 
+    let registered_tools = effective_registered_tools(caps);
     let mut parts = Vec::new();
     if definition.prompt_mode == PromptMode::Extend {
         parts.push(render_builtin_prompt(
-            &caps.registered_tools,
+            &registered_tools,
             caps.can_background_bash,
         ));
     }
     if definition.agents_md {
         parts.push(render_agents_md_section(cwd));
     }
-    parts.push(render_capabilities_section(caps));
-    if caps.registered_tools.contains("spawn_agent") {
-        parts.push(render_multiagent_v2_section(caps));
+    parts.push(render_capabilities_section(caps, &registered_tools));
+    if let Some(coord_section) = render_multiagent_v2_section(caps, &registered_tools) {
+        parts.push(coord_section);
     }
     parts.join("\n\n")
 }
