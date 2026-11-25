@@ -2514,7 +2514,10 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     ctrl.spawn_agent("stay_b", "ask".into(), None, ForkTurns::None, None, None, None, "sb", &cancel).await.unwrap();
     sb_entered.notified().await;
 
-    let int_res = ctrl.interrupt_agent("/root/cancel_a", None, "int-ca").await.unwrap();
+    let int_res = ctrl
+        .interrupt_agent("/root/cancel_a", None, "int-ca", &cancel)
+        .await
+        .unwrap();
     assert_eq!(int_res.previous_status, AgentStatus::Running);
     wait_for_status(ctrl.as_ref(), "/root/cancel_a", AgentStatus::Interrupted).await;
     assert_eq!(snap_by_path(ctrl.as_ref(), "/root/stay_b").await.status, AgentStatus::Running);
@@ -3904,7 +3907,10 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
         .unwrap();
     wait_until("foreground bash started", || fg_started.exists()).await;
 
-    let int_snap = c1.interrupt_agent("/root/int_w", None, "int-iw").await.unwrap();
+    let int_snap = c1
+        .interrupt_agent("/root/int_w", None, "int-iw", &cancel)
+        .await
+        .unwrap();
     assert_eq!(int_snap.previous_status, AgentStatus::Running);
     let iw_done = wait_for_status(c1.as_ref(), "/root/int_w", AgentStatus::Interrupted).await;
     let iw_tasks = f1.observed(&iw_done.session_id).tasks.clone().unwrap();

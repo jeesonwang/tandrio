@@ -375,6 +375,7 @@ pub trait AgentControl: Send + Sync {
         target: &str,
         caller_turn_id: Option<&str>,
         caller_call_id: &str,
+        cancel: &CancellationToken,
     ) -> Result<AgentInterruptResult, SubagentError>;
 
     async fn list_agents(&self, path_prefix: Option<&str>)
@@ -694,7 +695,7 @@ impl Tool for InterruptAgentTool {
         };
         match self
             .control
-            .interrupt_agent(&args.target, ctx.turn_id.as_deref(), call_id)
+            .interrupt_agent(&args.target, ctx.turn_id.as_deref(), call_id, &ctx.cancel)
             .await
         {
             Ok(result) => success_json(&result, "interrupt_agent"),

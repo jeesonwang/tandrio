@@ -750,7 +750,13 @@ async fn subagent_followup_interrupt_keeps_running_when_input_remains() {
         .await
         .expect("queue");
     let interrupted = manager
-        .interrupt_agent(&root_id, "/root/interrupt_me", Some("turn-1"), "int-1")
+        .interrupt_agent(
+            &root_id,
+            "/root/interrupt_me",
+            Some("turn-1"),
+            "int-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("interrupt");
     assert_eq!(interrupted.previous_status, AgentStatus::Running);
@@ -806,7 +812,13 @@ async fn subagent_followup_interrupt_idle_interrupted_is_idempotent() {
         .await
         .expect("running");
     let first = manager
-        .interrupt_agent(&root_id, "/root/alone", Some("turn-1"), "int-first")
+        .interrupt_agent(
+            &root_id,
+            "/root/alone",
+            Some("turn-1"),
+            "int-first",
+            &CancellationToken::new(),
+        )
         .await
         .expect("interrupt");
     assert_eq!(first.previous_status, AgentStatus::Running);
@@ -814,7 +826,13 @@ async fn subagent_followup_interrupt_idle_interrupted_is_idempotent() {
     assert!(snap.resident && snap.resumable);
     let second = timeout(
         Duration::from_secs(1),
-        manager.interrupt_agent(&root_id, "/root/alone", Some("turn-1"), "int-second"),
+        manager.interrupt_agent(
+            &root_id,
+            "/root/alone",
+            Some("turn-1"),
+            "int-second",
+            &CancellationToken::new(),
+        ),
     )
     .await
     .expect("second interrupt")

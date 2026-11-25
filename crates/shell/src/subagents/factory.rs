@@ -1286,6 +1286,7 @@ mod tests {
             _target: &str,
             _caller_turn_id: Option<&str>,
             _caller_call_id: &str,
+            _cancel: &tokio_util::sync::CancellationToken,
         ) -> Result<tools::AgentInterruptResult, SubagentError> {
             Err(SubagentError::Runtime("dummy".into()))
         }

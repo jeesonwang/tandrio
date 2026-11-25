@@ -137,9 +137,16 @@ impl AgentControl for AgentControlView {
         target: &str,
         caller_turn_id: Option<&str>,
         caller_call_id: &str,
+        cancel: &CancellationToken,
     ) -> Result<AgentInterruptResult, SubagentError> {
         self.manager
-            .interrupt_agent(&self.caller_session_id, target, caller_turn_id, caller_call_id)
+            .interrupt_agent(
+                &self.caller_session_id,
+                target,
+                caller_turn_id,
+                caller_call_id,
+                cancel,
+            )
             .await
     }
 

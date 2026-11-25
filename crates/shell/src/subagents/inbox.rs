@@ -81,6 +81,17 @@ impl NodeInbox {
             .collect()
     }
 
+    /// Returns leading non-`Followup` envelopes (`Message` and `TurnResult`) in acceptance
+    /// sequence order for an idle non-wake flush (`wake_if_idle: false`), never consuming
+    /// uncommitted or held `Followup`s and preserving strict `seq` order on `.jsonl`.
+    pub fn pending_for_idle_non_wake_drain(&self) -> Vec<AgentEnvelope> {
+        self.pending
+            .iter()
+            .take_while(|env| env.draft.kind != AgentMessageKind::Followup)
+            .cloned()
+            .collect()
+    }
+
     /// Removes envelopes whose acceptance sequences were durably persisted to `ChatActor`,
     /// preserving exact acceptance order of any held envelopes (e.g. `Queue` items).
     pub fn commit_delivered(&mut self, delivered_seqs: &[u64]) {
@@ -203,6 +214,7 @@ impl NodeActivityLog {
             .collect();
         if let Some(last) = claimed.last() {
             self.cursor = last.activity_seq;
+            self.events.retain(|ev| ev.activity_seq > self.cursor);
             self.prune_seen_message_ids();
         }
         claimed
@@ -262,6 +274,7 @@ impl NodeActivityLog {
                 break;
             }
         }
+        self.events.retain(|ev| ev.activity_seq > self.cursor);
         self.prune_seen_message_ids();
     }
 
@@ -609,5 +622,38 @@ mod tests {
         assert!(!log.has_unobserved());
         assert!(log.claim_new().is_empty());
         assert!(log.seen_message_ids.is_empty());
+    }
+
+    #[test]
+    fn activity_log_prunes_observed_prefix_on_cursor_advance() {
+        let mut log = NodeActivityLog::default();
+        log.push(
+            Some(1),
+            Some("m1".to_string()),
+            "/root/a",
+            AgentMessageKind::Message,
+            None,
+            "m1",
+        );
+        log.push(
+            Some(2),
+            Some("m2".to_string()),
+            "/root/b",
+            AgentMessageKind::TurnResult,
+            Some("t1".to_string()),
+            "m2",
+        );
+        log.mark_delivered_seen_for_messages(&["m1".to_string()]);
+        assert_eq!(
+            log.events.len(),
+            1,
+            "mark_delivered_seen_for_messages must prune events <= cursor"
+        );
+        let claimed = log.claim_new();
+        assert_eq!(claimed.len(), 1);
+        assert!(
+            log.events.is_empty(),
+            "claim_new must prune all observed events <= cursor"
+        );
     }
 }

@@ -69,9 +69,11 @@ pub struct TreeNode {
     pub created_at: String,
     pub updated_at: String,
     pub last_used_seq: u64,
+    pub persist_seq: u64,
     pub inbox: NodeInbox,
     pub activity_log: NodeActivityLog,
     pub in_flight_delivery_count: usize,
+    pub in_flight_message_ids: HashSet<String>,
     pub sampled_before_push: HashSet<String>,
     pub reload_lock: Arc<tokio::sync::Mutex<()>>,
     pub undelivered_result_reason: Option<String>,
@@ -104,9 +106,11 @@ impl TreeNode {
             created_at: String::new(),
             updated_at: String::new(),
             last_used_seq: 0,
+            persist_seq: 0,
             inbox: NodeInbox::new(),
             activity_log: NodeActivityLog::new(),
             in_flight_delivery_count: 0,
+            in_flight_message_ids: HashSet::new(),
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
@@ -148,9 +152,11 @@ impl TreeNode {
             created_at: String::new(),
             updated_at: String::new(),
             last_used_seq: 0,
+            persist_seq: 0,
             inbox: NodeInbox::new(),
             activity_log: NodeActivityLog::new(),
             in_flight_delivery_count: 0,
+            in_flight_message_ids: HashSet::new(),
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
@@ -182,9 +188,11 @@ impl TreeNode {
             created_at: record.created_at.clone(),
             updated_at: record.updated_at.clone(),
             last_used_seq: record.last_used_seq,
+            persist_seq: record.persist_seq,
             inbox: NodeInbox::new(),
             activity_log: NodeActivityLog::new(),
             in_flight_delivery_count: 0,
+            in_flight_message_ids: HashSet::new(),
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
@@ -1257,11 +1265,10 @@ impl TreeState {
                     .ok_or(SubagentError::NotFound)?;
                 let caller_path = AgentPath::parse_absolute(&caller_node.canonical_path)
                     .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
-                Some(
-                    caller_path
-                        .resolve(raw)
-                        .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?,
-                )
+                Some(caller_path.resolve(raw).map_err(|err| match err {
+                    PathError::NonPathId => SubagentError::NotFound,
+                    PathError::InvalidPath(msg) => SubagentError::InvalidArguments(msg),
+                })?)
             }
             None => None,
         };
@@ -1630,11 +1637,118 @@ impl TreeState {
         None
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn claim_stranded_followup_wakes(
+        &mut self,
+    ) -> Vec<(
+        String,
+        u64,
+        AgentStatus,
+        Option<String>,
+        OwnedRwLockReadGuard<()>,
+        NextAgentTurn,
+    )> {
+        if self.admission_mode != AdmissionMode::Open {
+            return Vec::new();
+        }
+        let mut candidate_sids: Vec<String> = self
+            .runtimes_by_session
+            .iter()
+            .filter(|(sid, rt)| {
+                sid.as_str() != self.root_session_id
+                    && !rt.stopping
+                    && rt.active_turn_id.is_none()
+                    && self.nodes_by_session.get(*sid).is_some_and(|node| {
+                        !node.is_root()
+                            && node.status != AgentStatus::Shutdown
+                            && node.status != AgentStatus::Running
+                            && node.inbox.first_pending_followup().is_some()
+                    })
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        candidate_sids.sort();
+
+        let mut wakes = Vec::new();
+        for sid in candidate_sids {
+            let (runtime_gen, pin) = {
+                let Some(rt) = self.runtimes_by_session.get(&sid) else {
+                    continue;
+                };
+                if rt.stopping || rt.active_turn_id.is_some() {
+                    continue;
+                }
+                let Some(pin) = rt.try_pin_residency() else {
+                    continue;
+                };
+                (rt.runtime_gen, pin)
+            };
+            let Some((prev_status, prev_task_line, origin_msg_id, initiator_sid, next_task_line)) =
+                self.nodes_by_session.get(&sid).and_then(|node| {
+                    if node.is_root() || node.status == AgentStatus::Shutdown {
+                        return None;
+                    }
+                    let env = node.inbox.first_pending_followup()?;
+                    Some((
+                        node.status,
+                        node.task_line.clone(),
+                        env.draft.message_id.clone(),
+                        env.draft.sender_session_id.clone(),
+                        task_line_from(&env.draft.body),
+                    ))
+                })
+            else {
+                continue;
+            };
+            let Ok(permit) = self.acquire_execution_permit() else {
+                break;
+            };
+            let permit = Arc::new(permit);
+            let next_turn_id = uuid::Uuid::now_v7().to_string();
+            if self
+                .record_turn_started(
+                    &sid,
+                    runtime_gen,
+                    &next_turn_id,
+                    Some(initiator_sid),
+                    Some(permit.as_ref()),
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(node) = self.nodes_by_session.get_mut(&sid) {
+                if !node.is_root() {
+                    node.task_line = next_task_line;
+                }
+            }
+            self.touch_lru(&sid);
+            wakes.push((
+                sid,
+                runtime_gen,
+                prev_status,
+                prev_task_line,
+                pin,
+                NextAgentTurn {
+                    turn_id: next_turn_id,
+                    origin_message_id: Some(origin_msg_id),
+                    execution_permit: Some(permit),
+                },
+            ));
+        }
+        wakes
+    }
+
     pub fn unload_runtime(&mut self, session_id: &str) -> Option<ResidentRuntime> {
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
             node.sampled_before_push.clear();
         }
         self.runtimes_by_session.remove(session_id)
+    }
+
+    pub fn has_admitted_turn(&self, session_id: &str, turn_id: &str) -> bool {
+        self.admitted_turns
+            .contains_key(&(session_id.to_string(), turn_id.to_string()))
     }
 
     pub fn begin_op(
@@ -2529,5 +2643,19 @@ mod tests {
             Some(next.turn_id.as_str())
         );
         assert_eq!(tree.active_turn_count(), 1);
+    }
+
+    #[test]
+    fn list_resident_agents_maps_non_path_id_to_not_found() {
+        let tree = TreeState::new("root-1", 2);
+        let err = tree
+            .list_resident_agents("root-1", Some("01960f80-0000-7000-8000-000000000001"))
+            .expect_err("non-path UUID must fail");
+        assert_eq!(err, SubagentError::NotFound);
+
+        let bad_path = tree
+            .list_resident_agents("root-1", Some("/other/foo"))
+            .expect_err("non-/root absolute path must fail");
+        assert!(matches!(bad_path, SubagentError::InvalidArguments(_)));
     }
 }

@@ -46,7 +46,7 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
     if let Some(hooks) = &hooks {
         (hooks.close)();
     }
-    let mut reopen = ReopenAdmission {
+    let _reopen = ReopenAdmission {
         restore: hooks
             .as_ref()
             .map(|hooks| std::sync::Arc::clone(&hooks.restore)),
@@ -63,7 +63,6 @@ pub(crate) async fn run_rewind(ctx: &TurnCtx, target: Option<u64>) -> RewindRepo
     }
     if let Some(hooks) = &hooks {
         if let Err(error) = (hooks.cancel_uncommitted)().await {
-            reopen.restore.take();
             return RewindReport::error(error);
         }
     }

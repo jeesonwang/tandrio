@@ -326,7 +326,11 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             target: &str,
             caller_turn_id: Option<&str>,
             caller_call_id: &str,
+            cancel: &CancellationToken,
         ) -> Result<AgentInterruptResult, SubagentError> {
+            if cancel.is_cancelled() {
+                return Err(SubagentError::Cancelled);
+            }
             self.calls.lock().unwrap().push(V2Call::Interrupt {
                 target: target.to_string(),
                 caller_turn_id: caller_turn_id.map(str::to_string),
@@ -589,7 +593,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
     }
     assert_eq!(fake.calls().len(), list_calls_before);
 
-    // interrupt_agent exact shape.
+    // interrupt_agent exact shape & cancellation token propagation.
     let int_res = parse_success(
         &bridge
             .call(
@@ -601,6 +605,21 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             .await,
     );
     assert_eq!(int_res, json!({"previous_status": "running"}));
+
+    let cancelled_ctx = ctx();
+    cancelled_ctx.cancel.cancel();
+    let cancelled_int = bridge
+        .call(
+            cancelled_ctx,
+            "interrupt_agent",
+            json!({"target": "/root/build"}),
+            "c-int-cancelled",
+        )
+        .await;
+    assert!(
+        !cancelled_int.ok && cancelled_int.prompt_text.to_lowercase().contains("cancel"),
+        "interrupt_agent must propagate ctx.cancel to AgentControl: {cancelled_int:?}"
+    );
 
     // wait_agent clamps < min_ms (500 -> 10_000) and rejects out of bounds.
     let wait_res = parse_success(

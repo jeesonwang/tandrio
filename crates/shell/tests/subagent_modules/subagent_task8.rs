@@ -331,7 +331,7 @@ async fn subagent_e2e_spawn_send_wait_unload() {
     let resident_before = resident_count(&control).await;
     let interrupted = timeout(
         Duration::from_secs(15),
-        control.interrupt_agent(&beta, None, "int-beta"),
+        control.interrupt_agent(&beta, None, "int-beta", &CancellationToken::new()),
     )
     .await
     .expect("interrupt hung")

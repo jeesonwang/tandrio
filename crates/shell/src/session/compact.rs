@@ -591,6 +591,29 @@ async fn compact_full_replace(
         }),
     };
     let committed = ctx.chat.commit_compact(snapshot, fitted, budget).await?;
+    if let Some(drainer) = &ctx.inbox_drainer {
+        let surviving_ids: std::collections::HashSet<&str> = committed
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(msg) => Some(msg.message_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let compacted_agent_message_ids: Vec<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::AgentMessage(msg)
+                    if !surviving_ids.contains(msg.message_id.as_str()) =>
+                {
+                    Some(msg.message_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !compacted_agent_message_ids.is_empty() {
+            drainer.on_messages_compacted(&compacted_agent_message_ids);
+        }
+    }
     let request_tokens = estimate_candidate_request_tokens(
         &committed,
         tools,

@@ -347,6 +347,12 @@ mod v2 {
             }
         }
 
+        fn on_messages_compacted(&self, message_ids: &[String]) {
+            if let Some(drainer) = self.bound() {
+                drainer.on_messages_compacted(message_ids);
+            }
+        }
+
         fn on_turn_finished_and_claim_next(
             &self,
             finished_turn_id: &str,
@@ -1547,7 +1553,7 @@ mod v2 {
             &self,
             for_running_turn: bool,
             close_if_empty: bool,
-            _turn_id: &str,
+            turn_id: &str,
         ) -> Result<usize, String> {
             let Some(shared) = self.shared.upgrade() else {
                 return Err("agent tree manager closed".into());
@@ -1588,7 +1594,11 @@ mod v2 {
                 let Some(node) = state.nodes_by_session.get(&session_id) else {
                     return Err("agent node not found".into());
                 };
-                let pending = node.inbox.pending_for_drain(for_running_turn, close_if_empty);
+                let pending = if !for_running_turn && turn_id.is_empty() {
+                    node.inbox.pending_for_idle_non_wake_drain()
+                } else {
+                    node.inbox.pending_for_drain(for_running_turn, close_if_empty)
+                };
                 if pending.is_empty() {
                     return Ok(0);
                 }
@@ -1638,11 +1648,27 @@ mod v2 {
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
                 if node.in_flight_delivery_count > 0 {
                     for id in message_ids {
-                        if !node.activity_log.has_message_id(id) {
+                        if node.in_flight_message_ids.contains(id) {
                             node.sampled_before_push.insert(id.clone());
                         }
                     }
                 }
+                node.activity_log.mark_delivered_seen_for_messages(message_ids);
+            }
+        }
+
+        fn on_messages_compacted(&self, message_ids: &[String]) {
+            if message_ids.is_empty() {
+                return;
+            }
+            let Some(shared) = self.shared.upgrade() else {
+                return;
+            };
+            let Some(session_id) = self.resolve_session_id() else {
+                return;
+            };
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
                 node.activity_log.mark_delivered_seen_for_messages(message_ids);
             }
         }
@@ -2291,6 +2317,45 @@ mod v2 {
         }
 
         #[cfg(test)]
+        pub fn child_event_done_for_test(&self, session_id: &str) -> Option<Arc<Notify>> {
+            self.shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_id)
+                .map(|live| Arc::clone(&live.event_done))
+        }
+
+        #[cfg(test)]
+        pub fn simulate_sampling_submitted_for_test(
+            &self,
+            session_id: &str,
+            message_ids: &[String],
+        ) {
+            let runtime_gen = self.runtime_gen_for_test(session_id).unwrap_or(0);
+            let drainer = NodeInboxDrainer {
+                shared: Arc::downgrade(&self.shared),
+                session_id: Some(session_id.to_string()),
+                staged_slot: None,
+                runtime_gen,
+            };
+            drainer.on_sampling_submitted(message_ids);
+        }
+
+        #[cfg(test)]
+        pub fn set_active_turn_id_for_test(&self, session_id: &str, turn_id: Option<String>) {
+            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(rt) = state.runtimes_by_session.get_mut(session_id) {
+                rt.active_turn_id = turn_id.clone();
+            }
+            if let Some(node) = state.nodes_by_session.get_mut(session_id) {
+                if turn_id.is_some() {
+                    node.status = AgentStatus::Running;
+                }
+            }
+        }
+
+        #[cfg(test)]
         pub fn has_live_handle_for_test(&self, session_id: &str) -> bool {
             self.shared
                 .live_handles
@@ -2816,7 +2881,7 @@ mod v2 {
                 Some(turn_id.clone()),
                 "initial task",
             );
-            let pending_record = match node_to_record_v2(&node, false) {
+            let pending_record = match node_to_record_v2(&mut node, false) {
                 Ok(rec) => rec,
                 Err(err) => {
                     pending.owned_handle = Some(child_handle);
@@ -3029,7 +3094,7 @@ mod v2 {
                 task_name: canonical_path,
             };
 
-            let commit_outcome: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), (SubagentError, bool)> = {
+            let commit_outcome: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), SubagentError> = {
                 let mut pending_init = self
                     .shared
                     .pending_initial_turns
@@ -3047,9 +3112,40 @@ mod v2 {
                         .get(caller_session_id)
                         .is_some_and(|n| n.status == AgentStatus::Shutdown);
                 if caller_shutting_down {
-                    Err((SubagentError::ShuttingDown, true))
+                    Err(SubagentError::ShuttingDown)
                 } else {
-                    let rec_res: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), SubagentError> = (|| {
+                    (|| {
+                        let expected_path = pending
+                            .path_guard
+                            .as_ref()
+                            .ok_or_else(|| {
+                                SubagentError::Runtime("missing path reservation guard".into())
+                            })?
+                            .canonical_path()
+                            .to_string();
+                        if !state.nodes_by_session.contains_key(child_session_id) {
+                            return Err(SubagentError::NotFound);
+                        }
+                        if !matches!(
+                            state.path_to_session.get(&expected_path),
+                            Some(PathEntry::ReservedPlaceholder)
+                        ) {
+                            return Err(SubagentError::Runtime(format!(
+                                "missing reserved placeholder for '{expected_path}'"
+                            )));
+                        }
+                        if state.runtimes_by_session.contains_key(child_session_id) {
+                            return Err(SubagentError::Runtime(format!(
+                                "session '{child_session_id}' already has a resident runtime"
+                            )));
+                        }
+                        if state.has_admitted_turn(child_session_id, turn_id) {
+                            return Err(SubagentError::Runtime(format!(
+                                "duplicate turn_id '{turn_id}' for session '{child_session_id}'"
+                            )));
+                        }
+
+                        // Pre-validation passed: commit guards cannot fail or drop uncommitted in-lock.
                         let mut path_guard = pending.path_guard.take().expect("path guard");
                         let slot_guard = pending.slot_guard.take().expect("slot guard");
 
@@ -3058,15 +3154,21 @@ mod v2 {
                             node.resumable = true;
                             node.updated_at = utc_now();
                         }
-                        path_guard.commit_in_lock(&mut state, child_session_id.to_string())?;
-                        slot_guard.commit(&mut state, child_session_id.to_string(), runtime)?;
-                        state.record_turn_started(
-                            child_session_id,
-                            runtime_gen,
-                            turn_id,
-                            Some(caller_session_id.to_string()),
-                            Some(exec_permit.as_ref()),
-                        )?;
+                        path_guard
+                            .commit_in_lock(&mut state, child_session_id.to_string())
+                            .expect("pre-validated path placeholder");
+                        slot_guard
+                            .commit(&mut state, child_session_id.to_string(), runtime)
+                            .expect("pre-validated residency slot");
+                        state
+                            .record_turn_started(
+                                child_session_id,
+                                runtime_gen,
+                                turn_id,
+                                Some(caller_session_id.to_string()),
+                                Some(exec_permit.as_ref()),
+                            )
+                            .expect("pre-validated turn start");
                         let mut early_dispatch = None;
                         if let Some((outcome, allow_chain)) = early {
                             let _ = state.finish_turn_and_claim_next(
@@ -3091,29 +3193,16 @@ mod v2 {
 
                         let rec = state
                             .nodes_by_session
-                            .get(child_session_id)
+                            .get_mut(child_session_id)
                             .and_then(|node| node_to_record_v2(node, true).ok());
                         Ok((rec, early_dispatch))
-                    })();
-                    match rec_res {
-                        Ok(v) => Ok(v),
-                        Err(err) => {
-                            if let Some(mut op_guard) = pending.op_guard.take() {
-                                op_guard.rollback_in_lock(&mut state, err.clone());
-                            }
-                            Err((err, false))
-                        }
-                    }
+                    })()
                 }
             };
             let (record_to_write, early_terminal_dispatch) = match commit_outcome {
                 Ok(v) => v,
-                Err((err, true)) => {
+                Err(err) => {
                     pending.rollback_now(err.clone()).await;
-                    return Err(err);
-                }
-                Err((err, false)) => {
-                    pending.disarm();
                     return Err(err);
                 }
             };
@@ -3407,6 +3496,7 @@ mod v2 {
                         }
                         let seq = node.inbox.enqueue(draft, DeliveryTiming::from(mode));
                         node.in_flight_delivery_count += 1;
+                        node.in_flight_message_ids.insert(message_id.clone());
                         (seq, prev_status, prev_task_line)
                     };
                     if let Err(err) = state.record_turn_started(
@@ -3419,6 +3509,7 @@ mod v2 {
                         if let Some(node) = state.nodes_by_session.get_mut(&target_sid) {
                             node.in_flight_delivery_count =
                                 node.in_flight_delivery_count.saturating_sub(1);
+                            node.in_flight_message_ids.remove(&message_id);
                             node.inbox.commit_delivered(&[seq]);
                             if !node.is_root() {
                                 node.task_line = prev_task_line;
@@ -3816,6 +3907,7 @@ mod v2 {
                 let seq = node.inbox.enqueue(draft, DeliveryTiming::Note);
                 if is_idle_resident {
                     node.in_flight_delivery_count += 1;
+                    node.in_flight_message_ids.insert(message_id.clone());
                 } else {
                     // For running/unloaded targets, record activity atomically with inbox enqueue
                     // so mid-turn drain_ready/on_sampling_submitted never precedes activity_log.
@@ -4641,9 +4733,13 @@ mod v2 {
             target: &str,
             caller_turn_id: Option<&str>,
             caller_call_id: &str,
+            cancel: &CancellationToken,
         ) -> Result<AgentInterruptResult, SubagentError> {
             validate_call_id(caller_call_id)?;
-            let _fence_token = self.shared.fence.admit_start()?;
+            if cancel.is_cancelled() {
+                return Err(SubagentError::Cancelled);
+            }
+            let (_fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
 
             let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
             let op_fp = OpFingerprint::interrupt(caller_session_id, target);
@@ -4763,7 +4859,14 @@ mod v2 {
             let (op_guard, target_sid, runtime_gen, active_turn_id, pin) = match setup {
                 InterruptSetup::Accepted(res) | InterruptSetup::NoOp(res) => return Ok(res),
                 InterruptSetup::Waiter(mut waiter) => {
-                    return match waiter.wait().await? {
+                    let wait_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(SubagentError::Cancelled),
+                        _ = barrier_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                        _ = self.shared.shutdown_cancel.cancelled() => return Err(SubagentError::ShuttingDown),
+                        res = waiter.wait() => res,
+                    };
+                    return match wait_res? {
                         CachedOpResult::Interrupt(res) => Ok(res),
                         _ => Err(SubagentError::InvalidArguments(
                             "idempotency key reused with mismatched operation kind".into(),
@@ -4829,7 +4932,35 @@ mod v2 {
 
             #[cfg(test)]
             {
-                park_optional_gate(&self.shared.interrupt_gate).await;
+                let gate = self
+                    .shared
+                    .interrupt_gate
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if let Some(gate) = gate {
+                    if let Err(err) =
+                        super::park_wait_gate(&gate, cancel, &barrier_cancel).await
+                    {
+                        drop(pin);
+                        let _ = taint_guard.rollback_pre_accept().await;
+                        op_guard.rollback(err.clone());
+                        return Err(err);
+                    }
+                }
+            }
+
+            if cancel.is_cancelled() {
+                drop(pin);
+                let _ = taint_guard.rollback_pre_accept().await;
+                op_guard.rollback(SubagentError::Cancelled);
+                return Err(SubagentError::Cancelled);
+            }
+            if barrier_cancel.is_cancelled() || self.shared.shutdown_cancel.is_cancelled() {
+                drop(pin);
+                let _ = taint_guard.rollback_pre_accept().await;
+                op_guard.rollback(SubagentError::ShuttingDown);
+                return Err(SubagentError::ShuttingDown);
             }
 
             // Re-verify target is still running on the same generation after async taint setup.
@@ -4852,7 +4983,8 @@ mod v2 {
                 (rt_ok, cur_status)
             };
             if !still_running.0 {
-                return finish_noop_interrupt(pin, taint_guard, op_guard, still_running.1).await;
+                return finish_noop_interrupt(Some(pin), taint_guard, op_guard, still_running.1)
+                    .await;
             }
 
             let (tx, rx) = oneshot::channel();
@@ -4871,30 +5003,71 @@ mod v2 {
                 op_guard.rollback(err.clone());
                 return Err(err);
             }
+            // Release residency pin immediately after queuing Cancel so concurrent
+            // terminate_agent / stop_live_resident_node can acquire residency_gate.write_owned()
+            // and abort in-flight mutating tools without deadlocking against turn_settled!
+            drop(pin);
 
-            if rx.await.is_err() {
-                // Check if actor closed during cancel before settling turn.
-                let settled = {
-                    let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                    state
-                        .runtimes_by_session
-                        .get(&target_sid)
-                        .is_none_or(|rt| {
-                            rt.runtime_gen != runtime_gen
-                                || rt.active_turn_id.as_deref() != active_turn_id.as_deref()
-                        })
-                };
-                if !settled {
-                    drop(pin);
-                    let _ = taint_guard.rollback_pre_accept().await;
-                    let err = SubagentError::Runtime("session actor closed".into());
-                    op_guard.rollback(err.clone());
-                    return Err(err);
+            let settle_deadline = tokio::time::Instant::now() + ACCEPT_RECEIPT_TIMEOUT;
+            let mut timed_out_after_accept = false;
+
+            enum PostSendAbort {
+                CallerCancelled,
+                BarrierOrShutdown,
+            }
+
+            let rx_wait = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(PostSendAbort::CallerCancelled),
+                _ = barrier_cancel.cancelled() => Err(PostSendAbort::BarrierOrShutdown),
+                _ = self.shared.shutdown_cancel.cancelled() => Err(PostSendAbort::BarrierOrShutdown),
+                res = tokio::time::timeout_at(settle_deadline, rx) => Ok(res),
+            };
+
+            match rx_wait {
+                Ok(Ok(Ok(_))) => {}
+                Ok(Ok(Err(_))) => {
+                    // Check if actor closed during cancel before settling turn.
+                    let settled = {
+                        let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                        state
+                            .runtimes_by_session
+                            .get(&target_sid)
+                            .is_none_or(|rt| {
+                                rt.runtime_gen != runtime_gen
+                                    || rt.active_turn_id.as_deref() != active_turn_id.as_deref()
+                            })
+                    };
+                    if !settled {
+                        let _ = taint_guard.rollback_pre_accept().await;
+                        let err = SubagentError::Runtime("session actor closed".into());
+                        op_guard.rollback(err.clone());
+                        return Err(err);
+                    }
+                }
+                Ok(Err(_)) => {
+                    timed_out_after_accept = true;
+                }
+                Err(PostSendAbort::CallerCancelled) => {
+                    let _ = taint_guard.finalize().await;
+                    let result = AgentInterruptResult {
+                        previous_status: AgentStatus::Running,
+                    };
+                    op_guard.commit(CachedOpResult::Interrupt(result));
+                    return Err(SubagentError::Cancelled);
+                }
+                Err(PostSendAbort::BarrierOrShutdown) => {
+                    let _ = taint_guard.finalize().await;
+                    let result = AgentInterruptResult {
+                        previous_status: AgentStatus::Running,
+                    };
+                    op_guard.commit(CachedOpResult::Interrupt(result));
+                    return Err(SubagentError::ShuttingDown);
                 }
             }
 
-            // Wait until `on_turn_finished_and_claim_next` settles the interrupted turn.
-            loop {
+            // Wait boundedly until `on_turn_finished_and_claim_next` settles the interrupted turn.
+            while !timed_out_after_accept {
                 let notified = self.shared.turn_settled.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
@@ -4917,30 +5090,63 @@ mod v2 {
                 if settled {
                     break;
                 }
-                notified.await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let _ = taint_guard.finalize().await;
+                        let result = AgentInterruptResult {
+                            previous_status: AgentStatus::Running,
+                        };
+                        op_guard.commit(CachedOpResult::Interrupt(result));
+                        return Err(SubagentError::Cancelled);
+                    }
+                    _ = barrier_cancel.cancelled() => {
+                        let _ = taint_guard.finalize().await;
+                        let result = AgentInterruptResult {
+                            previous_status: AgentStatus::Running,
+                        };
+                        op_guard.commit(CachedOpResult::Interrupt(result));
+                        return Err(SubagentError::ShuttingDown);
+                    }
+                    _ = self.shared.shutdown_cancel.cancelled() => {
+                        let _ = taint_guard.finalize().await;
+                        let result = AgentInterruptResult {
+                            previous_status: AgentStatus::Running,
+                        };
+                        op_guard.commit(CachedOpResult::Interrupt(result));
+                        return Err(SubagentError::ShuttingDown);
+                    }
+                    res = tokio::time::timeout_at(settle_deadline, notified) => {
+                        if res.is_err() {
+                            timed_out_after_accept = true;
+                        }
+                    }
+                }
             }
 
-            // Distinguish whether Cancel actually interrupted the turn vs raced after normal completion.
-            let (effective, observed_status) = {
-                let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let node = state.nodes_by_session.get(&target_sid);
-                let status = node.map(|n| n.status).unwrap_or(AgentStatus::Interrupted);
-                let finished_normally_before_cancel = active_turn_id.as_deref().is_some()
-                    && node.is_some_and(|n| {
-                        n.last_turn_id.as_deref() == active_turn_id.as_deref()
-                            && matches!(status, AgentStatus::Completed | AgentStatus::Errored)
-                    })
-                    && state
-                        .runtimes_by_session
-                        .get(&target_sid)
-                        .is_some_and(|rt| rt.active_turn_id.is_none());
-                (!finished_normally_before_cancel && status != AgentStatus::Shutdown, status)
-            };
+            if !timed_out_after_accept {
+                // Distinguish whether Cancel actually interrupted the turn vs raced after normal completion.
+                let (effective, observed_status) = {
+                    let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                    let node = state.nodes_by_session.get(&target_sid);
+                    let status = node.map(|n| n.status).unwrap_or(AgentStatus::Interrupted);
+                    let finished_normally_before_cancel = active_turn_id.as_deref().is_some()
+                        && node.is_some_and(|n| {
+                            n.last_turn_id.as_deref() == active_turn_id.as_deref()
+                                && matches!(status, AgentStatus::Completed | AgentStatus::Errored)
+                        })
+                        && state
+                            .runtimes_by_session
+                            .get(&target_sid)
+                            .is_some_and(|rt| rt.active_turn_id.is_none());
+                    (!finished_normally_before_cancel && status != AgentStatus::Shutdown, status)
+                };
 
-            if !effective {
-                return finish_noop_interrupt(pin, taint_guard, op_guard, observed_status).await;
+                if !effective {
+                    return finish_noop_interrupt(None, taint_guard, op_guard, observed_status)
+                        .await;
+                }
             }
-            drop(pin);
 
             let _ = taint_guard.finalize().await;
             let result = AgentInterruptResult {
@@ -5612,13 +5818,47 @@ mod v2 {
 
     impl Drop for TreeBarrierScope {
         fn drop(&mut self) {
+            let mut wakes = Vec::new();
             if self.tree_barrier_held {
                 self.tree_barrier_held = false;
                 let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                 state.exit_admission_barrier();
+                if state.admission_mode() == AdmissionMode::Open
+                    && !self.shared.fence.is_permanently_closed()
+                {
+                    wakes = state.claim_stranded_followup_wakes();
+                }
             }
-            // Drop fence_guard AFTER TreeState returns to Open so newly admitted ops see Open.
+            // Drop fence_guard AFTER TreeState returns to Open so newly admitted ops/wakes see Open.
             let _ = self.fence_guard.take();
+            for (target_sid, runtime_gen, prev_status, prev_task_line, pin, next_turn) in wakes {
+                let fence_tok = self.shared.fence.admit_start().ok();
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let shared_wake = Arc::clone(&self.shared);
+                    rt.spawn(async move {
+                        let _fence = fence_tok;
+                        dispatch_handoff_wake(
+                            shared_wake,
+                            Some(pin),
+                            target_sid,
+                            runtime_gen,
+                            prev_status,
+                            prev_task_line,
+                            next_turn,
+                        )
+                        .await;
+                    });
+                } else {
+                    rollback_handoff_turn(
+                        &self.shared,
+                        &target_sid,
+                        runtime_gen,
+                        &next_turn.turn_id,
+                        prev_status,
+                        prev_task_line,
+                    );
+                }
+            }
         }
     }
 
@@ -6037,7 +6277,7 @@ mod v2 {
     }
 
     async fn finish_noop_interrupt(
-        pin: OwnedRwLockReadGuard<()>,
+        pin: Option<OwnedRwLockReadGuard<()>>,
         taint_guard: ProvisionalTaintGuard,
         op_guard: OpGuard,
         previous_status: AgentStatus,
@@ -6674,11 +6914,10 @@ mod v2 {
                     prompt_id: prompt_id.clone(),
                     outcome: outcome.clone(),
                 };
-                let partial = {
-                    let mut p = partial_text.lock().unwrap_or_else(|p| p.into_inner());
-                    std::mem::take(&mut *p)
-                };
-                event_done.notify_waiters();
+                let partial = partial_text
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 let stopping_or_closed = {
                     let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                     state.admission_mode() != AdmissionMode::Open
@@ -6700,6 +6939,11 @@ mod v2 {
                     false,
                 )
                 .await;
+                partial_text
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clear();
+                event_done.notify_waiters();
                 emit_child_transcript(shared, session_id, transcript_ev);
             }
             _ => {}
@@ -6855,6 +7099,7 @@ mod v2 {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
             node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
+            node.in_flight_message_ids.remove(message_id);
             let early_sampled = node.sampled_before_push.remove(message_id);
             node.activity_log.push(
                 Some(inbox_seq),
@@ -6922,6 +7167,7 @@ mod v2 {
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
                 node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
+                node.in_flight_message_ids.remove(message_id);
                 node.sampled_before_push.remove(message_id);
                 node.inbox.commit_delivered(&[inbox_seq]);
             }
@@ -6996,41 +7242,24 @@ mod v2 {
             return;
         };
 
-        let (accept_tx, mut accept_rx) = oneshot::channel();
-        if target_ref
-            .command_sender()
-            .send(SessionCommand::DrainAgentInbox {
-                wake_if_idle: true,
-                turn_id: Some(next_turn.turn_id.clone()),
-                origin_message_id: next_turn.origin_message_id.clone(),
-                execution_permit: next_turn
-                    .execution_permit
-                    .as_ref()
-                    .map(|p| Arc::clone(p) as Arc<dyn Any + Send + Sync>),
-                accept: accept_tx,
-            })
-            .is_err()
-        {
-            rollback_handoff_turn(
-                &shared,
-                &target_sid,
-                runtime_gen,
-                &next_turn.turn_id,
-                prev_status,
-                prev_task_line,
-            );
-            drop(pin);
-            drop(next_turn.execution_permit);
-            purge_dead_child_runtime(&shared, &target_sid, runtime_gen);
-            return;
-        }
-
-        match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx).await {
-            Ok(Ok(Ok(_))) => {
-                // Target accepted the replacement wake turn; permit lives in RunningTurn/QueuedPrompt.
-                commit_send_snapshot_and_emit(&shared, &target_sid, None, true);
-            }
-            Ok(Err(_)) => {
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let (accept_tx, mut accept_rx) = oneshot::channel();
+            if target_ref
+                .command_sender()
+                .send(SessionCommand::DrainAgentInbox {
+                    wake_if_idle: true,
+                    turn_id: Some(next_turn.turn_id.clone()),
+                    origin_message_id: next_turn.origin_message_id.clone(),
+                    execution_permit: next_turn
+                        .execution_permit
+                        .as_ref()
+                        .map(|p| Arc::clone(p) as Arc<dyn Any + Send + Sync>),
+                    accept: accept_tx,
+                })
+                .is_err()
+            {
                 rollback_handoff_turn(
                     &shared,
                     &target_sid,
@@ -7042,20 +7271,48 @@ mod v2 {
                 drop(pin);
                 drop(next_turn.execution_permit);
                 purge_dead_child_runtime(&shared, &target_sid, runtime_gen);
+                return;
             }
-            Ok(Ok(Err(_msg))) => {
-                rollback_handoff_turn(
-                    &shared,
-                    &target_sid,
-                    runtime_gen,
-                    &next_turn.turn_id,
-                    prev_status,
-                    prev_task_line,
-                );
-                emit_v2_subagent_updated(&shared, &target_sid);
-            }
-            Err(_) => {
-                if check_cancelled_accept(&mut accept_rx).is_none() {
+
+            match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx).await {
+                Ok(Ok(Ok(_))) => {
+                    // Target accepted the replacement wake turn; permit lives in RunningTurn/QueuedPrompt.
+                    commit_send_snapshot_and_emit(&shared, &target_sid, None, true);
+                    return;
+                }
+                Ok(Err(_)) => {
+                    rollback_handoff_turn(
+                        &shared,
+                        &target_sid,
+                        runtime_gen,
+                        &next_turn.turn_id,
+                        prev_status,
+                        prev_task_line,
+                    );
+                    drop(pin);
+                    drop(next_turn.execution_permit);
+                    purge_dead_child_runtime(&shared, &target_sid, runtime_gen);
+                    return;
+                }
+                Ok(Ok(Err(msg))) => {
+                    if msg.contains("shut down") || msg.contains("closed") {
+                        rollback_handoff_turn(
+                            &shared,
+                            &target_sid,
+                            runtime_gen,
+                            &next_turn.turn_id,
+                            prev_status,
+                            prev_task_line,
+                        );
+                        drop(pin);
+                        drop(next_turn.execution_permit);
+                        purge_dead_child_runtime(&shared, &target_sid, runtime_gen);
+                        return;
+                    }
+                    if msg.contains("cancelled") && attempts < 10 && !shared.fence.is_closed() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    }
                     rollback_handoff_turn(
                         &shared,
                         &target_sid,
@@ -7065,8 +7322,23 @@ mod v2 {
                         prev_task_line,
                     );
                     emit_v2_subagent_updated(&shared, &target_sid);
-                } else {
-                    commit_send_snapshot_and_emit(&shared, &target_sid, None, true);
+                    return;
+                }
+                Err(_) => {
+                    if check_cancelled_accept(&mut accept_rx).is_none() {
+                        rollback_handoff_turn(
+                            &shared,
+                            &target_sid,
+                            runtime_gen,
+                            &next_turn.turn_id,
+                            prev_status,
+                            prev_task_line,
+                        );
+                        emit_v2_subagent_updated(&shared, &target_sid);
+                    } else {
+                        commit_send_snapshot_and_emit(&shared, &target_sid, None, true);
+                    }
+                    return;
                 }
             }
         }
@@ -7081,6 +7353,7 @@ mod v2 {
         let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(node) = state.nodes_by_session.get_mut(target_sid) {
             node.in_flight_delivery_count = node.in_flight_delivery_count.saturating_sub(1);
+            node.in_flight_message_ids.remove(message_id);
             node.sampled_before_push.remove(message_id);
             node.inbox.commit_delivered(&[inbox_seq]);
         }
@@ -7329,13 +7602,17 @@ mod v2 {
             .join("\n")
     }
 
-    fn node_to_record_v2(node: &TreeNode, resident: bool) -> Result<AgentRecordV2, SubagentError> {
+    fn node_to_record_v2(
+        node: &mut TreeNode,
+        resident: bool,
+    ) -> Result<AgentRecordV2, SubagentError> {
         let parent_session_id = node.parent_session_id.clone().ok_or_else(|| {
             SubagentError::Persistence("cannot persist root node as AgentRecordV2".into())
         })?;
         let creation_config = node.creation_config.clone().ok_or_else(|| {
             SubagentError::Persistence("missing creation_config on child node".into())
         })?;
+        node.persist_seq = node.persist_seq.saturating_add(1);
         let snapshot = node.to_snapshot_v2(resident);
         Ok(AgentRecordV2 {
             version: AGENT_RECORD_V2_VERSION,
@@ -7356,6 +7633,7 @@ mod v2 {
             created_at: node.created_at.clone(),
             updated_at: node.updated_at.clone(),
             last_used_seq: node.last_used_seq,
+            persist_seq: node.persist_seq,
         })
     }
 }

@@ -307,6 +307,11 @@ async fn normalize_recovered_v2(
 
     record.snapshot.resident = false;
 
+    let uninitialized_tombstone = original_status == AgentStatus::PendingInit
+        || (original_status == AgentStatus::Interrupted
+            && !original_resumable
+            && original_failure.is_none());
+
     match record.status {
         AgentStatus::PendingInit | AgentStatus::Running => {
             record.status = AgentStatus::Interrupted;
@@ -323,9 +328,18 @@ async fn normalize_recovered_v2(
         }
     }
 
-    if record.snapshot.session_path.is_some() {
-        match resolver.resolve(&record.creation_config).await {
-            Ok(_) => {
+    if uninitialized_tombstone {
+        record.resumable = false;
+        record.snapshot.resumable = false;
+        record.reload_failure = None;
+        record.snapshot.reload_failure = None;
+    } else if record.snapshot.session_path.is_some() {
+        let check = match resolver.resolve(&record.creation_config).await {
+            Ok(cfg) => resolver.preflight_runtime(&cfg),
+            Err(err) => Err(err),
+        };
+        match check {
+            Ok(()) => {
                 record.resumable = true;
                 record.snapshot.resumable = true;
                 record.reload_failure = None;
@@ -568,6 +582,7 @@ mod tests {
             created_at: "2026-11-24T00:00:00.000Z".to_string(),
             updated_at: "2026-11-24T00:00:00.000Z".to_string(),
             last_used_seq: 1,
+            persist_seq: 0,
         }
     }
 
@@ -1015,5 +1030,100 @@ mod tests {
             .find(|r| r.session_id == id_interrupted)
             .unwrap();
         assert_eq!(intr2.turn_effects, intr.turn_effects);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn boot_pending_init_with_staged_transcript_is_not_resumable_and_preflight_checked() {
+        struct PreflightFailResolver;
+
+        #[async_trait]
+        impl ChildConfigResolver for PreflightFailResolver {
+            async fn resolve(
+                &self,
+                saved: &PersistedChildConfig,
+            ) -> Result<ChildSessionConfig, ReloadConfigError> {
+                Ok(child_session_config_from_saved(saved))
+            }
+
+            fn preflight_runtime(
+                &self,
+                cfg: &ChildSessionConfig,
+            ) -> Result<(), ReloadConfigError> {
+                if cfg.route.model_id == "preflight-broken" {
+                    return Err(ReloadConfigError::CredentialMissing);
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+
+        let id_pending_staged = "0193a2b4-1234-7000-8000-000000000301";
+        let id_preflight_fail = "0193a2b4-1234-7000-8000-000000000302";
+
+        let tx_pending = store.directory().join(format!("{id_pending_staged}.jsonl"));
+        std::fs::write(&tx_pending, b"{}\n").unwrap();
+        let rec_pending = make_record(
+            "root-1",
+            id_pending_staged,
+            "root-1",
+            "/root/staged",
+            "staged",
+            AgentStatus::PendingInit,
+            false,
+            Some(tx_pending),
+            dir.path(),
+            "ok-model",
+        );
+
+        let tx_preflight = store.directory().join(format!("{id_preflight_fail}.jsonl"));
+        std::fs::write(&tx_preflight, b"{}\n").unwrap();
+        let rec_preflight = make_record(
+            "root-1",
+            id_preflight_fail,
+            "root-1",
+            "/root/preflight",
+            "preflight",
+            AgentStatus::Completed,
+            true,
+            Some(tx_preflight),
+            dir.path(),
+            "preflight-broken",
+        );
+
+        store.write_record_v2(&rec_pending).unwrap();
+        store.write_record_v2(&rec_preflight).unwrap();
+
+        let boot = SubagentBootV2::load(root_path, &PreflightFailResolver)
+            .await
+            .unwrap();
+        let pending = boot
+            .records
+            .iter()
+            .find(|r| r.session_id == id_pending_staged)
+            .unwrap();
+        assert_eq!(pending.status, AgentStatus::Interrupted);
+        assert!(
+            !pending.resumable,
+            "PendingInit with staged .jsonl must never become resumable on recovery"
+        );
+        assert!(!pending.snapshot.resumable);
+
+        let preflight = boot
+            .records
+            .iter()
+            .find(|r| r.session_id == id_preflight_fail)
+            .unwrap();
+        assert!(!preflight.resumable);
+        assert_eq!(
+            preflight.reload_failure,
+            Some(ReloadConfigError::CredentialMissing)
+        );
+        assert_eq!(
+            preflight.snapshot.reload_failure.as_deref(),
+            Some("credential_missing")
+        );
     }
 }

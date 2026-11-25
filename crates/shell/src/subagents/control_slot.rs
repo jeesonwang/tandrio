@@ -100,9 +100,10 @@ impl AgentControl for AgentControlSlot {
         target: &str,
         caller_turn_id: Option<&str>,
         caller_call_id: &str,
+        cancel: &CancellationToken,
     ) -> Result<AgentInterruptResult, SubagentError> {
         self.bound()?
-            .interrupt_agent(target, caller_turn_id, caller_call_id)
+            .interrupt_agent(target, caller_turn_id, caller_call_id, cancel)
             .await
     }
 

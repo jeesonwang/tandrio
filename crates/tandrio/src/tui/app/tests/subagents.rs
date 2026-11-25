@@ -2152,6 +2152,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         created_at: "2026-10-08T00:00:00Z".into(),
         updated_at: "2026-10-08T00:00:00Z".into(),
         last_used_seq: 0,
+        persist_seq: 0,
     };
     store.write_record_v2(&record).unwrap();
 
@@ -2499,6 +2500,7 @@ async fn subagent_transcript_replays_file() {
         created_at: "2026-10-12T00:00:00Z".into(),
         updated_at: "2026-10-12T00:00:00Z".into(),
         last_used_seq: 0,
+        persist_seq: 0,
     };
     store.write_record_v2(&record).unwrap();
 

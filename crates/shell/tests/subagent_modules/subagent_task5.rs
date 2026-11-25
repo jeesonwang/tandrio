@@ -358,7 +358,13 @@ async fn full_pool_unloads_oldest_idle_only() {
     let interrupted = spawn_ok(&manager, "interrupted_idle").await;
     wait_status(&manager, &interrupted, AgentStatus::Running).await;
     manager
-        .interrupt_agent(&fixture.handle.session_id(), &interrupted, None, "int-1")
+        .interrupt_agent(
+            &fixture.handle.session_id(),
+            &interrupted,
+            None,
+            "int-1",
+            &CancellationToken::new(),
+        )
         .await
         .expect("interrupt");
     wait_status(&manager, &interrupted, AgentStatus::Interrupted).await;
@@ -503,7 +509,13 @@ async fn resident_interrupted_send_returns_to_running() {
     let target = spawn_ok(&manager, "cancel_resident").await;
     wait_status(&manager, &target, AgentStatus::Running).await;
     manager
-        .interrupt_agent(&fixture.handle.session_id(), &target, None, "int-res")
+        .interrupt_agent(
+            &fixture.handle.session_id(),
+            &target,
+            None,
+            "int-res",
+            &CancellationToken::new(),
+        )
         .await
         .expect("interrupt");
     wait_status(&manager, &target, AgentStatus::Interrupted).await;
@@ -1695,6 +1707,7 @@ fn sample_record_v2(
         created_at: stamp.into(),
         updated_at: stamp.into(),
         last_used_seq: 0,
+        persist_seq: 0,
     }
 }
 

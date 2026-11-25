@@ -27,6 +27,7 @@ pub trait AgentInboxDrainer: Send + Sync {
         turn_id: &str,
     ) -> Result<usize, String>;
     fn on_sampling_submitted(&self, message_ids: &[String]);
+    fn on_messages_compacted(&self, _message_ids: &[String]) {}
     fn on_turn_finished_and_claim_next(
         &self,
         finished_turn_id: &str,

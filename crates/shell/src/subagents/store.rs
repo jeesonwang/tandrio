@@ -34,6 +34,8 @@ pub struct AgentRecordV2 {
     pub created_at: String,
     pub updated_at: String,
     pub last_used_seq: u64,
+    #[serde(default)]
+    pub persist_seq: u64,
 }
 
 #[derive(Clone)]
@@ -94,10 +96,23 @@ impl SubagentStore {
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let mut to_write = record.clone();
-        // Preserve any accepted turn-effect marks already persisted on disk so a stale
-        // full-record write (e.g., from a late terminal event) cannot erase them.
+        // Preserve any accepted/provisional turn-effect marks already persisted on disk and
+        // reject stale non-Shutdown overwrites once a node has transitioned to Shutdown.
         match self.read_record_v2_unlocked(&record.session_id) {
-            Ok(existing) => merge_accepted_turn_effects(&mut to_write.turn_effects, &existing.turn_effects),
+            Ok(existing) => {
+                if existing.status == AgentStatus::Shutdown
+                    && record.status != AgentStatus::Shutdown
+                {
+                    return Ok(());
+                }
+                if existing.persist_seq > 0
+                    && record.persist_seq > 0
+                    && record.persist_seq < existing.persist_seq
+                {
+                    return Ok(());
+                }
+                merge_persisted_turn_effects(&mut to_write.turn_effects, &existing.turn_effects);
+            }
             Err(SubagentError::NotFound) => {}
             Err(err) => return Err(err),
         }
@@ -380,21 +395,20 @@ impl TurnEffectRecorder for SubagentStore {
     }
 }
 
-fn merge_accepted_turn_effects(
+fn merge_persisted_turn_effects(
     target: &mut Vec<TurnEffectRecord>,
     existing_on_disk: &[TurnEffectRecord],
 ) {
     for disk_entry in existing_on_disk {
-        if disk_entry.state != TurnEffectState::Accepted {
-            continue;
-        }
         if let Some(found) = target.iter_mut().find(|entry| {
             entry.session_id == disk_entry.session_id
                 && entry.turn_id == disk_entry.turn_id
                 && entry.tool_call_id == disk_entry.tool_call_id
         }) {
-            found.kind = disk_entry.kind;
-            found.state = TurnEffectState::Accepted;
+            if disk_entry.state == TurnEffectState::Accepted {
+                found.kind = disk_entry.kind;
+                found.state = TurnEffectState::Accepted;
+            }
         } else {
             target.push(disk_entry.clone());
         }
@@ -715,6 +729,7 @@ mod tests {
             created_at: "2026-11-24T00:00:00.000Z".to_string(),
             updated_at: "2026-11-24T00:00:00.000Z".to_string(),
             last_used_seq: 1,
+            persist_seq: 0,
         }
     }
 
@@ -836,5 +851,72 @@ mod tests {
         assert_eq!(persisted.turn_effects[0].tool_call_id, "call-accept");
         assert_eq!(persisted.turn_effects[0].kind, TurnEffectKind::SpawnAgent);
         assert_eq!(persisted.turn_effects[0].state, TurnEffectState::Accepted);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn store_preserves_provisional_turn_effects_and_blocks_post_shutdown_stale_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+        let sid = "0193a2b4-1234-7000-8000-000000000101";
+        let initial = sample_record(sid, store.directory());
+        store.write_record_v2(&initial).unwrap();
+
+        let key_prov = TurnEffectKey::new(sid, "wake-prov", "call-prov");
+        store
+            .record_provisional(&key_prov, TurnEffectKind::InterruptAgent)
+            .await
+            .unwrap();
+
+        // A concurrent snapshot write (with empty turn_effects) must NOT erase in-flight Provisional marks!
+        let mut snapshot_write = initial.clone();
+        snapshot_write.status = AgentStatus::Completed;
+        snapshot_write.snapshot.status = AgentStatus::Completed;
+        store.write_record_v2(&snapshot_write).unwrap();
+
+        let after_snap = store.read_record_v2(sid).unwrap();
+        assert_eq!(after_snap.turn_effects.len(), 1);
+        assert_eq!(after_snap.turn_effects[0].tool_call_id, "call-prov");
+        assert_eq!(after_snap.turn_effects[0].state, TurnEffectState::Provisional);
+
+        // Once Shutdown is persisted, a stale non-Shutdown write must be ignored!
+        let mut shutdown_rec = after_snap.clone();
+        shutdown_rec.status = AgentStatus::Shutdown;
+        shutdown_rec.resumable = false;
+        shutdown_rec.snapshot.status = AgentStatus::Shutdown;
+        shutdown_rec.snapshot.resumable = false;
+        store.write_record_v2(&shutdown_rec).unwrap();
+
+        store.write_record_v2(&snapshot_write).unwrap();
+        let final_rec = store.read_record_v2(sid).unwrap();
+        assert_eq!(final_rec.status, AgentStatus::Shutdown);
+        assert!(!final_rec.resumable);
+    }
+
+    #[test]
+    fn store_rejects_stale_lower_persist_seq_snapshot_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let store = SubagentStore::open(&root_path).unwrap();
+        let sid = "0193a2b4-1234-7000-8000-000000000102";
+
+        let mut newer = sample_record(sid, store.directory());
+        newer.persist_seq = 5;
+        newer.status = AgentStatus::Completed;
+        newer.snapshot.status = AgentStatus::Completed;
+        newer.snapshot.message = Some("newer-msg".into());
+        store.write_record_v2(&newer).unwrap();
+
+        let mut stale = sample_record(sid, store.directory());
+        stale.persist_seq = 3;
+        stale.status = AgentStatus::Running;
+        stale.snapshot.status = AgentStatus::Running;
+        stale.snapshot.message = None;
+        store.write_record_v2(&stale).unwrap();
+
+        let persisted = store.read_record_v2(sid).unwrap();
+        assert_eq!(persisted.persist_seq, 5);
+        assert_eq!(persisted.status, AgentStatus::Completed);
+        assert_eq!(persisted.snapshot.message.as_deref(), Some("newer-msg"));
     }
 }
