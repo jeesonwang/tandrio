@@ -1567,3 +1567,279 @@ fn multi_compaction_v2_child_merge_rewind_history_preserves_all_turns_without_co
         }
     }
 }
+
+#[test]
+fn grandchild_compaction_and_overlay_preserve_own_first_fork_context() {
+    let sys = ConversationItem::system("grandchild sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("grandchild".into()),
+        manual: false,
+    });
+    let gc_fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build/gc\" session_id=\"grandchild-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let inherited_child_fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/build\" session_id=\"child-1\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+    let inherited_child_followup = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "child-f1".into(),
+        sender_session_id: "root-1".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "child-1".into(),
+        recipient_path: "/root/build".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("c-t1".into()),
+        status: None,
+        body: "child task".into(),
+        truncated: false,
+    });
+    let gc_followup_1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "gc-f1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/build".into(),
+        recipient_session_id: "grandchild-1".into(),
+        recipient_path: "/root/build/gc".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("gc-t1".into()),
+        status: None,
+        body: "grandchild task 1".into(),
+        truncated: false,
+    });
+    let gc_asst = ConversationItem::assistant("gc work", vec![call("c-gc-1")]);
+    let gc_tool = ConversationItem::tool_result("c-gc-1", "gc tool out");
+
+    let items = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        gc_fork_boundary.clone(),
+        inherited_child_fork_boundary.clone(),
+        inherited_child_followup,
+        ConversationItem::assistant("child done", Vec::new()),
+        gc_followup_1.clone(),
+        gc_asst,
+        gc_tool,
+    ];
+
+    let assembled = assemble_compacted_history(&items, "gc summary 1").unwrap();
+    assert!(
+        assembled.contains(&gc_fork_boundary),
+        "assemble_compacted_history must keep grandchild's own first <fork_context>: {assembled:?}"
+    );
+    assert!(
+        !assembled.contains(&inherited_child_fork_boundary),
+        "assemble_compacted_history must not keep inherited parent <fork_context>: {assembled:?}"
+    );
+
+    let mut overlaid = overlay_live_envelope(assembled, &items);
+    assert_eq!(
+        overlaid.iter().filter(|i| is_fork_boundary_reminder(i)).count(),
+        1
+    );
+    assert_eq!(
+        &overlaid[0..4],
+        &[
+            sys,
+            env,
+            meta,
+            gc_fork_boundary
+        ]
+    );
+    assert!(!overlaid.contains(&inherited_child_fork_boundary));
+    assert_eq!(
+        last_turn_anchor_index(&overlaid),
+        overlaid.iter().position(|i| i == &gc_followup_1),
+        "after compaction/overlay, last_turn_anchor_index must still match grandchild-1 Followup"
+    );
+
+    let gc_followup_2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 3,
+        message_id: "gc-f2".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/build".into(),
+        recipient_session_id: "grandchild-1".into(),
+        recipient_path: "/root/build/gc".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("gc-t2".into()),
+        status: None,
+        body: "grandchild task 2".into(),
+        truncated: false,
+    });
+    overlaid.push(gc_followup_2);
+    assert_eq!(
+        last_turn_anchor_index(&overlaid),
+        Some(overlaid.len() - 1)
+    );
+}
+
+#[test]
+fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_and_preserves_tail() {
+    let sys = ConversationItem::system("child sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("child".into()),
+        manual: false,
+    });
+    let fork_boundary = ConversationItem::system_reminder(
+        "<fork_context agent_path=\"/root/worker\" session_id=\"sess-child\" role=\"worker\">\n\
+         以下为派生时继承的父会话历史\n\
+         </fork_context>",
+    );
+
+    let f1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "m1".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t1".into()),
+        status: None,
+        body: "turn 1 task".into(),
+        truncated: false,
+    });
+    let mid_msg = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "m2".into(),
+        sender_session_id: "sess-peer".into(),
+        sender_path: "/root/peer".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Message,
+        turn_id: None,
+        status: None,
+        body: "x".repeat(400),
+        truncated: false,
+    });
+    let (kept_asst, kept_tool) = (
+        ConversationItem::assistant("kept call", vec![call("c-kept")]),
+        ConversationItem::tool_result("c-kept", "kept out"),
+    );
+
+    let pre_compact_1 = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        fork_boundary.clone(),
+        f1.clone(),
+        mid_msg.clone(),
+        kept_asst.clone(),
+        kept_tool.clone(),
+    ];
+    let archive_1 = merge_rewind_history(&[], &pre_compact_1);
+
+    // Budget fits [kept_asst, kept_tool] ONLY, folding mid_msg ("m2") into summary while keeping f1 ("m1").
+    let kept_tail_tokens =
+        crate::usage::estimate_items_tokens(&[kept_asst.clone(), kept_tool.clone()]);
+    let assembled_1 = assemble_compacted_history_with(
+        &pre_compact_1,
+        "summary folding m2",
+        CompactAssembleOptions {
+            tail_token_budget: kept_tail_tokens,
+            extra_reminders: Vec::new(),
+        },
+    )
+    .unwrap();
+    let compacted_1 = overlay_live_envelope(assembled_1, &pre_compact_1);
+    assert!(compacted_1.contains(&f1));
+    assert!(!compacted_1.contains(&mid_msg), "m2 must be folded into summary");
+    assert!(compacted_1.contains(&kept_tool));
+
+    // (a) Same-turn work continues after Compaction 1 (`asst1b`, `tool1b`), then rewind_history is inspected.
+    let (asst1b, tool1b) = (
+        ConversationItem::assistant("post-compact-1 call", vec![call("c-1b")]),
+        ConversationItem::tool_result("c-1b", "post-compact-1 out"),
+    );
+    let mut same_turn_live = compacted_1;
+    same_turn_live.extend([asst1b.clone(), tool1b.clone()]);
+
+    let same_turn_rewind = overlay_live_envelope(
+        merge_rewind_history(&archive_1, &same_turn_live),
+        &same_turn_live,
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &f1).count(),
+        1,
+        "m1 must not be duplicated in same-turn rewind: {same_turn_rewind:?}"
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &mid_msg).count(),
+        1,
+        "folded m2 must be preserved in rewind_history: {same_turn_rewind:?}"
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &kept_tool).count(),
+        1,
+        "kept_tool must not be duplicated: {same_turn_rewind:?}"
+    );
+    assert_eq!(
+        same_turn_rewind.iter().filter(|i| *i == &tool1b).count(),
+        1,
+        "tool1b must be preserved: {same_turn_rewind:?}"
+    );
+
+    // (b) Turn 2 (`f2("m3")`, `asst2`, `tool2`) runs on top of same_turn_live, then Compaction 2 runs.
+    let f2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 3,
+        message_id: "m3".into(),
+        sender_session_id: "sess-root".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("t2".into()),
+        status: None,
+        body: "turn 2 task".into(),
+        truncated: false,
+    });
+    let (asst2, tool2) = (
+        ConversationItem::assistant("turn 2 call", vec![call("c-2")]),
+        ConversationItem::tool_result("c-2", "turn 2 out"),
+    );
+    let mut pre_compact_2 = same_turn_live;
+    pre_compact_2.extend([f2.clone(), asst2.clone(), tool2.clone()]);
+
+    let archive_2 = merge_rewind_history(&archive_1, &pre_compact_2);
+    let assembled_2 = assemble_compacted_history(&pre_compact_2, "summary 2").unwrap();
+    let compacted_2 = overlay_live_envelope(assembled_2, &pre_compact_2);
+    let final_rewind =
+        overlay_live_envelope(merge_rewind_history(&archive_2, &compacted_2), &compacted_2);
+
+    for expected in [
+        &f1, &mid_msg, &kept_asst, &kept_tool, &asst1b, &tool1b, &f2, &asst2, &tool2,
+    ] {
+        assert_eq!(
+            final_rewind.iter().filter(|i| *i == expected).count(),
+            1,
+            "expected exactly 1 copy of {expected:?} in final_rewind: {final_rewind:?}"
+        );
+    }
+    let idx = |target: &ConversationItem| final_rewind.iter().position(|i| i == target).unwrap();
+    assert!(
+        idx(&f1) < idx(&mid_msg)
+            && idx(&mid_msg) < idx(&kept_asst)
+            && idx(&kept_asst) < idx(&kept_tool)
+            && idx(&kept_tool) < idx(&asst1b)
+            && idx(&asst1b) < idx(&tool1b)
+            && idx(&tool1b) < idx(&f2)
+            && idx(&f2) < idx(&asst2)
+            && idx(&asst2) < idx(&tool2),
+        "strict chronological order violated: {final_rewind:?}"
+    );
+    assert!(!final_rewind.iter().any(|item| matches!(
+        item,
+        ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
+    )));
+}

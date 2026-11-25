@@ -156,7 +156,7 @@ pub fn assemble_compacted_history_with(
     out.push(items[0].clone());
     if let Some(boundary) = items
         .iter()
-        .rfind(|item| is_fork_boundary_reminder(item))
+        .find(|item| is_fork_boundary_reminder(item))
         .cloned()
     {
         out.push(boundary);
@@ -655,39 +655,12 @@ fn merge_rewind_history_by_agent_message(
     archive: &[ConversationItem],
     live: &[ConversationItem],
 ) -> Vec<ConversationItem> {
-    let Some(archive_msg_pos) = archive
+    let Some(last_archive_msg_pos) = archive
         .iter()
         .rposition(|item| rewind_agent_message_id(item).is_some())
     else {
         return live.to_vec();
     };
-    let last_msg_id =
-        rewind_agent_message_id(&archive[archive_msg_pos]).expect("checked Some above");
-    let archive_prefix: Vec<ConversationItem> = archive[..=archive_msg_pos]
-        .iter()
-        .filter(|item| !is_continuation_reminder(item))
-        .cloned()
-        .collect();
-    let archive_tail = filtered_rewind_tail(&archive[archive_msg_pos + 1..]);
-
-    if let Some(live_msg_pos) = live
-        .iter()
-        .rposition(|item| rewind_agent_message_id(item) == Some(last_msg_id))
-    {
-        let live_tail = filtered_rewind_tail(&live[live_msg_pos + 1..]);
-        let mut out = archive_prefix;
-        out.extend(merge_rewind_tails(&archive_tail, &live_tail));
-        return out;
-    }
-
-    let max_archive_notice_seq = archive
-        .iter()
-        .filter_map(|item| match item {
-            ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
     let archive_msg_ids: BTreeSet<&str> =
         archive.iter().filter_map(rewind_agent_message_id).collect();
     let live_after_fork = live
@@ -699,6 +672,48 @@ fn merge_rewind_history_by_agent_message(
                 .rposition(is_fork_boundary_turn_aborted)
                 .map_or(0, |idx| idx + 1),
         );
+
+    if let Some((live_shared_pos, shared_id)) = live[live_after_fork..]
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(rel, item)| {
+            let id = rewind_agent_message_id(item)?;
+            archive_msg_ids
+                .contains(id)
+                .then_some((live_after_fork + rel, id))
+        })
+    {
+        let archive_shared_pos = archive
+            .iter()
+            .rposition(|item| rewind_agent_message_id(item) == Some(shared_id))
+            .expect("shared_id came from archive_msg_ids");
+        let archive_prefix: Vec<ConversationItem> = archive[..=archive_shared_pos]
+            .iter()
+            .filter(|item| !is_continuation_reminder(item))
+            .cloned()
+            .collect();
+        let archive_tail = filtered_rewind_tail(&archive[archive_shared_pos + 1..]);
+        let live_tail = filtered_rewind_tail(&live[live_shared_pos + 1..]);
+        let mut out = archive_prefix;
+        out.extend(merge_rewind_tails(&archive_tail, &live_tail));
+        return out;
+    }
+
+    let archive_prefix: Vec<ConversationItem> = archive[..=last_archive_msg_pos]
+        .iter()
+        .filter(|item| !is_continuation_reminder(item))
+        .cloned()
+        .collect();
+    let archive_tail = filtered_rewind_tail(&archive[last_archive_msg_pos + 1..]);
+    let max_archive_notice_seq = archive
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(msg) => Some(msg.notice_seq),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
 
     if let Some(rel) = live[live_after_fork..].iter().position(|item| match item {
         ConversationItem::AgentMessage(msg) => {
@@ -801,7 +816,7 @@ pub fn overlay_live_envelope(
     }
     if let Some(boundary) = live
         .iter()
-        .rfind(|item| is_fork_boundary_reminder(item))
+        .find(|item| is_fork_boundary_reminder(item))
         .cloned()
     {
         let insert_at = history
