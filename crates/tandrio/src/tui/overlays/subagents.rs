@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use tools::{sanitize_display_text, AgentPath, AgentSnapshotV2, AgentStatus};
+use tools::{sanitize_display_text, AgentPath, AgentSnapshot, AgentStatus};
 use unicode_width::UnicodeWidthStr;
 
 use super::{overlay_blocks_modified_char, OverlayCtx};
@@ -17,20 +17,20 @@ pub struct AgentsState {
     pub rows: usize,
 }
 
-pub(crate) fn compare_tree_snapshots(a: &AgentSnapshotV2, b: &AgentSnapshotV2) -> Ordering {
+pub(crate) fn compare_tree_snapshots(a: &AgentSnapshot, b: &AgentSnapshot) -> Ordering {
     a.canonical_path
         .split('/')
         .cmp(b.canonical_path.split('/'))
         .then_with(|| a.session_id.cmp(&b.session_id))
 }
 
-pub(crate) fn sort_snapshots(snaps: &[AgentSnapshotV2]) -> Vec<&AgentSnapshotV2> {
-    let mut sorted: Vec<&AgentSnapshotV2> = snaps.iter().collect();
+pub(crate) fn sort_snapshots(snaps: &[AgentSnapshot]) -> Vec<&AgentSnapshot> {
+    let mut sorted: Vec<&AgentSnapshot> = snaps.iter().collect();
     sorted.sort_by(|a, b| compare_tree_snapshots(a, b));
     sorted
 }
 
-pub(crate) fn sort_snapshots_owned(snaps: &mut [AgentSnapshotV2]) {
+pub(crate) fn sort_snapshots_owned(snaps: &mut [AgentSnapshot]) {
     snaps.sort_by(compare_tree_snapshots);
 }
 
@@ -96,7 +96,7 @@ pub(crate) fn reload_reason_label(code: &str) -> String {
     }
 }
 
-pub(crate) fn render_lines(snaps: &[AgentSnapshotV2], width: usize) -> Vec<String> {
+pub(crate) fn render_lines(snaps: &[AgentSnapshot], width: usize) -> Vec<String> {
     render_rows(snaps, width)
         .into_iter()
         .map(|line| {
@@ -108,7 +108,7 @@ pub(crate) fn render_lines(snaps: &[AgentSnapshotV2], width: usize) -> Vec<Strin
         .collect()
 }
 
-pub(crate) fn render_rows(snaps: &[AgentSnapshotV2], width: usize) -> Vec<Line<'static>> {
+pub(crate) fn render_rows(snaps: &[AgentSnapshot], width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
@@ -132,7 +132,7 @@ pub(crate) fn render_rows(snaps: &[AgentSnapshotV2], width: usize) -> Vec<Line<'
 
 const MIN_TASK_TAIL_WITH_ROLE_COLS: usize = 16;
 
-fn paint_row(snap: &AgentSnapshotV2, width: usize, base_depth: usize) -> Line<'static> {
+fn paint_row(snap: &AgentSnapshot, width: usize, base_depth: usize) -> Line<'static> {
     let indent = "  ".repeat(path_depth(&snap.canonical_path).saturating_sub(base_depth));
     let path = sanitize_display_text(&snap.canonical_path);
     let prefix = format!("{indent}{path}");
@@ -219,7 +219,7 @@ fn plain_line(text: &str) -> Line<'static> {
     Line::from(Span::styled(text.to_string(), Style::default().fg(rgb(FG))))
 }
 
-fn row_rest(snap: &AgentSnapshotV2) -> String {
+fn row_rest(snap: &AgentSnapshot) -> String {
     let mut parts = Vec::new();
     if let Some(quote) = task_quote(snap.task_line.as_deref()) {
         parts.push(quote);
@@ -259,7 +259,7 @@ fn task_quote(task_line: Option<&str>) -> Option<String> {
     }
 }
 
-fn activity_tail(snap: &AgentSnapshotV2) -> Option<String> {
+fn activity_tail(snap: &AgentSnapshot) -> Option<String> {
     let name = snap
         .activity_name
         .as_deref()

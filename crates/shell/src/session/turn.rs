@@ -652,7 +652,7 @@ pub(crate) async fn process_conversation_turn(
     }
     if ctx.rewind.agents_are_open() {
         ctx.rewind.mark_taint(CheckpointTaint::Subagent {
-            reason: crate::subagents::V2_SUBAGENT_TAINT_REASON.to_string(),
+            reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
         });
     }
     if !ctx.bridge.tasks.running_snapshots().is_empty() {
@@ -3062,7 +3062,7 @@ mod tests {
         // 1. SnapshotForFork while idle
         let idle_snap = handle.snapshot_for_fork().await.unwrap();
         assert!(!idle_snap.is_mid_turn);
-        assert_eq!(idle_snap.child_config.reload_spec.version, 2);
+        assert_eq!(idle_snap.child_config.reload_spec.version, crate::AGENT_RECORD_VERSION);
         assert!(idle_snap.child_config.initial_items.is_none());
 
         // Track empty_lease pauses to ensure no double pause when closing safe point

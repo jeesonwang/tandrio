@@ -5,7 +5,7 @@ use protocol::ConversationItem;
 use tokio_util::sync::CancellationToken;
 use tools::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentPath,
-    AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome,
+    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome,
     PathError, SubagentError, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
 };
 
@@ -178,7 +178,7 @@ impl AgentControl for AgentControlView {
         self.manager.shutdown_descendants().await
     }
 
-    async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
         self.manager.snapshots().await
     }
 

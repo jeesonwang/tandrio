@@ -8,7 +8,7 @@ use sampler::EndpointUpdate;
 use shell::{
     definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ConfigRef, ConfigSourceRef,
     CredentialRef, PersistedChildConfig, PersistedSessionPolicy, ProviderOrigin, ReloadConfigError,
-    RouteSnapshot, SubagentOrigins, AGENT_RECORD_V2_VERSION,
+    RouteSnapshot, SubagentOrigins, AGENT_RECORD_VERSION,
 };
 use toml_edit::{ImDocument, InlineTable, Item, Table, Value};
 use tools::SessionPolicy;
@@ -90,7 +90,7 @@ pub fn tighten_session_policy(saved: &SessionPolicy, live_root: &SessionPolicy) 
     saved.tighten_with(live_root)
 }
 
-/// Resolve a persisted V2 child configuration from its verified sources and
+/// Resolve a persisted child configuration from its verified sources and
 /// apply live root policy tightening without widening creation-time ceilings.
 pub async fn resolve_child_config_with_live_policy(
     resolver: &dyn ChildConfigResolver,
@@ -463,7 +463,7 @@ fn named_credentials(
 }
 
 fn ensure_reloadable(saved: &PersistedChildConfig) -> Result<(), ReloadConfigError> {
-    if saved.version != AGENT_RECORD_V2_VERSION {
+    if saved.version != AGENT_RECORD_VERSION {
         return Err(ReloadConfigError::ConfigChanged);
     }
     if saved.role_name.trim().is_empty() || saved.wait_bounds.validate().is_err() {

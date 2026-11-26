@@ -438,7 +438,7 @@ mod tests {
         let mut noted = false;
         let mut last_status = HashMap::new();
 
-        let make_snap = |path: &str, status: AgentStatus| tools::AgentSnapshotV2 {
+        let make_snap = |path: &str, status: AgentStatus| tools::AgentSnapshot {
             root_session_id: "root-1".into(),
             session_id: format!("sid-{path}"),
             parent_session_id: "root-1".into(),

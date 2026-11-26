@@ -330,7 +330,7 @@ fn builtin_prompt_stays_under_size_budget() {
 }
 
 #[test]
-fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
+fn prompt_reflects_exact_registered_tools_roles_and_models() {
     use std::collections::BTreeSet;
 
     let tmp = tempdir().unwrap();
@@ -358,7 +358,7 @@ fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
         }],
     };
 
-    let explorer_prompt = agent::render_v2_system_prompt(
+    let explorer_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
         &AgentDefinition::builtin(),
         date,
@@ -377,7 +377,7 @@ fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
     assert!(!explorer_prompt.contains("- Available roles:"));
     assert!(!explorer_prompt.contains("- Available models:"));
     assert!(!explorer_prompt.contains("fast-model"));
-    assert!(!explorer_prompt.contains("# Multi-Agent Coordination (V2)"));
+    assert!(!explorer_prompt.contains("# Multi-Agent Coordination"));
 
     let worker_caps = agent::AgentCapabilities {
         self_path: "/root".to_string(),
@@ -413,7 +413,7 @@ fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
         }],
     };
 
-    let root_prompt = agent::render_v2_system_prompt(
+    let root_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
         &AgentDefinition::builtin(),
         date,
@@ -437,7 +437,7 @@ fn v2_prompt_reflects_exact_registered_tools_roles_and_models() {
 }
 
 #[test]
-fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capacity() {
+fn prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_capacity() {
     use std::collections::BTreeSet;
 
     let tmp = tempdir().unwrap();
@@ -447,7 +447,7 @@ fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_ca
     let mut non_delegating_worker = catalog.get("worker").unwrap().clone();
     non_delegating_worker.can_delegate = false;
 
-    // (a) explorer / worker (can_delegate = false) omits Available roles/models and Multi-Agent Coordination (V2).
+    // (a) explorer / worker (can_delegate = false) omits Available roles/models and Multi-Agent Coordination.
     for (role_name, tools) in [
         (
             "explorer",
@@ -480,7 +480,7 @@ fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_ca
                 reasoning_efforts: vec![protocol::ThinkingLevel::High],
             }],
         };
-        let prompt = agent::render_v2_system_prompt(
+        let prompt = agent::render_system_prompt_with_capabilities(
             tmp.path(),
             &AgentDefinition::builtin(),
             date,
@@ -499,8 +499,8 @@ fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_ca
             "{role_name} must not inject model catalog: {prompt}"
         );
         assert!(
-            !prompt.contains("# Multi-Agent Coordination (V2)"),
-            "{role_name} must omit Multi-Agent Coordination (V2): {prompt}"
+            !prompt.contains("# Multi-Agent Coordination"),
+            "{role_name} must omit Multi-Agent Coordination: {prompt}"
         );
     }
 
@@ -528,7 +528,7 @@ fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_ca
             reasoning_efforts: vec![],
         }],
     };
-    let coord_prompt = agent::render_v2_system_prompt(
+    let coord_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
         &AgentDefinition::builtin(),
         date,
@@ -538,7 +538,7 @@ fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_ca
     assert!(!coord_prompt.contains("- Available models:"));
     assert!(!coord_prompt.contains("spawn_agent"));
     assert!(!coord_prompt.contains("interrupt_agent"));
-    assert!(coord_prompt.contains("# Multi-Agent Coordination (V2)"));
+    assert!(coord_prompt.contains("# Multi-Agent Coordination"));
     assert!(coord_prompt.contains("Your canonical path in this agent tree is `/root/coordinator`."));
     assert!(coord_prompt.contains("Canonical paths start at `/root`"));
     assert!(coord_prompt.contains("`send_agent_message`:"));
@@ -570,7 +570,7 @@ fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_ca
         available_roles: vec![explorer],
         available_models: vec![],
     };
-    let zero_prompt = agent::render_v2_system_prompt(
+    let zero_prompt = agent::render_system_prompt_with_capabilities(
         tmp.path(),
         &AgentDefinition::builtin(),
         date,
@@ -580,7 +580,7 @@ fn v2_prompt_gates_catalogs_and_tailors_coordination_tools_for_roles_and_zero_ca
     assert!(!zero_prompt.contains("- Available models:"));
     assert!(!zero_prompt.contains("at most 0 subagents"));
     assert!(!zero_prompt.contains("spawn_agent"));
-    assert!(zero_prompt.contains("# Multi-Agent Coordination (V2)"));
+    assert!(zero_prompt.contains("# Multi-Agent Coordination"));
     assert!(zero_prompt.contains("`send_agent_message`:"));
     assert!(zero_prompt.contains("`list_agents`:"));
 }

@@ -16,14 +16,14 @@ use crate::ui::{OverlayCommand, OverlayOpen, PromptQueueView};
 use protocol::{AgentMessageItem, AgentMessageKind, AgentTurnStatus, ConversationItem};
 use shell::session::ShutdownTestHold;
 use shell::{
-    AgentEventCorrelation, AgentHost, AgentRecordV2, ChildConfigResolver, ChildSessionConfig,
+    AgentEventCorrelation, AgentHost, AgentRecord, ChildConfigResolver, ChildSessionConfig,
     ConfigRef, ConfigSourceRef, PersistedAgentDefinition, PersistedChildConfig,
     PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, RouteSnapshot,
-    SessionEvent, SessionHandle, TurnOutcome, AGENT_RECORD_V2_VERSION,
+    SessionEvent, SessionHandle, TurnOutcome, AGENT_RECORD_VERSION,
 };
 use tokio::sync::{oneshot, Notify};
 use tools::{
-    AgentSnapshotV2, AgentStatus, ForkTurns, PermissionDecision, PermissionPreview,
+    AgentSnapshot, AgentStatus, ForkTurns, PermissionDecision, PermissionPreview,
 };
 
 fn canonical_agent_path(id: &str) -> String {
@@ -45,14 +45,14 @@ fn deterministic_uuid(key: &str) -> String {
     format!("00000000-0000-4000-{mid:04x}-{tail:012x}")
 }
 
-fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshotV2 {
+fn snapshot(id: &str, status: AgentStatus) -> AgentSnapshot {
     let canonical_path = canonical_agent_path(id);
     let task_name = canonical_path
         .rsplit('/')
         .next()
         .unwrap_or(id)
         .to_string();
-    AgentSnapshotV2 {
+    AgentSnapshot {
         root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
         session_id: deterministic_uuid(&canonical_path),
         parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
@@ -1579,7 +1579,7 @@ fn subagent_row_list_adds_no_row() {
 const OPEN_AGENT: &str = "/root/aa11fd156033";
 const OPEN_AGENT_SID: &str = "22222222-2222-4222-8222-222222222222";
 
-fn running_snapshot(status: AgentStatus) -> AgentSnapshotV2 {
+fn running_snapshot(status: AgentStatus) -> AgentSnapshot {
     let mut child = snapshot(OPEN_AGENT, status);
     child.session_id = OPEN_AGENT_SID.into();
     child.task_line = Some("Inspect auth middleware".into());
@@ -1975,7 +1975,7 @@ fn seed_config(cwd: &Path) -> PersistedChildConfig {
     let route = route();
     let role = shell::default_child_role();
     PersistedChildConfig {
-        version: 2,
+        version: AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&tools::SessionPolicy::default()),
@@ -2121,8 +2121,8 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
     snap.resumable = false;
     snap.message = Some("from manager".into());
     snap.session_path = Some(child_path.display().to_string());
-    let record = AgentRecordV2 {
-        version: AGENT_RECORD_V2_VERSION,
+    let record = AgentRecord {
+        version: AGENT_RECORD_VERSION,
         root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
         session_id: child_sid.into(),
         parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
@@ -2144,7 +2144,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
     };
-    store.write_record_v2(&record).unwrap();
+    store.write_record(&record).unwrap();
 
     let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
     let (parent_sampler, _probe) =
@@ -2475,8 +2475,8 @@ async fn subagent_transcript_replays_file() {
     snap.resumable = false;
     snap.task_line = Some("Inspect auth middleware".into());
     snap.session_path = Some(transcript_path.display().to_string());
-    let record = AgentRecordV2 {
-        version: AGENT_RECORD_V2_VERSION,
+    let record = AgentRecord {
+        version: AGENT_RECORD_VERSION,
         root_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
         session_id: OPEN_AGENT_SID.into(),
         parent_session_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1".into(),
@@ -2498,7 +2498,7 @@ async fn subagent_transcript_replays_file() {
         uninitialized_tombstone: false,
         undelivered_result_reason: None,
     };
-    store.write_record_v2(&record).unwrap();
+    store.write_record(&record).unwrap();
 
     let sampler = shell::sampler_config_from_route(&route(), 85).expect("sampler");
     let (parent_sampler, _probe) =
@@ -2608,7 +2608,7 @@ async fn subagent_transcript_replays_file() {
     handle.shutdown().await.expect("shutdown");
 }
 
-fn completed_snap(session_id: &str, canonical_path: &str) -> AgentSnapshotV2 {
+fn completed_snap(session_id: &str, canonical_path: &str) -> AgentSnapshot {
     let mut snap = snapshot(canonical_path, AgentStatus::Completed);
     snap.session_id = session_id.to_string();
     snap.task_line = Some("Run build checks".into());
@@ -2985,7 +2985,7 @@ fn tui_agents_overlay_renders_tree_indentation_and_6_states() {
 }
 
 #[test]
-fn tui_v2_history_restore_renders_agent_message_and_turn_aborted_without_duplicates() {
+fn tui_history_restore_renders_agent_message_and_turn_aborted_without_duplicates() {
     let mut parent = TuiView::headless_for_test(100, 24);
     let items = vec![
         ConversationItem::user("deploy checks"),
@@ -3359,7 +3359,7 @@ impl tools::AgentControl for MockReloadTranscriptReader {
     async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
         Ok(tools::TreeCleanupReport::default())
     }
-    async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, tools::SubagentError> {
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, tools::SubagentError> {
         Ok(Vec::new())
     }
     fn has_open_agents(&self) -> bool {

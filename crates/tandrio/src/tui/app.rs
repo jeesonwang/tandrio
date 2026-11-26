@@ -269,7 +269,7 @@ pub struct TuiView {
     queued: Vec<QueuedPromptView>,
     pub(crate) editing_queue: Option<QueueEditSession>,
     pub(crate) permission: Option<PermissionCardState>,
-    subagents: Vec<tools::AgentSnapshotV2>,
+    subagents: Vec<tools::AgentSnapshot>,
     changes: tools::SessionChangesSnapshot,
     bound_changes_session: String,
     changes_generation: u64,

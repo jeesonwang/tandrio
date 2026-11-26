@@ -408,7 +408,7 @@ fn render_capabilities_section(
     lines.join("\n")
 }
 
-fn render_multiagent_v2_section(
+fn render_multiagent_section(
     caps: &AgentCapabilities,
     registered_tools: &BTreeSet<String>,
 ) -> Option<String> {
@@ -493,7 +493,7 @@ fn render_multiagent_v2_section(
     };
 
     Some(format!(
-        "# Multi-Agent Coordination (V2)\n\n\
+        "# Multi-Agent Coordination\n\n\
          {intro}\n\n\
          ## Addressing and Tree Limits\n\n\
          {}\n\n\
@@ -507,7 +507,7 @@ fn render_multiagent_v2_section(
     ))
 }
 
-pub fn render_v2_system_prompt(
+pub fn render_system_prompt_with_capabilities(
     cwd: &Path,
     definition: &AgentDefinition,
     now: NaiveDate,
@@ -529,7 +529,7 @@ pub fn render_v2_system_prompt(
         parts.push(render_agents_md_section(cwd));
     }
     parts.push(render_capabilities_section(caps, &registered_tools));
-    if let Some(coord_section) = render_multiagent_v2_section(caps, &registered_tools) {
+    if let Some(coord_section) = render_multiagent_section(caps, &registered_tools) {
         parts.push(coord_section);
     }
     parts.join("\n\n")

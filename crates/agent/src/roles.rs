@@ -4,7 +4,7 @@ use protocol::ThinkingLevel;
 use serde::{Deserialize, Serialize};
 use tools::{ToolScope, WaitBounds};
 #[cfg(test)]
-use tools::V2_AGENT_COORDINATION_TOOLS;
+use tools::AGENT_COORDINATION_TOOLS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRole {
@@ -325,7 +325,7 @@ mod tests {
         let catalog = RoleCatalog::builtin();
         let worker = catalog.get("worker").unwrap();
         let worker_scope = worker.tool_scope();
-        for tool in V2_AGENT_COORDINATION_TOOLS {
+        for tool in AGENT_COORDINATION_TOOLS {
             assert!(
                 worker_scope.allows(tool),
                 "builtin worker must retain {tool}"

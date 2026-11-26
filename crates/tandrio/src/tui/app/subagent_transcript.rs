@@ -49,7 +49,7 @@ impl SubagentTranscriptView {
         }
     }
 
-    fn matches_snapshot(&self, snapshot: &tools::AgentSnapshotV2) -> bool {
+    fn matches_snapshot(&self, snapshot: &tools::AgentSnapshot) -> bool {
         if !self.session_id.is_empty() && !snapshot.session_id.is_empty() {
             self.session_id == snapshot.session_id
         } else {
@@ -99,7 +99,7 @@ fn correlation_mirror_key(correlation: &shell::AgentEventCorrelation) -> &str {
     }
 }
 
-fn snapshot_mirror_key(snapshot: &tools::AgentSnapshotV2) -> &str {
+fn snapshot_mirror_key(snapshot: &tools::AgentSnapshot) -> &str {
     if !snapshot.session_id.is_empty() {
         &snapshot.session_id
     } else {
@@ -223,7 +223,7 @@ impl TuiView {
         }
     }
 
-    pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::AgentSnapshotV2) {
+    pub(super) fn note_subagent_unloaded(&mut self, snapshot: &tools::AgentSnapshot) {
         let key = snapshot_mirror_key(snapshot).to_string();
         if snapshot.resident {
             self.subagent_seen_resident.insert(key);

@@ -12,9 +12,9 @@ use protocol::{ConversationItem, ConversationResponse, ProviderScope, ToolCall};
 use sampler::{scripted_handle, SamplingEvent, ScriptedProbe, ScriptedResponse};
 use shell::session::SubagentTaintTestHold;
 use shell::{
-    AgentHost, AgentRecordV2, PersistedAgentDefinition, PersistedChildConfig,
+    AgentHost, AgentRecord, PersistedAgentDefinition, PersistedChildConfig,
     PersistedRouteSettings, PersistedSessionPolicy, ReloadConfigError, SessionCommand,
-    SessionHandle, SessionWiring, SubagentStore, AGENT_RECORD_V2_VERSION,
+    SessionHandle, SessionWiring, SubagentStore, AGENT_RECORD_VERSION,
 };
 use tandrio::{
     load_config, load_config_from_path, resolve_child_config_with_live_policy,
@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AgentMessageMode, AgentSnapshotV2, AgentStatus, AtomicPermission, BashEnforcement, ForkTurns,
+    AgentMessageMode, AgentSnapshot, AgentStatus, AtomicPermission, BashEnforcement, ForkTurns,
     PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview, PolicyVerdict,
     SubagentError, ToolAccess,
 };
@@ -55,7 +55,7 @@ fn disk_snapshot(wiring: &SessionWiring, cwd: &Path) -> PersistedChildConfig {
     let origin = &wiring.subagent_origins().providers[&route.route_name];
     let role = shell::default_child_role();
     let saved = PersistedChildConfig {
-        version: 2,
+        version: AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
         policy: PersistedSessionPolicy::from_policy(&wiring.policy),
@@ -156,8 +156,8 @@ fn seed_completed_record(
     let role_name = shell::default_child_role().name;
     let child_path = store.directory().join(format!("{session_id}.jsonl"));
     std::fs::write(&child_path, "").unwrap();
-    let record = AgentRecordV2 {
-        version: AGENT_RECORD_V2_VERSION,
+    let record = AgentRecord {
+        version: AGENT_RECORD_VERSION,
         root_session_id: "parent".into(),
         session_id: session_id.into(),
         parent_session_id: "parent".into(),
@@ -171,7 +171,7 @@ fn seed_completed_record(
         resumable: true,
         reload_failure: None,
         creation_config: saved,
-        snapshot: AgentSnapshotV2 {
+        snapshot: AgentSnapshot {
             root_session_id: "parent".into(),
             session_id: session_id.into(),
             parent_session_id: "parent".into(),
@@ -476,7 +476,7 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
         let issued_mark = timeout(Duration::ZERO, mark_started.notified())
             .await
             .is_ok();
-        let normalized: AgentRecordV2 =
+        let normalized: AgentRecord =
             serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         timeout(Duration::from_secs(5), handle.shutdown())
             .await
@@ -672,7 +672,7 @@ fn mcp_reload_environment_probe() {
         let issued_mark = timeout(Duration::ZERO, mark_started.notified())
             .await
             .is_ok();
-        let normalized: AgentRecordV2 =
+        let normalized: AgentRecord =
             serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
         timeout(Duration::from_secs(5), handle.shutdown())
             .await
@@ -745,7 +745,7 @@ fn warm_missing_mcp_credentials_rejects_send_before_side_effects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_reload_fails_explicitly_on_missing_credential_or_changed_source_without_plaintext_secrets()
+async fn reload_fails_explicitly_on_missing_credential_or_changed_source_without_plaintext_secrets()
 {
     let tmp = tempfile::tempdir().unwrap();
     let config_path = tmp.path().join("config.toml");
@@ -767,7 +767,7 @@ providers = [
 
     let wiring = load_wiring(&config_path, tmp.path());
     let saved = disk_snapshot(&wiring, tmp.path());
-    assert_eq!(saved.version, 2);
+    assert_eq!(saved.version, AGENT_RECORD_VERSION);
 
     let raw_saved_json = std::fs::read_to_string(tmp.path().join("creation-config.json")).unwrap();
     assert!(
@@ -776,7 +776,7 @@ providers = [
     );
 
     let (parent_path, meta_path, agent_path) = seed_completed_record(tmp.path(), saved.clone());
-    let meta: AgentRecordV2 =
+    let meta: AgentRecord =
         serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
     let child_jsonl = PathBuf::from(meta.snapshot.session_path.as_ref().unwrap());
     let child_transcript =
@@ -789,7 +789,7 @@ providers = [
         .await
         .expect("v2 resolver must succeed while env credential and source match");
     assert_eq!(initial_resolved.route.endpoint.api_key.as_deref(), Some(secret));
-    assert_eq!(initial_resolved.reload_spec.version, 2);
+    assert_eq!(initial_resolved.reload_spec.version, AGENT_RECORD_VERSION);
 
     // 1. Remove env credential -> explicit ReloadConfigError::CredentialMissing and child .jsonl stays readable.
     std::env::remove_var(&env_key);
@@ -825,7 +825,7 @@ providers = [
         matches!(send_err, Err(SubagentError::NotResumable(_))),
         "expected NotResumable on missing credential, got {send_err:?}"
     );
-    let updated_meta: AgentRecordV2 =
+    let updated_meta: AgentRecord =
         serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
     assert_eq!(
         updated_meta.reload_failure,
@@ -836,12 +836,12 @@ providers = [
         .unwrap()
         .unwrap();
 
-    // 2. Reject downgraded/non-v2 version explicitly (before mutating TOML source).
+    // 2. Reject unsupported version explicitly (before mutating TOML source).
     std::env::set_var(&env_key, secret);
-    let mut non_v2 = saved.clone();
-    non_v2.version = 1;
+    let mut unsupported_ver = saved.clone();
+    unsupported_ver.version = 99;
     assert_eq!(
-        resolver.resolve(&non_v2).await.map(|_| ()),
+        resolver.resolve(&unsupported_ver).await.map(|_| ()),
         Err(ReloadConfigError::ConfigChanged)
     );
 
@@ -936,8 +936,8 @@ fn completed_text_response(text: &str) -> ScriptedResponse {
     }])
 }
 
-fn read_child_record_by_id(store: &SubagentStore, session_id: &str) -> AgentRecordV2 {
-    store.read_record_v2(session_id).unwrap()
+fn read_child_record_by_id(store: &SubagentStore, session_id: &str) -> AgentRecord {
+    store.read_record(session_id).unwrap()
 }
 
 fn read_tool_results(session_path: &Path) -> Vec<(String, bool)> {
@@ -1546,7 +1546,7 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
     // 1. Cross-provider override "b/b-model"
     let spawned_cross = host_handle
         .agent_control()
-        .expect("v2 agent control")
+        .expect("agent control")
         .spawn_agent(
             "cross_worker",
             "run on b".into(),
@@ -1564,7 +1564,7 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
     // 2. Same-provider override "a-fast"
     let spawned_same = host_handle
         .agent_control()
-        .expect("v2 agent control")
+        .expect("agent control")
         .spawn_agent(
             "same_worker",
             "run on a-fast".into(),
@@ -1581,16 +1581,16 @@ async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origi
 
     host_handle.shutdown().await.unwrap();
 
-    // Verify persisted AgentRecordV2 reload_specs have valid provider selector ("provider:b" / "provider:a")
+    // Verify persisted AgentRecord reload_specs have valid provider selector ("provider:b" / "provider:a")
     // and successfully resolve through SourceChildConfigResolver after restart!
     let store = SubagentStore::open(&parent_path).unwrap();
-    let recs: Vec<AgentRecordV2> = std::fs::read_dir(store.directory())
+    let recs: Vec<AgentRecord> = std::fs::read_dir(store.directory())
         .unwrap()
         .filter_map(|entry| {
             let path = entry.ok()?.path();
             if path.extension().and_then(|s| s.to_str()) == Some("json") {
                 let bytes = std::fs::read(&path).ok()?;
-                serde_json::from_slice::<AgentRecordV2>(&bytes).ok()
+                serde_json::from_slice::<AgentRecord>(&bytes).ok()
             } else {
                 None
             }

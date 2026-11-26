@@ -6,16 +6,16 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tools::{
-    open_snapshot_nofollow, AgentSnapshotV2, AgentStatus, ForkTurns, SnapshotOpen, SubagentError,
+    open_snapshot_nofollow, AgentSnapshot, AgentStatus, ForkTurns, SnapshotOpen, SubagentError,
 };
 
 use super::config::{PersistedChildConfig, ReloadConfigError};
 use super::taint::{TurnEffectKey, TurnEffectKind, TurnEffectRecord, TurnEffectRecorder, TurnEffectState};
 
-pub const AGENT_RECORD_V2_VERSION: u32 = 2;
+pub const AGENT_RECORD_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentRecordV2 {
+pub struct AgentRecord {
     pub version: u32,
     pub root_session_id: String,
     pub session_id: String,
@@ -30,7 +30,7 @@ pub struct AgentRecordV2 {
     pub resumable: bool,
     pub reload_failure: Option<ReloadConfigError>,
     pub creation_config: PersistedChildConfig,
-    pub snapshot: AgentSnapshotV2,
+    pub snapshot: AgentSnapshot,
     pub created_at: String,
     pub updated_at: String,
     pub last_used_seq: u64,
@@ -83,8 +83,8 @@ impl SubagentStore {
         self.directory.file_name().and_then(|name| name.to_str())
     }
 
-    pub fn write_record_v2(&self, record: &AgentRecordV2) -> Result<(), SubagentError> {
-        if record.version != AGENT_RECORD_V2_VERSION {
+    pub fn write_record(&self, record: &AgentRecord) -> Result<(), SubagentError> {
+        if record.version != AGENT_RECORD_VERSION {
             return Err(SubagentError::Persistence(format!(
                 "unsupported subagent metadata version {}",
                 record.version
@@ -102,7 +102,7 @@ impl SubagentStore {
         let mut to_write = record.clone();
         // Preserve any accepted/provisional turn-effect marks already persisted on disk and
         // reject stale non-Shutdown overwrites once a node has transitioned to Shutdown.
-        match self.read_record_v2_unlocked(&record.session_id) {
+        match self.read_record_unlocked(&record.session_id) {
             Ok(existing) => {
                 if existing.status == AgentStatus::Shutdown
                     && record.status != AgentStatus::Shutdown
@@ -120,25 +120,25 @@ impl SubagentStore {
             Err(SubagentError::NotFound) => {}
             Err(err) => return Err(err),
         }
-        self.write_record_v2_unlocked(&to_write)
+        self.write_record_unlocked(&to_write)
     }
 
-    pub fn read_record_v2(&self, session_id: &str) -> Result<AgentRecordV2, SubagentError> {
+    pub fn read_record(&self, session_id: &str) -> Result<AgentRecord, SubagentError> {
         if !valid_session_id(session_id) {
             return Err(SubagentError::NotFound);
         }
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.read_record_v2_unlocked(session_id)
+        self.read_record_unlocked(session_id)
     }
 
-    pub fn update_record_v2<F>(
+    pub fn update_record<F>(
         &self,
         session_id: &str,
         update: F,
-    ) -> Result<AgentRecordV2, SubagentError>
+    ) -> Result<AgentRecord, SubagentError>
     where
-        F: FnOnce(&mut AgentRecordV2) -> Result<(), SubagentError>,
+        F: FnOnce(&mut AgentRecord) -> Result<(), SubagentError>,
     {
         if !valid_session_id(session_id) {
             return Err(SubagentError::Persistence(format!(
@@ -147,9 +147,9 @@ impl SubagentStore {
         }
         let lock = self.session_lock(session_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut record = self.read_record_v2_unlocked(session_id)?;
+        let mut record = self.read_record_unlocked(session_id)?;
         update(&mut record)?;
-        if record.version != AGENT_RECORD_V2_VERSION {
+        if record.version != AGENT_RECORD_VERSION {
             return Err(SubagentError::Persistence(format!(
                 "unsupported subagent metadata version {}",
                 record.version
@@ -160,7 +160,7 @@ impl SubagentStore {
                 "subagent metadata session_id mismatch".into(),
             ));
         }
-        self.write_record_v2_unlocked(&record)?;
+        self.write_record_unlocked(&record)?;
         Ok(record)
     }
 
@@ -210,7 +210,7 @@ impl SubagentStore {
     }
 
     pub fn remove_record(&self, agent_id: &str) -> Result<(), SubagentError> {
-        let path = self.meta_path_v2(agent_id)?;
+        let path = self.meta_path(agent_id)?;
         let lock = self.session_lock(agent_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.verify_store_dirs_no_symlinks_if_present()?;
@@ -268,9 +268,9 @@ impl SubagentStore {
         Ok(())
     }
 
-    fn write_record_v2_unlocked(&self, record: &AgentRecordV2) -> Result<(), SubagentError> {
+    fn write_record_unlocked(&self, record: &AgentRecord) -> Result<(), SubagentError> {
         self.verify_store_dirs_no_symlinks()?;
-        let path = self.meta_path_v2(&record.session_id)?;
+        let path = self.meta_path(&record.session_id)?;
         if let Ok(meta) = std::fs::symlink_metadata(&path) {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(SubagentError::Persistence(format!(
@@ -285,13 +285,13 @@ impl SubagentStore {
             .map_err(|err| SubagentError::Persistence(err.to_string()))
     }
 
-    fn read_record_v2_unlocked(&self, session_id: &str) -> Result<AgentRecordV2, SubagentError> {
+    fn read_record_unlocked(&self, session_id: &str) -> Result<AgentRecord, SubagentError> {
         self.verify_store_dirs_no_symlinks()?;
-        let path = self.meta_path_v2(session_id)?;
+        let path = self.meta_path(session_id)?;
         let bytes = read_file_nofollow(&self.directory, &path)?;
-        let record: AgentRecordV2 = serde_json::from_slice(&bytes)
+        let record: AgentRecord = serde_json::from_slice(&bytes)
             .map_err(|err| SubagentError::Persistence(err.to_string()))?;
-        if record.version != AGENT_RECORD_V2_VERSION {
+        if record.version != AGENT_RECORD_VERSION {
             return Err(SubagentError::Persistence(format!(
                 "unsupported subagent metadata version {}",
                 record.version
@@ -305,7 +305,7 @@ impl SubagentStore {
         Ok(record)
     }
 
-    fn meta_path_v2(&self, session_id: &str) -> Result<PathBuf, SubagentError> {
+    fn meta_path(&self, session_id: &str) -> Result<PathBuf, SubagentError> {
         if !valid_session_id(session_id) {
             return Err(SubagentError::NotFound);
         }
@@ -320,7 +320,7 @@ impl TurnEffectRecorder for SubagentStore {
         key: &TurnEffectKey,
         kind: TurnEffectKind,
     ) -> Result<(), String> {
-        self.update_record_v2(&key.session_id, |record| {
+        self.update_record(&key.session_id, |record| {
             if let Some(existing) = record.turn_effects.iter_mut().find(|entry| {
                 entry.session_id == key.session_id
                     && entry.turn_id == key.turn_id
@@ -350,7 +350,7 @@ impl TurnEffectRecorder for SubagentStore {
         key: &TurnEffectKey,
         kind: TurnEffectKind,
     ) -> Result<(), String> {
-        self.update_record_v2(&key.session_id, |record| {
+        self.update_record(&key.session_id, |record| {
             if let Some(existing) = record.turn_effects.iter_mut().find(|entry| {
                 entry.session_id == key.session_id
                     && entry.turn_id == key.turn_id
@@ -379,7 +379,7 @@ impl TurnEffectRecorder for SubagentStore {
         }
         let lock = self.session_lock(&key.session_id);
         let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut record = match self.read_record_v2_unlocked(&key.session_id) {
+        let mut record = match self.read_record_unlocked(&key.session_id) {
             Ok(record) => record,
             Err(SubagentError::NotFound) => return Ok(()),
             Err(err) => return Err(err.to_string()),
@@ -392,7 +392,7 @@ impl TurnEffectRecorder for SubagentStore {
                 && entry.state == TurnEffectState::Provisional)
         });
         if record.turn_effects.len() != before {
-            self.write_record_v2_unlocked(&record)
+            self.write_record_unlocked(&record)
                 .map_err(|err| err.to_string())?;
         }
         Ok(())
@@ -628,7 +628,7 @@ mod tests {
         PersistedRouteSettings, PersistedSessionPolicy, DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
 
-    fn sample_record(session_id: &str, store_dir: &Path) -> AgentRecordV2 {
+    fn sample_record(session_id: &str, store_dir: &Path) -> AgentRecord {
         let endpoint = EndpointUpdate {
             base_url: "https://test.example/v1".to_string(),
             api_key: None,
@@ -662,7 +662,7 @@ mod tests {
         let policy = SessionPolicy::default();
         let role = default_child_role();
         let creation_config = PersistedChildConfig {
-            version: 2,
+            version: AGENT_RECORD_VERSION,
             cwd: store_dir.to_path_buf(),
             definition: PersistedAgentDefinition::from_definition(&definition),
             policy: PersistedSessionPolicy::from_policy(&policy),
@@ -688,8 +688,8 @@ mod tests {
             max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
         };
         let tx_path = store_dir.join(format!("{session_id}.jsonl"));
-        AgentRecordV2 {
-            version: 2,
+        AgentRecord {
+            version: AGENT_RECORD_VERSION,
             root_session_id: "root-1".to_string(),
             session_id: session_id.to_string(),
             parent_session_id: "root-1".to_string(),
@@ -703,7 +703,7 @@ mod tests {
             resumable: true,
             reload_failure: None,
             creation_config,
-            snapshot: AgentSnapshotV2 {
+            snapshot: AgentSnapshot {
                 root_session_id: "root-1".to_string(),
                 session_id: session_id.to_string(),
                 parent_session_id: "root-1".to_string(),
@@ -733,14 +733,14 @@ mod tests {
     }
 
     #[test]
-    fn store_v2_atomic_0600_roundtrip_and_nofollow_checks() {
+    fn store_atomic_0600_roundtrip_and_nofollow_checks() {
         let dir = tempfile::tempdir().unwrap();
         let root_path = dir.path().join("root-1.jsonl");
         let store = SubagentStore::open(&root_path).unwrap();
         let sid = "0193a2b4-1234-7000-8000-000000000001";
         let rec = sample_record(sid, store.directory());
 
-        store.write_record_v2(&rec).unwrap();
+        store.write_record(&rec).unwrap();
         let meta_path = store.directory().join(format!("{sid}.meta.json"));
         #[cfg(unix)]
         {
@@ -748,7 +748,7 @@ mod tests {
             let mode = std::fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        assert_eq!(store.read_record_v2(sid).unwrap(), rec);
+        assert_eq!(store.read_record(sid).unwrap(), rec);
 
         // checked_transcript_path checks subagents/, subagents/<root>/, and every component.
         let tx = store.directory().join(format!("{sid}.jsonl"));
@@ -777,14 +777,14 @@ mod tests {
             let linked_meta = store.directory().join(format!("{linked_sid}.meta.json"));
             std::os::unix::fs::symlink(&meta_path, &linked_meta).unwrap();
             assert!(matches!(
-                store.read_record_v2(linked_sid),
+                store.read_record(linked_sid),
                 Err(SubagentError::Persistence(_))
             ));
         }
 
         store.remove_record(sid).unwrap();
         assert!(matches!(
-            store.read_record_v2(sid),
+            store.read_record(sid),
             Err(SubagentError::NotFound)
         ));
     }
@@ -796,7 +796,7 @@ mod tests {
         let store = SubagentStore::open(&root_path).unwrap();
         let sid = "0193a2b4-1234-7000-8000-000000000099";
         let initial = sample_record(sid, store.directory());
-        store.write_record_v2(&initial).unwrap();
+        store.write_record(&initial).unwrap();
 
         let key_accept = TurnEffectKey::new(sid, "wake-1", "call-accept");
         let key_rollback = TurnEffectKey::new(sid, "wake-1", "call-rollback");
@@ -810,7 +810,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Finalize call-accept and concurrently issue a stale full-record write + update_record_v2.
+        // Finalize call-accept and concurrently issue a stale full-record write + update_record.
         let store_a = store.clone();
         let store_b = store.clone();
         let store_c = store.clone();
@@ -823,7 +823,7 @@ mod tests {
                     .finalize_accepted(&k_a, TurnEffectKind::SpawnAgent)
                     .await
             },
-            tokio::task::spawn_blocking(move || store_b.update_record_v2(sid, |rec| {
+            tokio::task::spawn_blocking(move || store_b.update_record(sid, |rec| {
                 rec.status = AgentStatus::Completed;
                 rec.snapshot.status = AgentStatus::Completed;
                 Ok(())
@@ -832,7 +832,7 @@ mod tests {
                 let mut late = stale;
                 late.status = AgentStatus::Completed;
                 late.snapshot.status = AgentStatus::Completed;
-                store_c.write_record_v2(&late)
+                store_c.write_record(&late)
             })
         );
         r1.unwrap();
@@ -844,7 +844,7 @@ mod tests {
         store.remove_provisional(&key_rollback).await.unwrap();
         store.remove_provisional(&key_accept).await.unwrap();
 
-        let persisted = store.read_record_v2(sid).unwrap();
+        let persisted = store.read_record(sid).unwrap();
         assert_eq!(persisted.status, AgentStatus::Completed);
         assert_eq!(persisted.turn_effects.len(), 1);
         assert_eq!(persisted.turn_effects[0].tool_call_id, "call-accept");
@@ -859,7 +859,7 @@ mod tests {
         let store = SubagentStore::open(&root_path).unwrap();
         let sid = "0193a2b4-1234-7000-8000-000000000101";
         let initial = sample_record(sid, store.directory());
-        store.write_record_v2(&initial).unwrap();
+        store.write_record(&initial).unwrap();
 
         let key_prov = TurnEffectKey::new(sid, "wake-prov", "call-prov");
         store
@@ -871,9 +871,9 @@ mod tests {
         let mut snapshot_write = initial.clone();
         snapshot_write.status = AgentStatus::Completed;
         snapshot_write.snapshot.status = AgentStatus::Completed;
-        store.write_record_v2(&snapshot_write).unwrap();
+        store.write_record(&snapshot_write).unwrap();
 
-        let after_snap = store.read_record_v2(sid).unwrap();
+        let after_snap = store.read_record(sid).unwrap();
         assert_eq!(after_snap.turn_effects.len(), 1);
         assert_eq!(after_snap.turn_effects[0].tool_call_id, "call-prov");
         assert_eq!(after_snap.turn_effects[0].state, TurnEffectState::Provisional);
@@ -884,10 +884,10 @@ mod tests {
         shutdown_rec.resumable = false;
         shutdown_rec.snapshot.status = AgentStatus::Shutdown;
         shutdown_rec.snapshot.resumable = false;
-        store.write_record_v2(&shutdown_rec).unwrap();
+        store.write_record(&shutdown_rec).unwrap();
 
-        store.write_record_v2(&snapshot_write).unwrap();
-        let final_rec = store.read_record_v2(sid).unwrap();
+        store.write_record(&snapshot_write).unwrap();
+        let final_rec = store.read_record(sid).unwrap();
         assert_eq!(final_rec.status, AgentStatus::Shutdown);
         assert!(!final_rec.resumable);
     }
@@ -904,16 +904,16 @@ mod tests {
         newer.status = AgentStatus::Completed;
         newer.snapshot.status = AgentStatus::Completed;
         newer.snapshot.message = Some("newer-msg".into());
-        store.write_record_v2(&newer).unwrap();
+        store.write_record(&newer).unwrap();
 
         let mut stale = sample_record(sid, store.directory());
         stale.persist_seq = 3;
         stale.status = AgentStatus::Running;
         stale.snapshot.status = AgentStatus::Running;
         stale.snapshot.message = None;
-        store.write_record_v2(&stale).unwrap();
+        store.write_record(&stale).unwrap();
 
-        let persisted = store.read_record_v2(sid).unwrap();
+        let persisted = store.read_record(sid).unwrap();
         assert_eq!(persisted.persist_seq, 5);
         assert_eq!(persisted.status, AgentStatus::Completed);
         assert_eq!(persisted.snapshot.message.as_deref(), Some("newer-msg"));

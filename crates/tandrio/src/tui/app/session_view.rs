@@ -73,7 +73,7 @@ impl TuiView {
         self.branch_cache.refresh_requested()
     }
 
-    pub(crate) fn set_subagents(&mut self, rows: &[tools::AgentSnapshotV2]) {
+    pub(crate) fn set_subagents(&mut self, rows: &[tools::AgentSnapshot]) {
         self.subagents = rows
             .iter()
             .filter(|row| row.canonical_path != "/root")
@@ -107,7 +107,7 @@ impl TuiView {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn subagent_rows(&self) -> &[tools::AgentSnapshotV2] {
+    pub(crate) fn subagent_rows(&self) -> &[tools::AgentSnapshot] {
         &self.subagents
     }
 
@@ -171,7 +171,7 @@ impl TuiView {
     }
 }
 
-fn upsert_subagent(rows: &mut Vec<tools::AgentSnapshotV2>, snapshot: tools::AgentSnapshotV2) {
+fn upsert_subagent(rows: &mut Vec<tools::AgentSnapshot>, snapshot: tools::AgentSnapshot) {
     if snapshot.canonical_path == "/root" {
         return;
     }
@@ -519,7 +519,7 @@ impl SessionView for TuiView {
         TuiView::clear_todos(self);
     }
 
-    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshotV2]) {
+    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshot]) {
         TuiView::set_subagents(self, snapshots);
     }
 

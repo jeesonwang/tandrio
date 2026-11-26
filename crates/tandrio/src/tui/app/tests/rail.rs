@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use protocol::InvocationOutcome;
 use ratatui::style::Modifier;
 use tools::{
-    AgentSnapshotV2, AgentStatus, BackgroundTask, ChangesAvailability, FileChangeSnapshot,
+    AgentSnapshot, AgentStatus, BackgroundTask, ChangesAvailability, FileChangeSnapshot,
     FileChangeStatus, SessionChangesSnapshot, TaskRegistry, TaskStatus, TodoItem, TodoStatus,
 };
 
@@ -54,8 +54,8 @@ fn mouse_scroll(column: u16, row: u16, down: bool) -> Event {
     })
 }
 
-fn running_agent(task: &str) -> AgentSnapshotV2 {
-    AgentSnapshotV2 {
+fn running_agent(task: &str) -> AgentSnapshot {
+    AgentSnapshot {
         root_session_id: "root-1".to_string(),
         session_id: "agent-1".to_string(),
         parent_session_id: "root-1".to_string(),
@@ -1746,7 +1746,7 @@ fn painted_rail_rows(v: &TuiView) -> Vec<String> {
 fn rail_plan(
     height: u16,
     todo_hidden: bool,
-    subagents: &[tools::AgentSnapshotV2],
+    subagents: &[tools::AgentSnapshot],
     todos: &[TodoItem],
     changes: &SessionChangesSnapshot,
     running: &[tools::RunningTaskSnapshot],

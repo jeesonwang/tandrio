@@ -25,18 +25,18 @@ pub use session::{
 pub use skills::{SkillDiagnostic, SkillInfo, SkillsConfig};
 pub use subagents::{
     child_control_for, default_child_role, definition_fingerprint, root_control, AgentControlSlot,
-    AgentControlView, AgentInboxDrainerSlot, AgentRecordV2, AgentTreeManager,
+    AgentControlView, AgentInboxDrainerSlot, AgentRecord, AgentTreeManager,
     AgentTreeManagerConfig, CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin,
     ChildConfigResolver, ChildPermissionHandle, ChildSessionConfig, ChildSessionFactory,
     ConfigRef, ConfigSourceRef, CredentialRef, InMemoryTurnEffectRecorder, PersistedAgentDefinition,
     PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin,
     ProvisionalTaintGuard, ReloadConfigError, SessionCheckpointTaint, SpawnPause, SpawnTestGate,
-    SubagentBootV2, SubagentOrigins, SubagentStore, TurnEffectKey, TurnEffectKind,
-    TurnEffectRecord, TurnEffectRecorder, TurnEffectState, UserCheckpointTaint, V2ReloadRequest,
-    V2SpawnRequest, WaitTestHooks, AGENT_RECORD_V2_VERSION, DEFAULT_MAX_RESIDENT_SUBAGENTS,
-    V2_SUBAGENT_TAINT_REASON,
+    SubagentBoot, SubagentOrigins, SubagentStore, TurnEffectKey, TurnEffectKind,
+    TurnEffectRecord, TurnEffectRecorder, TurnEffectState, UserCheckpointTaint, ReloadRequest,
+    SpawnRequest, WaitTestHooks, AGENT_RECORD_VERSION, DEFAULT_MAX_RESIDENT_SUBAGENTS,
+    SUBAGENT_TAINT_REASON,
 };
 pub use tools::{
-    AgentControl, AgentSnapshotV2, AgentStatus, ShutdownCleanupReport, SubagentError, ToolScope,
+    AgentControl, AgentSnapshot, AgentStatus, ShutdownCleanupReport, SubagentError, ToolScope,
     TreeCleanupReport, WaitBounds,
 };

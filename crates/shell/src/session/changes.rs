@@ -3341,7 +3341,7 @@ mod tests {
             cwd.join("children"),
         )
         .with_changes(parent.changes_ledger().expect("ledger"));
-        let make_req = |path: &str, cfg| crate::V2SpawnRequest {
+        let make_req = |path: &str, cfg| crate::SpawnRequest {
             parent_config: cfg,
             parent_origins: crate::subagents::SubagentOrigins::default(),
             parent_items: Vec::new(),
@@ -3365,11 +3365,11 @@ mod tests {
             child_control_slot: None,
         };
         let (child, _) = factory
-            .create_v2(make_req("/root/child_a", config.clone()))
+            .create(make_req("/root/child_a", config.clone()))
             .await
             .expect("child");
         let (child_b, _) = factory
-            .create_v2(make_req("/root/child_b", config))
+            .create(make_req("/root/child_b", config))
             .await
             .expect("second child");
         assert_ne!(child.session_id(), parent.session_id());

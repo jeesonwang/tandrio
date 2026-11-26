@@ -4,16 +4,16 @@ use std::path::{Path, PathBuf};
 use tools::{AgentPath, AgentStatus, SubagentError};
 
 use super::config::ChildConfigResolver;
-use super::store::{valid_session_id, AgentRecordV2, SubagentStore, AGENT_RECORD_V2_VERSION};
+use super::store::{valid_session_id, AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
 
 #[allow(dead_code)]
-pub struct SubagentBootV2 {
+pub struct SubagentBoot {
     pub store: SubagentStore,
-    pub records: Vec<AgentRecordV2>,
+    pub records: Vec<AgentRecord>,
 }
 
 #[allow(dead_code)]
-impl SubagentBootV2 {
+impl SubagentBoot {
     pub fn empty(store: SubagentStore) -> Self {
         Self {
             store,
@@ -69,7 +69,7 @@ impl SubagentBootV2 {
                 )));
             }
 
-            let record = store.read_record_v2(session_id)?;
+            let record = store.read_record(session_id)?;
             validate_loaded_record(&store, &root_session_id, session_id, &record)?;
             records.push(record);
         }
@@ -89,8 +89,8 @@ impl SubagentBootV2 {
         });
 
         for record in &mut records {
-            normalize_recovered_v2(record, resolver).await;
-            store.write_record_v2(record)?;
+            normalize_recovered(record, resolver).await;
+            store.write_record(record)?;
         }
 
         Ok(Self { store, records })
@@ -138,9 +138,9 @@ fn validate_loaded_record(
     store: &SubagentStore,
     root_session_id: &str,
     expected_session_id: &str,
-    record: &AgentRecordV2,
+    record: &AgentRecord,
 ) -> Result<(), SubagentError> {
-    if record.version != AGENT_RECORD_V2_VERSION {
+    if record.version != AGENT_RECORD_VERSION {
         return Err(SubagentError::Persistence(format!(
             "unsupported subagent metadata version {}",
             record.version
@@ -168,7 +168,7 @@ fn validate_loaded_record(
             "subagent metadata cannot be its own parent".into(),
         ));
     }
-    if record.creation_config.version != AGENT_RECORD_V2_VERSION {
+    if record.creation_config.version != AGENT_RECORD_VERSION {
         return Err(SubagentError::Persistence(format!(
             "unsupported creation_config version {}",
             record.creation_config.version
@@ -222,7 +222,7 @@ fn validate_loaded_record(
     Ok(())
 }
 
-fn validate_tree_graph(root_session_id: &str, records: &[AgentRecordV2]) -> Result<(), SubagentError> {
+fn validate_tree_graph(root_session_id: &str, records: &[AgentRecord]) -> Result<(), SubagentError> {
     let mut by_session: HashMap<&str, usize> = HashMap::with_capacity(records.len());
     let mut seen_paths: HashSet<&str> = HashSet::with_capacity(records.len());
 
@@ -297,8 +297,8 @@ fn validate_tree_graph(root_session_id: &str, records: &[AgentRecordV2]) -> Resu
     Ok(())
 }
 
-async fn normalize_recovered_v2(
-    record: &mut AgentRecordV2,
+async fn normalize_recovered(
+    record: &mut AgentRecord,
     resolver: &dyn ChildConfigResolver,
 ) {
     let original_status = record.status;
@@ -384,7 +384,7 @@ mod tests {
     use sampler::EndpointUpdate;
     use skills::{DiscoveryRoots, SkillsConfig};
     use tools::{
-        AgentSnapshotV2, AgentStatus, ForkTurns, SessionPolicy, SubagentError, ToolScope,
+        AgentSnapshot, AgentStatus, ForkTurns, SessionPolicy, SubagentError, ToolScope,
         WaitBounds,
     };
 
@@ -395,7 +395,7 @@ mod tests {
         PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings,
         PersistedSessionPolicy, ReloadConfigError, DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
-    use crate::subagents::store::{AgentRecordV2, SubagentStore};
+    use crate::subagents::store::{AgentRecord, SubagentStore};
     use crate::subagents::taint::{TurnEffectKind, TurnEffectRecord, TurnEffectState};
 
     struct NoopResolver;
@@ -482,7 +482,7 @@ mod tests {
         let policy = SessionPolicy::default();
         let role = default_child_role();
         PersistedChildConfig {
-            version: 2,
+            version: AGENT_RECORD_VERSION,
             cwd: cwd.to_path_buf(),
             definition: PersistedAgentDefinition::from_definition(&definition),
             policy: PersistedSessionPolicy::from_policy(&policy),
@@ -543,10 +543,10 @@ mod tests {
         session_path: Option<PathBuf>,
         cwd: &Path,
         selector: &str,
-    ) -> AgentRecordV2 {
+    ) -> AgentRecord {
         let session_path_str = session_path.map(|p| p.display().to_string());
-        AgentRecordV2 {
-            version: 2,
+        AgentRecord {
+            version: AGENT_RECORD_VERSION,
             root_session_id: root_session_id.to_string(),
             session_id: session_id.to_string(),
             parent_session_id: parent_session_id.to_string(),
@@ -560,7 +560,7 @@ mod tests {
             resumable,
             reload_failure: None,
             creation_config: test_persisted_config(cwd, selector),
-            snapshot: AgentSnapshotV2 {
+            snapshot: AgentSnapshot {
                 root_session_id: root_session_id.to_string(),
                 session_id: session_id.to_string(),
                 parent_session_id: parent_session_id.to_string(),
@@ -590,7 +590,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boot_rejects_v1_metadata_cycles_path_mismatch_and_symlinks_while_ignoring_chat_usage_sidecars(
+    async fn boot_rejects_unsupported_metadata_version_cycles_path_mismatch_and_symlinks_while_ignoring_chat_usage_sidecars(
     ) {
         let dir = tempfile::tempdir().unwrap();
         let root_path = dir.path().join("root-1.jsonl");
@@ -607,27 +607,27 @@ mod tests {
             "{\"schema_version\":2}",
         )
         .unwrap();
-        let ok = SubagentBootV2::load(root_path.clone(), &NoopResolver)
+        let ok = SubagentBoot::load(root_path.clone(), &NoopResolver)
             .await
             .unwrap();
         assert!(ok.records.is_empty());
         assert_eq!(ok.sessions_dir(), ok.store.directory());
-        assert!(SubagentBootV2::empty(ok.store.clone()).records.is_empty());
+        assert!(SubagentBoot::empty(ok.store.clone()).records.is_empty());
 
         // Malformed `.jsonl.meta.json` (non-session-id stem) MUST fail explicitly with Persistence.
         let bogus_sidecar = sub_dir.join("not-a-session-id.jsonl.meta.json");
         std::fs::write(&bogus_sidecar, "{\"schema_version\":2}").unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&bogus_sidecar).unwrap();
 
-        // 2. V1 subagent metadata MUST fail explicitly with Persistence.
+        // 2. Unsupported subagent metadata version MUST fail explicitly with Persistence.
         let meta_a = sub_dir.join(format!("{id_a}.meta.json"));
-        std::fs::write(&meta_a, "{\"version\":1}").unwrap();
+        std::fs::write(&meta_a, "{\"version\":99}").unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&meta_a).unwrap();
@@ -635,7 +635,7 @@ mod tests {
         let malformed_meta = sub_dir.join("malformed-id.meta.json");
         std::fs::write(&malformed_meta, "{}").unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&malformed_meta).unwrap();
@@ -674,7 +674,7 @@ mod tests {
         let meta_b = sub_dir.join(format!("{id_b}.meta.json"));
         std::fs::write(&meta_b, serde_json::to_vec(&rec_b).unwrap()).unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&meta_a).unwrap();
@@ -695,7 +695,7 @@ mod tests {
         );
         std::fs::write(&meta_a, serde_json::to_vec(&mismatch).unwrap()).unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&meta_a).unwrap();
@@ -728,7 +728,7 @@ mod tests {
         std::fs::write(&meta_a, serde_json::to_vec(&dup_a).unwrap()).unwrap();
         std::fs::write(&meta_b, serde_json::to_vec(&dup_b).unwrap()).unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&meta_a).unwrap();
@@ -749,7 +749,7 @@ mod tests {
         );
         std::fs::write(&meta_a, serde_json::to_vec(&wrong_root).unwrap()).unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&meta_a).unwrap();
@@ -770,7 +770,7 @@ mod tests {
         turn_mismatch.snapshot.last_turn_id = Some("different-turn".to_string());
         std::fs::write(&meta_a, serde_json::to_vec(&turn_mismatch).unwrap()).unwrap();
         assert!(matches!(
-            SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+            SubagentBoot::load(root_path.clone(), &NoopResolver).await,
             Err(SubagentError::Persistence(_))
         ));
         std::fs::remove_file(&meta_a).unwrap();
@@ -783,7 +783,7 @@ mod tests {
             let link_path = sub_dir.join("evil-link");
             std::os::unix::fs::symlink(&outside, &link_path).unwrap();
             assert!(matches!(
-                SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+                SubagentBoot::load(root_path.clone(), &NoopResolver).await,
                 Err(SubagentError::Persistence(_))
             ));
             std::fs::remove_file(&link_path).unwrap();
@@ -794,7 +794,7 @@ mod tests {
             std::fs::remove_dir_all(&sub_dir).unwrap();
             std::os::unix::fs::symlink(&real_sub_dir, &sub_dir).unwrap();
             assert!(matches!(
-                SubagentBootV2::load(root_path.clone(), &NoopResolver).await,
+                SubagentBoot::load(root_path.clone(), &NoopResolver).await,
                 Err(SubagentError::Persistence(_))
             ));
         }
@@ -949,12 +949,12 @@ mod tests {
             &rec_shutdown,
             &rec_grandchild,
         ] {
-            store.write_record_v2(rec).unwrap();
+            store.write_record(rec).unwrap();
         }
 
         let resolver =
             FailingResolver::for_selector("broken-model", ReloadConfigError::ConfigChanged);
-        let boot = SubagentBootV2::load(root_path.clone(), &resolver)
+        let boot = SubagentBoot::load(root_path.clone(), &resolver)
             .await
             .unwrap();
         assert_eq!(boot.records.len(), 8);
@@ -1018,7 +1018,7 @@ mod tests {
         assert!(leaf.resumable);
 
         // Reopen a second time: PendingInit tombstone + persisted reload_failure + turn_effects must reload cleanly.
-        let boot2 = SubagentBootV2::load(root_path, &NoopResolver).await.unwrap();
+        let boot2 = SubagentBoot::load(root_path, &NoopResolver).await.unwrap();
         assert_eq!(boot2.records.len(), 8);
         let run_fail_recovered = boot2
             .records
@@ -1096,10 +1096,10 @@ mod tests {
             "preflight-broken",
         );
 
-        store.write_record_v2(&rec_pending).unwrap();
-        store.write_record_v2(&rec_preflight).unwrap();
+        store.write_record(&rec_pending).unwrap();
+        store.write_record(&rec_preflight).unwrap();
 
-        let boot = SubagentBootV2::load(root_path, &PreflightFailResolver)
+        let boot = SubagentBoot::load(root_path, &PreflightFailResolver)
             .await
             .unwrap();
         let pending = boot
@@ -1191,10 +1191,10 @@ mod tests {
             "preflight-broken",
         );
 
-        store.write_record_v2(&rec_intr_ok).unwrap();
-        store.write_record_v2(&rec_intr_bad).unwrap();
+        store.write_record(&rec_intr_ok).unwrap();
+        store.write_record(&rec_intr_bad).unwrap();
 
-        let boot = SubagentBootV2::load(root_path, &PreflightFailResolver)
+        let boot = SubagentBoot::load(root_path, &PreflightFailResolver)
             .await
             .unwrap();
         let intr_ok = boot

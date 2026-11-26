@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use tools::{
-    sanitize_display_text, AgentSnapshotV2, AgentStatus, ChangesAvailability, FileChangeSnapshot,
+    sanitize_display_text, AgentSnapshot, AgentStatus, ChangesAvailability, FileChangeSnapshot,
     FileChangeStatus, RunningTaskSnapshot, SessionChangesSnapshot, TodoItem,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -53,7 +53,7 @@ pub(crate) struct RailInput<'a> {
     pub now: DateTime<Utc>,
     pub height: u16,
     pub todo_hidden: bool,
-    pub subagents: &'a [AgentSnapshotV2],
+    pub subagents: &'a [AgentSnapshot],
     pub todos: &'a [TodoItem],
     pub changes: &'a SessionChangesSnapshot,
     pub running: &'a [RunningTaskSnapshot],
@@ -225,8 +225,8 @@ fn assemble(content: &RailContent<'_>, layout: &RailLayout) -> RailFrame {
     }
 }
 
-fn subagent_lines(snaps: &[AgentSnapshotV2], now: DateTime<Utc>) -> Option<Vec<String>> {
-    let mut alive: Vec<&AgentSnapshotV2> = snaps
+fn subagent_lines(snaps: &[AgentSnapshot], now: DateTime<Utc>) -> Option<Vec<String>> {
+    let mut alive: Vec<&AgentSnapshot> = snaps
         .iter()
         .filter(|snap| {
             snap.canonical_path != "/root"
@@ -267,7 +267,7 @@ fn subagent_lines(snaps: &[AgentSnapshotV2], now: DateTime<Utc>) -> Option<Vec<S
     Some(lines)
 }
 
-fn action_line(snap: &AgentSnapshotV2) -> Option<String> {
+fn action_line(snap: &AgentSnapshot) -> Option<String> {
     if let Some(name) = snap.activity_name.as_deref() {
         if !name.is_empty() {
             if let Some(summary) = snap.activity_summary.as_deref() {
@@ -289,7 +289,7 @@ fn action_line(snap: &AgentSnapshotV2) -> Option<String> {
 }
 
 pub(crate) fn subagent_clock_signature(
-    snaps: &[AgentSnapshotV2],
+    snaps: &[AgentSnapshot],
     now: DateTime<Utc>,
 ) -> Option<String> {
     let mut key = String::new();
@@ -562,7 +562,7 @@ fn take_suffix_cols(text: &str, cols: usize) -> &str {
 mod tests {
     use chrono::{DateTime, SecondsFormat, Utc};
     use tools::{
-        AgentSnapshotV2, AgentStatus, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
+        AgentSnapshot, AgentStatus, ChangesAvailability, FileChangeSnapshot, FileChangeStatus,
         RunningTaskSnapshot, SessionChangesSnapshot, TodoItem, TodoStatus,
     };
     use unicode_width::UnicodeWidthStr;
@@ -587,8 +587,8 @@ mod tests {
         started: Option<&str>,
         activity: Option<(&str, &str)>,
         _follow_up: Option<()>,
-    ) -> AgentSnapshotV2 {
-        AgentSnapshotV2 {
+    ) -> AgentSnapshot {
+        AgentSnapshot {
             root_session_id: "root-1".to_string(),
             session_id: id.to_string(),
             parent_session_id: "root-1".to_string(),
@@ -659,7 +659,7 @@ mod tests {
 
     fn show(
         height: u16,
-        subagents: &[AgentSnapshotV2],
+        subagents: &[AgentSnapshot],
         todos: &[TodoItem],
         todo_hidden: bool,
         changes: &SessionChangesSnapshot,
@@ -851,7 +851,7 @@ mod tests {
             (None, "running"),
             (Some("yesterday".to_string()), "running"),
         ];
-        let subagents: Vec<AgentSnapshotV2> = cases
+        let subagents: Vec<AgentSnapshot> = cases
             .iter()
             .enumerate()
             .map(|(index, (started, _))| {

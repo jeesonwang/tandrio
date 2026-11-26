@@ -323,7 +323,7 @@ pub(crate) fn build_child_config_for_spawn(
         tighten_scope_for_background_bash(base_scope, can_background_bash),
         parent_config.reload_spec.max_resident_subagents,
     );
-    let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
+    let coord_allowed = tools::AGENT_COORDINATION_TOOLS
         .iter()
         .any(|name| effective_tool_scope.allows(name));
     let can_delegate = role.can_delegate && coord_allowed;
@@ -337,7 +337,7 @@ pub(crate) fn build_child_config_for_spawn(
     };
 
     let mut reload_spec: PersistedChildConfig = parent_config.reload_spec.clone();
-    reload_spec.version = 2;
+    reload_spec.version = super::store::AGENT_RECORD_VERSION;
     reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
     reload_spec.route = PersistedRouteSettings::from_route(&route, thinking_level);
     if route.route_name != parent_config.route.route_name {
@@ -402,7 +402,7 @@ pub(crate) fn build_child_tool_bridge_and_agent(
         .with_file_op_lock(file_op_lock)
         .with_can_background_bash(effective_can_bg)
         .with_tool_scope(effective_scope.clone());
-    let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
+    let coord_allowed = tools::AGENT_COORDINATION_TOOLS
         .iter()
         .any(|name| effective_scope.allows(name));
     if config.reload_spec.can_delegate && coord_allowed {
@@ -902,7 +902,7 @@ impl tools::AgentControl for DummyAgentControl {
         Err(SubagentError::Runtime("preview control".into()))
     }
 
-    async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshotV2>, SubagentError> {
+    async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshot>, SubagentError> {
         Err(SubagentError::Runtime("preview control".into()))
     }
 
@@ -952,7 +952,7 @@ mod tests {
     use sampler::EndpointUpdate;
     use tools::{
         BashEnforcement, ForkTurns, PermissionPolicy, PermissionRule, RuleAction, RuleTool,
-        SessionPolicy, SubagentError, ToolScope, V2_AGENT_COORDINATION_TOOLS,
+        SessionPolicy, SubagentError, ToolScope, AGENT_COORDINATION_TOOLS,
     };
 
     use super::*;
@@ -1212,7 +1212,7 @@ mod tests {
             can_background_bash: true,
         };
         let leaf_scope = resolve_child_tool_scope(&ToolScope::All, &leaf_none_tools);
-        for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+        for coord_tool in AGENT_COORDINATION_TOOLS {
             assert!(
                 !leaf_scope.allows(coord_tool),
                 "{coord_tool} must be excluded when can_delegate=false"
@@ -1225,7 +1225,7 @@ mod tests {
         let catalog = RoleCatalog::builtin();
         let worker = catalog.get("worker").unwrap();
         let grandchild_scope = resolve_child_tool_scope(&leaf_scope, worker);
-        for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+        for coord_tool in AGENT_COORDINATION_TOOLS {
             assert!(
                 !grandchild_scope.allows(coord_tool),
                 "grandchild must inherit ancestor restriction on {coord_tool}"
@@ -1579,7 +1579,7 @@ mod tests {
             can_background_bash: true,
             initial_items: None,
             reload_spec: crate::subagents::config::PersistedChildConfig {
-                version: 2,
+                version: crate::AGENT_RECORD_VERSION,
                 cwd: dir.path().to_path_buf(),
                 definition: crate::subagents::config::PersistedAgentDefinition::from_definition(
                     &agent::AgentDefinition::builtin(),
@@ -1632,7 +1632,7 @@ mod tests {
         assert_eq!(prev_none_sys, live_none_agent.system_prompt);
         assert_eq!(prev_none_env, live_none_agent.environment_context);
         assert_eq!(prev_none_defs, live_none_bridge.tool_definitions());
-        for coord in V2_AGENT_COORDINATION_TOOLS {
+        for coord in AGENT_COORDINATION_TOOLS {
             assert!(!prev_none_defs.iter().any(|t| t.name == *coord));
             assert!(!live_none_agent.system_prompt.contains(coord));
         }
@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(prev_some_sys, live_some_agent.system_prompt);
         assert_eq!(prev_some_env, live_some_agent.environment_context);
         assert_eq!(prev_some_defs, live_some_bridge.tool_definitions());
-        for coord in V2_AGENT_COORDINATION_TOOLS {
+        for coord in AGENT_COORDINATION_TOOLS {
             assert!(prev_some_defs.iter().any(|t| t.name == *coord));
             assert!(live_some_agent.system_prompt.contains(coord));
         }
@@ -1668,13 +1668,13 @@ mod tests {
         );
         let (exp_sys, _, exp_defs) =
             preview_child_agent_surface(&explorer_cfg, "/root/e", &catalog, Some(Arc::clone(&slot)));
-        for coord in V2_AGENT_COORDINATION_TOOLS {
+        for coord in AGENT_COORDINATION_TOOLS {
             assert!(!exp_defs.iter().any(|t| t.name == *coord));
             assert!(!exp_sys.contains(coord));
         }
         assert!(!exp_sys.contains("- Available roles:"), "{exp_sys}");
         assert!(!exp_sys.contains("- Available models:"), "{exp_sys}");
-        assert!(!exp_sys.contains("# Multi-Agent Coordination (V2)"), "{exp_sys}");
+        assert!(!exp_sys.contains("# Multi-Agent Coordination"), "{exp_sys}");
 
         // 4. worker with can_delegate = false also omits role/model catalogs and coordination section.
         let mut non_delegating_worker = catalog.get("worker").unwrap().clone();
@@ -1700,7 +1700,7 @@ mod tests {
         assert!(nd_caps.available_models.is_empty());
 
         // 5. Coordinator child with ["send_agent_message", "wait_agent", "list_agents"] (no spawn_agent)
-        //    omits role/model catalogs and spawn_agent, while keeping # Multi-Agent Coordination (V2).
+        //    omits role/model catalogs and spawn_agent, while keeping # Multi-Agent Coordination.
         let mut coord_parent_cfg = parent_cfg.clone();
         coord_parent_cfg.effective_tool_scope = ToolScope::AllowSet(BTreeSet::from([
             "read_file".to_string(),
@@ -1735,7 +1735,7 @@ mod tests {
         assert!(!coord_agent.system_prompt.contains("interrupt_agent"));
         assert!(coord_agent
             .system_prompt
-            .contains("# Multi-Agent Coordination (V2)"));
+            .contains("# Multi-Agent Coordination"));
         assert!(coord_agent
             .system_prompt
             .contains("Target `/root` accepts only `note`"));
@@ -1786,7 +1786,7 @@ mod tests {
         assert!(!zero_agent.system_prompt.contains("- Available models:"));
         assert!(zero_agent
             .system_prompt
-            .contains("# Multi-Agent Coordination (V2)"));
+            .contains("# Multi-Agent Coordination"));
     }
 
     #[cfg(unix)]

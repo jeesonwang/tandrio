@@ -13,12 +13,12 @@ use tokio_util::task::task_tracker::TaskTrackerToken;
 use tokio_util::task::TaskTracker;
 use tools::{
     AgentInterruptResult, AgentListRow, AgentMessageMode, AgentPath, AgentSendResult,
-    AgentSnapshotV2, AgentSpawnResult, AgentStatus, ForkTurns, PathError, SubagentError, ToolScope,
+    AgentSnapshot, AgentSpawnResult, AgentStatus, ForkTurns, PathError, SubagentError, ToolScope,
 };
 
 use super::config::{PersistedChildConfig, ReloadConfigError};
 use super::inbox::{NodeActivityLog, NodeInbox};
-use super::store::AgentRecordV2;
+use super::store::AgentRecord;
 use crate::session::{NextAgentTurn, TurnOutcome};
 
 pub(crate) fn task_line_from(message: &str) -> Option<String> {
@@ -170,7 +170,7 @@ impl TreeNode {
         }
     }
 
-    pub fn from_record_v2(record: &AgentRecordV2) -> Self {
+    pub fn from_record(record: &AgentRecord) -> Self {
         Self {
             root_session_id: record.root_session_id.clone(),
             session_id: record.session_id.clone(),
@@ -211,8 +211,8 @@ impl TreeNode {
         self.parent_session_id.is_none() || self.canonical_path == AgentPath::ROOT_STR
     }
 
-    pub fn to_snapshot_v2(&self, resident: bool) -> AgentSnapshotV2 {
-        AgentSnapshotV2 {
+    pub fn to_snapshot(&self, resident: bool) -> AgentSnapshot {
+        AgentSnapshot {
             root_session_id: self.root_session_id.clone(),
             session_id: self.session_id.clone(),
             parent_session_id: self

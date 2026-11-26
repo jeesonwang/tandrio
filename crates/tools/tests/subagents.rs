@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use tools::{
     is_auto_allow, SubagentError, ToolBridge, ToolContext, ToolRunResult, MAX_DISPLAY_BYTES,
-    V2_AGENT_COORDINATION_TOOLS,
+    AGENT_COORDINATION_TOOLS,
 };
 
 fn ctx() -> ToolContext {
@@ -82,7 +82,7 @@ fn object_keys(value: &Value) -> Vec<&str> {
 
 #[tokio::test]
 async fn mvp_bridge_auto_allow_and_child_file_op_lock_share_parent() {
-    for name in V2_AGENT_COORDINATION_TOOLS {
+    for name in AGENT_COORDINATION_TOOLS {
         assert!(is_auto_allow(name), "{name} should be auto-allowed");
     }
     for legacy in [
@@ -104,7 +104,7 @@ async fn mvp_bridge_auto_allow_and_child_file_op_lock_share_parent() {
         .into_iter()
         .map(|spec| spec.name)
         .collect();
-    for name in V2_AGENT_COORDINATION_TOOLS {
+    for name in AGENT_COORDINATION_TOOLS {
         assert!(!bare_names.iter().any(|got| got == name), "{name} in mvp");
         assert!(!bare.contains(name));
     }
@@ -196,16 +196,16 @@ fn agent_path_resolves_arbitrary_depth_and_rejects_traversal_and_raw_ids() {
 }
 
 #[tokio::test]
-async fn v2_tools_validate_args_and_wait_bounds() {
+async fn coordination_tools_validate_args_and_wait_bounds() {
     use tools::{
         AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
-        AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentStatus, AgentWaitResult,
+        AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult,
         ForkTurns, KillOutcome, TaskLogPage, TaskRecordSnapshot, TreeCleanupReport, WaitBounds,
-        V2_AGENT_COORDINATION_TOOLS,
+        AGENT_COORDINATION_TOOLS,
     };
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    enum V2Call {
+    enum RecordedCall {
         Spawn {
             task_name: String,
             message: String,
@@ -237,7 +237,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
     }
 
     struct FakeAgentControl {
-        calls: Mutex<Vec<V2Call>>,
+        calls: Mutex<Vec<RecordedCall>>,
         list: Mutex<AgentListResult>,
         wait: Mutex<AgentWaitResult>,
     }
@@ -259,7 +259,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             }
         }
 
-        fn calls(&self) -> Vec<V2Call> {
+        fn calls(&self) -> Vec<RecordedCall> {
             self.calls.lock().unwrap().clone()
         }
     }
@@ -278,7 +278,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             caller_call_id: &str,
             _cancel: &CancellationToken,
         ) -> Result<AgentSpawnResult, SubagentError> {
-            self.calls.lock().unwrap().push(V2Call::Spawn {
+            self.calls.lock().unwrap().push(RecordedCall::Spawn {
                 task_name: task_name.to_string(),
                 message,
                 agent_type: agent_type.map(str::to_string),
@@ -305,7 +305,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             caller_call_id: &str,
             _cancel: &CancellationToken,
         ) -> Result<AgentSendResult, SubagentError> {
-            self.calls.lock().unwrap().push(V2Call::Send {
+            self.calls.lock().unwrap().push(RecordedCall::Send {
                 target: target.to_string(),
                 message,
                 mode,
@@ -331,7 +331,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             if cancel.is_cancelled() {
                 return Err(SubagentError::Cancelled);
             }
-            self.calls.lock().unwrap().push(V2Call::Interrupt {
+            self.calls.lock().unwrap().push(RecordedCall::Interrupt {
                 target: target.to_string(),
                 caller_turn_id: caller_turn_id.map(str::to_string),
                 caller_call_id: caller_call_id.to_string(),
@@ -345,7 +345,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             &self,
             path_prefix: Option<&str>,
         ) -> Result<AgentListResult, SubagentError> {
-            self.calls.lock().unwrap().push(V2Call::List {
+            self.calls.lock().unwrap().push(RecordedCall::List {
                 path_prefix: path_prefix.map(str::to_string),
             });
             Ok(self.list.lock().unwrap().clone())
@@ -356,7 +356,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             timeout_ms: u64,
             _cancel: &CancellationToken,
         ) -> Result<AgentWaitResult, SubagentError> {
-            self.calls.lock().unwrap().push(V2Call::Wait { timeout_ms });
+            self.calls.lock().unwrap().push(RecordedCall::Wait { timeout_ms });
             Ok(self.wait.lock().unwrap().clone())
         }
 
@@ -368,7 +368,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             Ok(TreeCleanupReport::default())
         }
 
-        async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+        async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
             Ok(Vec::new())
         }
 
@@ -406,7 +406,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
         }
     }
 
-    for name in V2_AGENT_COORDINATION_TOOLS {
+    for name in AGENT_COORDINATION_TOOLS {
         assert!(is_auto_allow(name), "{name} should be auto-allowed");
     }
 
@@ -490,7 +490,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
     assert_eq!(spawn_res, json!({"task_name": "/root/build"}));
     assert_eq!(
         fake.calls().last(),
-        Some(&V2Call::Spawn {
+        Some(&RecordedCall::Spawn {
             task_name: "build".into(),
             message: "run tests".into(),
             agent_type: None,
@@ -520,7 +520,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
     assert_eq!(spawn_trimmed, json!({"task_name": "/root/review"}));
     assert_eq!(
         fake.calls().last(),
-        Some(&V2Call::Spawn {
+        Some(&RecordedCall::Spawn {
             task_name: "review".into(),
             message: "inspect".into(),
             agent_type: Some("explorer".into()),
@@ -627,7 +627,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
             .call(ctx(), "wait_agent", json!({"timeout_ms": 500}), "c-wait-1")
             .await,
     );
-    assert_eq!(fake.calls().last(), Some(&V2Call::Wait { timeout_ms: 10_000 }));
+    assert_eq!(fake.calls().last(), Some(&RecordedCall::Wait { timeout_ms: 10_000 }));
     assert_eq!(wait_res["timed_out"], false);
     assert!(
         wait_res["message"].as_str().unwrap().contains("10000"),
@@ -738,7 +738,7 @@ async fn v2_tools_validate_args_and_wait_bounds() {
 #[tokio::test]
 async fn tool_scope_intersection_restricts_definitions_and_calls() {
     use std::collections::BTreeSet;
-    use tools::{ToolScope, TransferError, V2_AGENT_COORDINATION_TOOLS};
+    use tools::{ToolScope, TransferError, AGENT_COORDINATION_TOOLS};
 
     let scoped = ToolBridge::mvp()
         .with_tool_scope(ToolScope::AllowSet(BTreeSet::from(["read_file".into()])));
@@ -760,7 +760,7 @@ async fn tool_scope_intersection_restricts_definitions_and_calls() {
     );
 
     let no_coord = ToolScope::All.without_coordination();
-    for name in V2_AGENT_COORDINATION_TOOLS {
+    for name in AGENT_COORDINATION_TOOLS {
         assert!(!no_coord.allows(name), "{name} must be excluded");
     }
     assert!(no_coord.allows("read_file"));

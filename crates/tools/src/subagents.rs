@@ -188,9 +188,9 @@ fn success_json(value: &impl Serialize, summary: &str) -> ToolRunResult {
     }
 }
 
-// --- MultiAgent V2 contracts and 5 model tools ---
+// --- Multi-Agent coordination contracts and 5 model tools ---
 
-pub const V2_AGENT_COORDINATION_TOOLS: &[&str] = &[
+pub const AGENT_COORDINATION_TOOLS: &[&str] = &[
     "spawn_agent",
     "send_agent_message",
     "interrupt_agent",
@@ -237,7 +237,7 @@ impl ToolScope {
     }
 
     pub fn without_coordination(&self) -> Self {
-        let coord: BTreeSet<String> = V2_AGENT_COORDINATION_TOOLS
+        let coord: BTreeSet<String> = AGENT_COORDINATION_TOOLS
             .iter()
             .map(|name| (*name).to_string())
             .collect();
@@ -344,7 +344,7 @@ pub struct AgentWaitResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentSnapshotV2 {
+pub struct AgentSnapshot {
     pub root_session_id: String,
     pub session_id: String,
     pub parent_session_id: String,
@@ -440,7 +440,7 @@ pub trait AgentControl: Send + Sync {
 
     async fn shutdown_descendants(&self) -> Result<TreeCleanupReport, SubagentError>;
 
-    async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError>;
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError>;
 
     fn has_open_agents(&self) -> bool;
 

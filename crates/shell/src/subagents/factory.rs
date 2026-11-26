@@ -16,7 +16,7 @@ use super::fork::{
 };
 use super::permission::ChildPermissionHandle;
 use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy, SubagentOrigins};
-use crate::host::{finish_child_session_v2, load_child_chat_v2, ChildSessionV2Wiring};
+use crate::host::{finish_child_session, load_child_chat, ChildSessionWiring};
 use crate::session::{AgentEventCorrelation, AgentInboxDrainer, SessionHandle};
 use crate::HostError;
 
@@ -119,7 +119,7 @@ pub(crate) fn remove_staged_artifacts_sync(session_path: &Path, images_dir: &Pat
 
 #[allow(dead_code)]
 #[derive(Clone)]
-pub struct V2SpawnRequest {
+pub struct SpawnRequest {
     pub parent_config: ChildSessionConfig,
     pub parent_origins: SubagentOrigins,
     pub parent_items: Vec<ConversationItem>,
@@ -145,7 +145,7 @@ pub struct V2SpawnRequest {
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
-pub struct V2SpawnedChild {
+pub struct SpawnedChild {
     pub config: ChildSessionConfig,
     pub artifacts: StagedChildArtifacts,
     pub preflight: PreflightBudgetReport,
@@ -153,7 +153,7 @@ pub struct V2SpawnedChild {
 
 #[allow(dead_code)]
 #[derive(Clone)]
-pub struct V2ReloadRequest {
+pub struct ReloadRequest {
     pub config: ChildSessionConfig,
     pub origins: SubagentOrigins,
     pub session_path: PathBuf,
@@ -302,12 +302,12 @@ impl ChildSessionFactory {
     }
 
     #[allow(dead_code)]
-    pub async fn create_v2(
+    pub async fn create(
         &self,
-        req: V2SpawnRequest,
-    ) -> Result<(SessionHandle, V2SpawnedChild), SubagentError> {
+        req: SpawnRequest,
+    ) -> Result<(SessionHandle, SpawnedChild), SubagentError> {
         let slot = Arc::new(Mutex::new(None));
-        let spawned = self.create_tracked_v2(req, Arc::clone(&slot), None).await?;
+        let spawned = self.create_tracked(req, Arc::clone(&slot), None).await?;
         let handle = slot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -316,17 +316,17 @@ impl ChildSessionFactory {
         Ok((handle, spawned))
     }
 
-    /// V2 spawn path:
+    /// Spawn path:
     /// 1. Allocate `(child_session_id, child_session_path)` first and guard `.jsonl` + `.jsonl.images/`.
     /// 2. Build `initial_items` with real `child_session_id`, copy images via `copy_nofollow`, and run deterministic preflight.
-    /// 3. Pass `&mut ChildSessionConfig` (with `initial_items = Some(...)`) to `start_v2` -> `load_child_chat_v2`.
+    /// 3. Pass `&mut ChildSessionConfig` (with `initial_items = Some(...)`) to `start` -> `load_child_chat`.
     #[allow(dead_code)]
-    pub(crate) async fn create_tracked_v2(
+    pub(crate) async fn create_tracked(
         &self,
-        req: V2SpawnRequest,
+        req: SpawnRequest,
         slot: Arc<Mutex<Option<SessionHandle>>>,
         staged_slot: Option<Arc<Mutex<Option<StagedChildArtifacts>>>>,
-    ) -> Result<V2SpawnedChild, SubagentError> {
+    ) -> Result<SpawnedChild, SubagentError> {
         self.hooks.create_count.fetch_add(1, Ordering::SeqCst);
         if self.take_injected_failure() {
             return Err(SubagentError::Runtime("injected child create failure".into()));
@@ -439,7 +439,7 @@ impl ChildSessionFactory {
             .caller_taint
             .or_else(|| Some(Arc::new(CallerTaintSession::new(child_session_id.clone()))));
         let handle = self
-            .start_v2(
+            .start(
                 &mut config,
                 child_session_path,
                 false,
@@ -486,7 +486,7 @@ impl ChildSessionFactory {
             drop(parked);
         }
 
-        Ok(V2SpawnedChild {
+        Ok(SpawnedChild {
             config: persisted_config,
             artifacts,
             preflight,
@@ -494,7 +494,7 @@ impl ChildSessionFactory {
     }
 
     #[allow(dead_code)]
-    pub async fn reload_v2(&self, mut req: V2ReloadRequest) -> Result<SessionHandle, SubagentError> {
+    pub async fn reload(&self, mut req: ReloadRequest) -> Result<SessionHandle, SubagentError> {
         if let Some(ref live_root) = req.live_root_policy {
             let tightened = tighten_session_policy(
                 &req.config.policy,
@@ -506,7 +506,7 @@ impl ChildSessionFactory {
         let caller_taint = req
             .caller_taint
             .or_else(|| Some(Arc::new(CallerTaintSession::new(req.session_id.clone()))));
-        self.start_v2(
+        self.start(
             &mut req.config,
             req.session_path,
             true,
@@ -531,7 +531,7 @@ impl ChildSessionFactory {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn start_v2(
+    async fn start(
         &self,
         config: &mut ChildSessionConfig,
         session_path: PathBuf,
@@ -564,7 +564,7 @@ impl ChildSessionFactory {
             waiting_counter,
         )) as Arc<dyn PermissionHandle>;
 
-        let loaded = load_child_chat_v2(
+        let loaded = load_child_chat(
             config,
             session_path,
             FileOpLock::new(),
@@ -584,13 +584,13 @@ impl ChildSessionFactory {
             turn_id: None,
             tool_call_id: None,
         };
-        let handle = finish_child_session_v2(
+        let handle = finish_child_session(
             config.clone(),
             loaded,
             sampler,
             permission,
             provider_scope,
-            ChildSessionV2Wiring {
+            ChildSessionWiring {
                 origins,
                 changes: self.changes.clone(),
                 inbox_drainer,
@@ -691,7 +691,7 @@ mod tests {
     use tools::{
         BashEnforcement, ForkTurns, PermissionDecision, PermissionGrant, PermissionHandle,
         PermissionPolicy, PermissionPreview, PermissionRule, RuleAction, RuleTool, SessionPolicy,
-        SubagentError, ToolScope, WaitBounds, V2_AGENT_COORDINATION_TOOLS,
+        SubagentError, ToolScope, WaitBounds, AGENT_COORDINATION_TOOLS,
     };
 
     use super::*;
@@ -851,7 +851,7 @@ mod tests {
         let policy = SessionPolicy::default();
         let role = default_child_role();
         let reload_spec = PersistedChildConfig {
-            version: 2,
+            version: super::super::store::AGENT_RECORD_VERSION,
             cwd: cwd.to_path_buf(),
             definition: PersistedAgentDefinition::from_definition(&definition),
             policy: PersistedSessionPolicy::from_policy(&policy),
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_factory_allocates_session_first_mounts_capabilities_permission_drainer_and_spawn_forked(
+    async fn factory_allocates_session_first_mounts_capabilities_permission_drainer_and_spawn_forked(
     ) {
         let dir = tempfile::tempdir().unwrap();
         let sessions_dir = dir.path().join("subagents").join("root-1");
@@ -966,7 +966,7 @@ mod tests {
 
         // Use built-in `explorer` role (can_delegate = false, can_background_bash = false).
         let (handle, spawned) = factory
-            .create_v2(V2SpawnRequest {
+            .create(SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items,
@@ -1003,7 +1003,7 @@ mod tests {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        for name in V2_AGENT_COORDINATION_TOOLS {
+        for name in AGENT_COORDINATION_TOOLS {
             assert!(!tool_names.contains(*name));
         }
         assert!(!tool_names.contains("bash"));
@@ -1100,7 +1100,7 @@ mod tests {
             ["msg-init"]
         );
 
-        // Reload V2 with tightened live_root_policy and verify policy & preserved fork history.
+        // Reload with tightened live_root_policy and verify policy & preserved fork history.
         let child_path = handle.session_path();
         let child_id = handle.session_id();
         handle.shutdown().await.unwrap();
@@ -1122,7 +1122,7 @@ mod tests {
             sandbox_available: false,
         }));
         let reloaded = reload_factory
-            .reload_v2(V2ReloadRequest {
+            .reload(ReloadRequest {
                 config: spawned.config,
                 origins: SubagentOrigins::default(),
                 session_path: child_path,
@@ -1153,7 +1153,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_factory_cleans_up_jsonl_and_images_on_preflight_failure_and_future_drop() {
+    async fn factory_cleans_up_jsonl_and_images_on_preflight_failure_and_future_drop() {
         let dir = tempfile::tempdir().unwrap();
         let sessions_dir = dir.path().join("subagents").join("root-1");
         let parent_jsonl = dir.path().join("root-1.jsonl");
@@ -1178,8 +1178,8 @@ mod tests {
 
         // 1. Preflight failure (tiny context_window) must unlink BOTH <id>.jsonl and <id>.jsonl.images/.
         let err = factory
-            .create_tracked_v2(
-                V2SpawnRequest {
+            .create_tracked(
+                SpawnRequest {
                     parent_config: parent_config(dir.path(), test_route("gpt-5", 10)),
                     parent_origins: SubagentOrigins::default(),
                     parent_items: vec![ConversationItem::User(UserItem {
@@ -1229,8 +1229,8 @@ mod tests {
             .with_sampler_factory(move |_| sampler_slot.lock().unwrap().take().unwrap());
         let handle_slot2 = Arc::new(Mutex::new(None));
         let staged_slot2 = Arc::new(Mutex::new(None));
-        let fut = gated_factory.create_tracked_v2(
-            V2SpawnRequest {
+        let fut = gated_factory.create_tracked(
+            SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
@@ -1336,7 +1336,7 @@ mod tests {
             Err(SubagentError::Runtime("dummy".into()))
         }
 
-        async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshotV2>, SubagentError> {
+        async fn snapshots(&self) -> Result<Vec<tools::AgentSnapshot>, SubagentError> {
             Err(SubagentError::Runtime("dummy".into()))
         }
 
@@ -1375,7 +1375,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v2_factory_preview_and_live_agent_match_for_both_none_and_some_control_slot() {
+    async fn factory_preview_and_live_agent_match_for_both_none_and_some_control_slot() {
         let dir = tempfile::tempdir().unwrap();
         let sessions_dir = dir.path().join("subagents").join("root-1");
         let parent_jsonl = dir.path().join("root-1.jsonl");
@@ -1388,7 +1388,7 @@ mod tests {
 
         // 1. Worker role with child_control_slot == None.
         let (handle_none, spawned_none) = factory_none
-            .create_v2(V2SpawnRequest {
+            .create(SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
@@ -1424,7 +1424,7 @@ mod tests {
         );
         assert_eq!(defs_none, prev_none_defs);
         assert_eq!(items_none[0], ConversationItem::system(prev_none_sys.clone()));
-        for coord in V2_AGENT_COORDINATION_TOOLS {
+        for coord in AGENT_COORDINATION_TOOLS {
             assert!(!defs_none.iter().any(|t| t.name == *coord));
             assert!(!prev_none_sys.contains(coord));
         }
@@ -1437,7 +1437,7 @@ mod tests {
             .with_sampler_factory(move |_| s_some.lock().unwrap().take().unwrap());
         let slot: Arc<dyn tools::AgentControl> = Arc::new(DummyFactoryAgentControl);
         let (handle_some, spawned_some) = factory_some
-            .create_v2(V2SpawnRequest {
+            .create(SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
@@ -1473,7 +1473,7 @@ mod tests {
         );
         assert_eq!(defs_some, prev_some_defs);
         assert_eq!(items_some[0], ConversationItem::system(prev_some_sys.clone()));
-        for coord in V2_AGENT_COORDINATION_TOOLS {
+        for coord in AGENT_COORDINATION_TOOLS {
             assert!(defs_some.iter().any(|t| t.name == *coord));
             assert!(prev_some_sys.contains(coord));
         }
@@ -1482,7 +1482,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn v2_factory_copies_workspace_image_via_spawn_blocking_and_rejects_cwd_symlink_escape() {
+    async fn factory_copies_workspace_image_via_spawn_blocking_and_rejects_cwd_symlink_escape() {
         let cwd_dir = tempfile::tempdir().unwrap();
         let outside_dir = tempfile::tempdir().unwrap();
         let sessions_root = tempfile::Builder::new()
@@ -1517,7 +1517,7 @@ mod tests {
 
         // 1. Symlinked intermediate directory inside `cwd` must be rejected!
         let err = match factory
-            .create_v2(V2SpawnRequest {
+            .create(SpawnRequest {
                 parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![ConversationItem::User(UserItem {
@@ -1551,7 +1551,7 @@ mod tests {
         {
             Ok((h, _)) => {
                 let _ = h.shutdown().await;
-                panic!("cwd symlink escape must fail create_v2");
+                panic!("cwd symlink escape must fail create");
             }
             Err(err) => err,
         };
@@ -1559,7 +1559,7 @@ mod tests {
 
         // 2. Real workspace image under `cwd` succeeds across separate roots (`/var` vs `/tmp`).
         let (handle, spawned) = factory
-            .create_v2(V2SpawnRequest {
+            .create(SpawnRequest {
                 parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
                 parent_origins: SubagentOrigins::default(),
                 parent_items: vec![ConversationItem::User(UserItem {

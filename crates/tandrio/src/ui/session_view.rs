@@ -58,7 +58,7 @@ pub trait SessionView: Send {
         let _ = percent;
     }
     fn replace_items(&mut self, items: &[ConversationItem]);
-    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshotV2]) {
+    fn set_subagents(&mut self, snapshots: &[tools::AgentSnapshot]) {
         let _ = snapshots;
     }
     fn set_running_tasks(&mut self, tasks: &[tools::RunningTaskSnapshot]) {

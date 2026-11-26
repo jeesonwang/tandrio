@@ -12,7 +12,7 @@ mod taint;
 mod tree;
 
 #[allow(unused_imports)]
-pub use boot::SubagentBootV2;
+pub use boot::SubagentBoot;
 pub use config::{
     default_child_role, definition_fingerprint, ChildConfigResolver, ChildSessionConfig, ConfigRef,
     ConfigSourceRef, CredentialRef, PersistedAgentDefinition, PersistedChildConfig,
@@ -27,7 +27,7 @@ pub(crate) use factory::{ChildSamplerFactory, ChildSessionObserver};
 #[allow(unused_imports)]
 pub use factory::{
     ChildSessionFactory, SpawnPause, SpawnTestGate, StagedChildArtifacts, StagedSpawnFilesGuard,
-    V2ReloadRequest, V2SpawnRequest, V2SpawnedChild,
+    ReloadRequest, SpawnRequest, SpawnedChild,
 };
 #[allow(unused_imports)]
 pub use inbox::{ActivityEvent, AgentEnvelope, DeliveryTiming, NodeActivityLog, NodeInbox};
@@ -38,12 +38,12 @@ pub use manager::{
 };
 pub use permission::ChildPermissionHandle;
 #[allow(unused_imports)]
-pub use store::{AgentRecordV2, SubagentStore, AGENT_RECORD_V2_VERSION};
+pub use store::{AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
 pub use taint::{
     CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, InMemoryTurnEffectRecorder,
     ProvisionalTaintGuard, SessionCheckpointTaint, TurnEffectKey, TurnEffectKind,
     TurnEffectRecord, TurnEffectRecorder, TurnEffectState, UserCheckpointTaint,
-    V2_SUBAGENT_TAINT_REASON,
+    SUBAGENT_TAINT_REASON,
 };
 #[allow(unused_imports)]
 pub use tree::{

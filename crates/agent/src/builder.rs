@@ -6,7 +6,9 @@ use tools::{build_gitignore, startup_dir_chain, ToolBridge, AGENTS_MD_FILENAME};
 
 use crate::agent::Agent;
 use crate::config::AgentDefinition;
-use crate::prompt::{render_environment_context, render_v2_system_prompt, tandrio_user_dir};
+use crate::prompt::{
+    render_environment_context, render_system_prompt_with_capabilities, tandrio_user_dir,
+};
 use crate::roles::AgentCapabilities;
 
 pub struct AgentBuilder {
@@ -56,9 +58,9 @@ impl AgentBuilder {
             caps.can_background_bash = caps.can_background_bash
                 && tools.can_background_bash()
                 && caps.registered_tools.contains("bash");
-            render_v2_system_prompt(&self.cwd, &self.definition, now, Some(&caps))
+            render_system_prompt_with_capabilities(&self.cwd, &self.definition, now, Some(&caps))
         } else {
-            render_v2_system_prompt(&self.cwd, &self.definition, now, None)
+            render_system_prompt_with_capabilities(&self.cwd, &self.definition, now, None)
         };
         let environment_context = render_environment_context(&self.cwd, now);
         Agent {

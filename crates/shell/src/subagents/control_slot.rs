@@ -5,11 +5,11 @@ use protocol::ConversationItem;
 use tokio_util::sync::CancellationToken;
 use tools::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode, AgentSendResult,
-    AgentSnapshotV2, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome, SubagentError,
+    AgentSnapshot, AgentSpawnResult, AgentWaitResult, ForkTurns, KillOutcome, SubagentError,
     TaskLogPage, TaskRecordSnapshot, TreeCleanupReport,
 };
 
-/// Registered with a V2 tool bridge before the session id / manager binding completes.
+/// Registered with a tool bridge before the session id / manager binding completes.
 /// `bind` succeeds once. Calls made before binding fail.
 pub struct AgentControlSlot {
     inner: Mutex<Option<Arc<dyn AgentControl>>>,
@@ -130,7 +130,7 @@ impl AgentControl for AgentControlSlot {
         self.bound()?.shutdown_descendants().await
     }
 
-    async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
         self.bound()?.snapshots().await
     }
 

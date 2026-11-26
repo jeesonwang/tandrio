@@ -22,13 +22,13 @@ use shell::session::{
     ShutdownTestHold, TurnKey,
 };
 use shell::{
-    definition_fingerprint, AgentHost, AgentInboxDrainer, AgentInboxDrainerSlot, AgentRecordV2,
+    definition_fingerprint, AgentHost, AgentInboxDrainer, AgentInboxDrainerSlot, AgentRecord,
     AgentTreeManager, AgentTreeManagerConfig, ChildConfigResolver, ChildSessionConfig,
     ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, ExtensionOps, FollowUpRoute,
     PersistedAgentDefinition, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
     ReloadConfigError, RouteSnapshot, SessionCommand, SessionHandle, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentBootV2, SubagentError, SubagentStore, TurnOutcome, V2ReloadRequest,
-    V2SpawnRequest, V2_SUBAGENT_TAINT_REASON, AGENT_RECORD_V2_VERSION,
+    SpawnTestGate, SubagentBoot, SubagentError, SubagentStore, TurnOutcome, ReloadRequest,
+    SpawnRequest, SUBAGENT_TAINT_REASON, AGENT_RECORD_VERSION,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
 use tokio::sync::{oneshot, Notify};
@@ -37,11 +37,10 @@ use tokio_util::sync::CancellationToken;
 use tools::{
     canonicalize_nearest_existing, AgentControl, AgentPath, AgentStatus, AtomicPermission,
     FileOpLock, ForkTurns, PermissionDecision, PermissionGrant, PermissionHandle, SessionPolicy,
-    WaitBounds, V2_AGENT_COORDINATION_TOOLS,
+    WaitBounds, AGENT_COORDINATION_TOOLS,
 };
 
-const V2_TOOLS: &[&str] = V2_AGENT_COORDINATION_TOOLS;
-const SUBAGENT_TAINT_REASON: &str = V2_SUBAGENT_TAINT_REASON;
+const COORD_TOOLS: &[&str] = AGENT_COORDINATION_TOOLS;
 
 const SECRET: &str = "sk-test-secret";
 const QUERY_SECRET: &str = "query-secret-value";
@@ -1049,7 +1048,7 @@ async fn child_boot_preserves_parent_permission() {
     {
         let config = plain_child_config(cwd.clone(), mode, BTreeMap::new());
         let (child, _spawned) = factory
-            .create_v2(v2_spawn_req(
+            .create(spawn_req(
                 config,
                 parent_path.clone(),
                 &format!("perm_{idx}"),
@@ -1144,7 +1143,7 @@ async fn child_slots_and_extensions_are_isolated() {
         ChildSessionFactory::new(permission_handle, dir.path().join("children"))
             .with_sampler_factory(|_| scripted_handle(vec![]).0);
     let (empty_child, _) = factory
-        .create_v2(v2_spawn_req(
+        .create(spawn_req(
             plain_child_config(
                 cwd.clone(),
                 agent::PermissionMode::BypassPermissions,
@@ -1170,7 +1169,7 @@ async fn child_slots_and_extensions_are_isolated() {
         shell::McpServerConfig::stdio("docs", "child-echo"),
     );
     let (busy_child, _) = factory
-        .create_v2(v2_spawn_req(
+        .create(spawn_req(
             plain_child_config(
                 cwd.clone(),
                 agent::PermissionMode::AcceptEdits,
@@ -1197,7 +1196,7 @@ async fn child_slots_and_extensions_are_isolated() {
 
     let saved = plain_child_config(cwd, agent::PermissionMode::Default, BTreeMap::new());
     let (created, spawned) = factory
-        .create_v2(v2_spawn_req(
+        .create(spawn_req(
             saved.clone(),
             parent_path,
             "keep_child",
@@ -1214,7 +1213,7 @@ async fn child_slots_and_extensions_are_isolated() {
     assert!(before.contains("keep-this-transcript"));
     created.shutdown().await.unwrap();
     let reloaded = factory
-        .reload_v2(V2ReloadRequest {
+        .reload(ReloadRequest {
             config: spawned.config,
             origins: Default::default(),
             session_path: path.clone(),
@@ -1312,7 +1311,7 @@ async fn child_tools_are_not_blocked_by_parent_tool_lock() {
     let _parent_excl = parent.file_op_lock().unwrap().wait_for_exclusive().await;
 
     let (child, _) = factory
-        .create_v2(v2_spawn_req(
+        .create(spawn_req(
             plain_child_config(
                 cwd,
                 agent::PermissionMode::Default,
@@ -1376,7 +1375,7 @@ async fn child_reload_config_preserves_source() {
     assert!(stored.contains(&revision));
     assert!(stored.contains("switched.example"));
     let parsed: Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(parsed["version"], 2);
+    assert_eq!(parsed["version"], AGENT_RECORD_VERSION);
     assert_no_secret_revisions(&parsed, &secrets);
     assert!(!stored.contains("Bearer sk-test-secret"));
     assert!(!stored.contains("child-echo"));
@@ -1636,7 +1635,7 @@ fn secret_child_config(cwd: PathBuf, source: PathBuf, revision: String) -> Child
     mcp.insert("docs".into(), mcp_ref);
     let role = shell::default_child_role();
     let reload_spec = PersistedChildConfig {
-        version: 2,
+        version: AGENT_RECORD_VERSION,
         cwd: cwd.clone(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
@@ -1699,7 +1698,7 @@ fn plain_child_config(
     };
     let role = shell::default_child_role();
     let reload_spec = PersistedChildConfig {
-        version: 2,
+        version: AGENT_RECORD_VERSION,
         cwd: cwd.clone(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
@@ -1752,12 +1751,12 @@ fn fast_wait_bounds() -> WaitBounds {
     }
 }
 
-fn v2_spawn_req(
+fn spawn_req(
     parent_config: ChildSessionConfig,
     parent_session_path: PathBuf,
     task_name: &str,
-) -> V2SpawnRequest {
-    V2SpawnRequest {
+) -> SpawnRequest {
+    SpawnRequest {
         parent_config,
         parent_origins: Default::default(),
         parent_items: Vec::new(),
@@ -2249,14 +2248,14 @@ impl ParentFixture {
 
     fn manager(&self) -> AgentTreeManager {
         self.manager_with_boot(
-            SubagentBootV2::empty(SubagentStore::open(self.handle.session_path()).unwrap()),
+            SubagentBoot::empty(SubagentStore::open(self.handle.session_path()).unwrap()),
             Arc::clone(&self.resolver),
         )
     }
 
     fn manager_with_boot(
         &self,
-        boot: SubagentBootV2,
+        boot: SubagentBoot,
         resolver: Arc<dyn ChildConfigResolver>,
     ) -> AgentTreeManager {
         let manager = AgentTreeManager::new(
@@ -2784,7 +2783,7 @@ async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
             .find(|c| c.session_id == explorer_sid)
             .expect("explorer observed");
         assert!(!explorer_obs.subagents_enabled);
-        for name in V2_TOOLS {
+        for name in COORD_TOOLS {
             assert!(
                 !explorer_obs.tool_names.iter().any(|tool| tool == name),
                 "explorer bridge registered {name}"
@@ -2858,8 +2857,8 @@ async fn admitted_child_is_owned_and_explorer_cannot_spawn() {
     }
     assert!(!raw.contains("mcp_servers"), "{raw}");
     assert!(!raw.contains("api_key"), "{raw}");
-    let record: AgentRecordV2 = serde_json::from_str(&raw).expect("record");
-    assert_eq!(record.version, AGENT_RECORD_V2_VERSION);
+    let record: AgentRecord = serde_json::from_str(&raw).expect("record");
+    assert_eq!(record.version, AGENT_RECORD_VERSION);
     assert_eq!(record.root_session_id, root_id);
     assert_eq!(record.parent_session_id, root_id);
     assert_eq!(record.canonical_path, "/root/owned_child");

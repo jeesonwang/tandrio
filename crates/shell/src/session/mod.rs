@@ -249,9 +249,9 @@ pub struct TurnCtx {
     pub background_task_auto_wake: bool,
     /// Shared background task delivery coordinator.
     pub tasks_coordinator: Arc<Mutex<SessionTaskCoordinator>>,
-    /// Optional V2 agent inbox drainer for safe-point draining & atomic turn chaining.
+    /// Optional agent inbox drainer for safe-point draining & atomic turn chaining.
     pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
-    /// Active V2 turn id (`AgentWake.turn_id` or user `prompt_id`), independent of `change_turn`.
+    /// Active turn id (`AgentWake.turn_id` or user `prompt_id`), independent of `change_turn`.
     pub current_turn_id: Arc<Mutex<Option<String>>>,
     /// Shared live root policy for monotonic runtime policy tightening across child sessions.
     pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,

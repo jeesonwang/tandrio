@@ -177,7 +177,7 @@ pub struct TranscriptModel {
     run_edit_cards: RunEditCards,
     show_timestamps: bool,
     owner_agent_path: tools::AgentPath,
-    subagent_snapshots: HashMap<String, tools::AgentSnapshotV2>,
+    subagent_snapshots: HashMap<String, tools::AgentSnapshot>,
 }
 
 impl Default for TranscriptModel {
@@ -626,7 +626,7 @@ impl TranscriptModel {
         }
     }
 
-    pub fn sync_subagent_rows(&mut self, rows: &[tools::AgentSnapshotV2]) {
+    pub fn sync_subagent_rows(&mut self, rows: &[tools::AgentSnapshot]) {
         self.subagent_snapshots.clear();
         let now = Local::now();
         for row in rows {
@@ -775,7 +775,7 @@ impl TranscriptModel {
 
     fn apply_subagent_snapshot(
         &mut self,
-        snapshot: &tools::AgentSnapshotV2,
+        snapshot: &tools::AgentSnapshot,
         now: DateTime<Local>,
     ) {
         if snapshot.canonical_path == "/root" {
@@ -846,7 +846,7 @@ impl TranscriptModel {
     pub fn replace_items_with_subagents(
         &mut self,
         items: &[ConversationItem],
-        rows: &[tools::AgentSnapshotV2],
+        rows: &[tools::AgentSnapshot],
     ) {
         self.pending_permission = None;
         self.turn_started = None;
@@ -2304,7 +2304,7 @@ fn row_entry_mut<'a>(
 
 fn apply_snapshot_to_entry(
     entry: &mut TranscriptEntry,
-    snapshot: &tools::AgentSnapshotV2,
+    snapshot: &tools::AgentSnapshot,
     now: DateTime<Local>,
 ) {
     let TranscriptEntry::SubagentRow {

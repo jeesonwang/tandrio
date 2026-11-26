@@ -7,7 +7,7 @@ use clap::Parser;
 use protocol::{ConversationResponse, ProviderScope};
 use sampler::{scripted_handle, SamplingEvent, ScriptedResponse};
 use shell::{
-    sampler_config_from_route, AgentHost, AgentRecordV2, ConfigSourceRef, CredentialRef,
+    sampler_config_from_route, AgentHost, AgentRecord, ConfigSourceRef, CredentialRef,
     PersistedChildConfig, ReloadConfigError, RewindTestHold, SessionCommand,
 };
 use tokio::sync::Notify;
@@ -146,7 +146,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     let old_meta = store
         .directory()
         .join(format!("{}.meta.json", old_snap.session_id));
-    let before: AgentRecordV2 = serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
+    let before: AgentRecord = serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
     wait_cancel_ack(&handle).await;
     parent_turn.completion.await.unwrap();
 
@@ -210,7 +210,7 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
     let saved: PersistedChildConfig =
         serde_json::from_slice(&std::fs::read(disk_path).unwrap()).unwrap();
     let restored = resolver.resolve(&saved).await;
-    let after: AgentRecordV2 = serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
+    let after: AgentRecord = serde_json::from_slice(&std::fs::read(&old_meta).unwrap()).unwrap();
     assert_eq!(after.creation_config, before.creation_config);
     timeout(Duration::from_secs(5), handle.shutdown())
         .await

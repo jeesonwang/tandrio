@@ -2118,7 +2118,7 @@ impl SessionActor {
         let role = reload_spec.to_role();
         let effective_tool_scope = reload_spec.effective_tool_scope.clone();
         let can_background_bash = reload_spec.can_background_bash;
-        reload_spec.version = 2;
+        reload_spec.version = crate::AGENT_RECORD_VERSION;
         reload_spec.cwd = self.turn_ctx.cwd.clone();
         reload_spec.definition = PersistedAgentDefinition::from_definition(&definition);
         reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
@@ -2169,11 +2169,11 @@ impl SessionActor {
         let effective_policy = self.turn_ctx.effective_policy();
         let effective_tool_scope = self.turn_ctx.bridge.tool_scope();
         let can_background_bash = self.turn_ctx.bridge.can_background_bash();
-        let coord_allowed = tools::V2_AGENT_COORDINATION_TOOLS
+        let coord_allowed = tools::AGENT_COORDINATION_TOOLS
             .iter()
             .any(|name| effective_tool_scope.allows(name));
         let mut spec = PersistedChildConfig {
-            version: 2,
+            version: crate::AGENT_RECORD_VERSION,
             cwd: self.turn_ctx.cwd.clone(),
             definition: PersistedAgentDefinition::from_definition(&self.agent.definition),
             policy: PersistedSessionPolicy::from_policy(&effective_policy),

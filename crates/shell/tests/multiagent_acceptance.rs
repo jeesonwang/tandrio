@@ -1,7 +1,7 @@
-//! Spec §9 End-to-End Acceptance Matrix for MultiAgent V2 (`s9_01`..`s9_10`).
+//! Spec §9 End-to-End Acceptance Matrix for Multi-Agent (`s9_01`..`s9_10`).
 //!
 //! Exercises the real public/crate stack (`AgentHost`, `SessionWiring`, `RoleCatalog`,
-//! `WaitBounds`, the 5 V2 tools, `SubagentBootV2`, `AgentTreeManager`, `TaskRegistry`,
+//! `WaitBounds`, the 5 coordination tools, `SubagentBoot`, `AgentTreeManager`, `TaskRegistry`,
 //! `SessionHandle`, `ChildPermissionHandle`, `ChatStateHandle`, `TreeCleanupCoordinator`)
 //! inside isolated `tempfile::tempdir()` workspaces with deterministic barriers/`Notify`
 //! and real spawned `bash` OS processes.
@@ -39,7 +39,7 @@ use shell::{
     ChildSessionFactory, ConfigRef, ConfigSourceRef, CredentialRef, FollowUpRoute,
     PersistedChildConfig, PersistedRouteSettings, ProviderOrigin, ReloadConfigError, RewindReport,
     RouteSnapshot, SessionCommand, SessionEvent, SessionHandle, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentBootV2, SubagentOrigins, SubagentStore, TurnEffectKind, TurnEffectState,
+    SpawnTestGate, SubagentBoot, SubagentOrigins, SubagentStore, TurnEffectKind, TurnEffectState,
     TurnOutcome, WaitTestHooks,
 };
 use tokio::sync::{oneshot, Barrier, Notify};
@@ -48,12 +48,12 @@ use tokio_util::sync::CancellationToken;
 use tools::implementations::kill_task::KillTaskTool;
 use tools::implementations::task_output::TaskOutputTool;
 use tools::{
-    AgentControl, AgentListResult, AgentMessageMode, AgentSnapshotV2, AgentStatus, AgentWaitResult,
+    AgentControl, AgentListResult, AgentMessageMode, AgentSnapshot, AgentStatus, AgentWaitResult,
     AtomicPermission, BashEnforcement, ErasedTool, FileOpLock, ForkTurns, ListAgentsTool,
     PermissionDecision, PermissionGrant, PermissionHandle, PermissionPolicy, PermissionPreview,
     PermissionRule, RuleAction, RuleTool, SessionPolicy, SubagentError, TaskRegistry, TaskStatus,
     ToolAdapter, ToolContext, ToolRunResult, WaitAgentTool, WaitBounds,
-    V2_AGENT_COORDINATION_TOOLS,
+    AGENT_COORDINATION_TOOLS,
 };
 
 const NOTICE_CAP: usize = 8 * 1024;
@@ -280,7 +280,7 @@ async fn wait_for_status(
     control: &dyn AgentControl,
     canonical_path: &str,
     expected: AgentStatus,
-) -> AgentSnapshotV2 {
+) -> AgentSnapshot {
     timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(snaps) = control.snapshots().await {
@@ -305,7 +305,7 @@ async fn wait_for_settled_message(
     canonical_path: &str,
     expected_status: AgentStatus,
     expected_message: &str,
-) -> AgentSnapshotV2 {
+) -> AgentSnapshot {
     timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(snaps) = control.snapshots().await {
@@ -359,7 +359,7 @@ async fn wait_for_resident(
     control: &dyn AgentControl,
     canonical_path: &str,
     resident: bool,
-) -> AgentSnapshotV2 {
+) -> AgentSnapshot {
     timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(snaps) = control.snapshots().await {
@@ -403,7 +403,7 @@ where
     .unwrap_or_else(|_| panic!("timed out waiting for async condition: {desc}"));
 }
 
-async fn snap_by_path(control: &dyn AgentControl, path: &str) -> AgentSnapshotV2 {
+async fn snap_by_path(control: &dyn AgentControl, path: &str) -> AgentSnapshot {
     control
         .snapshots()
         .await
@@ -413,7 +413,7 @@ async fn snap_by_path(control: &dyn AgentControl, path: &str) -> AgentSnapshotV2
         .unwrap_or_else(|| panic!("missing snapshot for {path}"))
 }
 
-async fn call_v2_tool<T: tools::Tool>(
+async fn call_coord_tool<T: tools::Tool>(
     tool: T,
     cwd: &Path,
     turn_id: Option<&str>,
@@ -828,7 +828,7 @@ impl HostFixture {
         let dynamic_task_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
         let resolver = ConfigurableResolver::ok();
-        let boot = SubagentBootV2::load(root_path.clone(), resolver.as_ref())
+        let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref())
             .await
             .unwrap();
 
@@ -1059,7 +1059,7 @@ impl GatedTreeFixture {
             });
 
         let resolver = ConfigurableResolver::ok();
-        let boot = SubagentBootV2::empty(store);
+        let boot = SubagentBoot::empty(store);
         let manager = AgentTreeManager::new(
             &root_handle,
             factory.clone(),
@@ -1328,7 +1328,7 @@ async fn s9_01_multi_level_tree_concurrent_duplicate_and_cross_tree() {
                 && m.body == "relative two-hop ping from root"
     )), "relative two-hop target build/recovery must deliver from /root");
 
-    let list_res = call_v2_tool(
+    let list_res = call_coord_tool(
         ListAgentsTool::new(Arc::clone(&ctrl)),
         &f.cwd,
         Some("p1"),
@@ -2546,7 +2546,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     let nd_probe0 = f.child_probes.lock().unwrap()["no_delegate"][0].clone();
     let nd_reqs0 = nd_probe0.captured_requests();
     let nd_tool_names0: Vec<_> = nd_reqs0[0].tools.iter().map(|t| t.name.as_str()).collect();
-    for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+    for coord_tool in AGENT_COORDINATION_TOOLS {
         assert!(
             !nd_tool_names0.contains(&coord_tool),
             "no_delegate must strip coordination tool {coord_tool}: {nd_tool_names0:?}"
@@ -2568,7 +2568,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     let worker_role = RoleCatalog::builtin().get("worker").unwrap().clone();
     assert!(worker_role.can_delegate);
     let inherited_descendant_scope = nd_cfg.effective_tool_scope.intersect(&worker_role.tool_scope());
-    for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+    for coord_tool in AGENT_COORDINATION_TOOLS {
         assert!(
             !inherited_descendant_scope.allows(coord_tool),
             "descendant of can_delegate=false must inherit stripped {coord_tool}"
@@ -2612,7 +2612,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
     let nd_probe1 = f.child_probes.lock().unwrap()["no_delegate"][1].clone();
     let nd_reqs1 = nd_probe1.captured_requests();
     let nd_tool_names1: Vec<_> = nd_reqs1[0].tools.iter().map(|t| t.name.as_str()).collect();
-    for coord_tool in V2_AGENT_COORDINATION_TOOLS {
+    for coord_tool in AGENT_COORDINATION_TOOLS {
         assert!(
             !nd_tool_names1.contains(&coord_tool),
             "reloaded no_delegate must still strip coordination tool {coord_tool}: {nd_tool_names1:?}"
@@ -3118,7 +3118,7 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     // Drain /root's cursor on gf2 first.
     let _ = c2.wait_agent(80, &cancel).await.unwrap();
     // 1. Timeout bounds via WaitAgentTool: negative or > max -> invalid_arguments; < min -> clamped to min_ms (80 ms)!
-    let bad_neg = call_v2_tool(
+    let bad_neg = call_coord_tool(
         WaitAgentTool::new(Arc::clone(&c2), bounds),
         &gf2.cwd,
         None,
@@ -3127,7 +3127,7 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     )
     .await;
     assert!(!bad_neg.ok && bad_neg.prompt_text.contains("invalid_arguments"));
-    let bad_over = call_v2_tool(
+    let bad_over = call_coord_tool(
         WaitAgentTool::new(Arc::clone(&c2), bounds),
         &gf2.cwd,
         None,
@@ -3136,7 +3136,7 @@ async fn s9_05_turn_terminal_routing_wait_cursors_and_timeout_bounds() {
     )
     .await;
     assert!(!bad_over.ok && bad_over.prompt_text.contains("invalid_arguments"));
-    let clamped = call_v2_tool(
+    let clamped = call_coord_tool(
         WaitAgentTool::new(Arc::clone(&c2), bounds),
         &gf2.cwd,
         None,
@@ -3739,7 +3739,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
 
     // Parent and sibling cannot get_task_output or kill_task child's real task_id!
     let root_tasks = f.root_handle.tasks().expect("root TaskRegistry");
-    let r_get = call_v2_tool(
+    let r_get = call_coord_tool(
         TaskOutputTool { tasks: Arc::clone(&root_tasks) },
         &f.cwd,
         None,
@@ -3748,7 +3748,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
     )
     .await;
     assert!(!r_get.ok, "parent must not read child task output: {r_get:?}");
-    let r_kill = call_v2_tool(
+    let r_kill = call_coord_tool(
         KillTaskTool { tasks: Arc::clone(&root_tasks) },
         &f.cwd,
         None,
@@ -3831,7 +3831,7 @@ async fn s9_07_long_lived_subagent_real_bash_ownership() {
                     && e.exit_code == Some(0)
             })
     )), "Turn 2 must deliver natural-exit BackgroundTaskNotice alongside Steer: {:?}", turn2_req.items);
-    let read_res = call_v2_tool(
+    let read_res = call_coord_tool(
         TaskOutputTool { tasks: Arc::clone(&worker_tasks) },
         &f.cwd,
         None,
@@ -4205,11 +4205,11 @@ async fn s9_08_interrupt_eviction_terminate_and_root_shutdown() {
 }
 
 // ============================================================================
-// §9.9: Persistence V2-only (reject V1, skip .jsonl.meta.json), secret isolation, lazy reload
+// §9.9: Strict record persistence (reject unsupported version, skip .jsonl.meta.json), secret isolation, lazy reload
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn s9_09_persistence_v2_only_and_lazy_reload() {
+async fn s9_09_persistence_and_lazy_reload() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().to_path_buf();
     let origin_file = cwd.join("config.toml");
@@ -4275,7 +4275,7 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
     let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into()).await.unwrap();
     let (root_sampler, _root_probe) = scripted_handle(vec![completed("unused")]);
     let resolver = ConfigurableResolver::ok();
-    let boot = SubagentBootV2::load(root_path.clone(), resolver.as_ref()).await.unwrap();
+    let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref()).await.unwrap();
     let creates = Arc::new(AtomicUsize::new(0));
     let creates_c = Arc::clone(&creates);
     let plans = Arc::new(Mutex::new(VecDeque::from([
@@ -4356,7 +4356,7 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
             }
         }
     }
-    // Verify <build_sid>.jsonl.meta.json usage sidecar exists on disk (and SubagentBootV2 skips it!).
+    // Verify <build_sid>.jsonl.meta.json usage sidecar exists on disk (and SubagentBoot skips it!).
     let build_jsonl = PathBuf::from(build_snap1.session_path.clone().unwrap());
     let build_usage_sidecar = meta_path_for(&build_jsonl);
     assert!(build_usage_sidecar.exists(), "chat usage sidecar must exist for skip test");
@@ -4369,7 +4369,7 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
     let gc_jsonl = store.directory().join(format!("{gc_sid}.jsonl"));
     let gc_chat = ChatStateHandle::spawn(gc_jsonl.clone(), "sys".into()).await.unwrap();
     drop(gc_chat);
-    let build_rec = store.read_record_v2(&build_snap1.session_id).unwrap();
+    let build_rec = store.read_record(&build_snap1.session_id).unwrap();
     let mut gc_rec = build_rec.clone();
     gc_rec.session_id = gc_sid.clone();
     gc_rec.parent_session_id = build_snap1.session_id.clone();
@@ -4383,7 +4383,7 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
     gc_rec.snapshot.task_name = "recovery".into();
     gc_rec.snapshot.status = AgentStatus::Running;
     gc_rec.snapshot.session_path = Some(gc_jsonl.display().to_string());
-    store.write_record_v2(&gc_rec).unwrap();
+    store.write_record(&gc_rec).unwrap();
 
     // Test 1: Reopen V2 tree via AgentHost::new_session(..., Some(root_path), ...) -> skips .jsonl.meta.json,
     //         normalizes Running -> Interrupted, keeps both !resident, zero child actors created, zero pre-restart replays!
@@ -4524,18 +4524,21 @@ async fn s9_09_persistence_v2_only_and_lazy_reload() {
 
     root2.shutdown().await.unwrap();
 
-    // Test 2: V1 metadata (`version: 1`) in subagents dir is REJECTED on reopen!
-    let v1_sid = uuid::Uuid::now_v7().to_string();
+    // Test 2: Unsupported metadata version (`version: 99`) in subagents dir is REJECTED on reopen!
+    let unsupported_sid = uuid::Uuid::now_v7().to_string();
     std::fs::write(
-        store.directory().join(format!("{v1_sid}.meta.json")),
-        json!({"version": 1, "agent_id": v1_sid, "task_name": "v1_old"}).to_string(),
+        store.directory().join(format!("{unsupported_sid}.meta.json")),
+        json!({"version": 99, "agent_id": unsupported_sid, "task_name": "unsupported_old"}).to_string(),
     )
     .unwrap();
-    let v1_err = SubagentBootV2::load(root_path.clone(), resolver.as_ref())
+    let unsupported_err = SubagentBoot::load(root_path.clone(), resolver.as_ref())
         .await
         .err()
-        .expect("V1 metadata must be rejected");
-    assert!(matches!(v1_err, SubagentError::Persistence(_)), "{v1_err:?}");
+        .expect("unsupported metadata version must be rejected");
+    assert!(
+        matches!(unsupported_err, SubagentError::Persistence(_)),
+        "{unsupported_err:?}"
+    );
 }
 
 // ============================================================================
@@ -4697,7 +4700,7 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     assert_eq!(rew3.message, "rewound");
     assert!(snap_by_path(ctrl.as_ref(), "/root/a").await.resident);
 
-    // 4. Nested operations inside child AgentWake turn recorded in child's AgentRecordV2.turn_effects
+    // 4. Nested operations inside child AgentWake turn recorded in child's AgentRecord.turn_effects
     //    against the child wake turn_id without adding any User.prompt_index on /root!
     f.root_handle.begin_idle_checkpoint_for_test(4);
     ctrl.spawn_agent("lead", "init lead".into(), Some("worker"), ForkTurns::None, None, None, None, "s-lead", &cancel).await.unwrap();
@@ -4734,7 +4737,7 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     assert_eq!(user_prompts_after, user_prompts_before, "child wake must not allocate root User.prompt_index");
 
     let store = f.store();
-    let lead_rec = store.read_record_v2(&lead_snap.session_id).unwrap();
+    let lead_rec = store.read_record(&lead_snap.session_id).unwrap();
     let accepted: Vec<_> = lead_rec
         .turn_effects
         .iter()

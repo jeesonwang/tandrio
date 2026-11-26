@@ -1,4 +1,4 @@
-//! End-to-end loop: spawn, send, wait, interrupt, unload, and load again (V2).
+//! End-to-end loop: spawn, send, wait, interrupt, unload, and load again.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AgentControl, AgentMessageMode, AgentSnapshotV2, AgentStatus, AtomicPermission, FileOpLock,
+    AgentControl, AgentMessageMode, AgentSnapshot, AgentStatus, AtomicPermission, FileOpLock,
     PermissionDecision, PermissionGrant, PermissionHandle, PermissionPreview,
 };
 
@@ -346,7 +346,7 @@ async fn subagent_e2e_spawn_send_wait_unload() {
     assert_eq!(resident_count(&control).await, resident_before);
     assert!(
         !control.has_open_agents(),
-        "V2 has_open_agents must be false once all children are Completed/Interrupted"
+        "has_open_agents must be false once all children are Completed/Interrupted"
     );
 
     for (name, message) in [("filler_c", "filler-c"), ("filler_d", "filler-d")] {
@@ -544,7 +544,7 @@ async fn agent_messages(handle: &SessionHandle) -> Vec<AgentMessageItem> {
         .collect()
 }
 
-async fn snap(control: &Arc<dyn AgentControl>, path: &str) -> AgentSnapshotV2 {
+async fn snap(control: &Arc<dyn AgentControl>, path: &str) -> AgentSnapshot {
     control
         .snapshots()
         .await
@@ -568,7 +568,7 @@ async fn wait_status(
     control: &Arc<dyn AgentControl>,
     path: &str,
     status: AgentStatus,
-) -> AgentSnapshotV2 {
+) -> AgentSnapshot {
     let control = Arc::clone(control);
     let path = path.to_string();
     let label = path.clone();

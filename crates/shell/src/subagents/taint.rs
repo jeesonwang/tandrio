@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::session::SessionCommand;
 
-pub const V2_SUBAGENT_TAINT_REASON: &str = "subagent activity";
+pub const SUBAGENT_TAINT_REASON: &str = "subagent activity";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -571,7 +571,7 @@ impl CallerTaintCoordinator {
                     Arc::clone(&self.user_ledger),
                     Arc::clone(&checkpoint),
                 );
-                match checkpoint.mark_provisional(V2_SUBAGENT_TAINT_REASON).await {
+                match checkpoint.mark_provisional(SUBAGENT_TAINT_REASON).await {
                     Ok((checkpoint_id, epoch)) => {
                         Ok(pre_guard.into_provisional_guard(checkpoint_id, epoch))
                     }

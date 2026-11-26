@@ -1,4 +1,4 @@
-//! Task 4 (V2): follow-up modes (steer/queue/note), wait_agent, interrupt_agent,
+//! Task 4: follow-up modes (steer/queue/note), wait_agent, interrupt_agent,
 //! concurrent reload/eviction races, and AgentMessage compaction retention.
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,13 +15,13 @@ use sampler::{SamplingEvent, ScriptedResponse};
 use shell::{
     AgentHost, AgentTreeManager, ChildConfigResolver, ChildSessionConfig, InjectTestPause,
     PersistedChildConfig, ReloadConfigError, SessionCommand, SessionWiring, SpawnPause,
-    SpawnTestGate, SubagentBootV2, SubagentError, SubagentStore, WaitTestHooks,
+    SpawnTestGate, SubagentBoot, SubagentError, SubagentStore, WaitTestHooks,
 };
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    AgentMessageMode, AgentSnapshotV2, AgentStatus, AgentWaitResult, ForkTurns, Tool, ToolContext,
+    AgentMessageMode, AgentSnapshot, AgentStatus, AgentWaitResult, ForkTurns, Tool, ToolContext,
     WaitAgentTool, WaitBounds, MAX_DISPLAY_BYTES,
 };
 
@@ -52,7 +52,7 @@ async fn manager_with_template(fixture: &ParentFixture) -> AgentTreeManager {
     let template = fixture.handle.snapshot_for_subagent().await.unwrap();
     let resolver: Arc<dyn ChildConfigResolver> = Arc::new(KeepTemplateResolver(template));
     let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
-    fixture.manager_with_boot(SubagentBootV2::empty(store), resolver)
+    fixture.manager_with_boot(SubagentBoot::empty(store), resolver)
 }
 
 fn gated(started: Arc<Notify>, release: Arc<Notify>, text: &str) -> ScriptedResponse {
@@ -109,7 +109,7 @@ fn parent_messages(items: &[ConversationItem]) -> Vec<AgentMessageItem> {
         .collect()
 }
 
-async fn lookup_by_path(manager: &AgentTreeManager, path: &str) -> AgentSnapshotV2 {
+async fn lookup_by_path(manager: &AgentTreeManager, path: &str) -> AgentSnapshot {
     manager
         .snapshots()
         .await
@@ -123,7 +123,7 @@ async fn wait_status(
     manager: &AgentTreeManager,
     path: &str,
     status: AgentStatus,
-) -> AgentSnapshotV2 {
+) -> AgentSnapshot {
     let manager = manager.clone();
     let watched = path.to_string();
     timeout(Duration::from_secs(5), async move {
@@ -2534,7 +2534,7 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
         fail: Arc::clone(&fail_reload),
     });
     let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
-    let manager = fixture.manager_with_boot(SubagentBootV2::empty(store.clone()), resolver);
+    let manager = fixture.manager_with_boot(SubagentBoot::empty(store.clone()), resolver);
     let root_id = fixture.handle.session_id();
 
     // Part 1: cancelling an accepted V2 reload at BeforeAcceptObserve returns Cancelled while
@@ -2636,7 +2636,7 @@ async fn subagent_cancelled_reload_becomes_a_tombstone() {
         after_shutdown.reload_failure.as_deref(),
         Some("config_changed")
     );
-    let persisted = store.read_record_v2(&tomb.session_id).expect("persisted record");
+    let persisted = store.read_record(&tomb.session_id).expect("persisted record");
     assert!(!persisted.resumable);
     assert_eq!(persisted.reload_failure, Some(ReloadConfigError::ConfigChanged));
 

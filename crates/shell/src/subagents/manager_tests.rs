@@ -1,2410 +1,2463 @@
-mod v2_tests {
-    use std::collections::{BTreeMap, HashMap, VecDeque};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-    use agent::{AgentDefinition, RoleCatalog};
-    use async_trait::async_trait;
-    use chat::ChatStateHandle;
-    use protocol::{
-        AgentMessageKind, ApiBackend, AuthScheme, BackgroundTaskNoticeDraft,
-        BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus, ConversationItem,
-        ConversationResponse, ProviderScope, ThinkingLevel,
-    };
-    use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, ScriptedResponse};
-    use tokio::sync::Notify;
-    use tokio_util::sync::CancellationToken;
-    use tools::{
-        AgentMessageMode, AgentSpawnResult, AgentStatus, AtomicPermission, FileOpLock, ForkTurns,
-        SubagentError, WaitBounds,
-    };
+use agent::{AgentDefinition, RoleCatalog};
+use async_trait::async_trait;
+use chat::ChatStateHandle;
+use protocol::{
+    AgentMessageKind, ApiBackend, AuthScheme, BackgroundTaskNoticeDraft,
+    BackgroundTaskNoticeEntry, BackgroundTaskNoticeStatus, ConversationItem,
+    ConversationResponse, ProviderScope, ThinkingLevel,
+};
+use sampler::{scripted_handle, EndpointUpdate, SamplingEvent, ScriptedProbe, ScriptedResponse};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use tools::{
+    AgentMessageMode, AgentSpawnResult, AgentStatus, AtomicPermission, FileOpLock, ForkTurns,
+    SubagentError, WaitBounds,
+};
 
-    use super::super::{
-        AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, SpawnTestGate,
-        WaitTestHooks,
-    };
-    use crate::SpawnPause;
-    use crate::session::{AgentInboxDrainer, RouteSnapshot, SessionRef};
-    use crate::subagents::SubagentBootV2;
-    use crate::subagents::config::{
-        ChildConfigResolver, ChildSessionConfig, PersistedChildConfig, ReloadConfigError,
-    };
-    use crate::subagents::factory::ChildSessionFactory;
-    use crate::subagents::store::SubagentStore;
-    use crate::subagents::taint::{TurnEffectKind, TurnEffectState};
-    use crate::{AgentHost, SessionCommand, SessionHandle, SessionWiring};
+use super::{
+    AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, SpawnTestGate,
+    WaitTestHooks,
+};
+use crate::SpawnPause;
+use crate::session::{AgentInboxDrainer, RouteSnapshot, SessionRef};
+use crate::subagents::SubagentBoot;
+use crate::subagents::config::{
+    ChildConfigResolver, ChildSessionConfig, PersistedChildConfig, ReloadConfigError,
+};
+use crate::subagents::factory::ChildSessionFactory;
+use crate::subagents::store::SubagentStore;
+use crate::subagents::taint::{TurnEffectKind, TurnEffectState};
+use crate::{AgentHost, SessionCommand, SessionHandle, SessionWiring};
 
-    fn test_route(model_id: &str) -> RouteSnapshot {
-        RouteSnapshot {
-            route_name: "test".to_string(),
-            model_id: model_id.to_string(),
-            endpoint: EndpointUpdate {
-                base_url: "https://test.example/v1".to_string(),
-                api_key: None,
-                api_backend: ApiBackend::ChatCompletions,
-                auth_scheme: AuthScheme::None,
-                headers: Vec::new(),
-                query_params: Vec::new(),
-                model: model_id.to_string(),
-                context_window: 128_000,
-                max_completion_tokens: 1024,
-                context_window_overridden: false,
-                max_completion_tokens_overridden: false,
-                parallel_tool_calls: None,
-                parallel_tool_calls_overridden: false,
-                model_discovery: false,
-                models_url: None,
-                models_inherit_request_config: false,
-                include_stream_options: false,
-                accepts_images: false,
-            },
+fn test_route(model_id: &str) -> RouteSnapshot {
+    RouteSnapshot {
+        route_name: "test".to_string(),
+        model_id: model_id.to_string(),
+        endpoint: EndpointUpdate {
+            base_url: "https://test.example/v1".to_string(),
+            api_key: None,
+            api_backend: ApiBackend::ChatCompletions,
+            auth_scheme: AuthScheme::None,
+            headers: Vec::new(),
+            query_params: Vec::new(),
+            model: model_id.to_string(),
+            context_window: 128_000,
+            max_completion_tokens: 1024,
+            context_window_overridden: false,
+            max_completion_tokens_overridden: false,
             parallel_tool_calls: None,
-            reasoning: false,
-            startup_thinking: None,
-            thinking_map: BTreeMap::new(),
+            parallel_tool_calls_overridden: false,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+        },
+        parallel_tool_calls: None,
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: BTreeMap::new(),
+    }
+}
+
+struct ScriptedTestResolver {
+    resolve_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    resolve_calls: AtomicUsize,
+}
+
+impl ScriptedTestResolver {
+    fn ok() -> Arc<Self> {
+        Arc::new(Self {
+            resolve_gate: Mutex::new(None),
+            resolve_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn set_resolve_gate(&self, gate: Option<(Arc<Notify>, Arc<Notify>)>) {
+        *self.resolve_gate.lock().unwrap() = gate;
+    }
+
+    fn resolve_calls(&self) -> usize {
+        self.resolve_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl ChildConfigResolver for ScriptedTestResolver {
+    async fn resolve(
+        &self,
+        saved: &PersistedChildConfig,
+    ) -> Result<ChildSessionConfig, ReloadConfigError> {
+        self.resolve_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.resolve_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let rel = release.notified();
+            tokio::pin!(rel);
+            rel.as_mut().enable();
+            entered.notify_waiters();
+            rel.await;
+        }
+        let route = test_route(&saved.route.model_id);
+        Ok(ChildSessionConfig {
+            cwd: saved.cwd.clone(),
+            definition: saved.definition.to_definition().unwrap(),
+            route: route.clone(),
+            routes: vec![route],
+            thinking_level: saved.route.thinking_level,
+            policy: saved.policy.to_policy().unwrap(),
+            mcp_servers: BTreeMap::new(),
+            skills: saved.skills.clone(),
+            discovery_roots: saved.discovery_roots.clone(),
+            auto_compact_threshold_percent: saved.auto_compact_threshold_percent,
+            max_turns: saved.max_turns,
+            role: saved.to_role(),
+            effective_tool_scope: saved.effective_tool_scope.clone(),
+            can_background_bash: saved.can_background_bash,
+            initial_items: None,
+            reload_spec: saved.clone(),
+        })
+    }
+}
+
+struct TreeHarness {
+    _dir: tempfile::TempDir,
+    root_handle: SessionHandle,
+    root_id: String,
+    root_probe: ScriptedProbe,
+    factory: ChildSessionFactory,
+    resolver: Arc<ScriptedTestResolver>,
+    manager: AgentTreeManager,
+    child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>>,
+    child_handles: Arc<Mutex<HashMap<String, SessionRef>>>,
+    created_count: Arc<AtomicUsize>,
+}
+
+fn completed_text_response(text: &str) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+            text,
+            vec![],
+        )]),
+    }])
+}
+
+impl TreeHarness {
+    async fn new(
+        max_resident: usize,
+        wait_bounds: WaitBounds,
+        root_scripts: Vec<ScriptedResponse>,
+        child_scripts: Vec<(&str, Vec<ScriptedResponse>)>,
+    ) -> Self {
+        let batches = child_scripts
+            .into_iter()
+            .map(|(role, items)| (role, items.into_iter().map(|r| vec![r]).collect()))
+            .collect();
+        Self::new_with_actor_batches(max_resident, wait_bounds, root_scripts, batches).await
+    }
+
+    async fn new_with_actor_batches(
+        max_resident: usize,
+        wait_bounds: WaitBounds,
+        root_scripts: Vec<ScriptedResponse>,
+        child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root-1.jsonl");
+        let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (root_sampler, root_probe) = scripted_handle(root_scripts);
+        let root_drainer_slot = AgentInboxDrainerSlot::new();
+        let route = test_route("test-model");
+        let wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        ))
+        .with_active_route(route.clone())
+        .with_route_catalog(vec![route], ThinkingLevel::Medium)
+        .with_file_op_lock(FileOpLock::new())
+        .with_subagents(false)
+        .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>);
+        let root_handle = AgentHost::new_session_with_handles(
+            dir.path().to_path_buf(),
+            AgentDefinition::builtin(),
+            root_sampler,
+            root_chat,
+            Arc::new(AtomicPermission::allow_all()),
+            wiring,
+        );
+        let root_id = root_handle.session_id();
+        let store = SubagentStore::open(&root_path).unwrap();
+        let resolver = ScriptedTestResolver::ok();
+        let boot = SubagentBoot::load(root_path, resolver.as_ref())
+            .await
+            .unwrap();
+
+        let script_queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
+            Arc::new(Mutex::new(
+                child_batches
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), VecDeque::from(v)))
+                    .collect(),
+            ));
+        let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let child_handles: Arc<Mutex<HashMap<String, SessionRef>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let created_count = Arc::new(AtomicUsize::new(0));
+
+        let queues_for_factory = Arc::clone(&script_queues);
+        let probes_for_factory = Arc::clone(&child_probes);
+        let handles_for_observer = Arc::clone(&child_handles);
+        let count_for_observer = Arc::clone(&created_count);
+
+        let factory = ChildSessionFactory::new(
+            root_handle.permission(),
+            store.directory().to_path_buf(),
+        )
+        .with_sampler_factory(move |cfg| {
+            let key = cfg.role.name.clone();
+            let mut map = queues_for_factory.lock().unwrap();
+            let next_batch = map
+                .get_mut(&key)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| {
+                    map.get_mut("default")
+                        .and_then(VecDeque::pop_front)
+                })
+                .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
+            let (sampler, probe) = scripted_handle(next_batch);
+            probes_for_factory
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .push(probe);
+            sampler
+        })
+        .on_created(move |handle| {
+            count_for_observer.fetch_add(1, Ordering::SeqCst);
+            handles_for_observer
+                .lock()
+                .unwrap()
+                .insert(handle.session_id(), handle.session_ref());
+        });
+
+        let manager = AgentTreeManager::new(
+            &root_handle,
+            factory.clone(),
+            boot,
+            Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>,
+            AgentTreeManagerConfig {
+                role_catalog: RoleCatalog::builtin(),
+                default_thinking_level: ThinkingLevel::Medium,
+                max_resident_subagents: max_resident,
+                wait_bounds,
+                origins: Default::default(),
+            },
+        );
+        root_drainer_slot.bind(manager.drainer_for_session(&root_id));
+
+        Self {
+            _dir: dir,
+            root_handle,
+            root_id,
+            root_probe,
+            factory,
+            resolver,
+            manager,
+            child_probes,
+            child_handles,
+            created_count,
         }
     }
 
-    struct ScriptedTestResolver {
-        resolve_gate: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
-        resolve_calls: AtomicUsize,
+    fn begin_root_checkpoint(&self, idx: u64) {
+        self.root_handle
+            .rewind_state()
+            .expect("root rewind state")
+            .begin_prompt(idx);
     }
+}
 
-    impl ScriptedTestResolver {
-        fn ok() -> Arc<Self> {
-            Arc::new(Self {
-                resolve_gate: Mutex::new(None),
-                resolve_calls: AtomicUsize::new(0),
-            })
-        }
-
-        fn set_resolve_gate(&self, gate: Option<(Arc<Notify>, Arc<Notify>)>) {
-            *self.resolve_gate.lock().unwrap() = gate;
-        }
-
-        fn resolve_calls(&self) -> usize {
-            self.resolve_calls.load(Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait]
-    impl ChildConfigResolver for ScriptedTestResolver {
-        async fn resolve(
-            &self,
-            saved: &PersistedChildConfig,
-        ) -> Result<ChildSessionConfig, ReloadConfigError> {
-            self.resolve_calls.fetch_add(1, Ordering::SeqCst);
-            let gate = self.resolve_gate.lock().unwrap().take();
-            if let Some((entered, release)) = gate {
-                let rel = release.notified();
-                tokio::pin!(rel);
-                rel.as_mut().enable();
-                entered.notify_waiters();
-                rel.await;
-            }
-            let route = test_route(&saved.route.model_id);
-            Ok(ChildSessionConfig {
-                cwd: saved.cwd.clone(),
-                definition: saved.definition.to_definition().unwrap(),
-                route: route.clone(),
-                routes: vec![route],
-                thinking_level: saved.route.thinking_level,
-                policy: saved.policy.to_policy().unwrap(),
-                mcp_servers: BTreeMap::new(),
-                skills: saved.skills.clone(),
-                discovery_roots: saved.discovery_roots.clone(),
-                auto_compact_threshold_percent: saved.auto_compact_threshold_percent,
-                max_turns: saved.max_turns,
-                role: saved.to_role(),
-                effective_tool_scope: saved.effective_tool_scope.clone(),
-                can_background_bash: saved.can_background_bash,
-                initial_items: None,
-                reload_spec: saved.clone(),
-            })
-        }
-    }
-
-    struct V2Harness {
-        _dir: tempfile::TempDir,
-        root_handle: SessionHandle,
-        root_id: String,
-        root_probe: ScriptedProbe,
-        factory: ChildSessionFactory,
-        resolver: Arc<ScriptedTestResolver>,
-        manager: AgentTreeManager,
-        child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>>,
-        child_handles: Arc<Mutex<HashMap<String, SessionRef>>>,
-        created_count: Arc<AtomicUsize>,
-    }
-
-    fn completed_text_response(text: &str) -> ScriptedResponse {
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::with_items(vec![ConversationItem::assistant(
-                text,
-                vec![],
-            )]),
-        }])
-    }
-
-    impl V2Harness {
-        async fn new(
-            max_resident: usize,
-            wait_bounds: WaitBounds,
-            root_scripts: Vec<ScriptedResponse>,
-            child_scripts: Vec<(&str, Vec<ScriptedResponse>)>,
-        ) -> Self {
-            let batches = child_scripts
-                .into_iter()
-                .map(|(role, items)| (role, items.into_iter().map(|r| vec![r]).collect()))
-                .collect();
-            Self::new_with_actor_batches(max_resident, wait_bounds, root_scripts, batches).await
-        }
-
-        async fn new_with_actor_batches(
-            max_resident: usize,
-            wait_bounds: WaitBounds,
-            root_scripts: Vec<ScriptedResponse>,
-            child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
-        ) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let root_path = dir.path().join("root-1.jsonl");
-            let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
-                .await
-                .unwrap();
-            let (root_sampler, root_probe) = scripted_handle(root_scripts);
-            let root_drainer_slot = AgentInboxDrainerSlot::new();
-            let route = test_route("test-model");
-            let wiring = SessionWiring::new(ProviderScope::new(
-                ApiBackend::ChatCompletions,
-                "test",
-                "test-model",
-            ))
-            .with_active_route(route.clone())
-            .with_route_catalog(vec![route], ThinkingLevel::Medium)
-            .with_file_op_lock(FileOpLock::new())
-            .with_subagents(false)
-            .with_inbox_drainer(Arc::clone(&root_drainer_slot) as Arc<dyn AgentInboxDrainer>);
-            let root_handle = AgentHost::new_session_with_handles(
-                dir.path().to_path_buf(),
-                AgentDefinition::builtin(),
-                root_sampler,
-                root_chat,
-                Arc::new(AtomicPermission::allow_all()),
-                wiring,
-            );
-            let root_id = root_handle.session_id();
-            let store = SubagentStore::open(&root_path).unwrap();
-            let resolver = ScriptedTestResolver::ok();
-            let boot = SubagentBootV2::load(root_path, resolver.as_ref())
-                .await
-                .unwrap();
-
-            let script_queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
-                Arc::new(Mutex::new(
-                    child_batches
-                        .into_iter()
-                        .map(|(k, v)| (k.to_string(), VecDeque::from(v)))
-                        .collect(),
-                ));
-            let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let child_handles: Arc<Mutex<HashMap<String, SessionRef>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let created_count = Arc::new(AtomicUsize::new(0));
-
-            let queues_for_factory = Arc::clone(&script_queues);
-            let probes_for_factory = Arc::clone(&child_probes);
-            let handles_for_observer = Arc::clone(&child_handles);
-            let count_for_observer = Arc::clone(&created_count);
-
-            let factory = ChildSessionFactory::new(
-                root_handle.permission(),
-                store.directory().to_path_buf(),
-            )
-            .with_sampler_factory(move |cfg| {
-                let key = cfg.role.name.clone();
-                let mut map = queues_for_factory.lock().unwrap();
-                let next_batch = map
-                    .get_mut(&key)
-                    .and_then(VecDeque::pop_front)
-                    .or_else(|| {
-                        map.get_mut("default")
-                            .and_then(VecDeque::pop_front)
-                    })
-                    .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
-                let (sampler, probe) = scripted_handle(next_batch);
-                probes_for_factory
-                    .lock()
-                    .unwrap()
-                    .entry(key)
-                    .or_default()
-                    .push(probe);
-                sampler
-            })
-            .on_created(move |handle| {
-                count_for_observer.fetch_add(1, Ordering::SeqCst);
-                handles_for_observer
-                    .lock()
-                    .unwrap()
-                    .insert(handle.session_id(), handle.session_ref());
-            });
-
-            let manager = AgentTreeManager::new(
-                &root_handle,
-                factory.clone(),
-                boot,
-                Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>,
-                AgentTreeManagerConfig {
-                    role_catalog: RoleCatalog::builtin(),
-                    default_thinking_level: ThinkingLevel::Medium,
-                    max_resident_subagents: max_resident,
-                    wait_bounds,
-                    origins: Default::default(),
-                },
-            );
-            root_drainer_slot.bind(manager.drainer_for_session(&root_id));
-
-            Self {
-                _dir: dir,
-                root_handle,
-                root_id,
-                root_probe,
-                factory,
-                resolver,
-                manager,
-                child_probes,
-                child_handles,
-                created_count,
-            }
-        }
-
-        fn begin_root_checkpoint(&self, idx: u64) {
-            self.root_handle
-                .rewind_state()
-                .expect("root rewind state")
-                .begin_prompt(idx);
-        }
-    }
-
-    async fn wait_for_status(
-        manager: &AgentTreeManager,
-        caller: &str,
-        target: &str,
-        expected: AgentStatus,
-    ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(sid) = manager.resolve_target(caller, target) {
-                if let Some(snap) = manager.snapshot(&sid) {
-                    if snap.status == expected {
-                        return;
-                    }
+async fn wait_for_status(
+    manager: &AgentTreeManager,
+    caller: &str,
+    target: &str,
+    expected: AgentStatus,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(sid) = manager.resolve_target(caller, target) {
+            if let Some(snap) = manager.snapshot(&sid) {
+                if snap.status == expected {
+                    return;
                 }
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for {target} to reach {expected:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {target} to reach {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_same_parent_duplicate_task_name_allows_at_most_one_and_hides_uncommitted_placeholder(
-    ) {
-        let h = V2Harness::new(4, WaitBounds::default(), vec![], vec![]).await;
-        h.begin_root_checkpoint(1);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_same_parent_duplicate_task_name_allows_at_most_one_and_hides_uncommitted_placeholder(
+) {
+    let h = TreeHarness::new(4, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
 
-        let gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
-        h.factory.set_return_gate(Some(gate.clone()));
+    let gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
+    h.factory.set_return_gate(Some(gate.clone()));
 
-        let cancel = CancellationToken::new();
-        let manager1 = h.manager.clone();
-        let root1 = h.root_id.clone();
-        let cancel1 = cancel.clone();
-        let spawn1 = tokio::spawn(async move {
-            manager1
-                .spawn_agent(
-                    &root1,
-                    "build",
-                    "first build task".to_string(),
-                    None,
-                    ForkTurns::All,
-                    None,
-                    None,
-                    Some("turn-root-1"),
-                    "call-1",
-                    &cancel1,
-                )
-                .await
-        });
-
-        gate.entered.notified().await;
-
-        // Second spawn with distinct call ID contends on reserved placeholder -> NameConflict.
-        let spawn2_res = h
-            .manager
+    let cancel = CancellationToken::new();
+    let manager1 = h.manager.clone();
+    let root1 = h.root_id.clone();
+    let cancel1 = cancel.clone();
+    let spawn1 = tokio::spawn(async move {
+        manager1
             .spawn_agent(
-                &h.root_id,
+                &root1,
                 "build",
-                "second build task".to_string(),
+                "first build task".to_string(),
                 None,
                 ForkTurns::All,
                 None,
                 None,
                 Some("turn-root-1"),
-                "call-2",
-                &cancel,
-            )
-            .await;
-        assert!(
-            matches!(spawn2_res, Err(SubagentError::NameConflict(_))),
-            "expected NameConflict for duplicate task_name, got {spawn2_res:?}"
-        );
-
-        // Premature send to uncommitted placeholder -> NotFound.
-        let premature_send = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "premature note".to_string(),
-                Some("turn-root-1"),
-                "call-3",
-                &cancel,
-            )
-            .await;
-        assert_eq!(premature_send, Err(SubagentError::NotFound));
-
-        // Release gate -> first spawn succeeds with resident count == 1.
-        gate.release.notify_waiters();
-        let res1 = spawn1
-            .await
-            .unwrap()
-            .expect("first spawn should succeed");
-        assert_eq!(
-            res1,
-            AgentSpawnResult {
-                task_name: "/root/build".to_string(),
-            }
-        );
-        assert_eq!(h.manager.resident_subagent_count(), 1);
-        assert_eq!(h.manager.reserved_slots(), 0);
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-
-        // Repeat with first spawn Future dropped at BeforeFactoryReturn gate.
-        let gate2 = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
-        h.factory.set_return_gate(Some(gate2.clone()));
-
-        let manager_drop = h.manager.clone();
-        let root_drop = h.root_id.clone();
-        let cancel_drop = cancel.clone();
-        let spawn_drop = tokio::spawn(async move {
-            manager_drop
-                .spawn_agent(
-                    &root_drop,
-                    "build_drop",
-                    "dropped spawn task".to_string(),
-                    None,
-                    ForkTurns::All,
-                    None,
-                    None,
-                    Some("turn-root-1"),
-                    "call-4",
-                    &cancel_drop,
-                )
-                .await
-        });
-
-        gate2.entered.notified().await;
-        let provisional_sid = h
-            .child_handles
-            .lock()
-            .unwrap()
-            .keys()
-            .find(|sid| {
-                *sid != &h
-                    .manager
-                    .resolve_target(&h.root_id, "/root/build")
-                    .unwrap()
-            })
-            .cloned()
-            .expect("provisional child handle created before gate");
-        let provisional_exit = h.child_handles.lock().unwrap()[&provisional_sid].actor_exit_probe();
-        let store_dir = h.manager.store_directory().to_path_buf();
-        let provisional_jsonl = store_dir.join(format!("{provisional_sid}.jsonl"));
-        let provisional_meta = store_dir.join(format!("{provisional_sid}.meta.json"));
-        assert!(provisional_jsonl.exists());
-
-        // Drop the Future by aborting the spawned wrapper task while paused at the gate!
-        spawn_drop.abort();
-        let _ = spawn_drop.await;
-        gate2.release.notify_waiters();
-
-        // PendingSpawnGuard detaches cleanup: stops provisional child, removes disk files, releases slot & placeholder.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let cleaned = provisional_exit.exited()
-                && !provisional_jsonl.exists()
-                && !provisional_meta.exists()
-                && h.manager.reserved_slots() == 0
-                && h.manager.resident_subagent_count() == 1
-                && h.manager
-                    .resolve_target(&h.root_id, "/root/build")
-                    .is_ok()
-                && h.manager
-                    .resolve_target(&h.root_id, "/root/build_drop")
-                    .is_err();
-            if cleaned {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "PendingSpawnGuard cleanup did not complete in time"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Placeholder was released, so a fresh spawn with "build_drop" now succeeds.
-        h.factory.set_return_gate(None);
-        let reused = h
-            .manager
-            .spawn_agent(
-                &h.root_id,
-                "build_drop",
-                "fresh build_drop".to_string(),
-                None,
-                ForkTurns::All,
-                None,
-                None,
-                Some("turn-root-1"),
-                "call-5",
-                &cancel,
+                "call-1",
+                &cancel1,
             )
             .await
-            .expect("reusing cleaned task_name should succeed");
-        assert_eq!(reused.task_name, "/root/build_drop");
-        assert_eq!(h.manager.resident_subagent_count(), 2);
+    });
 
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
+    gate.entered.notified().await;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn retry_joins_inflight_and_recovers_accepted_receipt() {
-        let h = V2Harness::new(2, WaitBounds::default(), vec![], vec![]).await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        // 1. Spawn idempotency: overlap two attempts with same caller + call_id at gate, drop first reply, retry after eviction.
-        let gate_spawn = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(gate_spawn.clone()));
-
-        let m1 = h.manager.clone();
-        let r1 = h.root_id.clone();
-        let c1 = cancel.clone();
-        let (reply1_tx, reply1_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let res = m1
-                .spawn_agent(
-                    &r1,
-                    "build",
-                    "initial build".to_string(),
-                    None,
-                    ForkTurns::All,
-                    None,
-                    None,
-                    Some("t1"),
-                    "spawn-call-1",
-                    &c1,
-                )
-                .await;
-            let _ = reply1_tx.send(res);
-        });
-
-        gate_spawn.entered.notified().await;
-
-        // Overlapping retry with SAME caller + call_id joins in-flight OpWaiter!
-        let m2 = h.manager.clone();
-        let r2 = h.root_id.clone();
-        let c2 = cancel.clone();
-        let attempt2 = tokio::spawn(async move {
-            m2.spawn_agent(
-                &r2,
-                "build",
-                "initial build".to_string(),
-                None,
-                ForkTurns::All,
-                None,
-                None,
-                Some("t1"),
-                "spawn-call-1",
-                &c2,
-            )
-            .await
-        });
-
-        // Distinct call_id still contends for name -> NameConflict.
-        let distinct = h
-            .manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "initial build".to_string(),
-                None,
-                ForkTurns::All,
-                None,
-                None,
-                Some("t1"),
-                "spawn-call-distinct",
-                &cancel,
-            )
-            .await;
-        assert!(matches!(distinct, Err(SubagentError::NameConflict(_))));
-
-        // Drop the first reply channel before releasing the admission barrier.
-        drop(reply1_rx);
-        gate_spawn.release.notify_waiters();
-        h.manager.set_test_gate(None);
-
-        let res2 = attempt2.await.unwrap().expect("waiter gets accepted receipt");
-        assert_eq!(res2.task_name, "/root/build");
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-
-        // 2. Send idempotency: overlap two sends with same caller + call_id, drop first reply, retry after traffic + eviction.
-        let gate_send = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(gate_send.clone()));
-
-        let m_s1 = h.manager.clone();
-        let r_s1 = h.root_id.clone();
-        let c_s1 = cancel.clone();
-        let (send_reply1_tx, send_reply1_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let res = m_s1
-                .send_agent_message(
-                    &r_s1,
-                    "/root/build",
-                    AgentMessageMode::Note,
-                    "one-shot note".to_string(),
-                    Some("t1"),
-                    "send-call-1",
-                    &c_s1,
-                )
-                .await;
-            let _ = send_reply1_tx.send(res);
-        });
-
-        gate_send.entered.notified().await;
-
-        let m_s2 = h.manager.clone();
-        let r_s2 = h.root_id.clone();
-        let c_s2 = cancel.clone();
-        let send_attempt2 = tokio::spawn(async move {
-            m_s2.send_agent_message(
-                &r_s2,
-                "/root/build",
-                AgentMessageMode::Note,
-                "one-shot note".to_string(),
-                Some("t1"),
-                "send-call-1",
-                &c_s2,
-            )
-            .await
-        });
-
-        drop(send_reply1_rx);
-        gate_send.release.notify_waiters();
-        h.manager.set_test_gate(None);
-
-        let send_res2 = send_attempt2
-            .await
-            .unwrap()
-            .expect("send waiter gets original receipt");
-        assert!(send_res2.accepted);
-
-        // Heavy unrelated traffic & eviction of /root/build (cap = 2 -> spawning alpha, beta, gamma evicts build).
-        for idx in 0..4 {
-            let name = format!("other_{idx}");
-            h.manager
-                .spawn_agent(
-                    &h.root_id,
-                    &name,
-                    format!("work {idx}"),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("t1"),
-                    &format!("other-spawn-{idx}"),
-                    &cancel,
-                )
-                .await
-                .unwrap();
-            wait_for_status(
-                &h.manager,
-                &h.root_id,
-                &format!("/root/{name}"),
-                AgentStatus::Completed,
-            )
-            .await;
-        }
-        assert!(
-            !h.manager.snapshot(&build_sid).unwrap().resident,
-            "/root/build should have been evicted under cap=2"
-        );
-
-        // Retry both spawn and send with original caller + call_id after eviction.
-        let retry_spawn = h
-            .manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "initial build".to_string(),
-                None,
-                ForkTurns::All,
-                None,
-                None,
-                Some("t1"),
-                "spawn-call-1",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert_eq!(retry_spawn, res2);
-
-        let retry_send = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "one-shot note".to_string(),
-                Some("t1"),
-                "send-call-1",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert_eq!(retry_send, send_res2);
-
-        // Exactly ONE node for /root/build, ONE note in its JSONL/inbox, and ONE Subagent checkpoint taint on /root.
-        let taints = h.root_handle.open_checkpoint_taints().unwrap();
-        let subagent_taints = taints
-            .iter()
-            .filter(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. }))
-            .count();
-        assert_eq!(subagent_taints, 1, "expected exactly 1 taint, got {taints:?}");
-
-        let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
-        let loaded_build = ChatStateHandle::load(build_jsonl, "sys".into())
-            .await
-            .unwrap();
-        let items = loaded_build.items().await.unwrap();
-        drop(loaded_build);
-        let note_matches = items
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::AgentMessage(msg)
-                        if msg.message_id == send_res2.message_id && msg.body == "one-shot note"
-                )
-            })
-            .count();
-        assert_eq!(note_matches, 1, "expected exactly 1 note item in build transcript");
-
-        // Also test child caller TurnEffectRecorder deduplication on child wake retries.
-        let gate_child_send = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(gate_child_send.clone()));
-        let other3_sid = h.manager.resolve_target(&h.root_id, "/root/other_3").unwrap();
-        let m_c1 = h.manager.clone();
-        let o1 = other3_sid.clone();
-        let cc1 = cancel.clone();
-        let c_t1 = tokio::spawn(async move {
-            m_c1.send_agent_message(
-                &o1,
-                "/root/other_2",
-                AgentMessageMode::Note,
-                "sibling note".to_string(),
-                Some("wake-turn-1"),
-                "child-call-1",
-                &cc1,
-            )
-            .await
-        });
-        gate_child_send.entered.notified().await;
-        let c_t2 = h
-            .manager
-            .send_agent_message(
-                &other3_sid,
-                "/root/other_2",
-                AgentMessageMode::Note,
-                "sibling note".to_string(),
-                Some("wake-turn-1"),
-                "child-call-1",
-                &cancel,
-            );
-        gate_child_send.release.notify_waiters();
-        h.manager.set_test_gate(None);
-        let (r_c1, r_c2) = tokio::join!(c_t1, c_t2);
-        assert_eq!(r_c1.unwrap().unwrap(), r_c2.unwrap());
-        let rec = h
-            .manager
-            .store()
-            .read_record_v2(&other3_sid)
-            .unwrap();
-        let accepted_effects: Vec<_> = rec
-            .turn_effects
-            .iter()
-            .filter(|e| e.tool_call_id == "child-call-1")
-            .collect();
-        assert_eq!(accepted_effects.len(), 1);
-        assert_eq!(accepted_effects[0].kind, TurnEffectKind::SendAgentMessage);
-        assert_eq!(accepted_effects[0].state, TurnEffectState::Accepted);
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_reload_double_check_dead_actor_cleanup_and_note_resumable_validation() {
-        let h = V2Harness::new(1, WaitBounds::default(), vec![], vec![]).await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        // Spawn /root/build and wait for completion, then evict by spawning /root/other (cap=1).
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "initial build".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "c1",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "other",
-                "evict build".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "c2",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/other", AgentStatus::Completed).await;
-        assert!(!h.manager.snapshot(&build_sid).unwrap().resident);
-
-        // 1. Two concurrent steer sends to evicted /root/build contend on per-node reload_lock.
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        h.resolver
-            .set_resolve_gate(Some((Arc::clone(&entered), Arc::clone(&release))));
-        let created_before = h.created_count.load(Ordering::SeqCst);
-
-        let resolves_before = h.resolver.resolve_calls();
-        let m1 = h.manager.clone();
-        let r1 = h.root_id.clone();
-        let c1 = cancel.clone();
-        let steer1 = tokio::spawn(async move {
-            m1.send_agent_message(
-                &r1,
-                "/root/build",
-                AgentMessageMode::Steer,
-                "steer 1".to_string(),
-                Some("t1"),
-                "steer-c1",
-                &c1,
-            )
-            .await
-        });
-
-        entered.notified().await;
-
-        let m2 = h.manager.clone();
-        let r2 = h.root_id.clone();
-        let c2 = cancel.clone();
-        let steer2 = tokio::spawn(async move {
-            m2.send_agent_message(
-                &r2,
-                "/root/build",
-                AgentMessageMode::Steer,
-                "steer 2".to_string(),
-                Some("t1"),
-                "steer-c2",
-                &c2,
-            )
-            .await
-        });
-
-        // Give steer2 time to contend on reload_lock while steer1 holds it.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        release.notify_waiters();
-
-        let (res1, res2) = tokio::join!(steer1, steer2);
-        res1.unwrap().expect("steer 1 should succeed");
-        res2.unwrap().expect("steer 2 should succeed");
-
-        assert_eq!(
-            h.created_count.load(Ordering::SeqCst) - created_before,
-            1,
-            "second concurrent steer must double-check and NOT reload twice"
-        );
-        assert_eq!(
-            h.resolver.resolve_calls() - resolves_before,
-            1,
-            "second concurrent steer must double-check and NOT resolve twice"
-        );
-        assert_eq!(h.manager.reserved_slots(), 0);
-        assert_eq!(h.manager.resident_subagent_count(), 1);
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-
-        // 2. Force-closing a child actor channel causes next command observing "session actor closed"
-        //    to release its slot, mark Errored, and persist AgentRecordV2.
-        let build_handle = h.child_handles.lock().unwrap()[&build_sid].clone();
-        let exit_probe = build_handle.actor_exit_probe();
-        build_handle.send(SessionCommand::Shutdown);
-        while !exit_probe.exited() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let err = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Steer,
-                "after crash".to_string(),
-                Some("t1"),
-                "steer-dead",
-                &cancel,
-            )
-            .await
-            .expect_err("dead child channel must fail send");
-        assert!(matches!(err, SubagentError::Runtime(_)), "got {err:?}");
-        assert_eq!(h.manager.resident_subagent_count(), 0);
-        let snap_after_crash = h.manager.snapshot(&build_sid).unwrap();
-        assert_eq!(snap_after_crash.status, AgentStatus::Errored);
-        assert!(!snap_after_crash.resident);
-        let disk_after_crash = h.manager.store().read_record_v2(&build_sid).unwrap();
-        assert_eq!(disk_after_crash.status, AgentStatus::Errored);
-        assert!(!disk_after_crash.snapshot.resident);
-
-        // 3. Sending mode="note" to an unloaded Shutdown OR resumable == false node fails immediately
-        //    with NotResumable(_) without enqueuing into its inbox.
-        h.manager.mark_node_unresumable_for_test(
-            &build_sid,
-            AgentStatus::Errored,
-            Some(ReloadConfigError::SourceMissing),
-        );
-        let note_unresumable = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note dead".to_string(),
-                Some("t1"),
-                "note-dead-1",
-                &cancel,
-            )
-            .await;
-        assert!(
-            matches!(note_unresumable, Err(SubagentError::NotResumable(_))),
-            "expected NotResumable for resumable=false node, got {note_unresumable:?}"
-        );
-        assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
-
-        let other_sid = h.manager.resolve_target(&h.root_id, "/root/other").unwrap();
-        h.manager
-            .mark_node_unresumable_for_test(&other_sid, AgentStatus::Shutdown, None);
-        let note_shutdown = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/other",
-                AgentMessageMode::Note,
-                "note shutdown".to_string(),
-                Some("t1"),
-                "note-dead-2",
-                &cancel,
-            )
-            .await;
-        assert!(
-            matches!(note_shutdown, Err(SubagentError::NotResumable(_))),
-            "expected NotResumable for Shutdown node, got {note_shutdown:?}"
-        );
-        assert_eq!(h.manager.pending_inbox_len(&other_sid), 0);
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_idle_parent_persists_turn_result(
-    ) {
-        // Part A: Evicting idle parent (/root/build) allows running grandchild (/root/build/recovery)
-        // to deliver TurnResult into /root/build's inbox, seen before new Queue message on reload.
-        let gc_started = Arc::new(Notify::new());
-        let gc_release = Arc::new(Notify::new());
-        let h_a = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![
-                    completed_text_response("build-initial-done"),
-                    ScriptedResponse::Gated {
-                        started: Arc::clone(&gc_started),
-                        release: Arc::clone(&gc_release),
-                        events: vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("recovery-grandchild-result", vec![]),
-                            ]),
-                        }],
-                    },
-                    completed_text_response("a-done"),
-                    completed_text_response("b-done"),
-                    completed_text_response("c-done"),
-                    completed_text_response("build-reloaded-done"),
-                ],
-            )],
+    // Second spawn with distinct call ID contends on reserved placeholder -> NameConflict.
+    let spawn2_res = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "second build task".to_string(),
+            None,
+            ForkTurns::All,
+            None,
+            None,
+            Some("turn-root-1"),
+            "call-2",
+            &cancel,
         )
         .await;
-        h_a.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
+    assert!(
+        matches!(spawn2_res, Err(SubagentError::NameConflict(_))),
+        "expected NameConflict for duplicate task_name, got {spawn2_res:?}"
+    );
 
-        // 1. Spawn /root/build -> idle Completed.
-        h_a.manager
+    // Premature send to uncommitted placeholder -> NotFound.
+    let premature_send = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "premature note".to_string(),
+            Some("turn-root-1"),
+            "call-3",
+            &cancel,
+        )
+        .await;
+    assert_eq!(premature_send, Err(SubagentError::NotFound));
+
+    // Release gate -> first spawn succeeds with resident count == 1.
+    gate.release.notify_waiters();
+    let res1 = spawn1
+        .await
+        .unwrap()
+        .expect("first spawn should succeed");
+    assert_eq!(
+        res1,
+        AgentSpawnResult {
+            task_name: "/root/build".to_string(),
+        }
+    );
+    assert_eq!(h.manager.resident_subagent_count(), 1);
+    assert_eq!(h.manager.reserved_slots(), 0);
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+
+    // Repeat with first spawn Future dropped at BeforeFactoryReturn gate.
+    let gate2 = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
+    h.factory.set_return_gate(Some(gate2.clone()));
+
+    let manager_drop = h.manager.clone();
+    let root_drop = h.root_id.clone();
+    let cancel_drop = cancel.clone();
+    let spawn_drop = tokio::spawn(async move {
+        manager_drop
             .spawn_agent(
-                &h_a.root_id,
-                "build",
-                "build work".to_string(),
+                &root_drop,
+                "build_drop",
+                "dropped spawn task".to_string(),
                 None,
-                ForkTurns::None,
+                ForkTurns::All,
+                None,
+                None,
+                Some("turn-root-1"),
+                "call-4",
+                &cancel_drop,
+            )
+            .await
+    });
+
+    gate2.entered.notified().await;
+    let provisional_sid = h
+        .child_handles
+        .lock()
+        .unwrap()
+        .keys()
+        .find(|sid| {
+            *sid != &h
+                .manager
+                .resolve_target(&h.root_id, "/root/build")
+                .unwrap()
+        })
+        .cloned()
+        .expect("provisional child handle created before gate");
+    let provisional_exit = h.child_handles.lock().unwrap()[&provisional_sid].actor_exit_probe();
+    let store_dir = h.manager.store_directory().to_path_buf();
+    let provisional_jsonl = store_dir.join(format!("{provisional_sid}.jsonl"));
+    let provisional_meta = store_dir.join(format!("{provisional_sid}.meta.json"));
+    assert!(provisional_jsonl.exists());
+
+    // Drop the Future by aborting the spawned wrapper task while paused at the gate!
+    spawn_drop.abort();
+    let _ = spawn_drop.await;
+    gate2.release.notify_waiters();
+
+    // PendingSpawnGuard detaches cleanup: stops provisional child, removes disk files, releases slot & placeholder.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cleaned = provisional_exit.exited()
+            && !provisional_jsonl.exists()
+            && !provisional_meta.exists()
+            && h.manager.reserved_slots() == 0
+            && h.manager.resident_subagent_count() == 1
+            && h.manager
+                .resolve_target(&h.root_id, "/root/build")
+                .is_ok()
+            && h.manager
+                .resolve_target(&h.root_id, "/root/build_drop")
+                .is_err();
+        if cleaned {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PendingSpawnGuard cleanup did not complete in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Placeholder was released, so a fresh spawn with "build_drop" now succeeds.
+    h.factory.set_return_gate(None);
+    let reused = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "build_drop",
+            "fresh build_drop".to_string(),
+            None,
+            ForkTurns::All,
+            None,
+            None,
+            Some("turn-root-1"),
+            "call-5",
+            &cancel,
+        )
+        .await
+        .expect("reusing cleaned task_name should succeed");
+    assert_eq!(reused.task_name, "/root/build_drop");
+    assert_eq!(h.manager.resident_subagent_count(), 2);
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_joins_inflight_and_recovers_accepted_receipt() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    // 1. Spawn idempotency: overlap two attempts with same caller + call_id at gate, drop first reply, retry after eviction.
+    let gate_spawn = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate_spawn.clone()));
+
+    let m1 = h.manager.clone();
+    let r1 = h.root_id.clone();
+    let c1 = cancel.clone();
+    let (reply1_tx, reply1_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = m1
+            .spawn_agent(
+                &r1,
+                "build",
+                "initial build".to_string(),
+                None,
+                ForkTurns::All,
                 None,
                 None,
                 Some("t1"),
-                "spawn-build",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h_a.manager, &h_a.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h_a.manager.resolve_target(&h_a.root_id, "/root/build").unwrap();
-
-        // 2. From /root/build, spawn /root/build/recovery (blocked on barrier).
-        h_a.manager
-            .spawn_agent(
-                &build_sid,
-                "recovery",
-                "investigate recovery".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("wake-gc"),
-                "spawn-gc",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        gc_started.notified().await;
-        let gc_sid = h_a
-            .manager
-            .resolve_target(&h_a.root_id, "/root/build/recovery")
-            .unwrap();
-
-        // 3. Spawn /root/a and /root/b -> fills cap 4.
-        for name in ["a", "b"] {
-            h_a.manager
-                .spawn_agent(
-                    &h_a.root_id,
-                    name,
-                    format!("task {name}"),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("t1"),
-                    &format!("spawn-{name}"),
-                    &cancel,
-                )
-                .await
-                .unwrap();
-            wait_for_status(
-                &h_a.manager,
-                &h_a.root_id,
-                &format!("/root/{name}"),
-                AgentStatus::Completed,
+                "spawn-call-1",
+                &c1,
             )
             .await;
-        }
-        assert_eq!(h_a.manager.resident_subagent_count(), 4);
+        let _ = reply1_tx.send(res);
+    });
 
-        // 4. Spawn /root/c -> evicts LRU idle /root/build!
-        h_a.manager
+    gate_spawn.entered.notified().await;
+
+    // Overlapping retry with SAME caller + call_id joins in-flight OpWaiter!
+    let m2 = h.manager.clone();
+    let r2 = h.root_id.clone();
+    let c2 = cancel.clone();
+    let attempt2 = tokio::spawn(async move {
+        m2.spawn_agent(
+            &r2,
+            "build",
+            "initial build".to_string(),
+            None,
+            ForkTurns::All,
+            None,
+            None,
+            Some("t1"),
+            "spawn-call-1",
+            &c2,
+        )
+        .await
+    });
+
+    // Distinct call_id still contends for name -> NameConflict.
+    let distinct = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "initial build".to_string(),
+            None,
+            ForkTurns::All,
+            None,
+            None,
+            Some("t1"),
+            "spawn-call-distinct",
+            &cancel,
+        )
+        .await;
+    assert!(matches!(distinct, Err(SubagentError::NameConflict(_))));
+
+    // Drop the first reply channel before releasing the admission barrier.
+    drop(reply1_rx);
+    gate_spawn.release.notify_waiters();
+    h.manager.set_test_gate(None);
+
+    let res2 = attempt2.await.unwrap().expect("waiter gets accepted receipt");
+    assert_eq!(res2.task_name, "/root/build");
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+
+    // 2. Send idempotency: overlap two sends with same caller + call_id, drop first reply, retry after traffic + eviction.
+    let gate_send = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate_send.clone()));
+
+    let m_s1 = h.manager.clone();
+    let r_s1 = h.root_id.clone();
+    let c_s1 = cancel.clone();
+    let (send_reply1_tx, send_reply1_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let res = m_s1
+            .send_agent_message(
+                &r_s1,
+                "/root/build",
+                AgentMessageMode::Note,
+                "one-shot note".to_string(),
+                Some("t1"),
+                "send-call-1",
+                &c_s1,
+            )
+            .await;
+        let _ = send_reply1_tx.send(res);
+    });
+
+    gate_send.entered.notified().await;
+
+    let m_s2 = h.manager.clone();
+    let r_s2 = h.root_id.clone();
+    let c_s2 = cancel.clone();
+    let send_attempt2 = tokio::spawn(async move {
+        m_s2.send_agent_message(
+            &r_s2,
+            "/root/build",
+            AgentMessageMode::Note,
+            "one-shot note".to_string(),
+            Some("t1"),
+            "send-call-1",
+            &c_s2,
+        )
+        .await
+    });
+
+    drop(send_reply1_rx);
+    gate_send.release.notify_waiters();
+    h.manager.set_test_gate(None);
+
+    let send_res2 = send_attempt2
+        .await
+        .unwrap()
+        .expect("send waiter gets original receipt");
+    assert!(send_res2.accepted);
+
+    // Heavy unrelated traffic & eviction of /root/build (cap = 2 -> spawning alpha, beta, gamma evicts build).
+    for idx in 0..4 {
+        let name = format!("other_{idx}");
+        h.manager
             .spawn_agent(
-                &h_a.root_id,
-                "c",
-                "task c".to_string(),
+                &h.root_id,
+                &name,
+                format!("work {idx}"),
                 None,
                 ForkTurns::None,
                 None,
                 None,
                 Some("t1"),
-                "spawn-c",
+                &format!("other-spawn-{idx}"),
                 &cancel,
             )
             .await
             .unwrap();
-        wait_for_status(&h_a.manager, &h_a.root_id, "/root/c", AgentStatus::Completed).await;
-        assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
-        assert_eq!(
-            h_a.manager.snapshot(&gc_sid).unwrap().status,
-            AgentStatus::Running
-        );
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            &format!("/root/{name}"),
+            AgentStatus::Completed,
+        )
+        .await;
+    }
+    assert!(
+        !h.manager.snapshot(&build_sid).unwrap().resident,
+        "/root/build should have been evicted under cap=2"
+    );
 
-        // 5. Release /root/build/recovery -> TurnResult delivered to evicted /root/build's inbox.
-        gc_release.notify_waiters();
+    // Retry both spawn and send with original caller + call_id after eviction.
+    let retry_spawn = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "initial build".to_string(),
+            None,
+            ForkTurns::All,
+            None,
+            None,
+            Some("t1"),
+            "spawn-call-1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_spawn, res2);
+
+    let retry_send = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "one-shot note".to_string(),
+            Some("t1"),
+            "send-call-1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_send, send_res2);
+
+    // Exactly ONE node for /root/build, ONE note in its JSONL/inbox, and ONE Subagent checkpoint taint on /root.
+    let taints = h.root_handle.open_checkpoint_taints().unwrap();
+    let subagent_taints = taints
+        .iter()
+        .filter(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. }))
+        .count();
+    assert_eq!(subagent_taints, 1, "expected exactly 1 taint, got {taints:?}");
+
+    let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
+    let loaded_build = ChatStateHandle::load(build_jsonl, "sys".into())
+        .await
+        .unwrap();
+    let items = loaded_build.items().await.unwrap();
+    drop(loaded_build);
+    let note_matches = items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(msg)
+                    if msg.message_id == send_res2.message_id && msg.body == "one-shot note"
+            )
+        })
+        .count();
+    assert_eq!(note_matches, 1, "expected exactly 1 note item in build transcript");
+
+    // Also test child caller TurnEffectRecorder deduplication on child wake retries.
+    let gate_child_send = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate_child_send.clone()));
+    let other3_sid = h.manager.resolve_target(&h.root_id, "/root/other_3").unwrap();
+    let m_c1 = h.manager.clone();
+    let o1 = other3_sid.clone();
+    let cc1 = cancel.clone();
+    let c_t1 = tokio::spawn(async move {
+        m_c1.send_agent_message(
+            &o1,
+            "/root/other_2",
+            AgentMessageMode::Note,
+            "sibling note".to_string(),
+            Some("wake-turn-1"),
+            "child-call-1",
+            &cc1,
+        )
+        .await
+    });
+    gate_child_send.entered.notified().await;
+    let c_t2 = h
+        .manager
+        .send_agent_message(
+            &other3_sid,
+            "/root/other_2",
+            AgentMessageMode::Note,
+            "sibling note".to_string(),
+            Some("wake-turn-1"),
+            "child-call-1",
+            &cancel,
+        );
+    gate_child_send.release.notify_waiters();
+    h.manager.set_test_gate(None);
+    let (r_c1, r_c2) = tokio::join!(c_t1, c_t2);
+    assert_eq!(r_c1.unwrap().unwrap(), r_c2.unwrap());
+    let rec = h
+        .manager
+        .store()
+        .read_record(&other3_sid)
+        .unwrap();
+    let accepted_effects: Vec<_> = rec
+        .turn_effects
+        .iter()
+        .filter(|e| e.tool_call_id == "child-call-1")
+        .collect();
+    assert_eq!(accepted_effects.len(), 1);
+    assert_eq!(accepted_effects[0].kind, TurnEffectKind::SendAgentMessage);
+    assert_eq!(accepted_effects[0].state, TurnEffectState::Accepted);
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_reload_double_check_dead_actor_cleanup_and_note_resumable_validation() {
+    let h = TreeHarness::new(1, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    // Spawn /root/build and wait for completion, then evict by spawning /root/other (cap=1).
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "initial build".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "c1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "other",
+            "evict build".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "c2",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/other", AgentStatus::Completed).await;
+    assert!(!h.manager.snapshot(&build_sid).unwrap().resident);
+
+    // 1. Two concurrent steer sends to evicted /root/build contend on per-node reload_lock.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    h.resolver
+        .set_resolve_gate(Some((Arc::clone(&entered), Arc::clone(&release))));
+    let created_before = h.created_count.load(Ordering::SeqCst);
+
+    let resolves_before = h.resolver.resolve_calls();
+    let m1 = h.manager.clone();
+    let r1 = h.root_id.clone();
+    let c1 = cancel.clone();
+    let steer1 = tokio::spawn(async move {
+        m1.send_agent_message(
+            &r1,
+            "/root/build",
+            AgentMessageMode::Steer,
+            "steer 1".to_string(),
+            Some("t1"),
+            "steer-c1",
+            &c1,
+        )
+        .await
+    });
+
+    entered.notified().await;
+
+    let m2 = h.manager.clone();
+    let r2 = h.root_id.clone();
+    let c2 = cancel.clone();
+    let steer2 = tokio::spawn(async move {
+        m2.send_agent_message(
+            &r2,
+            "/root/build",
+            AgentMessageMode::Steer,
+            "steer 2".to_string(),
+            Some("t1"),
+            "steer-c2",
+            &c2,
+        )
+        .await
+    });
+
+    // Give steer2 time to contend on reload_lock while steer1 holds it.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    release.notify_waiters();
+
+    let (res1, res2) = tokio::join!(steer1, steer2);
+    res1.unwrap().expect("steer 1 should succeed");
+    res2.unwrap().expect("steer 2 should succeed");
+
+    assert_eq!(
+        h.created_count.load(Ordering::SeqCst) - created_before,
+        1,
+        "second concurrent steer must double-check and NOT reload twice"
+    );
+    assert_eq!(
+        h.resolver.resolve_calls() - resolves_before,
+        1,
+        "second concurrent steer must double-check and NOT resolve twice"
+    );
+    assert_eq!(h.manager.reserved_slots(), 0);
+    assert_eq!(h.manager.resident_subagent_count(), 1);
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+
+    // 2. Force-closing a child actor channel causes next command observing "session actor closed"
+    //    to release its slot, mark Errored, and persist AgentRecord.
+    let build_handle = h.child_handles.lock().unwrap()[&build_sid].clone();
+    let exit_probe = build_handle.actor_exit_probe();
+    build_handle.send(SessionCommand::Shutdown);
+    while !exit_probe.exited() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let err = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Steer,
+            "after crash".to_string(),
+            Some("t1"),
+            "steer-dead",
+            &cancel,
+        )
+        .await
+        .expect_err("dead child channel must fail send");
+    assert!(matches!(err, SubagentError::Runtime(_)), "got {err:?}");
+    assert_eq!(h.manager.resident_subagent_count(), 0);
+    let snap_after_crash = h.manager.snapshot(&build_sid).unwrap();
+    assert_eq!(snap_after_crash.status, AgentStatus::Errored);
+    assert!(!snap_after_crash.resident);
+    let disk_after_crash = h.manager.store().read_record(&build_sid).unwrap();
+    assert_eq!(disk_after_crash.status, AgentStatus::Errored);
+    assert!(!disk_after_crash.snapshot.resident);
+
+    // 3. Sending mode="note" to an unloaded Shutdown OR resumable == false node fails immediately
+    //    with NotResumable(_) without enqueuing into its inbox.
+    h.manager.mark_node_unresumable_for_test(
+        &build_sid,
+        AgentStatus::Errored,
+        Some(ReloadConfigError::SourceMissing),
+    );
+    let note_unresumable = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note dead".to_string(),
+            Some("t1"),
+            "note-dead-1",
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(note_unresumable, Err(SubagentError::NotResumable(_))),
+        "expected NotResumable for resumable=false node, got {note_unresumable:?}"
+    );
+    assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+
+    let other_sid = h.manager.resolve_target(&h.root_id, "/root/other").unwrap();
+    h.manager
+        .mark_node_unresumable_for_test(&other_sid, AgentStatus::Shutdown, None);
+    let note_shutdown = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/other",
+            AgentMessageMode::Note,
+            "note shutdown".to_string(),
+            Some("t1"),
+            "note-dead-2",
+            &cancel,
+        )
+        .await;
+    assert!(
+        matches!(note_shutdown, Err(SubagentError::NotResumable(_))),
+        "expected NotResumable for Shutdown node, got {note_shutdown:?}"
+    );
+    assert_eq!(h.manager.pending_inbox_len(&other_sid), 0);
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evicting_idle_parent_allows_running_grandchild_to_deliver_result_and_idle_parent_persists_turn_result(
+) {
+    // Part A: Evicting idle parent (/root/build) allows running grandchild (/root/build/recovery)
+    // to deliver TurnResult into /root/build's inbox, seen before new Queue message on reload.
+    let gc_started = Arc::new(Notify::new());
+    let gc_release = Arc::new(Notify::new());
+    let h_a = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                completed_text_response("build-initial-done"),
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&gc_started),
+                    release: Arc::clone(&gc_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("recovery-grandchild-result", vec![]),
+                        ]),
+                    }],
+                },
+                completed_text_response("a-done"),
+                completed_text_response("b-done"),
+                completed_text_response("c-done"),
+                completed_text_response("build-reloaded-done"),
+            ],
+        )],
+    )
+    .await;
+    h_a.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    // 1. Spawn /root/build -> idle Completed.
+    h_a.manager
+        .spawn_agent(
+            &h_a.root_id,
+            "build",
+            "build work".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "spawn-build",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h_a.manager, &h_a.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h_a.manager.resolve_target(&h_a.root_id, "/root/build").unwrap();
+
+    // 2. From /root/build, spawn /root/build/recovery (blocked on barrier).
+    h_a.manager
+        .spawn_agent(
+            &build_sid,
+            "recovery",
+            "investigate recovery".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("wake-gc"),
+            "spawn-gc",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    gc_started.notified().await;
+    let gc_sid = h_a
+        .manager
+        .resolve_target(&h_a.root_id, "/root/build/recovery")
+        .unwrap();
+
+    // 3. Spawn /root/a and /root/b -> fills cap 4.
+    for name in ["a", "b"] {
+        h_a.manager
+            .spawn_agent(
+                &h_a.root_id,
+                name,
+                format!("task {name}"),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                &format!("spawn-{name}"),
+                &cancel,
+            )
+            .await
+            .unwrap();
         wait_for_status(
             &h_a.manager,
             &h_a.root_id,
-            "/root/build/recovery",
+            &format!("/root/{name}"),
             AgentStatus::Completed,
         )
         .await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h_a.manager.pending_inbox_len(&build_sid) == 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
+    }
+    assert_eq!(h_a.manager.resident_subagent_count(), 4);
 
-        // 6. Reload /root/build via send_agent_message(Queue) -> sees grandchild TurnResult BEFORE new queued message!
-        h_a.manager
-            .send_agent_message(
-                &h_a.root_id,
-                "/root/build",
-                AgentMessageMode::Queue,
-                "new queued followup".to_string(),
-                Some("t1"),
-                "queue-build",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h_a.manager, &h_a.root_id, "/root/build", AgentStatus::Completed).await;
-
-        let build_probes = h_a.child_probes.lock().unwrap()["default"].clone();
-        // Reloaded probe is the last one spawned for "default" (index 5).
-        let reloaded_probe = build_probes.last().unwrap();
-        let reqs = reloaded_probe.captured_requests();
-        assert!(!reqs.is_empty());
-        let agent_msgs: Vec<_> = reqs[0]
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                ConversationItem::AgentMessage(m) => Some(m),
-                _ => None,
-            })
-            .collect();
-        let gc_pos = agent_msgs
-            .iter()
-            .position(|m| {
-                m.kind == AgentMessageKind::TurnResult && m.body == "recovery-grandchild-result"
-            })
-            .expect("grandchild TurnResult must be present in reloaded sampling request");
-        let q_pos = agent_msgs
-            .iter()
-            .position(|m| {
-                m.kind == AgentMessageKind::Followup && m.body == "new queued followup"
-            })
-            .expect("new queued followup must be present in reloaded sampling request");
-        assert!(
-            gc_pos < q_pos,
-            "grandchild TurnResult ({gc_pos}) must appear before queued followup ({q_pos})"
-        );
-
-        h_a.manager.on_host_shutdown_flush().await.unwrap();
-        h_a.root_handle.shutdown().await.unwrap();
-
-        // Part B: Idle resident /root persists /root/build TurnResult directly to JSONL via DrainAgentInbox(wake_if_idle=false)
-        // without starting a /root model turn (surviving clean exit + reopen), AND on_sampling_submitted advances cursor
-        // despite higher-notice_seq BackgroundTaskNotice so subsequent wait_agent blocks cleanly for /root/review.
-        let review_started = Arc::new(Notify::new());
-        let review_release = Arc::new(Notify::new());
-        let h_b = V2Harness::new(
-            4,
-            WaitBounds {
-                min_ms: 50,
-                default_ms: 2_000,
-                max_ms: 10_000,
-            },
-            vec![completed_text_response("root-saw-build")],
-            vec![(
-                "default",
-                vec![
-                    completed_text_response("build-ok"),
-                    ScriptedResponse::Gated {
-                        started: Arc::clone(&review_started),
-                        release: Arc::clone(&review_release),
-                        events: vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("review-ok", vec![]),
-                            ]),
-                        }],
-                    },
-                ],
-            )],
+    // 4. Spawn /root/c -> evicts LRU idle /root/build!
+    h_a.manager
+        .spawn_agent(
+            &h_a.root_id,
+            "c",
+            "task c".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "spawn-c",
+            &cancel,
         )
-        .await;
+        .await
+        .unwrap();
+    wait_for_status(&h_a.manager, &h_a.root_id, "/root/c", AgentStatus::Completed).await;
+    assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
+    assert_eq!(
+        h_a.manager.snapshot(&gc_sid).unwrap().status,
+        AgentStatus::Running
+    );
 
-        // Seed higher-notice_seq BackgroundTaskNotice in /root's JSONL before /root/build finishes.
-        h_b.root_handle
-            .push_item(ConversationItem::BackgroundTaskNotice(
-                protocol::BackgroundTaskNoticeItem {
-                    notice_seq: 1,
-                    delivery_id: "bg-1".to_string(),
-                    entries: vec![BackgroundTaskNoticeEntry {
-                        task_id: "t-bg".to_string(),
-                        status: BackgroundTaskNoticeStatus::Completed,
-                        exit_code: Some(0),
-                        signal: None,
-                        duration_ms: Some(10),
-                        label: "bg".to_string(),
-                        output_note: None,
-                        cleanup_unconfirmed: false,
+    // 5. Release /root/build/recovery -> TurnResult delivered to evicted /root/build's inbox.
+    gc_release.notify_waiters();
+    wait_for_status(
+        &h_a.manager,
+        &h_a.root_id,
+        "/root/build/recovery",
+        AgentStatus::Completed,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h_a.manager.pending_inbox_len(&build_sid) == 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!h_a.manager.snapshot(&build_sid).unwrap().resident);
+
+    // 6. Reload /root/build via send_agent_message(Queue) -> sees grandchild TurnResult BEFORE new queued message!
+    h_a.manager
+        .send_agent_message(
+            &h_a.root_id,
+            "/root/build",
+            AgentMessageMode::Queue,
+            "new queued followup".to_string(),
+            Some("t1"),
+            "queue-build",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h_a.manager, &h_a.root_id, "/root/build", AgentStatus::Completed).await;
+
+    let build_probes = h_a.child_probes.lock().unwrap()["default"].clone();
+    // Reloaded probe is the last one spawned for "default" (index 5).
+    let reloaded_probe = build_probes.last().unwrap();
+    let reqs = reloaded_probe.captured_requests();
+    assert!(!reqs.is_empty());
+    let agent_msgs: Vec<_> = reqs[0]
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let gc_pos = agent_msgs
+        .iter()
+        .position(|m| {
+            m.kind == AgentMessageKind::TurnResult && m.body == "recovery-grandchild-result"
+        })
+        .expect("grandchild TurnResult must be present in reloaded sampling request");
+    let q_pos = agent_msgs
+        .iter()
+        .position(|m| {
+            m.kind == AgentMessageKind::Followup && m.body == "new queued followup"
+        })
+        .expect("new queued followup must be present in reloaded sampling request");
+    assert!(
+        gc_pos < q_pos,
+        "grandchild TurnResult ({gc_pos}) must appear before queued followup ({q_pos})"
+    );
+
+    h_a.manager.on_host_shutdown_flush().await.unwrap();
+    h_a.root_handle.shutdown().await.unwrap();
+
+    // Part B: Idle resident /root persists /root/build TurnResult directly to JSONL via DrainAgentInbox(wake_if_idle=false)
+    // without starting a /root model turn (surviving clean exit + reopen), AND on_sampling_submitted advances cursor
+    // despite higher-notice_seq BackgroundTaskNotice so subsequent wait_agent blocks cleanly for /root/review.
+    let review_started = Arc::new(Notify::new());
+    let review_release = Arc::new(Notify::new());
+    let h_b = TreeHarness::new(
+        4,
+        WaitBounds {
+            min_ms: 50,
+            default_ms: 2_000,
+            max_ms: 10_000,
+        },
+        vec![completed_text_response("root-saw-build")],
+        vec![(
+            "default",
+            vec![
+                completed_text_response("build-ok"),
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&review_started),
+                    release: Arc::clone(&review_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("review-ok", vec![]),
+                        ]),
                     }],
-                    remaining_pending: 0,
-                    summary: "bg done".to_string(),
                 },
-            ))
-            .await
-            .unwrap();
-        let _ = BackgroundTaskNoticeDraft {
-            delivery_id: "bg-1".to_string(),
-            entries: vec![],
-            remaining_pending: 0,
-            summary: String::new(),
-        };
+            ],
+        )],
+    )
+    .await;
 
-        h_b.begin_root_checkpoint(1);
-        h_b.manager
-            .spawn_agent(
-                &h_b.root_id,
-                "build",
-                "run build".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "b-spawn-build",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h_b.manager, &h_b.root_id, "/root/build", AgentStatus::Completed).await;
+    // Seed higher-notice_seq BackgroundTaskNotice in /root's JSONL before /root/build finishes.
+    h_b.root_handle
+        .push_item(ConversationItem::BackgroundTaskNotice(
+            protocol::BackgroundTaskNoticeItem {
+                notice_seq: 1,
+                delivery_id: "bg-1".to_string(),
+                entries: vec![BackgroundTaskNoticeEntry {
+                    task_id: "t-bg".to_string(),
+                    status: BackgroundTaskNoticeStatus::Completed,
+                    exit_code: Some(0),
+                    signal: None,
+                    duration_ms: Some(10),
+                    label: "bg".to_string(),
+                    output_note: None,
+                    cleanup_unconfirmed: false,
+                }],
+                remaining_pending: 0,
+                summary: "bg done".to_string(),
+            },
+        ))
+        .await
+        .unwrap();
+    let _ = BackgroundTaskNoticeDraft {
+        delivery_id: "bg-1".to_string(),
+        entries: vec![],
+        remaining_pending: 0,
+        summary: String::new(),
+    };
 
-        // Wait until /root's JSONL receives /root/build's TurnResult without starting a /root model turn.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let items = h_b.root_handle.items().await.unwrap();
-            let has_tr = items.iter().any(|item| {
-                matches!(
-                    item,
-                    ConversationItem::AgentMessage(m)
-                        if m.kind == AgentMessageKind::TurnResult && m.body == "build-ok"
-                )
-            });
-            if has_tr {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            h_b.root_probe.captured_requests().len(),
-            0,
-            "idle /root must persist TurnResult without starting a /root model turn"
-        );
+    h_b.begin_root_checkpoint(1);
+    h_b.manager
+        .spawn_agent(
+            &h_b.root_id,
+            "build",
+            "run build".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "b-spawn-build",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h_b.manager, &h_b.root_id, "/root/build", AgentStatus::Completed).await;
 
-        // Now submit a real prompt on /root -> sampler sees persisted TurnResult and calls on_sampling_submitted!
-        let submitted = h_b
-            .root_handle
-            .submit_prompt("continue with build result".to_string())
-            .unwrap();
-        submitted.accepted.await.unwrap().unwrap();
-        let outcome = submitted.completion.await.unwrap();
-        assert!(matches!(outcome, crate::session::TurnOutcome::Completed { .. }));
-
-        let root_reqs = h_b.root_probe.captured_requests();
-        assert_eq!(root_reqs.len(), 1);
-        assert!(root_reqs[0].items.iter().any(|item| {
+    // Wait until /root's JSONL receives /root/build's TurnResult without starting a /root model turn.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let items = h_b.root_handle.items().await.unwrap();
+        let has_tr = items.iter().any(|item| {
             matches!(
                 item,
                 ConversationItem::AgentMessage(m)
                     if m.kind == AgentMessageKind::TurnResult && m.body == "build-ok"
             )
-        }));
-
-        // Subsequent wait_agent MUST NOT return stale /root/build activity; it parks until /root/review finishes!
-        let parked = Arc::new(Notify::new());
-        h_b.manager.set_wait_hooks(WaitTestHooks {
-            parked: Some(Arc::clone(&parked)),
-            ..Default::default()
         });
-        h_b.begin_root_checkpoint(2);
-        h_b.manager
-            .spawn_agent(
-                &h_b.root_id,
-                "review",
-                "review code".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t2"),
-                "b-spawn-review",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        review_started.notified().await;
-
-        let wait_mgr = h_b.manager.clone();
-        let wait_root = h_b.root_id.clone();
-        let wait_cancel = cancel.clone();
-        let wait_task = tokio::spawn(async move {
-            wait_mgr
-                .wait_agent(&wait_root, Some(5_000), &wait_cancel)
-                .await
-        });
-        parked.notified().await;
-        assert!(
-            !wait_task.is_finished(),
-            "wait_agent must block for /root/review instead of returning stale /root/build"
-        );
-
-        review_release.notify_waiters();
-        let wait_res = wait_task.await.unwrap().unwrap();
-        assert!(!wait_res.timed_out);
-        assert!(
-            wait_res.message.contains("/root/review"),
-            "expected /root/review in wait summary, got: {}",
-            wait_res.message
-        );
-        assert!(
-            !wait_res.message.contains("/root/build"),
-            "stale /root/build leaked into wait summary: {}",
-            wait_res.message
-        );
-
-        // Survives clean exit + reopen!
-        let root_jsonl_path = h_b.root_handle.session_path();
-        h_b.manager.on_host_shutdown_flush().await.unwrap();
-        h_b.root_handle.shutdown().await.unwrap();
-
-        let reopened_chat = ChatStateHandle::load(root_jsonl_path.clone(), "sys".into())
-            .await
-            .unwrap();
-        let reopened_items = reopened_chat.items().await.unwrap();
-        assert!(reopened_items.iter().any(|item| {
-            matches!(
-                item,
-                ConversationItem::AgentMessage(m)
-                    if m.kind == AgentMessageKind::TurnResult && m.body == "build-ok"
-            )
-        }));
-        let reopened_boot = SubagentBootV2::load(root_jsonl_path, h_b.resolver.as_ref())
-            .await
-            .unwrap();
-        assert_eq!(reopened_boot.records.len(), 2);
-        assert!(reopened_boot
-            .records
-            .iter()
-            .all(|r| r.status == AgentStatus::Completed && r.resumable && !r.snapshot.resident));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn wait_agent_subscribes_before_check_honors_parent_input_without_consuming_cursor_and_enforces_root_note_only(
-    ) {
-        let h = V2Harness::new(
-            4,
-            WaitBounds {
-                min_ms: 50,
-                default_ms: 2_000,
-                max_ms: 10_000,
-            },
-            vec![],
-            vec![],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        // Spawn /root/build so a child caller also exists.
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "run build".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "w-spawn-build",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-        // Drain /root's activity from build completion first.
-        let _ = h.manager.wait_agent(&h.root_id, Some(50), &cancel).await.unwrap();
-
-        // 1. send_agent_message("/root", "steer" | "queue") -> InvalidArguments.
-        for bad_mode in [AgentMessageMode::Steer, AgentMessageMode::Queue] {
-            let res = h
-                .manager
-                .send_agent_message(
-                    &build_sid,
-                    "/root",
-                    bad_mode,
-                    "cannot wake root".to_string(),
-                    Some("wake-1"),
-                    &format!("bad-{bad_mode:?}"),
-                    &cancel,
-                )
-                .await;
-            assert!(
-                matches!(res, Err(SubagentError::InvalidArguments(_))),
-                "expected InvalidArguments for {bad_mode:?} -> /root, got {res:?}"
-            );
+        if has_tr {
+            break;
         }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        h_b.root_probe.captured_requests().len(),
+        0,
+        "idle /root must persist TurnResult without starting a /root model turn"
+    );
 
-        // 2. Subscribe-before-check: send_agent_message("/root", "note") inside after_subscribe_before_recheck
-        //    must wake wait_agent without lost wakeup and without consuming message body.
-        let sub_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_wait_hooks(WaitTestHooks {
-            after_subscribe_before_recheck: Some(sub_gate.clone()),
-            ..Default::default()
-        });
-        let wait_mgr = h.manager.clone();
-        let wait_root = h.root_id.clone();
-        let wait_cancel = cancel.clone();
-        let wait_task = tokio::spawn(async move {
-            wait_mgr.wait_agent(&wait_root, Some(2_000), &wait_cancel).await
-        });
-        sub_gate.entered.notified().await;
+    // Now submit a real prompt on /root -> sampler sees persisted TurnResult and calls on_sampling_submitted!
+    let submitted = h_b
+        .root_handle
+        .submit_prompt("continue with build result".to_string())
+        .unwrap();
+    submitted.accepted.await.unwrap().unwrap();
+    let outcome = submitted.completion.await.unwrap();
+    assert!(matches!(outcome, crate::session::TurnOutcome::Completed { .. }));
 
-        let note_res = h
+    let root_reqs = h_b.root_probe.captured_requests();
+    assert_eq!(root_reqs.len(), 1);
+    assert!(root_reqs[0].items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.kind == AgentMessageKind::TurnResult && m.body == "build-ok"
+        )
+    }));
+
+    // Subsequent wait_agent MUST NOT return stale /root/build activity; it parks until /root/review finishes!
+    let parked = Arc::new(Notify::new());
+    h_b.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked)),
+        ..Default::default()
+    });
+    h_b.begin_root_checkpoint(2);
+    h_b.manager
+        .spawn_agent(
+            &h_b.root_id,
+            "review",
+            "review code".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t2"),
+            "b-spawn-review",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    review_started.notified().await;
+
+    let wait_mgr = h_b.manager.clone();
+    let wait_root = h_b.root_id.clone();
+    let wait_cancel = cancel.clone();
+    let wait_task = tokio::spawn(async move {
+        wait_mgr
+            .wait_agent(&wait_root, Some(5_000), &wait_cancel)
+            .await
+    });
+    parked.notified().await;
+    assert!(
+        !wait_task.is_finished(),
+        "wait_agent must block for /root/review instead of returning stale /root/build"
+    );
+
+    review_release.notify_waiters();
+    let wait_res = wait_task.await.unwrap().unwrap();
+    assert!(!wait_res.timed_out);
+    assert!(
+        wait_res.message.contains("/root/review"),
+        "expected /root/review in wait summary, got: {}",
+        wait_res.message
+    );
+    assert!(
+        !wait_res.message.contains("/root/build"),
+        "stale /root/build leaked into wait summary: {}",
+        wait_res.message
+    );
+
+    // Survives clean exit + reopen!
+    let root_jsonl_path = h_b.root_handle.session_path();
+    h_b.manager.on_host_shutdown_flush().await.unwrap();
+    h_b.root_handle.shutdown().await.unwrap();
+
+    let reopened_chat = ChatStateHandle::load(root_jsonl_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let reopened_items = reopened_chat.items().await.unwrap();
+    assert!(reopened_items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.kind == AgentMessageKind::TurnResult && m.body == "build-ok"
+        )
+    }));
+    let reopened_boot = SubagentBoot::load(root_jsonl_path, h_b.resolver.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(reopened_boot.records.len(), 2);
+    assert!(reopened_boot
+        .records
+        .iter()
+        .all(|r| r.status == AgentStatus::Completed && r.resumable && !r.snapshot.resident));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_agent_subscribes_before_check_honors_parent_input_without_consuming_cursor_and_enforces_root_note_only(
+) {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds {
+            min_ms: 50,
+            default_ms: 2_000,
+            max_ms: 10_000,
+        },
+        vec![],
+        vec![],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    // Spawn /root/build so a child caller also exists.
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "run build".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "w-spawn-build",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    // Drain /root's activity from build completion first.
+    let _ = h.manager.wait_agent(&h.root_id, Some(50), &cancel).await.unwrap();
+
+    // 1. send_agent_message("/root", "steer" | "queue") -> InvalidArguments.
+    for bad_mode in [AgentMessageMode::Steer, AgentMessageMode::Queue] {
+        let res = h
             .manager
             .send_agent_message(
                 &build_sid,
                 "/root",
-                AgentMessageMode::Note,
-                "SECRET_NOTE_BODY_DO_NOT_CONSUME".to_string(),
+                bad_mode,
+                "cannot wake root".to_string(),
                 Some("wake-1"),
-                "note-root-1",
+                &format!("bad-{bad_mode:?}"),
                 &cancel,
-            )
-            .await
-            .expect("note to /root should succeed");
-        assert!(note_res.accepted);
-        assert_eq!(
-            h.manager.snapshot(&h.root_id).unwrap().status,
-            AgentStatus::Completed,
-            "/root must remain idle after Note"
-        );
-        sub_gate.release.notify_waiters();
-
-        let wait_note = wait_task.await.unwrap().unwrap();
-        assert!(!wait_note.timed_out);
-        assert!(wait_note.message.contains("/root/build"));
-        assert!(
-            !wait_note.message.contains("SECRET_NOTE_BODY_DO_NOT_CONSUME"),
-            "wait_agent must summarize activity without consuming/echoing message body"
-        );
-        // Body is still intact in /root's JSONL!
-        let root_items = h.root_handle.items().await.unwrap();
-        assert!(root_items.iter().any(|item| {
-            matches!(
-                item,
-                ConversationItem::AgentMessage(m)
-                    if m.message_id == note_res.message_id
-                        && m.body == "SECRET_NOTE_BODY_DO_NOT_CONSUME"
-            )
-        }));
-        h.manager.set_wait_hooks(WaitTestHooks::default());
-
-        // 3. Setting parent_input pending on /root wakes wait_agent with timed_out: false
-        //    and "Wait interrupted by new input." WITHOUT advancing NodeActivityLog cursor,
-        //    so subsequent wait_agent still observes queued mail activity!
-        let gate3 = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_wait_hooks(WaitTestHooks {
-            after_subscribe_before_recheck: Some(gate3.clone()),
-            ..Default::default()
-        });
-        let wait_mgr2 = h.manager.clone();
-        let wait_root2 = h.root_id.clone();
-        let wait_cancel2 = cancel.clone();
-        let wait_task2 = tokio::spawn(async move {
-            wait_mgr2
-                .wait_agent(&wait_root2, Some(2_000), &wait_cancel2)
-                .await
-        });
-        gate3.entered.notified().await;
-
-        // Enqueue a note AND set parent_input pending before wait_agent rechecks.
-        let note_res2 = h
-            .manager
-            .send_agent_message(
-                &build_sid,
-                "/root",
-                AgentMessageMode::Note,
-                "queued while user typed".to_string(),
-                Some("wake-1"),
-                "note-root-2",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(note_res2.accepted);
-        h.root_handle.session_ref().parent_input().set_pending(true);
-        gate3.release.notify_waiters();
-        h.manager.set_wait_hooks(WaitTestHooks::default());
-
-        let interrupted = wait_task2.await.unwrap().unwrap();
-        assert!(!interrupted.timed_out);
-        assert!(
-            interrupted.message.contains("Wait interrupted by new input."),
-            "unexpected interrupted message: {}",
-            interrupted.message
-        );
-
-        // While parent_input is pending on /root, a CHILD calling wait_agent MUST NOT return early!
-        let child_parked = Arc::new(Notify::new());
-        h.manager.set_wait_hooks(WaitTestHooks {
-            parked: Some(Arc::clone(&child_parked)),
-            ..Default::default()
-        });
-        let child_wait_mgr = h.manager.clone();
-        let child_sid = build_sid.clone();
-        let child_cancel = cancel.clone();
-        let child_wait = tokio::spawn(async move {
-            child_wait_mgr
-                .wait_agent(&child_sid, Some(10), &child_cancel)
-                .await
-        });
-        child_parked.notified().await;
-        let child_res = child_wait.await.unwrap().unwrap();
-        assert!(
-            child_res.timed_out,
-            "child wait_agent must NOT be interrupted by /root's ParentInputWatch: {child_res:?}"
-        );
-        assert!(
-            child_res.message.contains("50 ms"),
-            "clamped minimum timeout should be reported: {}",
-            child_res.message
-        );
-
-        // Once parent_input clears, a subsequent wait_agent on /root STILL observes note_res2!
-        h.root_handle.session_ref().parent_input().set_pending(false);
-        h.manager.set_wait_hooks(WaitTestHooks::default());
-        let after_clear = h
-            .manager
-            .wait_agent(&h.root_id, Some(200), &cancel)
-            .await
-            .unwrap();
-        assert!(!after_clear.timed_out);
-        assert!(
-            after_clear.message.contains("/root/build"),
-            "subsequent wait_agent must still observe unconsumed activity cursor: {}",
-            after_clear.message
-        );
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn send_note_sampled_before_activity_push_avoids_phantom_wait_and_bounds_sampled_set() {
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds {
-                min_ms: 20,
-                default_ms: 100,
-                max_ms: 1_000,
-            },
-            vec![],
-            vec![(
-                "default",
-                vec![vec![
-                    completed_text_response("build-init"),
-                    completed_text_response("build-wake"),
-                    completed_text_response("build-sample-early"),
-                ]],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "initial work".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "n-spawn-1",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-
-        // 1. Historical / already-recorded AgentMessage IDs must NOT accumulate in sampled_before_push.
-        h.manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "settled historical note".to_string(),
-                Some("t1"),
-                "n-hist-1",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert_eq!(h.manager.sampled_before_push_len(&build_sid), 0);
-
-        h.manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Steer,
-                "wake sampling historical ids".to_string(),
-                Some("t1"),
-                "n-wake-1",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        assert_eq!(
-            h.manager.sampled_before_push_len(&build_sid),
-            0,
-            "on_sampling_submitted must not insert historical/already-recorded message IDs"
-        );
-        // Verify Step 1's wake sampling already marked settled historical items as seen (no unobserved cursor).
-        let pre_wait = h
-            .manager
-            .wait_agent(&build_sid, Some(20), &cancel)
-            .await
-            .unwrap();
-        assert!(
-            pre_wait.timed_out,
-            "Steer turn already marked settled historical note and followup seen: {pre_wait:?}"
-        );
-
-        // 2. Pause send_note_inner after DrainAgentInbox(false) is sent and before accept/activity_log.push.
-        let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
-        h.manager.set_test_gate(Some(gate.clone()));
-
-        let m_note = h.manager.clone();
-        let r_note = h.root_id.clone();
-        let c_note = cancel.clone();
-        let note_task = tokio::spawn(async move {
-            m_note
-                .send_agent_message(
-                    &r_note,
-                    "/root/build",
-                    AgentMessageMode::Note,
-                    "early-sampled-note-body".to_string(),
-                    Some("t1"),
-                    "n-race-1",
-                    &c_note,
-                )
-                .await
-        });
-
-        gate.entered.notified().await;
-        h.manager.set_test_gate(None);
-        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 1);
-
-        // Wait until DrainAgentInbox(false) flushes the note from NodeInbox into ChatStateHandle JSONL.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.pending_inbox_len(&build_sid) > 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        // Trigger sampling on /root/build while send_note_inner is still paused BEFORE activity_log.push.
-        let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
-        let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        build_ref
-            .command_sender()
-            .send(SessionCommand::SubmitSubagentPrompt {
-                prompt_id: "prompt-sample-note".to_string(),
-                text: "sample early note".to_string(),
-                image_spans: Vec::new(),
-                route: crate::session::FollowUpRoute::Queue,
-                accept: acc_tx,
-                respond_to: done_tx,
-            })
-            .unwrap();
-        acc_rx.await.unwrap().unwrap();
-        let _ = done_rx.await.unwrap();
-
-        // Only the 1 in-flight unrecorded note ID should have entered sampled_before_push.
-        assert_eq!(
-            h.manager.sampled_before_push_len(&build_sid),
-            1,
-            "only the unrecorded in-flight note ID should be tracked in sampled_before_push"
-        );
-
-        // Release send_note_inner -> pushes activity_log, removes sampled_before_push entry, and advances cursor.
-        gate.release.notify_waiters();
-        let note_res = note_task.await.unwrap().unwrap();
-        assert!(note_res.accepted);
-        assert_eq!(h.manager.sampled_before_push_len(&build_sid), 0);
-        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
-
-        // No phantom wait_agent wakeup on /root/build!
-        let wait_after = h
-            .manager
-            .wait_agent(&build_sid, Some(40), &cancel)
-            .await
-            .unwrap();
-        assert!(
-            wait_after.timed_out,
-            "wait_agent must NOT emit a phantom wakeup for an already-sampled idle note: {wait_after:?}"
-        );
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accept() {
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![
-                    vec![
-                        completed_text_response("build-init"),
-                        completed_text_response("build-retried-steer"),
-                        completed_text_response("build-after-accept-queue"),
-                    ],
-                    vec![completed_text_response("helper-init")],
-                    vec![completed_text_response("third-evicts")],
-                ],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        for (name, cid) in [("build", "d-spawn-build"), ("helper", "d-spawn-helper")] {
-            h.manager
-                .spawn_agent(
-                    &h.root_id,
-                    name,
-                    format!("init {name}"),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("t1"),
-                    cid,
-                    &cancel,
-                )
-                .await
-                .unwrap();
-            wait_for_status(
-                &h.manager,
-                &h.root_id,
-                &format!("/root/{name}"),
-                AgentStatus::Completed,
             )
             .await;
-        }
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-        assert_eq!(h.manager.resident_subagent_count(), 2);
+        assert!(
+            matches!(res, Err(SubagentError::InvalidArguments(_))),
+            "expected InvalidArguments for {bad_mode:?} -> /root, got {res:?}"
+        );
+    }
 
-        // 1. Pre-accept drop of WakeIdle (Steer) mid-DrainAgentInbox while actor is blocked on drain_gate.
-        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_drain_gate(Some(drain_gate.clone()));
+    // 2. Subscribe-before-check: send_agent_message("/root", "note") inside after_subscribe_before_recheck
+    //    must wake wait_agent without lost wakeup and without consuming message body.
+    let sub_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_wait_hooks(WaitTestHooks {
+        after_subscribe_before_recheck: Some(sub_gate.clone()),
+        ..Default::default()
+    });
+    let wait_mgr = h.manager.clone();
+    let wait_root = h.root_id.clone();
+    let wait_cancel = cancel.clone();
+    let wait_task = tokio::spawn(async move {
+        wait_mgr.wait_agent(&wait_root, Some(2_000), &wait_cancel).await
+    });
+    sub_gate.entered.notified().await;
 
-        let m_blk = h.manager.clone();
-        let r_blk = h.root_id.clone();
-        let c_blk = cancel.clone();
-        let blocker_note = tokio::spawn(async move {
-            m_blk
-                .send_agent_message(
-                    &r_blk,
-                    "/root/build",
-                    AgentMessageMode::Note,
-                    "blocker idle note".to_string(),
-                    Some("t1"),
-                    "d-blocker-note",
-                    &c_blk,
-                )
-                .await
-        });
-        drain_gate.entered.notified().await;
+    let note_res = h
+        .manager
+        .send_agent_message(
+            &build_sid,
+            "/root",
+            AgentMessageMode::Note,
+            "SECRET_NOTE_BODY_DO_NOT_CONSUME".to_string(),
+            Some("wake-1"),
+            "note-root-1",
+            &cancel,
+        )
+        .await
+        .expect("note to /root should succeed");
+    assert!(note_res.accepted);
+    assert_eq!(
+        h.manager.snapshot(&h.root_id).unwrap().status,
+        AgentStatus::Completed,
+        "/root must remain idle after Note"
+    );
+    sub_gate.release.notify_waiters();
 
-        let m_wake_pre = h.manager.clone();
-        let r_wake_pre = h.root_id.clone();
-        let c_wake_pre = cancel.clone();
-        let steer_pre_drop = tokio::spawn(async move {
-            m_wake_pre
-                .send_agent_message(
-                    &r_wake_pre,
-                    "/root/build",
-                    AgentMessageMode::Steer,
-                    "steer-pre-accept-drop".to_string(),
-                    Some("t1"),
-                    "d-wake-pre",
-                    &c_wake_pre,
-                )
-                .await
-        });
+    let wait_note = wait_task.await.unwrap().unwrap();
+    assert!(!wait_note.timed_out);
+    assert!(wait_note.message.contains("/root/build"));
+    assert!(
+        !wait_note.message.contains("SECRET_NOTE_BODY_DO_NOT_CONSUME"),
+        "wait_agent must summarize activity without consuming/echoing message body"
+    );
+    // Body is still intact in /root's JSONL!
+    let root_items = h.root_handle.items().await.unwrap();
+    assert!(root_items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::AgentMessage(m)
+                if m.message_id == note_res.message_id
+                    && m.body == "SECRET_NOTE_BODY_DO_NOT_CONSUME"
+        )
+    }));
+    h.manager.set_wait_hooks(WaitTestHooks::default());
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) < 2 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    // 3. Setting parent_input pending on /root wakes wait_agent with timed_out: false
+    //    and "Wait interrupted by new input." WITHOUT advancing NodeActivityLog cursor,
+    //    so subsequent wait_agent still observes queued mail activity!
+    let gate3 = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_wait_hooks(WaitTestHooks {
+        after_subscribe_before_recheck: Some(gate3.clone()),
+        ..Default::default()
+    });
+    let wait_mgr2 = h.manager.clone();
+    let wait_root2 = h.root_id.clone();
+    let wait_cancel2 = cancel.clone();
+    let wait_task2 = tokio::spawn(async move {
+        wait_mgr2
+            .wait_agent(&wait_root2, Some(2_000), &wait_cancel2)
+            .await
+    });
+    gate3.entered.notified().await;
 
-        // Abort/drop the Steer Future before the actor reads DrainAgentInbox(true).
-        steer_pre_drop.abort();
-        let _ = steer_pre_drop.await;
+    // Enqueue a note AND set parent_input pending before wait_agent rechecks.
+    let note_res2 = h
+        .manager
+        .send_agent_message(
+            &build_sid,
+            "/root",
+            AgentMessageMode::Note,
+            "queued while user typed".to_string(),
+            Some("wake-1"),
+            "note-root-2",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(note_res2.accepted);
+    h.root_handle.session_ref().parent_input().set_pending(true);
+    gate3.release.notify_waiters();
+    h.manager.set_wait_hooks(WaitTestHooks::default());
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) > 1
-            || h.manager.pending_inbox_len(&build_sid) > 1
-            || h.manager.snapshot(&build_sid).unwrap().status == AgentStatus::Running
-        {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "PendingSendGuard did not roll back pre-accept Steer in time"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    let interrupted = wait_task2.await.unwrap().unwrap();
+    assert!(!interrupted.timed_out);
+    assert!(
+        interrupted.message.contains("Wait interrupted by new input."),
+        "unexpected interrupted message: {}",
+        interrupted.message
+    );
 
-        drain_gate.release.notify_waiters();
-        h.manager.set_drain_gate(None);
-        blocker_note.await.unwrap().unwrap();
-        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
-        let snap = h.manager.snapshot(&build_sid).unwrap();
-        assert_eq!(snap.status, AgentStatus::Completed, "unexpected snap: {snap:?}");
+    // While parent_input is pending on /root, a CHILD calling wait_agent MUST NOT return early!
+    let child_parked = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&child_parked)),
+        ..Default::default()
+    });
+    let child_wait_mgr = h.manager.clone();
+    let child_sid = build_sid.clone();
+    let child_cancel = cancel.clone();
+    let child_wait = tokio::spawn(async move {
+        child_wait_mgr
+            .wait_agent(&child_sid, Some(10), &child_cancel)
+            .await
+    });
+    child_parked.notified().await;
+    let child_res = child_wait.await.unwrap().unwrap();
+    assert!(
+        child_res.timed_out,
+        "child wait_agent must NOT be interrupted by /root's ParentInputWatch: {child_res:?}"
+    );
+    assert!(
+        child_res.message.contains("50 ms"),
+        "clamped minimum timeout should be reported: {}",
+        child_res.message
+    );
 
-        // Retrying with the same call_id succeeds freshly (ops_table rolled back cleanly).
-        h.manager
+    // Once parent_input clears, a subsequent wait_agent on /root STILL observes note_res2!
+    h.root_handle.session_ref().parent_input().set_pending(false);
+    h.manager.set_wait_hooks(WaitTestHooks::default());
+    let after_clear = h
+        .manager
+        .wait_agent(&h.root_id, Some(200), &cancel)
+        .await
+        .unwrap();
+    assert!(!after_clear.timed_out);
+    assert!(
+        after_clear.message.contains("/root/build"),
+        "subsequent wait_agent must still observe unconsumed activity cursor: {}",
+        after_clear.message
+    );
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_note_sampled_before_activity_push_avoids_phantom_wait_and_bounds_sampled_set() {
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds {
+            min_ms: 20,
+            default_ms: 100,
+            max_ms: 1_000,
+        },
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                completed_text_response("build-init"),
+                completed_text_response("build-wake"),
+                completed_text_response("build-sample-early"),
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "initial work".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "n-spawn-1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+
+    // 1. Historical / already-recorded AgentMessage IDs must NOT accumulate in sampled_before_push.
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "settled historical note".to_string(),
+            Some("t1"),
+            "n-hist-1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.manager.sampled_before_push_len(&build_sid), 0);
+
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Steer,
+            "wake sampling historical ids".to_string(),
+            Some("t1"),
+            "n-wake-1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    assert_eq!(
+        h.manager.sampled_before_push_len(&build_sid),
+        0,
+        "on_sampling_submitted must not insert historical/already-recorded message IDs"
+    );
+    // Verify Step 1's wake sampling already marked settled historical items as seen (no unobserved cursor).
+    let pre_wait = h
+        .manager
+        .wait_agent(&build_sid, Some(20), &cancel)
+        .await
+        .unwrap();
+    assert!(
+        pre_wait.timed_out,
+        "Steer turn already marked settled historical note and followup seen: {pre_wait:?}"
+    );
+
+    // 2. Pause send_note_inner after DrainAgentInbox(false) is sent and before accept/activity_log.push.
+    let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    h.manager.set_test_gate(Some(gate.clone()));
+
+    let m_note = h.manager.clone();
+    let r_note = h.root_id.clone();
+    let c_note = cancel.clone();
+    let note_task = tokio::spawn(async move {
+        m_note
             .send_agent_message(
+                &r_note,
+                "/root/build",
+                AgentMessageMode::Note,
+                "early-sampled-note-body".to_string(),
+                Some("t1"),
+                "n-race-1",
+                &c_note,
+            )
+            .await
+    });
+
+    gate.entered.notified().await;
+    h.manager.set_test_gate(None);
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 1);
+
+    // Wait until DrainAgentInbox(false) flushes the note from NodeInbox into ChatStateHandle JSONL.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.pending_inbox_len(&build_sid) > 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Trigger sampling on /root/build while send_note_inner is still paused BEFORE activity_log.push.
+    let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
+    let (acc_tx, acc_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    build_ref
+        .command_sender()
+        .send(SessionCommand::SubmitSubagentPrompt {
+            prompt_id: "prompt-sample-note".to_string(),
+            text: "sample early note".to_string(),
+            image_spans: Vec::new(),
+            route: crate::session::FollowUpRoute::Queue,
+            accept: acc_tx,
+            respond_to: done_tx,
+        })
+        .unwrap();
+    acc_rx.await.unwrap().unwrap();
+    let _ = done_rx.await.unwrap();
+
+    // Only the 1 in-flight unrecorded note ID should have entered sampled_before_push.
+    assert_eq!(
+        h.manager.sampled_before_push_len(&build_sid),
+        1,
+        "only the unrecorded in-flight note ID should be tracked in sampled_before_push"
+    );
+
+    // Release send_note_inner -> pushes activity_log, removes sampled_before_push entry, and advances cursor.
+    gate.release.notify_waiters();
+    let note_res = note_task.await.unwrap().unwrap();
+    assert!(note_res.accepted);
+    assert_eq!(h.manager.sampled_before_push_len(&build_sid), 0);
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+
+    // No phantom wait_agent wakeup on /root/build!
+    let wait_after = h
+        .manager
+        .wait_agent(&build_sid, Some(40), &cancel)
+        .await
+        .unwrap();
+    assert!(
+        wait_after.timed_out,
+        "wait_agent must NOT emit a phantom wakeup for an already-sampled idle note: {wait_after:?}"
+    );
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accept() {
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                vec![
+                    completed_text_response("build-init"),
+                    completed_text_response("build-retried-steer"),
+                    completed_text_response("build-after-accept-queue"),
+                ],
+                vec![completed_text_response("helper-init")],
+                vec![completed_text_response("third-evicts")],
+            ],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    for (name, cid) in [("build", "d-spawn-build"), ("helper", "d-spawn-helper")] {
+        h.manager
+            .spawn_agent(
                 &h.root_id,
+                name,
+                format!("init {name}"),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("t1"),
+                cid,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            &format!("/root/{name}"),
+            AgentStatus::Completed,
+        )
+        .await;
+    }
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    assert_eq!(h.manager.resident_subagent_count(), 2);
+
+    // 1. Pre-accept drop of WakeIdle (Steer) mid-DrainAgentInbox while actor is blocked on drain_gate.
+    let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_drain_gate(Some(drain_gate.clone()));
+
+    let m_blk = h.manager.clone();
+    let r_blk = h.root_id.clone();
+    let c_blk = cancel.clone();
+    let blocker_note = tokio::spawn(async move {
+        m_blk
+            .send_agent_message(
+                &r_blk,
+                "/root/build",
+                AgentMessageMode::Note,
+                "blocker idle note".to_string(),
+                Some("t1"),
+                "d-blocker-note",
+                &c_blk,
+            )
+            .await
+    });
+    drain_gate.entered.notified().await;
+
+    let m_wake_pre = h.manager.clone();
+    let r_wake_pre = h.root_id.clone();
+    let c_wake_pre = cancel.clone();
+    let steer_pre_drop = tokio::spawn(async move {
+        m_wake_pre
+            .send_agent_message(
+                &r_wake_pre,
                 "/root/build",
                 AgentMessageMode::Steer,
                 "steer-pre-accept-drop".to_string(),
                 Some("t1"),
                 "d-wake-pre",
-                &cancel,
+                &c_wake_pre,
             )
             .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    });
 
-        // 2. Post-accept / before-commit drop of WakeIdle (Queue) at AfterAcceptBeforeCommit.
-        let gate_post_wake = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(gate_post_wake.clone()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.in_flight_delivery_count(&build_sid) < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
-        let m_wake_post = h.manager.clone();
-        let r_wake_post = h.root_id.clone();
-        let c_wake_post = cancel.clone();
-        let queue_post_drop = tokio::spawn(async move {
-            m_wake_post
-                .send_agent_message(
-                    &r_wake_post,
-                    "/root/build",
-                    AgentMessageMode::Queue,
-                    "queue-post-accept-drop".to_string(),
-                    Some("t1"),
-                    "d-wake-post",
-                    &c_wake_post,
-                )
-                .await
-        });
-        gate_post_wake.entered.notified().await;
-        queue_post_drop.abort();
-        let _ = queue_post_drop.await;
-        gate_post_wake.release.notify_waiters();
-        h.manager.set_test_gate(None);
+    // Abort/drop the Steer Future before the actor reads DrainAgentInbox(true).
+    steer_pre_drop.abort();
+    let _ = steer_pre_drop.await;
 
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) != 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // Retry must return cached receipt without starting another turn.
-        let reqs_before_retry = h.child_probes.lock().unwrap()["default"].len();
-        let cached_wake = h
-            .manager
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.in_flight_delivery_count(&build_sid) > 1
+        || h.manager.pending_inbox_len(&build_sid) > 1
+        || h.manager.snapshot(&build_sid).unwrap().status == AgentStatus::Running
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "PendingSendGuard did not roll back pre-accept Steer in time"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    drain_gate.release.notify_waiters();
+    h.manager.set_drain_gate(None);
+    blocker_note.await.unwrap().unwrap();
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+    let snap = h.manager.snapshot(&build_sid).unwrap();
+    assert_eq!(snap.status, AgentStatus::Completed, "unexpected snap: {snap:?}");
+
+    // Retrying with the same call_id succeeds freshly (ops_table rolled back cleanly).
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Steer,
+            "steer-pre-accept-drop".to_string(),
+            Some("t1"),
+            "d-wake-pre",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+
+    // 2. Post-accept / before-commit drop of WakeIdle (Queue) at AfterAcceptBeforeCommit.
+    let gate_post_wake = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate_post_wake.clone()));
+
+    let m_wake_post = h.manager.clone();
+    let r_wake_post = h.root_id.clone();
+    let c_wake_post = cancel.clone();
+    let queue_post_drop = tokio::spawn(async move {
+        m_wake_post
             .send_agent_message(
-                &h.root_id,
+                &r_wake_post,
                 "/root/build",
                 AgentMessageMode::Queue,
                 "queue-post-accept-drop".to_string(),
                 Some("t1"),
                 "d-wake-post",
-                &cancel,
+                &c_wake_post,
             )
             .await
-            .unwrap();
-        assert!(cached_wake.accepted);
-        assert_eq!(h.child_probes.lock().unwrap()["default"].len(), reqs_before_retry);
+    });
+    gate_post_wake.entered.notified().await;
+    queue_post_drop.abort();
+    let _ = queue_post_drop.await;
+    gate_post_wake.release.notify_waiters();
+    h.manager.set_test_gate(None);
 
-        // 3. Idle Note dropped before accept (BeforeInitialSubmit) AND after accept (AfterAcceptBeforeCommit).
-        let gate_pre_note = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(gate_pre_note.clone()));
-        let m_np = h.manager.clone();
-        let r_np = h.root_id.clone();
-        let c_np = cancel.clone();
-        let note_pre_drop = tokio::spawn(async move {
-            m_np.send_agent_message(
-                &r_np,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note-pre-drop-body".to_string(),
-                Some("t1"),
-                "d-note-pre",
-                &c_np,
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.in_flight_delivery_count(&build_sid) != 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Retry must return cached receipt without starting another turn.
+    let reqs_before_retry = h.child_probes.lock().unwrap()["default"].len();
+    let cached_wake = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Queue,
+            "queue-post-accept-drop".to_string(),
+            Some("t1"),
+            "d-wake-post",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(cached_wake.accepted);
+    assert_eq!(h.child_probes.lock().unwrap()["default"].len(), reqs_before_retry);
+
+    // 3. Idle Note dropped before accept (BeforeInitialSubmit) AND after accept (AfterAcceptBeforeCommit).
+    let gate_pre_note = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(gate_pre_note.clone()));
+    let m_np = h.manager.clone();
+    let r_np = h.root_id.clone();
+    let c_np = cancel.clone();
+    let note_pre_drop = tokio::spawn(async move {
+        m_np.send_agent_message(
+            &r_np,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-pre-drop-body".to_string(),
+            Some("t1"),
+            "d-note-pre",
+            &c_np,
+        )
+        .await
+    });
+    gate_pre_note.entered.notified().await;
+    note_pre_drop.abort();
+    let _ = note_pre_drop.await;
+    gate_pre_note.release.notify_waiters();
+    h.manager.set_test_gate(None);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.in_flight_delivery_count(&build_sid) != 0
+        || h.manager.pending_inbox_len(&build_sid) != 0
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-pre-drop-body".to_string(),
+            Some("t1"),
+            "d-note-pre",
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    let gate_post_note = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate_post_note.clone()));
+    let m_na = h.manager.clone();
+    let r_na = h.root_id.clone();
+    let c_na = cancel.clone();
+    let note_post_drop = tokio::spawn(async move {
+        m_na.send_agent_message(
+            &r_na,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-post-drop-body".to_string(),
+            Some("t1"),
+            "d-note-post",
+            &c_na,
+        )
+        .await
+    });
+    gate_post_note.entered.notified().await;
+    note_post_drop.abort();
+    let _ = note_post_drop.await;
+    gate_post_note.release.notify_waiters();
+    h.manager.set_test_gate(None);
+
+    // Retry hits OpAdmission::Waiter or Accepted cache and returns original receipt.
+    let cached_note_retry = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-post-drop-body".to_string(),
+            Some("t1"),
+            "d-note-post",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+    let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
+    let loaded_build = ChatStateHandle::load(build_jsonl, "sys".into())
+        .await
+        .unwrap();
+    let build_items = loaded_build.items().await.unwrap();
+    drop(loaded_build);
+    let post_note_count = build_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(m)
+                    if m.message_id == cached_note_retry.message_id
+                        && m.body == "note-post-drop-body"
             )
-            .await
-        });
-        gate_pre_note.entered.notified().await;
-        note_pre_drop.abort();
-        let _ = note_pre_drop.await;
-        gate_pre_note.release.notify_waiters();
-        h.manager.set_test_gate(None);
+        })
+        .count();
+    assert_eq!(
+        post_note_count, 1,
+        "post-accept dropped Note must appear exactly once in child transcript"
+    );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) != 0
-            || h.manager.pending_inbox_len(&build_sid) != 0
-        {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        h.manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note-pre-drop-body".to_string(),
-                Some("t1"),
-                "d-note-pre",
-                &cancel,
-            )
-            .await
-            .unwrap();
+    // 4. LRU eviction under cap=2 still succeeds cleanly because in_flight_delivery_count == 0.
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "third",
+            "evicts idle lru".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "d-spawn-third",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/third", AgentStatus::Completed).await;
+    assert_eq!(h.manager.resident_subagent_count(), 2);
 
-        let gate_post_note = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(gate_post_note.clone()));
-        let m_na = h.manager.clone();
-        let r_na = h.root_id.clone();
-        let c_na = cancel.clone();
-        let note_post_drop = tokio::spawn(async move {
-            m_na.send_agent_message(
-                &r_na,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note-post-drop-body".to_string(),
-                Some("t1"),
-                "d-note-post",
-                &c_na,
-            )
-            .await
-        });
-        gate_post_note.entered.notified().await;
-        note_post_drop.abort();
-        let _ = note_post_drop.await;
-        gate_post_note.release.notify_waiters();
-        h.manager.set_test_gate(None);
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
 
-        // Retry hits OpAdmission::Waiter or Accepted cache and returns original receipt.
-        let cached_note_retry = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note-post-drop-body".to_string(),
-                Some("t1"),
-                "d-note-post",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
-        let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
-        let loaded_build = ChatStateHandle::load(build_jsonl, "sys".into())
-            .await
-            .unwrap();
-        let build_items = loaded_build.items().await.unwrap();
-        drop(loaded_build);
-        let post_note_count = build_items
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::AgentMessage(m)
-                        if m.message_id == cached_note_retry.message_id
-                            && m.body == "note-post-drop-body"
-                )
-            })
-            .count();
-        assert_eq!(
-            post_note_count, 1,
-            "post-accept dropped Note must appear exactly once in child transcript"
-        );
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finalize_spawn_commit_holds_fence_across_record_write_and_early_terminal_dispatch() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("fast-child-ok")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
 
-        // 4. LRU eviction under cap=2 still succeeds cleanly because in_flight_delivery_count == 0.
-        h.manager
+    let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate.clone()));
+
+    let m_spawn = h.manager.clone();
+    let r_spawn = h.root_id.clone();
+    let c_spawn = cancel.clone();
+    let spawn_task = tokio::spawn(async move {
+        m_spawn
             .spawn_agent(
-                &h.root_id,
-                "third",
-                "evicts idle lru".to_string(),
+                &r_spawn,
+                "fast",
+                "quick work".to_string(),
                 None,
                 ForkTurns::None,
                 None,
                 None,
                 Some("t1"),
-                "d-spawn-third",
-                &cancel,
+                "f-spawn-1",
+                &c_spawn,
             )
             .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/third", AgentStatus::Completed).await;
-        assert_eq!(h.manager.resident_subagent_count(), 2);
+    });
 
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
+    gate.entered.notified().await;
+    h.manager.set_test_gate(None);
+    let fast_sid = h
+        .child_handles
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .cloned()
+        .expect("fast child session created");
+
+    // Wait until the fast child completes its initial turn while finalize_spawn_commit is paused!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !h.manager.has_pending_early_terminal(&fast_sid) {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finalize_spawn_commit_holds_fence_across_record_write_and_early_terminal_dispatch() {
-        let h = V2Harness::new(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("fast-child-ok")])],
+    // Trigger concurrent host shutdown flush -> must block on fence until finalize_spawn_commit finishes!
+    let m_shut = h.manager.clone();
+    let shutdown_task =
+        tokio::spawn(async move { m_shut.on_host_shutdown_flush().await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "on_host_shutdown_flush must wait on fence until finalize_spawn_commit disarms"
+    );
+
+    gate.release.notify_waiters();
+    let spawn_res = spawn_task.await.unwrap().unwrap();
+    assert_eq!(spawn_res.task_name, "/root/fast");
+    shutdown_task.await.unwrap().unwrap();
+
+    let rec = h.manager.store().read_record(&fast_sid).unwrap();
+    assert_eq!(rec.status, AgentStatus::Completed);
+    assert!(!rec.snapshot.resident);
+    assert!(
+        rec.last_turn_id.is_some(),
+        "record must reflect early terminal turn completion"
+    );
+    assert_eq!(
+        rec.snapshot.message.as_deref(),
+        Some("fast-child-ok"),
+        "early_terminal_dispatch must have been spawned and awaited before shutdown flush returned"
+    );
+
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_note_inner_drop_mid_pending_check_commits_flushed_and_preserves_live_actor() {
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![completed_text_response("build-init-ok")]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "f-spawn-note-drop",
+            &cancel,
         )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    assert_eq!(h.created_count.load(Ordering::SeqCst), 1);
 
-        let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(gate.clone()));
+    // Sub-issue A: Future aborted while paused mid-`is_inbox_seq_still_pending` after
+    // `cancel.cancel()` when `drain_ready` has already flushed the Note to `.jsonl`.
+    let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    let check_gate_a = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    h.manager.set_pending_check_gate(Some(check_gate_a.clone()));
 
-        let m_spawn = h.manager.clone();
-        let r_spawn = h.root_id.clone();
-        let c_spawn = cancel.clone();
-        let spawn_task = tokio::spawn(async move {
-            m_spawn
-                .spawn_agent(
-                    &r_spawn,
-                    "fast",
-                    "quick work".to_string(),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("t1"),
-                    "f-spawn-1",
-                    &c_spawn,
-                )
-                .await
-        });
+    let cancel_a = CancellationToken::new();
+    let m_a = h.manager.clone();
+    let r_a = h.root_id.clone();
+    let c_a = cancel_a.clone();
+    let note_a = tokio::spawn(async move {
+        m_a.send_agent_message(
+            &r_a,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-a-already-flushed".to_string(),
+            Some("t1"),
+            "d-note-drop-a",
+            &c_a,
+        )
+        .await
+    });
 
-        gate.entered.notified().await;
-        h.manager.set_test_gate(None);
-        let fast_sid = h
-            .child_handles
-            .lock()
-            .unwrap()
-            .keys()
-            .next()
-            .cloned()
-            .expect("fast child session created");
+    drain_gate.entered.notified().await;
+    cancel_a.cancel();
+    check_gate_a.entered.notified().await;
 
-        // Wait until the fast child completes its initial turn while finalize_spawn_commit is paused!
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while !h.manager.has_pending_early_terminal(&fast_sid) {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        // Trigger concurrent host shutdown flush -> must block on fence until finalize_spawn_commit finishes!
-        let m_shut = h.manager.clone();
-        let shutdown_task =
-            tokio::spawn(async move { m_shut.on_host_shutdown_flush().await });
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(
-            !shutdown_task.is_finished(),
-            "on_host_shutdown_flush must wait on fence until finalize_spawn_commit disarms"
-        );
-
-        gate.release.notify_waiters();
-        let spawn_res = spawn_task.await.unwrap().unwrap();
-        assert_eq!(spawn_res.task_name, "/root/fast");
-        shutdown_task.await.unwrap().unwrap();
-
-        let rec = h.manager.store().read_record_v2(&fast_sid).unwrap();
-        assert_eq!(rec.status, AgentStatus::Completed);
-        assert!(!rec.snapshot.resident);
-        assert!(
-            rec.last_turn_id.is_some(),
-            "record must reflect early terminal turn completion"
-        );
-        assert_eq!(
-            rec.snapshot.message.as_deref(),
-            Some("fast-child-ok"),
-            "early_terminal_dispatch must have been spawned and awaited before shutdown flush returned"
-        );
-
-        h.root_handle.shutdown().await.unwrap();
+    // Allow `drain_ready` to flush the Note to JSONL and commit its inbox_seq while Note A is
+    // paused inside `is_inbox_seq_still_pending`.
+    h.manager.set_drain_gate(None);
+    drain_gate.release.notify_waiters();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.pending_inbox_len(&build_sid) > 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn send_note_inner_drop_mid_pending_check_commits_flushed_and_preserves_live_actor() {
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![vec![completed_text_response("build-init-ok")]],
-            )],
+    // Now abort Note A mid-`is_inbox_seq_still_pending`, then release `pending_check_gate`
+    // for `PendingSendCleanup::finish_on_drop` (`AcceptRxState::CheckPendingOnly`).
+    note_a.abort();
+    let _ = note_a.await;
+    h.manager.set_pending_check_gate(None);
+    check_gate_a.release.notify_waiters();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.in_flight_delivery_count(&build_sid) > 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Retrying the same call_id must return the committed cached Accepted receipt without
+    // duplicating the Note in `.jsonl` or killing the child actor.
+    let retry_a = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-a-already-flushed".to_string(),
+            Some("t1"),
+            "d-note-drop-a",
+            &cancel,
         )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
+        .await
+        .unwrap();
+    assert!(retry_a.accepted);
+    let snap_a = h.manager.snapshot(&build_sid).unwrap();
+    assert_eq!(snap_a.status, AgentStatus::Completed);
+    assert!(snap_a.resident);
 
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "init".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "f-spawn-note-drop",
-                &cancel,
+    let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
+    let (items_tx, items_rx) = tokio::sync::oneshot::channel();
+    build_ref
+        .command_sender()
+        .send(SessionCommand::GetItems {
+            respond_to: items_tx,
+        })
+        .unwrap();
+    let items_a = items_rx.await.unwrap().unwrap();
+    let all_a_count = items_a
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::AgentMessage(m) if m.body == "note-a-already-flushed"))
+        .count();
+    assert_eq!(
+        all_a_count, 1,
+        "all note-a copies must be 1 (retry_a={retry_a:?}, items_a={items_a:?})"
+    );
+    let match_a_count = items_a
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(m)
+                    if m.message_id == retry_a.message_id && m.body == "note-a-already-flushed"
             )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-        assert_eq!(h.created_count.load(Ordering::SeqCst), 1);
+        })
+        .count();
+    assert_eq!(match_a_count, 1);
 
-        // Sub-issue A: Future aborted while paused mid-`is_inbox_seq_still_pending` after
-        // `cancel.cancel()` when `drain_ready` has already flushed the Note to `.jsonl`.
-        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        let check_gate_a = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_drain_gate(Some(drain_gate.clone()));
-        h.manager.set_pending_check_gate(Some(check_gate_a.clone()));
+    // Sub-issue B: `Ok(Ok(Ok(Err(msg))))` (`!is_closed`, e.g. transient drain error) where
+    // Future drops while awaiting `is_inbox_seq_still_pending` must roll back cleanly WITHOUT
+    // calling `purge_dead_child_runtime` or killing the healthy live child actor.
+    let check_gate_b = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager
+        .set_inject_note_drain_error(Some("transient drain error".to_string()));
+    h.manager.set_pending_check_gate(Some(check_gate_b.clone()));
 
-        let cancel_a = CancellationToken::new();
-        let m_a = h.manager.clone();
-        let r_a = h.root_id.clone();
-        let c_a = cancel_a.clone();
-        let note_a = tokio::spawn(async move {
-            m_a.send_agent_message(
-                &r_a,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note-a-already-flushed".to_string(),
-                Some("t1"),
-                "d-note-drop-a",
-                &c_a,
-            )
-            .await
-        });
+    let m_b = h.manager.clone();
+    let r_b = h.root_id.clone();
+    let c_b = cancel.clone();
+    let note_b = tokio::spawn(async move {
+        m_b.send_agent_message(
+            &r_b,
+            "/root/build",
+            AgentMessageMode::Note,
+            "note-b-transient-err".to_string(),
+            Some("t1"),
+            "d-note-drop-b",
+            &c_b,
+        )
+        .await
+    });
 
-        drain_gate.entered.notified().await;
-        cancel_a.cancel();
-        check_gate_a.entered.notified().await;
+    check_gate_b.entered.notified().await;
+    note_b.abort();
+    let _ = note_b.await;
+    h.manager.set_pending_check_gate(None);
+    check_gate_b.release.notify_waiters();
 
-        // Allow `drain_ready` to flush the Note to JSONL and commit its inbox_seq while Note A is
-        // paused inside `is_inbox_seq_still_pending`.
-        h.manager.set_drain_gate(None);
-        drain_gate.release.notify_waiters();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.pending_inbox_len(&build_sid) > 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.in_flight_delivery_count(&build_sid) > 0
+        || h.manager.pending_inbox_len(&build_sid) > 0
+    {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
-        // Now abort Note A mid-`is_inbox_seq_still_pending`, then release `pending_check_gate`
-        // for `PendingSendCleanup::finish_on_drop` (`AcceptRxState::CheckPendingOnly`).
-        note_a.abort();
-        let _ = note_a.await;
-        h.manager.set_pending_check_gate(None);
-        check_gate_a.release.notify_waiters();
+    let snap_b = h.manager.snapshot(&build_sid).unwrap();
+    assert_eq!(
+        snap_b.status,
+        AgentStatus::Completed,
+        "non-closed Err(msg) Future drop must NOT purge or mark healthy live child Errored: {snap_b:?}"
+    );
+    assert!(snap_b.resident);
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) > 0 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        // Retrying the same call_id must return the committed cached Accepted receipt without
-        // duplicating the Note in `.jsonl` or killing the child actor.
-        let retry_a = h
+    // Retry with the same call_id now runs against the exact same healthy child actor (no reload).
+    // Note `op_guard.rollback` runs after `taint.rollback_pre_accept().await`, so wait briefly
+    // if an immediate retry hits `OpAdmission::Waiter` and observes the dropped attempt's error.
+    let retry_b = loop {
+        match h
             .manager
             .send_agent_message(
                 &h.root_id,
-                "/root/build",
-                AgentMessageMode::Note,
-                "note-a-already-flushed".to_string(),
-                Some("t1"),
-                "d-note-drop-a",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(retry_a.accepted);
-        let snap_a = h.manager.snapshot(&build_sid).unwrap();
-        assert_eq!(snap_a.status, AgentStatus::Completed);
-        assert!(snap_a.resident);
-
-        let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
-        let (items_tx, items_rx) = tokio::sync::oneshot::channel();
-        build_ref
-            .command_sender()
-            .send(SessionCommand::GetItems {
-                respond_to: items_tx,
-            })
-            .unwrap();
-        let items_a = items_rx.await.unwrap().unwrap();
-        let all_a_count = items_a
-            .iter()
-            .filter(|item| matches!(item, ConversationItem::AgentMessage(m) if m.body == "note-a-already-flushed"))
-            .count();
-        assert_eq!(
-            all_a_count, 1,
-            "all note-a copies must be 1 (retry_a={retry_a:?}, items_a={items_a:?})"
-        );
-        let match_a_count = items_a
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::AgentMessage(m)
-                        if m.message_id == retry_a.message_id && m.body == "note-a-already-flushed"
-                )
-            })
-            .count();
-        assert_eq!(match_a_count, 1);
-
-        // Sub-issue B: `Ok(Ok(Ok(Err(msg))))` (`!is_closed`, e.g. transient drain error) where
-        // Future drops while awaiting `is_inbox_seq_still_pending` must roll back cleanly WITHOUT
-        // calling `purge_dead_child_runtime` or killing the healthy live child actor.
-        let check_gate_b = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager
-            .set_inject_note_drain_error(Some("transient drain error".to_string()));
-        h.manager.set_pending_check_gate(Some(check_gate_b.clone()));
-
-        let m_b = h.manager.clone();
-        let r_b = h.root_id.clone();
-        let c_b = cancel.clone();
-        let note_b = tokio::spawn(async move {
-            m_b.send_agent_message(
-                &r_b,
                 "/root/build",
                 AgentMessageMode::Note,
                 "note-b-transient-err".to_string(),
                 Some("t1"),
                 "d-note-drop-b",
-                &c_b,
+                &cancel,
+            )
+            .await
+        {
+            Ok(res) => break res,
+            Err(SubagentError::Runtime(msg)) if msg == "transient drain error" => {
+                tokio::task::yield_now().await;
+            }
+            Err(other) => panic!("unexpected retry_b error: {other:?}"),
+        }
+    };
+    assert!(retry_b.accepted);
+    assert_eq!(
+        h.created_count.load(Ordering::SeqCst),
+        1,
+        "child actor must never have been purged/reloaded"
+    );
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+
+    let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
+    let loaded_b = ChatStateHandle::load(build_jsonl, "sys".into())
+        .await
+        .unwrap();
+    let items_b = loaded_b.items().await.unwrap();
+    drop(loaded_b);
+    let count_a_disk = items_b
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(m)
+                    if m.message_id == retry_a.message_id && m.body == "note-a-already-flushed"
+            )
+        })
+        .count();
+    let count_b_disk = items_b
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::AgentMessage(m)
+                    if m.message_id == retry_b.message_id && m.body == "note-b-transient-err"
+            )
+        })
+        .count();
+    assert_eq!(count_a_disk, 1);
+    assert_eq!(count_b_disk, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_cancel() {
+    let mut child_resps = vec![completed_text_response("build-init")];
+    for idx in 0..24 {
+        child_resps.push(completed_text_response(&format!("turn-ok-{idx}")));
+    }
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![child_resps])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "f-spawn-toctou",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
+
+    // Part A: Pre-closed `accept` sent directly to `SessionActor::handle_drain_agent_inbox`
+    // (`wake_if_idle == true`) must abort cleanly BEFORE `start_turn_input` / `enqueue_prompt`.
+    let reqs_before_a = h.child_probes.lock().unwrap()["default"][0]
+        .captured_requests()
+        .len();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+    drop(closed_rx);
+    build_ref
+        .command_sender()
+        .send(SessionCommand::DrainAgentInbox {
+            wake_if_idle: true,
+            turn_id: Some("closed-turn-id".to_string()),
+            origin_message_id: None,
+            execution_permit: None,
+            accept: closed_tx,
+        })
+        .unwrap();
+    let (sync_tx, sync_rx) = tokio::sync::oneshot::channel();
+    build_ref
+        .command_sender()
+        .send(SessionCommand::DrainAgentInbox {
+            wake_if_idle: false,
+            turn_id: None,
+            origin_message_id: None,
+            execution_permit: None,
+            accept: sync_tx,
+        })
+        .unwrap();
+    sync_rx.await.unwrap().unwrap();
+    assert_eq!(
+        h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len(),
+        reqs_before_a,
+        "closed accept_rx must leave zero orphaned turns in SessionActor"
+    );
+    assert_eq!(
+        h.manager.snapshot(&build_sid).unwrap().status,
+        AgentStatus::Completed
+    );
+
+    // Part B: When `SessionActor::handle_drain_agent_inbox` wins `accept.send(Ok(turn_id))`
+    // while coordinator is paused at `BeforeAcceptObserve`, both `cancel` and Future drop must
+    // deterministically observe `Accepted` via `try_recv()` before `rx.close()` and commit.
+    for (idx, do_abort) in [(0, false), (1, true)] {
+        let reqs_before_b = h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len();
+        let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+        h.manager.set_test_gate(Some(gate.clone()));
+        let call_id = format!("d-toctou-part-b-{idx}");
+        let cancel_b = CancellationToken::new();
+        let m_b = h.manager.clone();
+        let r_b = h.root_id.clone();
+        let cid_b = call_id.clone();
+        let cb = cancel_b.clone();
+        let handle = tokio::spawn(async move {
+            m_b.send_agent_message(
+                &r_b,
+                "/root/build",
+                AgentMessageMode::Steer,
+                format!("part-b-msg-{idx}"),
+                Some("t1"),
+                &cid_b,
+                &cb,
             )
             .await
         });
 
-        check_gate_b.entered.notified().await;
-        note_b.abort();
-        let _ = note_b.await;
-        h.manager.set_pending_check_gate(None);
-        check_gate_b.release.notify_waiters();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) > 0
-            || h.manager.pending_inbox_len(&build_sid) > 0
-        {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        let snap_b = h.manager.snapshot(&build_sid).unwrap();
-        assert_eq!(
-            snap_b.status,
-            AgentStatus::Completed,
-            "non-closed Err(msg) Future drop must NOT purge or mark healthy live child Errored: {snap_b:?}"
-        );
-        assert!(snap_b.resident);
-
-        // Retry with the same call_id now runs against the exact same healthy child actor (no reload).
-        // Note `op_guard.rollback` runs after `taint.rollback_pre_accept().await`, so wait briefly
-        // if an immediate retry hits `OpAdmission::Waiter` and observes the dropped attempt's error.
-        let retry_b = loop {
-            match h
-                .manager
-                .send_agent_message(
-                    &h.root_id,
-                    "/root/build",
-                    AgentMessageMode::Note,
-                    "note-b-transient-err".to_string(),
-                    Some("t1"),
-                    "d-note-drop-b",
-                    &cancel,
-                )
-                .await
-            {
-                Ok(res) => break res,
-                Err(SubagentError::Runtime(msg)) if msg == "transient drain error" => {
-                    tokio::task::yield_now().await;
-                }
-                Err(other) => panic!("unexpected retry_b error: {other:?}"),
-            }
-        };
-        assert!(retry_b.accepted);
-        assert_eq!(
-            h.created_count.load(Ordering::SeqCst),
-            1,
-            "child actor must never have been purged/reloaded"
-        );
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-
-        let build_jsonl = h.manager.store_directory().join(format!("{build_sid}.jsonl"));
-        let loaded_b = ChatStateHandle::load(build_jsonl, "sys".into())
-            .await
-            .unwrap();
-        let items_b = loaded_b.items().await.unwrap();
-        drop(loaded_b);
-        let count_a_disk = items_b
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::AgentMessage(m)
-                        if m.message_id == retry_a.message_id && m.body == "note-a-already-flushed"
-                )
-            })
-            .count();
-        let count_b_disk = items_b
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item,
-                    ConversationItem::AgentMessage(m)
-                        if m.message_id == retry_b.message_id && m.body == "note-b-transient-err"
-                )
-            })
-            .count();
-        assert_eq!(count_a_disk, 1);
-        assert_eq!(count_b_disk, 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn wake_idle_accept_send_eliminates_actor_turn_toctou_across_drop_and_cancel() {
-        let mut child_resps = vec![completed_text_response("build-init")];
-        for idx in 0..24 {
-            child_resps.push(completed_text_response(&format!("turn-ok-{idx}")));
-        }
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![child_resps])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "init".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "f-spawn-toctou",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-        let build_ref = h.child_handles.lock().unwrap()[&build_sid].clone();
-
-        // Part A: Pre-closed `accept` sent directly to `SessionActor::handle_drain_agent_inbox`
-        // (`wake_if_idle == true`) must abort cleanly BEFORE `start_turn_input` / `enqueue_prompt`.
-        let reqs_before_a = h.child_probes.lock().unwrap()["default"][0]
-            .captured_requests()
-            .len();
-        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
-        drop(closed_rx);
-        build_ref
-            .command_sender()
-            .send(SessionCommand::DrainAgentInbox {
-                wake_if_idle: true,
-                turn_id: Some("closed-turn-id".to_string()),
-                origin_message_id: None,
-                execution_permit: None,
-                accept: closed_tx,
-            })
-            .unwrap();
-        let (sync_tx, sync_rx) = tokio::sync::oneshot::channel();
+        gate.entered.notified().await;
+        // Synchronize with SessionActor FIFO queue until DrainAgentInbox(true) executed.
+        let (s_tx, s_rx) = tokio::sync::oneshot::channel();
         build_ref
             .command_sender()
             .send(SessionCommand::DrainAgentInbox {
@@ -2412,601 +2465,924 @@ mod v2_tests {
                 turn_id: None,
                 origin_message_id: None,
                 execution_permit: None,
-                accept: sync_tx,
+                accept: s_tx,
             })
             .unwrap();
-        sync_rx.await.unwrap().unwrap();
-        assert_eq!(
-            h.child_probes.lock().unwrap()["default"][0]
-                .captured_requests()
-                .len(),
-            reqs_before_a,
-            "closed accept_rx must leave zero orphaned turns in SessionActor"
-        );
-        assert_eq!(
-            h.manager.snapshot(&build_sid).unwrap().status,
-            AgentStatus::Completed
-        );
+        s_rx.await.unwrap().unwrap();
 
-        // Part B: When `SessionActor::handle_drain_agent_inbox` wins `accept.send(Ok(turn_id))`
-        // while coordinator is paused at `BeforeAcceptObserve`, both `cancel` and Future drop must
-        // deterministically observe `Accepted` via `try_recv()` before `rx.close()` and commit.
-        for (idx, do_abort) in [(0, false), (1, true)] {
-            let reqs_before_b = h.child_probes.lock().unwrap()["default"][0]
-                .captured_requests()
-                .len();
-            let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
-            h.manager.set_test_gate(Some(gate.clone()));
-            let call_id = format!("d-toctou-part-b-{idx}");
-            let cancel_b = CancellationToken::new();
-            let m_b = h.manager.clone();
-            let r_b = h.root_id.clone();
-            let cid_b = call_id.clone();
-            let cb = cancel_b.clone();
-            let handle = tokio::spawn(async move {
-                m_b.send_agent_message(
-                    &r_b,
-                    "/root/build",
-                    AgentMessageMode::Steer,
-                    format!("part-b-msg-{idx}"),
-                    Some("t1"),
-                    &cid_b,
-                    &cb,
-                )
-                .await
-            });
-
-            gate.entered.notified().await;
-            // Synchronize with SessionActor FIFO queue until DrainAgentInbox(true) executed.
-            let (s_tx, s_rx) = tokio::sync::oneshot::channel();
-            build_ref
-                .command_sender()
-                .send(SessionCommand::DrainAgentInbox {
-                    wake_if_idle: false,
-                    turn_id: None,
-                    origin_message_id: None,
-                    execution_permit: None,
-                    accept: s_tx,
-                })
-                .unwrap();
-            s_rx.await.unwrap().unwrap();
-
-            h.manager.set_test_gate(None);
-            if do_abort {
-                handle.abort();
-                let _ = handle.await;
-            } else {
-                cancel_b.cancel();
-                gate.release.notify_waiters();
-                let res = handle.await.unwrap();
-                assert!(matches!(res, Err(SubagentError::Cancelled)));
-            }
-
-            wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-            let retry = h
-                .manager
-                .send_agent_message(
-                    &h.root_id,
-                    "/root/build",
-                    AgentMessageMode::Steer,
-                    format!("part-b-msg-{idx}"),
-                    Some("t1"),
-                    &call_id,
-                    &cancel,
-                )
-                .await
-                .unwrap();
-            assert!(retry.accepted);
-            assert_eq!(
-                h.child_probes.lock().unwrap()["default"][0]
-                    .captured_requests()
-                    .len(),
-                reqs_before_b + 1,
-                "accepted race must commit once and never re-execute on retry"
-            );
+        h.manager.set_test_gate(None);
+        if do_abort {
+            handle.abort();
+            let _ = handle.await;
+        } else {
+            cancel_b.cancel();
+            gate.release.notify_waiters();
+            let res = handle.await.unwrap();
+            assert!(matches!(res, Err(SubagentError::Cancelled)));
         }
 
-        // Part C: Multi-iteration concurrent race between `WakeIdle` submission and cancel/drop:
-        // actor and coordinator must NEVER disagree (neither orphaned turn nor double execution).
-        for iter in 0..16 {
-            let reqs_before = h.child_probes.lock().unwrap()["default"][0]
-                .captured_requests()
-                .len();
-            let iter_cancel = CancellationToken::new();
-            let call_id = format!("d-toctou-race-{iter}");
-            let msg = format!("race-msg-{iter}");
-
-            let m_r = h.manager.clone();
-            let r_r = h.root_id.clone();
-            let cid_r = call_id.clone();
-            let msg_r = msg.clone();
-            let cr = iter_cancel.clone();
-            let send_task = tokio::spawn(async move {
-                m_r.send_agent_message(
-                    &r_r,
-                    "/root/build",
-                    AgentMessageMode::Steer,
-                    msg_r,
-                    Some("t1"),
-                    &cid_r,
-                    &cr,
-                )
-                .await
-            });
-            tokio::task::yield_now().await;
-            if iter % 2 == 0 {
-                send_task.abort();
-                let _ = send_task.await;
-            } else {
-                iter_cancel.cancel();
-                let _ = send_task.await;
-            }
-
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while h.manager.in_flight_delivery_count(&build_sid) > 0 {
-                assert!(tokio::time::Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            let (s_tx, s_rx) = tokio::sync::oneshot::channel();
-            build_ref
-                .command_sender()
-                .send(SessionCommand::DrainAgentInbox {
-                    wake_if_idle: false,
-                    turn_id: None,
-                    origin_message_id: None,
-                    execution_permit: None,
-                    accept: s_tx,
-                })
-                .unwrap();
-            s_rx.await.unwrap().unwrap();
-            wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-
-            let reqs_mid = h.child_probes.lock().unwrap()["default"][0]
-                .captured_requests()
-                .len();
-            assert!(
-                reqs_mid == reqs_before || reqs_mid == reqs_before + 1,
-                "unexpected request count {reqs_mid} vs {reqs_before}"
-            );
-
-            h.manager
-                .send_agent_message(
-                    &h.root_id,
-                    "/root/build",
-                    AgentMessageMode::Steer,
-                    msg,
-                    Some("t1"),
-                    &call_id,
-                    &cancel,
-                )
-                .await
-                .unwrap();
-            wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-
-            let reqs_final = h.child_probes.lock().unwrap()["default"][0]
-                .captured_requests()
-                .len();
-            assert_eq!(
-                reqs_final,
-                reqs_before + 1,
-                "iter {iter}: actor & coordinator disagreed (mid={reqs_mid}, final={reqs_final}, before={reqs_before})"
-            );
-        }
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![vec![
-                    completed_text_response("init-done"),
-                    completed_text_response("followup-a-done"),
-                    completed_text_response("followup-b-done"),
-                ]],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "init".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "f-spawn-handoff",
-                &cancel,
-            )
-            .await
-            .unwrap();
         wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-
-        // Part A: Explicit cancel of first `WakeIdle` at `BeforeInitialSubmit` while a concurrent
-        // `SendPlan::Running` followup arrived and committed during its reservation window.
-        let gate_a = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(gate_a.clone()));
-        let cancel_a = CancellationToken::new();
-        let m_a = h.manager.clone();
-        let r_a = h.root_id.clone();
-        let ca = cancel_a.clone();
-        let first_wake_a = tokio::spawn(async move {
-            m_a.send_agent_message(
-                &r_a,
-                "/root/build",
-                AgentMessageMode::Queue,
-                "cancelled-first-a".to_string(),
-                Some("t1"),
-                "d-handoff-first-a",
-                &ca,
-            )
-            .await
-        });
-
-        gate_a.entered.notified().await;
-        h.manager.set_test_gate(None);
-        assert_eq!(
-            h.manager.snapshot(&build_sid).unwrap().status,
-            AgentStatus::Running
-        );
-
-        let second_a = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Queue,
-                "concurrent-followup-a".to_string(),
-                Some("t1"),
-                "d-handoff-second-a",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(second_a.accepted);
-
-        cancel_a.cancel();
-        gate_a.release.notify_waiters();
-        let first_res = first_wake_a.await.unwrap();
-        assert!(matches!(first_res, Err(SubagentError::Cancelled)));
-
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let snap_a = h.manager.snapshot(&build_sid).unwrap();
-        assert_eq!(snap_a.message.as_deref(), Some("followup-a-done"));
-        assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
-        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
-
-        // Part B: Future drop (`PendingSendGuard::drop`) at `BeforeAcceptObserve` while actor is
-        // parked inside `drain_gate` and concurrent `SendPlan::Running` followup committed.
-        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_drain_gate(Some(drain_gate.clone()));
-        let m_blk = h.manager.clone();
-        let r_blk = h.root_id.clone();
-        let c_blk = cancel.clone();
-        let blocker_note = tokio::spawn(async move {
-            m_blk
-                .send_agent_message(
-                    &r_blk,
-                    "/root/build",
-                    AgentMessageMode::Note,
-                    "blocker-note-b".to_string(),
-                    Some("t1"),
-                    "d-handoff-blocker-b",
-                    &c_blk,
-                )
-                .await
-        });
-        drain_gate.entered.notified().await;
-
-        let gate_b = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
-        h.manager.set_test_gate(Some(gate_b.clone()));
-        let m_b = h.manager.clone();
-        let r_b = h.root_id.clone();
-        let c_b = cancel.clone();
-        let first_wake_b = tokio::spawn(async move {
-            m_b.send_agent_message(
-                &r_b,
-                "/root/build",
-                AgentMessageMode::Steer,
-                "dropped-first-b".to_string(),
-                Some("t1"),
-                "d-handoff-first-b",
-                &c_b,
-            )
-            .await
-        });
-        gate_b.entered.notified().await;
-        h.manager.set_test_gate(None);
-
-        let second_b = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Steer,
-                "concurrent-followup-b".to_string(),
-                Some("t1"),
-                "d-handoff-second-b",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(second_b.accepted);
-
-        first_wake_b.abort();
-        let _ = first_wake_b.await;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while h.manager.in_flight_delivery_count(&build_sid) > 1 {
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        h.manager.set_drain_gate(None);
-        drain_gate.release.notify_waiters();
-        blocker_note.await.unwrap().unwrap();
-
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let snap_b = h.manager.snapshot(&build_sid).unwrap();
-        assert_eq!(snap_b.message.as_deref(), Some("followup-b-done"));
-        assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
-        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
-
-        let reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
-        let all_bodies: Vec<String> = reqs
-            .iter()
-            .flat_map(|r| r.items.iter())
-            .filter_map(|item| match item {
-                ConversationItem::AgentMessage(m) => Some(m.body.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(all_bodies.iter().any(|b| b == "concurrent-followup-a"));
-        assert!(all_bodies.iter().any(|b| b == "concurrent-followup-b"));
-        assert!(
-            !all_bodies.iter().any(|b| b == "cancelled-first-a"),
-            "cancelled first WakeIdle must not execute: {all_bodies:?}"
-        );
-        assert!(
-            !all_bodies.iter().any(|b| b == "dropped-first-b"),
-            "dropped first WakeIdle must not execute: {all_bodies:?}"
-        );
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake() {
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![vec![
-                    completed_text_response("init-ok"),
-                    completed_text_response("handoff-survived-drop"),
-                    completed_text_response("retry-after-abort-ok"),
-                ]],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "build",
-                "init".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "f-spawn-mid-taint",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-
-        let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(gate.clone()));
-
-        let cancel_first = CancellationToken::new();
-        let m_first = h.manager.clone();
-        let r_first = h.root_id.clone();
-        let c_first = cancel_first.clone();
-        let first_wake = tokio::spawn(async move {
-            m_first
-                .send_agent_message(
-                    &r_first,
-                    "/root/build",
-                    AgentMessageMode::Queue,
-                    "dropped-mid-taint-first".to_string(),
-                    Some("t1"),
-                    "d-drop-mid-taint-first",
-                    &c_first,
-                )
-                .await
-        });
-
-        gate.entered.notified().await;
-        h.manager.set_test_gate(None);
-
-        let second = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/build",
-                AgentMessageMode::Queue,
-                "concurrent-followup-mid-taint".to_string(),
-                Some("t1"),
-                "d-drop-mid-taint-second",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(second.accepted);
-
-        // Suspend `finish_rejected` right before `taint.rollback_pre_accept().await`, then abort
-        // `first_wake` while it is paused there: `dispatch_handoff_wake` must ALREADY be spawned.
-        let taint_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_rollback_taint_gate(Some(taint_gate.clone()));
-        cancel_first.cancel();
-        gate.release.notify_waiters();
-
-        taint_gate.entered.notified().await;
-        h.manager.set_rollback_taint_gate(None);
-        first_wake.abort();
-        let _ = first_wake.await;
-
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let snap = h.manager.snapshot(&build_sid).unwrap();
-        assert_eq!(snap.message.as_deref(), Some("handoff-survived-drop"));
-        assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
-        assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
-
-        let reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
-        let all_bodies: Vec<String> = reqs
-            .iter()
-            .flat_map(|r| r.items.iter())
-            .filter_map(|item| match item {
-                ConversationItem::AgentMessage(m) => Some(m.body.clone()),
-                _ => None,
-            })
-            .collect();
-        assert!(all_bodies.iter().any(|b| b == "concurrent-followup-mid-taint"));
-        assert!(
-            !all_bodies.iter().any(|b| b == "dropped-mid-taint-first"),
-            "aborted first WakeIdle must not execute: {all_bodies:?}"
-        );
-
-        // `OpGuard::drop` rolled back `d-drop-mid-taint-first`, so retrying it executes cleanly.
         let retry = h
             .manager
             .send_agent_message(
                 &h.root_id,
                 "/root/build",
-                AgentMessageMode::Queue,
-                "dropped-mid-taint-first".to_string(),
+                AgentMessageMode::Steer,
+                format!("part-b-msg-{idx}"),
                 Some("t1"),
-                "d-drop-mid-taint-first",
+                &call_id,
                 &cancel,
             )
             .await
             .unwrap();
         assert!(retry.accepted);
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
         assert_eq!(
-            h.manager.snapshot(&build_sid).unwrap().message.as_deref(),
-            Some("retry-after-abort-ok")
+            h.child_probes.lock().unwrap()["default"][0]
+                .captured_requests()
+                .len(),
+            reqs_before_b + 1,
+            "accepted race must commit once and never re-execute on retry"
         );
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
-        use std::collections::HashSet;
+    // Part C: Multi-iteration concurrent race between `WakeIdle` submission and cancel/drop:
+    // actor and coordinator must NEVER disagree (neither orphaned turn nor double execution).
+    for iter in 0..16 {
+        let reqs_before = h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len();
+        let iter_cancel = CancellationToken::new();
+        let call_id = format!("d-toctou-race-{iter}");
+        let msg = format!("race-msg-{iter}");
 
-        use protocol::{
-            AgentMessageItem, ToolCall, TurnAbortedItem,
-        };
-        use tools::{AgentControl, AgentPath, TaskPhase};
+        let m_r = h.manager.clone();
+        let r_r = h.root_id.clone();
+        let cid_r = call_id.clone();
+        let msg_r = msg.clone();
+        let cr = iter_cancel.clone();
+        let send_task = tokio::spawn(async move {
+            m_r.send_agent_message(
+                &r_r,
+                "/root/build",
+                AgentMessageMode::Steer,
+                msg_r,
+                Some("t1"),
+                &cid_r,
+                &cr,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        if iter % 2 == 0 {
+            send_task.abort();
+            let _ = send_task.await;
+        } else {
+            iter_cancel.cancel();
+            let _ = send_task.await;
+        }
 
-        use crate::subagents::{child_control_for, root_control, AgentControlSlot};
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while h.manager.in_flight_delivery_count(&build_sid) > 0 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let (s_tx, s_rx) = tokio::sync::oneshot::channel();
+        build_ref
+            .command_sender()
+            .send(SessionCommand::DrainAgentInbox {
+                wake_if_idle: false,
+                turn_id: None,
+                origin_message_id: None,
+                execution_permit: None,
+                accept: s_tx,
+            })
+            .unwrap();
+        s_rx.await.unwrap().unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
 
-        let root_started = Arc::new(Notify::new());
-        let root_release = Arc::new(Notify::new());
-        let rec_started = Arc::new(Notify::new());
-        let rec_release = Arc::new(Notify::new());
+        let reqs_mid = h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len();
+        assert!(
+            reqs_mid == reqs_before || reqs_mid == reqs_before + 1,
+            "unexpected request count {reqs_mid} vs {reqs_before}"
+        );
 
-        let h = V2Harness::new_with_actor_batches(
-            4,
-            WaitBounds::default(),
-            vec![ScriptedResponse::Gated {
-                started: Arc::clone(&root_started),
-                release: Arc::clone(&root_release),
-                events: vec![SamplingEvent::Completed {
-                    request_id: String::new(),
-                    response: ConversationResponse::with_items(vec![
-                        ConversationItem::assistant("root-turn-done", vec![]),
-                    ]),
-                }],
+        h.manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/build",
+                AgentMessageMode::Steer,
+                msg,
+                Some("t1"),
+                &call_id,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+
+        let reqs_final = h.child_probes.lock().unwrap()["default"][0]
+            .captured_requests()
+            .len();
+        assert_eq!(
+            reqs_final,
+            reqs_before + 1,
+            "iter {iter}: actor & coordinator disagreed (mid={reqs_mid}, final={reqs_final}, before={reqs_before})"
+        );
+    }
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                completed_text_response("init-done"),
+                completed_text_response("followup-a-done"),
+                completed_text_response("followup-b-done"),
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "f-spawn-handoff",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+
+    // Part A: Explicit cancel of first `WakeIdle` at `BeforeInitialSubmit` while a concurrent
+    // `SendPlan::Running` followup arrived and committed during its reservation window.
+    let gate_a = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(gate_a.clone()));
+    let cancel_a = CancellationToken::new();
+    let m_a = h.manager.clone();
+    let r_a = h.root_id.clone();
+    let ca = cancel_a.clone();
+    let first_wake_a = tokio::spawn(async move {
+        m_a.send_agent_message(
+            &r_a,
+            "/root/build",
+            AgentMessageMode::Queue,
+            "cancelled-first-a".to_string(),
+            Some("t1"),
+            "d-handoff-first-a",
+            &ca,
+        )
+        .await
+    });
+
+    gate_a.entered.notified().await;
+    h.manager.set_test_gate(None);
+    assert_eq!(
+        h.manager.snapshot(&build_sid).unwrap().status,
+        AgentStatus::Running
+    );
+
+    let second_a = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Queue,
+            "concurrent-followup-a".to_string(),
+            Some("t1"),
+            "d-handoff-second-a",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(second_a.accepted);
+
+    cancel_a.cancel();
+    gate_a.release.notify_waiters();
+    let first_res = first_wake_a.await.unwrap();
+    assert!(matches!(first_res, Err(SubagentError::Cancelled)));
+
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let snap_a = h.manager.snapshot(&build_sid).unwrap();
+    assert_eq!(snap_a.message.as_deref(), Some("followup-a-done"));
+    assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+
+    // Part B: Future drop (`PendingSendGuard::drop`) at `BeforeAcceptObserve` while actor is
+    // parked inside `drain_gate` and concurrent `SendPlan::Running` followup committed.
+    let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    let m_blk = h.manager.clone();
+    let r_blk = h.root_id.clone();
+    let c_blk = cancel.clone();
+    let blocker_note = tokio::spawn(async move {
+        m_blk
+            .send_agent_message(
+                &r_blk,
+                "/root/build",
+                AgentMessageMode::Note,
+                "blocker-note-b".to_string(),
+                Some("t1"),
+                "d-handoff-blocker-b",
+                &c_blk,
+            )
+            .await
+    });
+    drain_gate.entered.notified().await;
+
+    let gate_b = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    h.manager.set_test_gate(Some(gate_b.clone()));
+    let m_b = h.manager.clone();
+    let r_b = h.root_id.clone();
+    let c_b = cancel.clone();
+    let first_wake_b = tokio::spawn(async move {
+        m_b.send_agent_message(
+            &r_b,
+            "/root/build",
+            AgentMessageMode::Steer,
+            "dropped-first-b".to_string(),
+            Some("t1"),
+            "d-handoff-first-b",
+            &c_b,
+        )
+        .await
+    });
+    gate_b.entered.notified().await;
+    h.manager.set_test_gate(None);
+
+    let second_b = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Steer,
+            "concurrent-followup-b".to_string(),
+            Some("t1"),
+            "d-handoff-second-b",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(second_b.accepted);
+
+    first_wake_b.abort();
+    let _ = first_wake_b.await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.manager.in_flight_delivery_count(&build_sid) > 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    h.manager.set_drain_gate(None);
+    drain_gate.release.notify_waiters();
+    blocker_note.await.unwrap().unwrap();
+
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let snap_b = h.manager.snapshot(&build_sid).unwrap();
+    assert_eq!(snap_b.message.as_deref(), Some("followup-b-done"));
+    assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+
+    let reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    let all_bodies: Vec<String> = reqs
+        .iter()
+        .flat_map(|r| r.items.iter())
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m) => Some(m.body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(all_bodies.iter().any(|b| b == "concurrent-followup-a"));
+    assert!(all_bodies.iter().any(|b| b == "concurrent-followup-b"));
+    assert!(
+        !all_bodies.iter().any(|b| b == "cancelled-first-a"),
+        "cancelled first WakeIdle must not execute: {all_bodies:?}"
+    );
+    assert!(
+        !all_bodies.iter().any(|b| b == "dropped-first-b"),
+        "dropped first WakeIdle must not execute: {all_bodies:?}"
+    );
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_accept_wake_idle_drop_mid_rollback_taint_still_spawns_handoff_wake() {
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                completed_text_response("init-ok"),
+                completed_text_response("handoff-survived-drop"),
+                completed_text_response("retry-after-abort-ok"),
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "build",
+            "init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "f-spawn-mid-taint",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+
+    let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(gate.clone()));
+
+    let cancel_first = CancellationToken::new();
+    let m_first = h.manager.clone();
+    let r_first = h.root_id.clone();
+    let c_first = cancel_first.clone();
+    let first_wake = tokio::spawn(async move {
+        m_first
+            .send_agent_message(
+                &r_first,
+                "/root/build",
+                AgentMessageMode::Queue,
+                "dropped-mid-taint-first".to_string(),
+                Some("t1"),
+                "d-drop-mid-taint-first",
+                &c_first,
+            )
+            .await
+    });
+
+    gate.entered.notified().await;
+    h.manager.set_test_gate(None);
+
+    let second = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Queue,
+            "concurrent-followup-mid-taint".to_string(),
+            Some("t1"),
+            "d-drop-mid-taint-second",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(second.accepted);
+
+    // Suspend `finish_rejected` right before `taint.rollback_pre_accept().await`, then abort
+    // `first_wake` while it is paused there: `dispatch_handoff_wake` must ALREADY be spawned.
+    let taint_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_rollback_taint_gate(Some(taint_gate.clone()));
+    cancel_first.cancel();
+    gate.release.notify_waiters();
+
+    taint_gate.entered.notified().await;
+    h.manager.set_rollback_taint_gate(None);
+    first_wake.abort();
+    let _ = first_wake.await;
+
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let snap = h.manager.snapshot(&build_sid).unwrap();
+    assert_eq!(snap.message.as_deref(), Some("handoff-survived-drop"));
+    assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+    assert_eq!(h.manager.in_flight_delivery_count(&build_sid), 0);
+
+    let reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    let all_bodies: Vec<String> = reqs
+        .iter()
+        .flat_map(|r| r.items.iter())
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m) => Some(m.body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(all_bodies.iter().any(|b| b == "concurrent-followup-mid-taint"));
+    assert!(
+        !all_bodies.iter().any(|b| b == "dropped-mid-taint-first"),
+        "aborted first WakeIdle must not execute: {all_bodies:?}"
+    );
+
+    // `OpGuard::drop` rolled back `d-drop-mid-taint-first`, so retrying it executes cleanly.
+    let retry = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/build",
+            AgentMessageMode::Queue,
+            "dropped-mid-taint-first".to_string(),
+            Some("t1"),
+            "d-drop-mid-taint-first",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(retry.accepted);
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    assert_eq!(
+        h.manager.snapshot(&build_sid).unwrap().message.as_deref(),
+        Some("retry-after-abort-ok")
+    );
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_list_root_prefix_and_terminate_agent_lifecycle() {
+    use std::collections::HashSet;
+
+    use protocol::{
+        AgentMessageItem, ToolCall, TurnAbortedItem,
+    };
+    use tools::{AgentControl, AgentPath, TaskPhase};
+
+    use crate::subagents::{child_control_for, root_control, AgentControlSlot};
+
+    let root_started = Arc::new(Notify::new());
+    let root_release = Arc::new(Notify::new());
+    let rec_started = Arc::new(Notify::new());
+    let rec_release = Arc::new(Notify::new());
+
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![ScriptedResponse::Gated {
+            started: Arc::clone(&root_started),
+            release: Arc::clone(&root_release),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::with_items(vec![
+                    ConversationItem::assistant("root-turn-done", vec![]),
+                ]),
             }],
-            vec![(
-                "default",
+        }],
+        vec![(
+            "default",
+            vec![
+                // 0: /root/build
+                vec![completed_text_response("build-done")],
+                // 1: /root/build/recovery (starts background bash, completes, then gated Turn 2)
                 vec![
-                    // 0: /root/build
-                    vec![completed_text_response("build-done")],
-                    // 1: /root/build/recovery (starts background bash, completes, then gated Turn 2)
-                    vec![
-                        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant(
+                                "",
+                                vec![ToolCall {
+                                    id: "tc-rec-bg".to_string(),
+                                    name: "bash".to_string(),
+                                    arguments: r#"{"command":"echo recovery-bg-ready && sleep 30","block_until_ms":0}"#.to_string(),
+                                }],
+                            ),
+                        ]),
+                    }]),
+                    completed_text_response("recovery-started-bg"),
+                    ScriptedResponse::Gated {
+                        started: Arc::clone(&rec_started),
+                        release: Arc::clone(&rec_release),
+                        events: vec![SamplingEvent::Completed {
                             request_id: String::new(),
                             response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant(
-                                    "",
-                                    vec![ToolCall {
-                                        id: "tc-rec-bg".to_string(),
-                                        name: "bash".to_string(),
-                                        arguments: r#"{"command":"echo recovery-bg-ready && sleep 30","block_until_ms":0}"#.to_string(),
-                                    }],
-                                ),
+                                ConversationItem::assistant("should-be-interrupted", vec![]),
                             ]),
-                        }]),
-                        completed_text_response("recovery-started-bg"),
-                        ScriptedResponse::Gated {
-                            started: Arc::clone(&rec_started),
-                            release: Arc::clone(&rec_release),
-                            events: vec![SamplingEvent::Completed {
-                                request_id: String::new(),
-                                response: ConversationResponse::with_items(vec![
-                                    ConversationItem::assistant("should-be-interrupted", vec![]),
-                                ]),
-                            }],
-                        },
-                    ],
-                    // 2: /root/builder
-                    vec![completed_text_response("builder-done")],
+                        }],
+                    },
                 ],
-            )],
+                // 2: /root/builder
+                vec![completed_text_response("builder-done")],
+            ],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    // Check AgentControlSlot bind-once semantics.
+    let slot = AgentControlSlot::new();
+    assert!(!slot.has_open_agents());
+    assert!(slot.list_agents(None).await.is_err());
+    let root_ctrl = root_control(&h.manager);
+    slot.bind(root_ctrl.clone()).unwrap();
+    assert!(slot.bind(root_ctrl.clone()).is_err());
+
+    // Start a live /root turn so list_agents observes /root as Running, then Completed.
+    let root_prompt = h.root_handle.submit_prompt("root work".to_string()).unwrap();
+    root_started.notified().await;
+
+    // 1. /root/build runs child /root/build/recovery; /root runs sibling /root/builder.
+    slot.spawn_agent(
+        "build",
+        "build task".to_string(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        Some("t1"),
+        "c-spawn-build",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    let build_ctrl = child_control_for(
+        &h.manager,
+        build_sid.clone(),
+        AgentPath::parse_absolute("/root/build").unwrap(),
+    );
+
+    build_ctrl
+        .spawn_agent(
+            "recovery",
+            "recovery task".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("wake-build"),
+            "c-spawn-rec",
+            &cancel,
         )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
+        .await
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build/recovery",
+        AgentStatus::Completed,
+    )
+    .await;
+    let rec_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/build/recovery")
+        .unwrap();
 
-        // Check AgentControlSlot bind-once semantics.
-        let slot = AgentControlSlot::new();
-        assert!(!slot.has_open_agents());
-        assert!(slot.list_agents(None).await.is_err());
-        let root_ctrl = root_control(&h.manager);
-        slot.bind(root_ctrl.clone()).unwrap();
-        assert!(slot.bind(root_ctrl.clone()).is_err());
+    slot.spawn_agent(
+        "builder",
+        "builder task".to_string(),
+        None,
+        ForkTurns::None,
+        None,
+        None,
+        Some("t1"),
+        "c-spawn-builder",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/builder", AgentStatus::Completed).await;
+    let builder_sid = h.manager.resolve_target(&h.root_id, "/root/builder").unwrap();
 
-        // Start a live /root turn so list_agents observes /root as Running, then Completed.
-        let root_prompt = h.root_handle.submit_prompt("root work".to_string()).unwrap();
-        root_started.notified().await;
+    let listed_running = slot.list_agents(None).await.unwrap();
+    let names: Vec<&str> = listed_running
+        .agents
+        .iter()
+        .map(|r| r.agent_name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["/root", "/root/build", "/root/build/recovery", "/root/builder"]
+    );
+    assert_eq!(listed_running.agents[0].agent_status, AgentStatus::Running);
 
-        // 1. /root/build runs child /root/build/recovery; /root runs sibling /root/builder.
+    // Complete /root turn -> list_agents observes /root as Completed.
+    root_release.notify_waiters();
+    let _ = root_prompt.completion.await.unwrap();
+    let listed_completed = slot.list_agents(None).await.unwrap();
+    assert_eq!(listed_completed.agents[0].agent_status, AgentStatus::Completed);
+
+    // Calling list_agents(Some("recovery")) from /root/build resolves -> "/root/build/recovery".
+    let rel_list = build_ctrl.list_agents(Some("recovery")).await.unwrap();
+    assert_eq!(
+        rel_list
+            .agents
+            .iter()
+            .map(|r| r.agent_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/root/build/recovery"]
+    );
+
+    // list_agents(Some("build")) from /root matches /root/build and /root/build/recovery, NOT /root/builder.
+    let build_prefix_list = slot.list_agents(Some("build")).await.unwrap();
+    assert_eq!(
+        build_prefix_list
+            .agents
+            .iter()
+            .map(|r| r.agent_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/root/build", "/root/build/recovery"]
+    );
+
+    // 2. Wake /root/build/recovery into gated Turn 2 for interrupt testing.
+    build_ctrl
+        .send_agent_message(
+            "recovery",
+            "run long work".to_string(),
+            AgentMessageMode::Queue,
+            Some("wake-build"),
+            "c-wake-rec",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    rec_started.notified().await;
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build/recovery",
+        AgentStatus::Running,
+    )
+    .await;
+
+    let rec_ctrl = child_control_for(
+        &h.manager,
+        rec_sid.clone(),
+        AgentPath::parse_absolute("/root/build/recovery").unwrap(),
+    );
+    assert!(matches!(
+        rec_ctrl
+            .interrupt_agent("/root/build/recovery", Some("wake-rec"), "c-int-self", &cancel)
+            .await,
+        Err(SubagentError::InvalidArguments(_))
+    ));
+    assert!(matches!(
+        rec_ctrl
+            .interrupt_agent("/root", Some("wake-rec"), "c-int-root", &cancel)
+            .await,
+        Err(SubagentError::InvalidArguments(_))
+    ));
+
+    let builder_ctrl = child_control_for(
+        &h.manager,
+        builder_sid.clone(),
+        AgentPath::parse_absolute("/root/builder").unwrap(),
+    );
+
+    // No-op interrupt on idle /root/build does NOT record TurnEffectRecord or load unloaded node.
+    let noop_res = builder_ctrl
+        .interrupt_agent("/root/build", Some("wake-builder"), "c-int-noop", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(noop_res.previous_status, AgentStatus::Completed);
+    let builder_rec_before = h.manager.store().read_record(&builder_sid).unwrap();
+    assert!(
+        !builder_rec_before
+            .turn_effects
+            .iter()
+            .any(|e| e.tool_call_id == "c-int-noop"),
+        "no-op interrupt must not persist TurnEffectRecord"
+    );
+
+    // Effective interrupt on sibling /root/build/recovery succeeds & preserves background Bash task!
+    let int_res = builder_ctrl
+        .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(int_res.previous_status, AgentStatus::Running);
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build/recovery",
+        AgentStatus::Interrupted,
+    )
+    .await;
+    let builder_rec_after = h.manager.store().read_record(&builder_sid).unwrap();
+    assert!(builder_rec_after.turn_effects.iter().any(|e| {
+        e.tool_call_id == "c-int-eff"
+            && e.kind == TurnEffectKind::InterruptAgent
+            && e.state == TurnEffectState::Accepted
+    }));
+
+    // Idempotent retry with same call_id returns previous_status = Running without re-interrupting.
+    let retry_int = builder_ctrl
+        .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(retry_int.previous_status, AgentStatus::Running);
+
+    // Background Bash task on /root/build/recovery MUST still be running after interrupt_agent!
+    let tasks_after_interrupt = slot.list_tree_tasks().await.unwrap();
+    let rec_task = tasks_after_interrupt
+        .iter()
+        .find(|t| t.owner_agent_path.as_deref() == Some("/root/build/recovery"))
+        .expect("recovery background task must appear in list_tree_tasks");
+    assert_eq!(rec_task.owner_session_id.as_deref(), Some(rec_sid.as_str()));
+    assert!(
+        matches!(rec_task.phase, TaskPhase::Starting | TaskPhase::Running),
+        "interrupt_agent must preserve background Bash tasks: {rec_task:?}"
+    );
+    let rec_task_id = rec_task.id.clone();
+
+    // Interrupting an evicted/unloaded node returns previous_status without loading actor.
+    let mut excl = HashSet::new();
+    excl.insert(build_sid.clone());
+    excl.insert(rec_sid.clone());
+    assert!(h.manager.evict_lru_victim(&excl, &cancel).await.unwrap());
+    assert!(!h.manager.snapshot(&builder_sid).unwrap().resident);
+    let count_before_unloaded_int = h.created_count.load(Ordering::SeqCst);
+    let unloaded_int = slot
+        .interrupt_agent("/root/builder", Some("t2"), "c-int-unloaded", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(unloaded_int.previous_status, AgentStatus::Completed);
+    assert!(!h.manager.snapshot(&builder_sid).unwrap().resident);
+    assert_eq!(
+        h.created_count.load(Ordering::SeqCst),
+        count_before_unloaded_int
+    );
+
+    // 3. terminate_agent("/root/build") -> post-order shuts down /root/build/recovery then /root/build.
+    let cleanup = slot.terminate_agent("/root/build").await.unwrap();
+    assert!(cleanup.is_clean(), "cleanup report errors: {cleanup:?}");
+    for sid in [&rec_sid, &build_sid] {
+        let snap = h.manager.snapshot(sid).unwrap();
+        assert_eq!(snap.status, AgentStatus::Shutdown);
+        assert!(!snap.resumable);
+        assert!(!snap.resident);
+        let persisted = h.manager.store().read_record(sid).unwrap();
+        assert_eq!(persisted.status, AgentStatus::Shutdown);
+        assert!(!persisted.resumable);
+    }
+    assert!(matches!(
+        slot.send_agent_message(
+            "/root/build/recovery",
+            "late queue".to_string(),
+            AgentMessageMode::Queue,
+            Some("t3"),
+            "c-send-after-term-q",
+            &cancel,
+        )
+        .await,
+        Err(SubagentError::NotResumable(_))
+    ));
+    assert!(matches!(
+        slot.send_agent_message(
+            "/root/build/recovery",
+            "late note".to_string(),
+            AgentMessageMode::Note,
+            Some("t3"),
+            "c-send-after-term-n",
+            &cancel,
+        )
+        .await,
+        Err(SubagentError::NotResumable(_))
+    ));
+    assert!(matches!(
         slot.spawn_agent(
             "build",
-            "build task".to_string(),
+            "reuse attempt".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t3"),
+            "c-respawn-build",
+            &cancel,
+        )
+        .await,
+        Err(SubagentError::NameConflict(_))
+    ));
+
+    // 4. Schema v4 transcript read containing AgentMessage + TurnAborted & tree task log page.
+    let rec_path = h.manager.snapshot(&rec_sid).unwrap().session_path.unwrap();
+    let v4_items = vec![
+        ConversationItem::AgentMessage(AgentMessageItem {
+            notice_seq: 1,
+            message_id: "m-v4-1".to_string(),
+            sender_session_id: build_sid.clone(),
+            sender_path: "/root/build".to_string(),
+            recipient_session_id: rec_sid.clone(),
+            recipient_path: "/root/build/recovery".to_string(),
+            kind: AgentMessageKind::Followup,
+            turn_id: Some("turn-1".to_string()),
+            status: None,
+            body: "schema v4 agent message".to_string(),
+            truncated: false,
+        }),
+        ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "interrupted".to_string(),
+        }),
+    ];
+    let mut v4_jsonl = format!("{{\"schema_version\":{}}}\n", chat::JSONL_SCHEMA_VERSION);
+    for item in &v4_items {
+        v4_jsonl.push_str(&serde_json::to_string(item).unwrap());
+        v4_jsonl.push('\n');
+    }
+    std::fs::write(&rec_path, v4_jsonl).unwrap();
+
+    let parsed = slot.read_transcript("/root/build/recovery").unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(matches!(&parsed[0], ConversationItem::AgentMessage(m) if m.body == "schema v4 agent message"));
+    assert!(matches!(&parsed[1], ConversationItem::TurnAborted(a) if a.reason == "interrupted"));
+
+    // Persisted task snapshot & log page still accessible after terminate_agent unloaded recovery.
+    let tasks_after_term = slot.list_tree_tasks().await.unwrap();
+    let term_task = tasks_after_term
+        .iter()
+        .find(|t| t.id == rec_task_id)
+        .expect("terminated child task metadata persists");
+    assert_eq!(
+        term_task.owner_agent_path.as_deref(),
+        Some("/root/build/recovery")
+    );
+    assert_eq!(term_task.phase, TaskPhase::Terminal);
+    let page = slot
+        .read_tree_task_log_page(Some(&rec_sid), &rec_task_id, 0, 4096)
+        .await
+        .unwrap();
+    assert_eq!(page.task_id, rec_task_id);
+    assert!(matches!(
+        slot.read_tree_task_log_page(Some(&build_sid), &rec_task_id, 0, 4096)
+            .await,
+        Err(SubagentError::NotFound)
+    ));
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
+    use std::collections::HashSet;
+
+    use tools::AgentControl;
+
+    use crate::subagents::root_control;
+    use crate::session::ShutdownTestHold;
+
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                vec![completed_text_response("pinned-done")],
+                vec![completed_text_response("build-done")],
+                vec![completed_text_response("replacement-done")],
+            ],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    let root_ctrl = root_control(&h.manager);
+
+    // Fill cap=2: /root/pinned (older LRU) and /root/build (newer LRU).
+    root_ctrl
+        .spawn_agent(
+            "pinned",
+            "pinned work".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "c-spawn-pinned",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/pinned", AgentStatus::Completed).await;
+    let pinned_sid = h.manager.resolve_target(&h.root_id, "/root/pinned").unwrap();
+
+    root_ctrl
+        .spawn_agent(
+            "build",
+            "build work".to_string(),
             None,
             ForkTurns::None,
             None,
@@ -3017,470 +3393,30 @@ mod v2_tests {
         )
         .await
         .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-        let build_ctrl = child_control_for(
-            &h.manager,
-            build_sid.clone(),
-            AgentPath::parse_absolute("/root/build").unwrap(),
-        );
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    assert_eq!(h.manager.resident_subagent_count(), 2);
 
-        build_ctrl
-            .spawn_agent(
-                "recovery",
-                "recovery task".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("wake-build"),
-                "c-spawn-rec",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/build/recovery",
-            AgentStatus::Completed,
-        )
-        .await;
-        let rec_sid = h
-            .manager
-            .resolve_target(&h.root_id, "/root/build/recovery")
-            .unwrap();
+    // Hold /root/build's shutdown hook and pin /root/pinned via residency_gate so multi-candidate
+    // eviction skips busy /root/pinned without blocking and picks /root/build.
+    let hold_started = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    h.manager.set_child_shutdown_test_hold(
+        &build_sid,
+        Some(ShutdownTestHold {
+            started: Arc::clone(&hold_started),
+            release: Arc::clone(&hold_release),
+            fail_with: None,
+        }),
+    );
+    let build_exit_probe = h.child_handles.lock().unwrap()[&build_sid].actor_exit_probe();
+    let pinned_guard = h.manager.pin_residency_for_test(&pinned_sid).unwrap();
 
-        slot.spawn_agent(
-            "builder",
-            "builder task".to_string(),
-            None,
-            ForkTurns::None,
-            None,
-            None,
-            Some("t1"),
-            "c-spawn-builder",
-            &cancel,
-        )
-        .await
-        .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/builder", AgentStatus::Completed).await;
-        let builder_sid = h.manager.resolve_target(&h.root_id, "/root/builder").unwrap();
-
-        let listed_running = slot.list_agents(None).await.unwrap();
-        let names: Vec<&str> = listed_running
-            .agents
-            .iter()
-            .map(|r| r.agent_name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            vec!["/root", "/root/build", "/root/build/recovery", "/root/builder"]
-        );
-        assert_eq!(listed_running.agents[0].agent_status, AgentStatus::Running);
-
-        // Complete /root turn -> list_agents observes /root as Completed.
-        root_release.notify_waiters();
-        let _ = root_prompt.completion.await.unwrap();
-        let listed_completed = slot.list_agents(None).await.unwrap();
-        assert_eq!(listed_completed.agents[0].agent_status, AgentStatus::Completed);
-
-        // Calling list_agents(Some("recovery")) from /root/build resolves -> "/root/build/recovery".
-        let rel_list = build_ctrl.list_agents(Some("recovery")).await.unwrap();
-        assert_eq!(
-            rel_list
-                .agents
-                .iter()
-                .map(|r| r.agent_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/root/build/recovery"]
-        );
-
-        // list_agents(Some("build")) from /root matches /root/build and /root/build/recovery, NOT /root/builder.
-        let build_prefix_list = slot.list_agents(Some("build")).await.unwrap();
-        assert_eq!(
-            build_prefix_list
-                .agents
-                .iter()
-                .map(|r| r.agent_name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/root/build", "/root/build/recovery"]
-        );
-
-        // 2. Wake /root/build/recovery into gated Turn 2 for interrupt testing.
-        build_ctrl
-            .send_agent_message(
-                "recovery",
-                "run long work".to_string(),
-                AgentMessageMode::Queue,
-                Some("wake-build"),
-                "c-wake-rec",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        rec_started.notified().await;
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/build/recovery",
-            AgentStatus::Running,
-        )
-        .await;
-
-        let rec_ctrl = child_control_for(
-            &h.manager,
-            rec_sid.clone(),
-            AgentPath::parse_absolute("/root/build/recovery").unwrap(),
-        );
-        assert!(matches!(
-            rec_ctrl
-                .interrupt_agent("/root/build/recovery", Some("wake-rec"), "c-int-self", &cancel)
-                .await,
-            Err(SubagentError::InvalidArguments(_))
-        ));
-        assert!(matches!(
-            rec_ctrl
-                .interrupt_agent("/root", Some("wake-rec"), "c-int-root", &cancel)
-                .await,
-            Err(SubagentError::InvalidArguments(_))
-        ));
-
-        let builder_ctrl = child_control_for(
-            &h.manager,
-            builder_sid.clone(),
-            AgentPath::parse_absolute("/root/builder").unwrap(),
-        );
-
-        // No-op interrupt on idle /root/build does NOT record TurnEffectRecord or load unloaded node.
-        let noop_res = builder_ctrl
-            .interrupt_agent("/root/build", Some("wake-builder"), "c-int-noop", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(noop_res.previous_status, AgentStatus::Completed);
-        let builder_rec_before = h.manager.store().read_record_v2(&builder_sid).unwrap();
-        assert!(
-            !builder_rec_before
-                .turn_effects
-                .iter()
-                .any(|e| e.tool_call_id == "c-int-noop"),
-            "no-op interrupt must not persist TurnEffectRecord"
-        );
-
-        // Effective interrupt on sibling /root/build/recovery succeeds & preserves background Bash task!
-        let int_res = builder_ctrl
-            .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(int_res.previous_status, AgentStatus::Running);
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/build/recovery",
-            AgentStatus::Interrupted,
-        )
-        .await;
-        let builder_rec_after = h.manager.store().read_record_v2(&builder_sid).unwrap();
-        assert!(builder_rec_after.turn_effects.iter().any(|e| {
-            e.tool_call_id == "c-int-eff"
-                && e.kind == TurnEffectKind::InterruptAgent
-                && e.state == TurnEffectState::Accepted
-        }));
-
-        // Idempotent retry with same call_id returns previous_status = Running without re-interrupting.
-        let retry_int = builder_ctrl
-            .interrupt_agent("/root/build/recovery", Some("wake-builder"), "c-int-eff", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(retry_int.previous_status, AgentStatus::Running);
-
-        // Background Bash task on /root/build/recovery MUST still be running after interrupt_agent!
-        let tasks_after_interrupt = slot.list_tree_tasks().await.unwrap();
-        let rec_task = tasks_after_interrupt
-            .iter()
-            .find(|t| t.owner_agent_path.as_deref() == Some("/root/build/recovery"))
-            .expect("recovery background task must appear in list_tree_tasks");
-        assert_eq!(rec_task.owner_session_id.as_deref(), Some(rec_sid.as_str()));
-        assert!(
-            matches!(rec_task.phase, TaskPhase::Starting | TaskPhase::Running),
-            "interrupt_agent must preserve background Bash tasks: {rec_task:?}"
-        );
-        let rec_task_id = rec_task.id.clone();
-
-        // Interrupting an evicted/unloaded node returns previous_status without loading actor.
-        let mut excl = HashSet::new();
-        excl.insert(build_sid.clone());
-        excl.insert(rec_sid.clone());
-        assert!(h.manager.evict_lru_victim(&excl, &cancel).await.unwrap());
-        assert!(!h.manager.snapshot(&builder_sid).unwrap().resident);
-        let count_before_unloaded_int = h.created_count.load(Ordering::SeqCst);
-        let unloaded_int = slot
-            .interrupt_agent("/root/builder", Some("t2"), "c-int-unloaded", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(unloaded_int.previous_status, AgentStatus::Completed);
-        assert!(!h.manager.snapshot(&builder_sid).unwrap().resident);
-        assert_eq!(
-            h.created_count.load(Ordering::SeqCst),
-            count_before_unloaded_int
-        );
-
-        // 3. terminate_agent("/root/build") -> post-order shuts down /root/build/recovery then /root/build.
-        let cleanup = slot.terminate_agent("/root/build").await.unwrap();
-        assert!(cleanup.is_clean(), "cleanup report errors: {cleanup:?}");
-        for sid in [&rec_sid, &build_sid] {
-            let snap = h.manager.snapshot(sid).unwrap();
-            assert_eq!(snap.status, AgentStatus::Shutdown);
-            assert!(!snap.resumable);
-            assert!(!snap.resident);
-            let persisted = h.manager.store().read_record_v2(sid).unwrap();
-            assert_eq!(persisted.status, AgentStatus::Shutdown);
-            assert!(!persisted.resumable);
-        }
-        assert!(matches!(
-            slot.send_agent_message(
-                "/root/build/recovery",
-                "late queue".to_string(),
-                AgentMessageMode::Queue,
-                Some("t3"),
-                "c-send-after-term-q",
-                &cancel,
-            )
-            .await,
-            Err(SubagentError::NotResumable(_))
-        ));
-        assert!(matches!(
-            slot.send_agent_message(
-                "/root/build/recovery",
-                "late note".to_string(),
-                AgentMessageMode::Note,
-                Some("t3"),
-                "c-send-after-term-n",
-                &cancel,
-            )
-            .await,
-            Err(SubagentError::NotResumable(_))
-        ));
-        assert!(matches!(
-            slot.spawn_agent(
-                "build",
-                "reuse attempt".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t3"),
-                "c-respawn-build",
-                &cancel,
-            )
-            .await,
-            Err(SubagentError::NameConflict(_))
-        ));
-
-        // 4. Schema v4 transcript read containing AgentMessage + TurnAborted & tree task log page.
-        let rec_path = h.manager.snapshot(&rec_sid).unwrap().session_path.unwrap();
-        let v4_items = vec![
-            ConversationItem::AgentMessage(AgentMessageItem {
-                notice_seq: 1,
-                message_id: "m-v4-1".to_string(),
-                sender_session_id: build_sid.clone(),
-                sender_path: "/root/build".to_string(),
-                recipient_session_id: rec_sid.clone(),
-                recipient_path: "/root/build/recovery".to_string(),
-                kind: AgentMessageKind::Followup,
-                turn_id: Some("turn-1".to_string()),
-                status: None,
-                body: "schema v4 agent message".to_string(),
-                truncated: false,
-            }),
-            ConversationItem::TurnAborted(TurnAbortedItem {
-                reason: "interrupted".to_string(),
-            }),
-        ];
-        let mut v4_jsonl = format!("{{\"schema_version\":{}}}\n", chat::JSONL_SCHEMA_VERSION);
-        for item in &v4_items {
-            v4_jsonl.push_str(&serde_json::to_string(item).unwrap());
-            v4_jsonl.push('\n');
-        }
-        std::fs::write(&rec_path, v4_jsonl).unwrap();
-
-        let parsed = slot.read_transcript("/root/build/recovery").unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert!(matches!(&parsed[0], ConversationItem::AgentMessage(m) if m.body == "schema v4 agent message"));
-        assert!(matches!(&parsed[1], ConversationItem::TurnAborted(a) if a.reason == "interrupted"));
-
-        // Persisted task snapshot & log page still accessible after terminate_agent unloaded recovery.
-        let tasks_after_term = slot.list_tree_tasks().await.unwrap();
-        let term_task = tasks_after_term
-            .iter()
-            .find(|t| t.id == rec_task_id)
-            .expect("terminated child task metadata persists");
-        assert_eq!(
-            term_task.owner_agent_path.as_deref(),
-            Some("/root/build/recovery")
-        );
-        assert_eq!(term_task.phase, TaskPhase::Terminal);
-        let page = slot
-            .read_tree_task_log_page(Some(&rec_sid), &rec_task_id, 0, 4096)
-            .await
-            .unwrap();
-        assert_eq!(page.task_id, rec_task_id);
-        assert!(matches!(
-            slot.read_tree_task_log_page(Some(&build_sid), &rec_task_id, 0, 4096)
-                .await,
-            Err(SubagentError::NotFound)
-        ));
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelled_eviction_completes_victim_teardown_and_rejects_late_mail() {
-        use std::collections::HashSet;
-
-        use tools::AgentControl;
-
-        use crate::subagents::root_control;
-        use crate::session::ShutdownTestHold;
-
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![
-                    vec![completed_text_response("pinned-done")],
-                    vec![completed_text_response("build-done")],
-                    vec![completed_text_response("replacement-done")],
-                ],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-        let root_ctrl = root_control(&h.manager);
-
-        // Fill cap=2: /root/pinned (older LRU) and /root/build (newer LRU).
-        root_ctrl
-            .spawn_agent(
-                "pinned",
-                "pinned work".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "c-spawn-pinned",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/pinned", AgentStatus::Completed).await;
-        let pinned_sid = h.manager.resolve_target(&h.root_id, "/root/pinned").unwrap();
-
-        root_ctrl
-            .spawn_agent(
-                "build",
-                "build work".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("t1"),
-                "c-spawn-build",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-        assert_eq!(h.manager.resident_subagent_count(), 2);
-
-        // Hold /root/build's shutdown hook and pin /root/pinned via residency_gate so multi-candidate
-        // eviction skips busy /root/pinned without blocking and picks /root/build.
-        let hold_started = Arc::new(Notify::new());
-        let hold_release = Arc::new(Notify::new());
-        h.manager.set_child_shutdown_test_hold(
-            &build_sid,
-            Some(ShutdownTestHold {
-                started: Arc::clone(&hold_started),
-                release: Arc::clone(&hold_release),
-                fail_with: None,
-            }),
-        );
-        let build_exit_probe = h.child_handles.lock().unwrap()[&build_sid].actor_exit_probe();
-        let pinned_guard = h.manager.pin_residency_for_test(&pinned_sid).unwrap();
-
-        let cancel_spawn = CancellationToken::new();
-        let ctrl_spawn = Arc::clone(&root_ctrl);
-        let cancel_spawn_task = cancel_spawn.clone();
-        let spawn_fut = tokio::spawn(async move {
-            ctrl_spawn
-                .spawn_agent(
-                    "replacement",
-                    "replacement task".to_string(),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("t1"),
-                    "c-spawn-repl-1",
-                    &cancel_spawn_task,
-                )
-                .await
-        });
-
-        // Wait until /root/build is mid-shutdown inside detached tokio::spawn.
-        hold_started.notified().await;
-
-        // Cancel /root's spawn call mid-eviction while concurrently dispatching note to /root/build
-        // and checking that multi-candidate eviction skips stopping /root/build and busy /root/pinned.
-        cancel_spawn.cancel();
-        let cancelled_res = spawn_fut.await.unwrap();
-        assert!(matches!(cancelled_res, Err(SubagentError::Cancelled)));
-
-        let late_mail_res = root_ctrl
-            .send_agent_message(
-                "/root/build",
-                "late note behind shutdown".to_string(),
-                AgentMessageMode::Note,
-                Some("t1"),
-                "c-late-note",
-                &cancel,
-            )
-            .await;
-        assert!(
-            matches!(late_mail_res, Err(SubagentError::ShuttingDown)),
-            "late mail behind shutdown must be rejected: {late_mail_res:?}"
-        );
-        assert!(
-            !h.manager
-                .evict_lru_victim(&HashSet::new(), &cancel)
-                .await
-                .unwrap(),
-            "both candidates must be skipped (pinned busy + build stopping)"
-        );
-
-        // Release shutdown hook -> detached task finishes teardown cleanly.
-        hold_release.notify_waiters();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while !build_exit_probe.exited() || h.manager.snapshot(&build_sid).unwrap().resident {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "detached eviction teardown did not finish"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
-        assert!(h.manager.snapshot(&build_sid).unwrap().resumable);
-        assert_eq!(h.manager.resident_subagent_count(), 1);
-        assert_eq!(h.manager.reserved_slots(), 0);
-
-        // Release pin and spawn /root/replacement cleanly with no capacity leak.
-        drop(pinned_guard);
-        root_ctrl
+    let cancel_spawn = CancellationToken::new();
+    let ctrl_spawn = Arc::clone(&root_ctrl);
+    let cancel_spawn_task = cancel_spawn.clone();
+    let spawn_fut = tokio::spawn(async move {
+        ctrl_spawn
             .spawn_agent(
                 "replacement",
                 "replacement task".to_string(),
@@ -3489,3851 +3425,3278 @@ mod v2_tests {
                 None,
                 None,
                 Some("t1"),
-                "c-spawn-repl-2",
-                &cancel,
+                "c-spawn-repl-1",
+                &cancel_spawn_task,
             )
             .await
-            .unwrap();
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/replacement",
-            AgentStatus::Completed,
+    });
+
+    // Wait until /root/build is mid-shutdown inside detached tokio::spawn.
+    hold_started.notified().await;
+
+    // Cancel /root's spawn call mid-eviction while concurrently dispatching note to /root/build
+    // and checking that multi-candidate eviction skips stopping /root/build and busy /root/pinned.
+    cancel_spawn.cancel();
+    let cancelled_res = spawn_fut.await.unwrap();
+    assert!(matches!(cancelled_res, Err(SubagentError::Cancelled)));
+
+    let late_mail_res = root_ctrl
+        .send_agent_message(
+            "/root/build",
+            "late note behind shutdown".to_string(),
+            AgentMessageMode::Note,
+            Some("t1"),
+            "c-late-note",
+            &cancel,
         )
         .await;
-        assert_eq!(h.manager.resident_subagent_count(), 2);
+    assert!(
+        matches!(late_mail_res, Err(SubagentError::ShuttingDown)),
+        "late mail behind shutdown must be rejected: {late_mail_res:?}"
+    );
+    assert!(
+        !h.manager
+            .evict_lru_victim(&HashSet::new(), &cancel)
+            .await
+            .unwrap(),
+        "both candidates must be skipped (pinned busy + build stopping)"
+    );
 
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
+    // Release shutdown hook -> detached task finishes teardown cleanly.
+    hold_release.notify_waiters();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !build_exit_probe.exited() || h.manager.snapshot(&build_sid).unwrap().resident {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "detached eviction teardown did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(h.manager.pending_inbox_len(&build_sid), 0);
+    assert!(h.manager.snapshot(&build_sid).unwrap().resumable);
+    assert_eq!(h.manager.resident_subagent_count(), 1);
+    assert_eq!(h.manager.reserved_slots(), 0);
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
-        use std::collections::HashSet;
+    // Release pin and spawn /root/replacement cleanly with no capacity leak.
+    drop(pinned_guard);
+    root_ctrl
+        .spawn_agent(
+            "replacement",
+            "replacement task".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("t1"),
+            "c-spawn-repl-2",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/replacement",
+        AgentStatus::Completed,
+    )
+    .await;
+    assert_eq!(h.manager.resident_subagent_count(), 2);
 
-        use protocol::ToolCall;
-        use tools::{AgentControl, KillOutcome, TaskPhase};
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
 
-        use crate::session::ShutdownTestHold;
-        use crate::subagents::root_control;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_view_taint_caps_task_routing_and_stop_failure_retention() {
+    use std::collections::HashSet;
 
-        let alpha_started = Arc::new(Notify::new());
-        let alpha_release = Arc::new(Notify::new());
-        let h = V2Harness::new_with_actor_batches(
-            4,
-            WaitBounds {
-                min_ms: 10,
-                default_ms: 50,
-                max_ms: 5_000,
-            },
-            vec![],
-            vec![(
-                "default",
+    use protocol::ToolCall;
+    use tools::{AgentControl, KillOutcome, TaskPhase};
+
+    use crate::session::ShutdownTestHold;
+    use crate::subagents::root_control;
+
+    let alpha_started = Arc::new(Notify::new());
+    let alpha_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds {
+            min_ms: 10,
+            default_ms: 50,
+            max_ms: 5_000,
+        },
+        vec![],
+        vec![(
+            "default",
+            vec![
+                // 0: /root/build (starts bg task, then Turn 2 runs list_agents via real ToolBridge)
                 vec![
-                    // 0: /root/build (starts bg task, then Turn 2 runs list_agents via real ToolBridge)
-                    vec![
-                        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant(
-                                    "",
-                                    vec![ToolCall {
-                                        id: "tc-build-bg".to_string(),
-                                        name: "bash".to_string(),
-                                        arguments: r#"{"command":"echo build-bg && sleep 30","block_until_ms":0}"#.to_string(),
-                                    }],
-                                ),
-                            ]),
-                        }]),
-                        completed_text_response("build-bg-started"),
-                        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant(
-                                    "",
-                                    vec![ToolCall {
-                                        id: "tc-child-list".to_string(),
-                                        name: "list_agents".to_string(),
-                                        arguments: r#"{"path_prefix":"recovery"}"#.to_string(),
-                                    }],
-                                ),
-                            ]),
-                        }]),
-                        completed_text_response("build-listed-recovery"),
-                    ],
-                    // 1: /root/build/recovery
-                    vec![completed_text_response("recovery-ok")],
-                    // 2: /root/alpha (Turn 1 ok, Turn 2 gated)
-                    vec![
-                        completed_text_response("alpha-ok"),
-                        ScriptedResponse::Gated {
-                            started: Arc::clone(&alpha_started),
-                            release: Arc::clone(&alpha_release),
-                            events: vec![SamplingEvent::Completed {
-                                request_id: String::new(),
-                                response: ConversationResponse::with_items(vec![
-                                    ConversationItem::assistant("alpha-turn2", vec![]),
-                                ]),
-                            }],
-                        },
-                    ],
+                    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant(
+                                "",
+                                vec![ToolCall {
+                                    id: "tc-build-bg".to_string(),
+                                    name: "bash".to_string(),
+                                    arguments: r#"{"command":"echo build-bg && sleep 30","block_until_ms":0}"#.to_string(),
+                                }],
+                            ),
+                        ]),
+                    }]),
+                    completed_text_response("build-bg-started"),
+                    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant(
+                                "",
+                                vec![ToolCall {
+                                    id: "tc-child-list".to_string(),
+                                    name: "list_agents".to_string(),
+                                    arguments: r#"{"path_prefix":"recovery"}"#.to_string(),
+                                }],
+                            ),
+                        ]),
+                    }]),
+                    completed_text_response("build-listed-recovery"),
                 ],
-            )],
-        )
-        .await;
-        let cancel = CancellationToken::new();
-        let root_ctrl = root_control(&h.manager);
-
-        // 1. User prompt 1: rejected spawn, list_agents, wait_agent, and no-op interrupt do NOT add CheckpointTaint.
-        h.begin_root_checkpoint(1);
-        assert!(matches!(
-            root_ctrl
-                .spawn_agent(
-                    "bad",
-                    "nope".to_string(),
-                    Some("nonexistent_role"),
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("user-1"),
-                    "c-bad-role",
-                    &cancel,
-                )
-                .await,
-            Err(SubagentError::InvalidArguments(_))
-        ));
-        let _ = root_ctrl.list_agents(None).await.unwrap();
-        let _ = root_ctrl.wait_agent(10, &cancel).await.unwrap();
-        assert!(
-            h.root_handle
-                .open_checkpoint_taints()
-                .unwrap_or_default()
-                .is_empty(),
-            "read-only & rejected ops must not taint user checkpoint"
-        );
-
-        // Spawn /root/build (accepted) -> checkpoint taint added on prompt 1.
-        root_ctrl
-            .spawn_agent(
-                "build",
-                "build work".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("user-1"),
-                "c-spawn-build",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
-        assert!(!root_ctrl.has_open_agents());
-        assert!(!h
-            .root_handle
-            .open_checkpoint_taints()
-            .unwrap_or_default()
-            .is_empty());
-
-        // Start user prompt 2: no-op interrupt on idle /root/build must NOT taint prompt 2.
-        h.begin_root_checkpoint(2);
-        let noop = root_ctrl
-            .interrupt_agent("/root/build", Some("user-2"), "c-noop-user2", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(noop.previous_status, AgentStatus::Completed);
-        assert!(
-            h.root_handle
-                .open_checkpoint_taints()
-                .unwrap_or_default()
-                .is_empty(),
-            "no-op interrupt must not taint user checkpoint"
-        );
-
-        // Spawn /root/build/recovery via /root/build control view and exercise real child `list_agents` tool!
-        let build_ctrl = h.manager.control_for_session(&build_sid).unwrap();
-        build_ctrl
-            .spawn_agent(
-                "recovery",
-                "rec work".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("wake-build-1"),
-                "c-rec-spawn",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/build/recovery",
-            AgentStatus::Completed,
-        )
-        .await;
-        let rec_sid = h
-            .manager
-            .resolve_target(&h.root_id, "/root/build/recovery")
-            .unwrap();
-
-        root_ctrl
-            .send_agent_message(
-                "/root/build",
-                "call list_agents now".to_string(),
-                AgentMessageMode::Queue,
-                Some("user-1"),
-                "c-build-tool",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
-        let build_reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
-        let build_tool_outputs: String = build_reqs
-            .iter()
-            .flat_map(|r| r.items.iter())
-            .filter_map(|i| match i {
-                ConversationItem::ToolResult(tr) => Some(tr.content.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            build_tool_outputs.contains("/root/build/recovery"),
-            "child tool call list_agents(recovery) via AgentControlSlot must resolve relative prefix: {build_tool_outputs}"
-        );
-
-        // 2. Spawn /root/alpha, verify snapshots(), has_open_agents(), and effective interrupt checkpoint taint.
-        root_ctrl
-            .spawn_agent(
-                "alpha",
-                "alpha init".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("user-1"),
-                "c-spawn-alpha",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Completed).await;
-        let alpha_sid = h.manager.resolve_target(&h.root_id, "/root/alpha").unwrap();
-
-        h.begin_root_checkpoint(3);
-        root_ctrl
-            .send_agent_message(
-                "/root/alpha",
-                "alpha long work".to_string(),
-                AgentMessageMode::Queue,
-                Some("user-3"),
-                "c-alpha-q",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        alpha_started.notified().await;
-        assert!(root_ctrl.has_open_agents());
-
-        h.begin_root_checkpoint(4);
-        let eff_int = root_ctrl
-            .interrupt_agent("/root/alpha", Some("user-4"), "c-eff-user4", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(eff_int.previous_status, AgentStatus::Running);
-        wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Interrupted).await;
-        assert!(
-            !h.root_handle
-                .open_checkpoint_taints()
-                .unwrap_or_default()
-                .is_empty(),
-            "effective interrupt must taint active user checkpoint"
-        );
-        assert!(!root_ctrl.has_open_agents());
-
-        let snaps = root_ctrl.snapshots().await.unwrap();
-        assert_eq!(
-            snaps
-                .iter()
-                .map(|s| s.canonical_path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/root", "/root/alpha", "/root/build", "/root/build/recovery"]
-        );
-
-        // 3. list_agents must NOT bump LRU!
-        let lru_before = (
-            h.manager.last_used_seq_for_test(&build_sid),
-            h.manager.last_used_seq_for_test(&rec_sid),
-            h.manager.last_used_seq_for_test(&alpha_sid),
-        );
-        let _ = root_ctrl.list_agents(None).await.unwrap();
-        let lru_after = (
-            h.manager.last_used_seq_for_test(&build_sid),
-            h.manager.last_used_seq_for_test(&rec_sid),
-            h.manager.last_used_seq_for_test(&alpha_sid),
-        );
-        assert_eq!(lru_before, lru_after);
-
-        // 4. kill_tree_task routes strictly to owner_session_id.
-        let tree_tasks = root_ctrl.list_tree_tasks().await.unwrap();
-        let build_task = tree_tasks
-            .iter()
-            .find(|t| t.owner_agent_path.as_deref() == Some("/root/build"))
-            .expect("build background task");
-        assert!(matches!(build_task.phase, TaskPhase::Starting | TaskPhase::Running));
-        assert_eq!(
-            root_ctrl
-                .kill_tree_task(Some(&alpha_sid), &build_task.id)
-                .await
-                .unwrap(),
-            KillOutcome::NotFound
-        );
-        assert_eq!(
-            root_ctrl
-                .kill_tree_task(Some(&build_sid), &build_task.id)
-                .await
-                .unwrap(),
-            KillOutcome::Killed
-        );
-
-        // 5. read_transcript rejects symlinks and schema_version > chat::JSONL_SCHEMA_VERSION.
-        let rec_path = h.manager.snapshot(&rec_sid).unwrap().session_path.unwrap();
-        std::fs::write(&rec_path, "{\"schema_version\":5}\n").unwrap();
-        assert!(root_ctrl.read_transcript("/root/build/recovery").is_err());
-
-        #[cfg(unix)]
-        {
-            let linked_transcript = h.manager.store_directory().join("sym-transcript.jsonl");
-            std::os::unix::fs::symlink(&rec_path, &linked_transcript).unwrap();
-            h.manager.set_session_path_for_test(
-                &rec_sid,
-                Some(linked_transcript.display().to_string()),
-            );
-            assert!(root_ctrl.read_transcript("/root/build/recovery").is_err());
-            h.manager
-                .set_session_path_for_test(&rec_sid, Some(rec_path));
-        }
-
-        // 6. stop_failed retention on evict_lru_victim failure!
-        let fail_started = Arc::new(Notify::new());
-        let fail_release = Arc::new(Notify::new());
-        h.manager.set_child_shutdown_test_hold(
-            &rec_sid,
-            Some(ShutdownTestHold {
-                started: Arc::clone(&fail_started),
-                release: Arc::clone(&fail_release),
-                fail_with: Some("simulated-evict-stop-failure".to_string()),
-            }),
-        );
-        let mut excl = HashSet::new();
-        excl.insert(build_sid.clone());
-        excl.insert(alpha_sid.clone());
-        let evict_task = {
-            let mgr = h.manager.clone();
-            let excl_clone = excl.clone();
-            let cancel_clone = cancel.clone();
-            tokio::spawn(async move { mgr.evict_lru_victim(&excl_clone, &cancel_clone).await })
-        };
-        fail_started.notified().await;
-        fail_release.notify_waiters();
-        let evict_err = evict_task.await.unwrap();
-        assert!(matches!(evict_err, Err(SubagentError::Runtime(_))));
-        assert!(h.manager.snapshot(&rec_sid).unwrap().resident);
-        // Second evict attempt skips stop_failed node without blocking.
-        assert!(!h.manager.evict_lru_victim(&excl, &cancel).await.unwrap());
-        // Clear shutdown failure hold before final cleanup so teardown succeeds.
-        h.manager.set_child_shutdown_test_hold(&rec_sid, None);
-
-        // 7. list_agents exceeding 16 KiB returns ResultTooLarge.
-        for i in 0..220 {
-            let sid = format!("fake-sid-{i:03}");
-            let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
-            let name = format!("long_segment_for_list_cap_check_{i:03}");
-            h.manager
-                .insert_fake_resident_for_list_test(sid, path, name, 9000 + i as u64);
-        }
-        assert!(matches!(
-            root_ctrl.list_agents(None).await,
-            Err(SubagentError::ResultTooLarge(_))
-        ));
-        for i in 0..220 {
-            let sid = format!("fake-sid-{i:03}");
-            let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
-            h.manager.remove_fake_resident_for_list_test(&sid, &path);
-        }
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn terminate_agent_with_queued_followup_clears_open_agents() {
-        use tools::AgentControl;
-
-        use crate::subagents::root_control;
-
-        let worker_started = Arc::new(Notify::new());
-        let worker_release = Arc::new(Notify::new());
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![vec![
+                // 1: /root/build/recovery
+                vec![completed_text_response("recovery-ok")],
+                // 2: /root/alpha (Turn 1 ok, Turn 2 gated)
+                vec![
+                    completed_text_response("alpha-ok"),
                     ScriptedResponse::Gated {
-                        started: Arc::clone(&worker_started),
-                        release: Arc::clone(&worker_release),
+                        started: Arc::clone(&alpha_started),
+                        release: Arc::clone(&alpha_release),
                         events: vec![SamplingEvent::Completed {
                             request_id: String::new(),
                             response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("turn-1-never-finishes", vec![]),
+                                ConversationItem::assistant("alpha-turn2", vec![]),
                             ]),
                         }],
                     },
-                    completed_text_response("followup-must-not-run"),
-                ]],
-            )],
-        )
-        .await;
-        let cancel = CancellationToken::new();
-        let root_ctrl = root_control(&h.manager);
-
-        h.begin_root_checkpoint(1);
-        root_ctrl
-            .spawn_agent(
-                "worker",
-                "initial long turn".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("user-1"),
-                "c-term-q-spawn",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        worker_started.notified().await;
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-
-        let queued = root_ctrl
-            .send_agent_message(
-                "/root/worker",
-                "queued followup while running".to_string(),
-                AgentMessageMode::Queue,
-                Some("user-1"),
-                "c-term-q-msg",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert!(queued.accepted);
-        assert!(h.manager.pending_inbox_len(&worker_sid) > 0);
-        assert!(root_ctrl.has_open_agents());
-
-        let report = root_ctrl.terminate_agent("/root/worker").await.unwrap();
-        assert!(report.is_clean(), "terminate errors: {report:?}");
-
-        let snap = h.manager.snapshot(&worker_sid).unwrap();
-        assert_eq!(snap.status, AgentStatus::Shutdown);
-        assert!(!snap.resident);
-        assert_eq!(h.manager.pending_inbox_len(&worker_sid), 0);
-        assert!(!root_ctrl.has_open_agents());
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn child_reload_and_spawn_exclude_caller_and_target_ancestors_from_eviction() {
-        use std::collections::HashSet;
-
-        use tools::AgentControl;
-
-        use crate::subagents::root_control;
-
-        let caller_started = Arc::new(Notify::new());
-        let caller_release = Arc::new(Notify::new());
-        let dormant_reload_started = Arc::new(Notify::new());
-        let dormant_reload_release = Arc::new(Notify::new());
-
-        let h = V2Harness::new_with_actor_batches(
-            3,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![
-                    // 0: /root/parent
-                    vec![completed_text_response("parent-ok")],
-                    // 1: /root/parent/dormant
-                    vec![completed_text_response("dormant-init-ok")],
-                    // 2: /root/parent/caller (gated so caller remains Running)
-                    vec![ScriptedResponse::Gated {
-                        started: Arc::clone(&caller_started),
-                        release: Arc::clone(&caller_release),
-                        events: vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("caller-ok", vec![]),
-                            ]),
-                        }],
-                    }],
-                    // 3: /root/other
-                    vec![completed_text_response("other-ok")],
-                    // 4: reload /root/parent/dormant (gated so it stays Running)
-                    vec![ScriptedResponse::Gated {
-                        started: Arc::clone(&dormant_reload_started),
-                        release: Arc::clone(&dormant_reload_release),
-                        events: vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("dormant-reloaded-ok", vec![]),
-                            ]),
-                        }],
-                    }],
                 ],
-            )],
-        )
-        .await;
-        let cancel = CancellationToken::new();
-        let root_ctrl = root_control(&h.manager);
+            ],
+        )],
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let root_ctrl = root_control(&h.manager);
 
-        h.begin_root_checkpoint(1);
+    // 1. User prompt 1: rejected spawn, list_agents, wait_agent, and no-op interrupt do NOT add CheckpointTaint.
+    h.begin_root_checkpoint(1);
+    assert!(matches!(
         root_ctrl
             .spawn_agent(
-                "parent",
-                "parent init".to_string(),
-                None,
+                "bad",
+                "nope".to_string(),
+                Some("nonexistent_role"),
                 ForkTurns::None,
                 None,
                 None,
                 Some("user-1"),
-                "c-anc-parent",
+                "c-bad-role",
                 &cancel,
             )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/parent", AgentStatus::Completed).await;
-        let parent_sid = h.manager.resolve_target(&h.root_id, "/root/parent").unwrap();
-        let parent_ctrl = h.manager.control_for_session(&parent_sid).unwrap();
+            .await,
+        Err(SubagentError::InvalidArguments(_))
+    ));
+    let _ = root_ctrl.list_agents(None).await.unwrap();
+    let _ = root_ctrl.wait_agent(10, &cancel).await.unwrap();
+    assert!(
+        h.root_handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .is_empty(),
+        "read-only & rejected ops must not taint user checkpoint"
+    );
 
-        parent_ctrl
-            .spawn_agent(
-                "dormant",
-                "dormant init".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("p-1"),
-                "c-anc-dormant",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/parent/dormant",
-            AgentStatus::Completed,
+    // Spawn /root/build (accepted) -> checkpoint taint added on prompt 1.
+    root_ctrl
+        .spawn_agent(
+            "build",
+            "build work".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("user-1"),
+            "c-spawn-build",
+            &cancel,
         )
-        .await;
-        let dormant_sid = h
-            .manager
-            .resolve_target(&h.root_id, "/root/parent/dormant")
-            .unwrap();
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_sid = h.manager.resolve_target(&h.root_id, "/root/build").unwrap();
+    assert!(!root_ctrl.has_open_agents());
+    assert!(!h
+        .root_handle
+        .open_checkpoint_taints()
+        .unwrap_or_default()
+        .is_empty());
 
-        // Evict /root/parent/dormant while keeping /root/parent resident.
-        let mut keep_parent = HashSet::new();
-        keep_parent.insert(parent_sid.clone());
-        assert!(h.manager.evict_lru_victim(&keep_parent, &cancel).await.unwrap());
-        assert!(!h.manager.snapshot(&dormant_sid).unwrap().resident);
+    // Start user prompt 2: no-op interrupt on idle /root/build must NOT taint prompt 2.
+    h.begin_root_checkpoint(2);
+    let noop = root_ctrl
+        .interrupt_agent("/root/build", Some("user-2"), "c-noop-user2", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(noop.previous_status, AgentStatus::Completed);
+    assert!(
+        h.root_handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .is_empty(),
+        "no-op interrupt must not taint user checkpoint"
+    );
 
-        // Spawn /root/parent/caller (Running) and then /root/other (Completed, newer LRU than /root/parent).
-        parent_ctrl
-            .spawn_agent(
-                "caller",
-                "caller run".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("p-2"),
-                "c-anc-caller",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        caller_started.notified().await;
-        let caller_sid = h
-            .manager
-            .resolve_target(&h.root_id, "/root/parent/caller")
-            .unwrap();
-        let caller_ctrl = h.manager.control_for_session(&caller_sid).unwrap();
+    // Spawn /root/build/recovery via /root/build control view and exercise real child `list_agents` tool!
+    let build_ctrl = h.manager.control_for_session(&build_sid).unwrap();
+    build_ctrl
+        .spawn_agent(
+            "recovery",
+            "rec work".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("wake-build-1"),
+            "c-rec-spawn",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/build/recovery",
+        AgentStatus::Completed,
+    )
+    .await;
+    let rec_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/build/recovery")
+        .unwrap();
 
-        h.begin_root_checkpoint(2);
+    root_ctrl
+        .send_agent_message(
+            "/root/build",
+            "call list_agents now".to_string(),
+            AgentMessageMode::Queue,
+            Some("user-1"),
+            "c-build-tool",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/build", AgentStatus::Completed).await;
+    let build_reqs = h.child_probes.lock().unwrap()["default"][0].captured_requests();
+    let build_tool_outputs: String = build_reqs
+        .iter()
+        .flat_map(|r| r.items.iter())
+        .filter_map(|i| match i {
+            ConversationItem::ToolResult(tr) => Some(tr.content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        build_tool_outputs.contains("/root/build/recovery"),
+        "child tool call list_agents(recovery) via AgentControlSlot must resolve relative prefix: {build_tool_outputs}"
+    );
+
+    // 2. Spawn /root/alpha, verify snapshots(), has_open_agents(), and effective interrupt checkpoint taint.
+    root_ctrl
+        .spawn_agent(
+            "alpha",
+            "alpha init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("user-1"),
+            "c-spawn-alpha",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Completed).await;
+    let alpha_sid = h.manager.resolve_target(&h.root_id, "/root/alpha").unwrap();
+
+    h.begin_root_checkpoint(3);
+    root_ctrl
+        .send_agent_message(
+            "/root/alpha",
+            "alpha long work".to_string(),
+            AgentMessageMode::Queue,
+            Some("user-3"),
+            "c-alpha-q",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    alpha_started.notified().await;
+    assert!(root_ctrl.has_open_agents());
+
+    h.begin_root_checkpoint(4);
+    let eff_int = root_ctrl
+        .interrupt_agent("/root/alpha", Some("user-4"), "c-eff-user4", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(eff_int.previous_status, AgentStatus::Running);
+    wait_for_status(&h.manager, &h.root_id, "/root/alpha", AgentStatus::Interrupted).await;
+    assert!(
+        !h.root_handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .is_empty(),
+        "effective interrupt must taint active user checkpoint"
+    );
+    assert!(!root_ctrl.has_open_agents());
+
+    let snaps = root_ctrl.snapshots().await.unwrap();
+    assert_eq!(
+        snaps
+            .iter()
+            .map(|s| s.canonical_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/root", "/root/alpha", "/root/build", "/root/build/recovery"]
+    );
+
+    // 3. list_agents must NOT bump LRU!
+    let lru_before = (
+        h.manager.last_used_seq_for_test(&build_sid),
+        h.manager.last_used_seq_for_test(&rec_sid),
+        h.manager.last_used_seq_for_test(&alpha_sid),
+    );
+    let _ = root_ctrl.list_agents(None).await.unwrap();
+    let lru_after = (
+        h.manager.last_used_seq_for_test(&build_sid),
+        h.manager.last_used_seq_for_test(&rec_sid),
+        h.manager.last_used_seq_for_test(&alpha_sid),
+    );
+    assert_eq!(lru_before, lru_after);
+
+    // 4. kill_tree_task routes strictly to owner_session_id.
+    let tree_tasks = root_ctrl.list_tree_tasks().await.unwrap();
+    let build_task = tree_tasks
+        .iter()
+        .find(|t| t.owner_agent_path.as_deref() == Some("/root/build"))
+        .expect("build background task");
+    assert!(matches!(build_task.phase, TaskPhase::Starting | TaskPhase::Running));
+    assert_eq!(
         root_ctrl
-            .spawn_agent(
-                "other",
-                "other init".to_string(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("user-2"),
-                "c-anc-other",
-                &cancel,
-            )
+            .kill_tree_task(Some(&alpha_sid), &build_task.id)
             .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/other", AgentStatus::Completed).await;
-        let other_sid = h.manager.resolve_target(&h.root_id, "/root/other").unwrap();
-
-        assert!(
-            h.manager.last_used_seq_for_test(&parent_sid)
-                < h.manager.last_used_seq_for_test(&other_sid),
-            "parent must have older last_used_seq than other"
-        );
-
-        // Child reload of /root/parent/dormant at 3/3 capacity must exclude /root/parent and evict /root/other.
-        let wake = caller_ctrl
-            .send_agent_message(
-                "/root/parent/dormant",
-                "wake dormant".to_string(),
-                AgentMessageMode::Queue,
-                Some("caller-t1"),
-                "c-anc-reload",
-                &cancel,
-            )
+            .unwrap(),
+        KillOutcome::NotFound
+    );
+    assert_eq!(
+        root_ctrl
+            .kill_tree_task(Some(&build_sid), &build_task.id)
             .await
-            .unwrap();
-        assert!(wake.accepted);
-        dormant_reload_started.notified().await;
-        assert!(
-            h.manager.snapshot(&parent_sid).unwrap().resident,
-            "caller/target ancestor /root/parent must NOT be evicted during reload"
-        );
-        assert!(
-            !h.manager.snapshot(&other_sid).unwrap().resident,
-            "unrelated /root/other must be evicted instead of /root/parent"
-        );
-        assert!(h.manager.snapshot(&dormant_sid).unwrap().resident);
+            .unwrap(),
+        KillOutcome::Killed
+    );
 
-        // Now slots are 3/3 full with {/root/parent (Idle ancestor), /root/parent/caller (Running),
-        // /root/parent/dormant (Running)}: child spawn must exclude /root/parent and fail with CapacityExceeded.
-        assert!(matches!(
-            caller_ctrl
-                .spawn_agent(
-                    "leaf",
-                    "leaf work".to_string(),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("caller-t1"),
-                    "c-anc-spawn-cap",
-                    &cancel,
-                )
-                .await,
-            Err(SubagentError::CapacityExceeded)
-        ));
-        assert!(h.manager.snapshot(&parent_sid).unwrap().resident);
+    // 5. read_transcript rejects symlinks and schema_version > chat::JSONL_SCHEMA_VERSION.
+    let rec_path = h.manager.snapshot(&rec_sid).unwrap().session_path.unwrap();
+    std::fs::write(&rec_path, "{\"schema_version\":5}\n").unwrap();
+    assert!(root_ctrl.read_transcript("/root/build/recovery").is_err());
 
-        caller_release.notify_waiters();
-        dormant_reload_release.notify_waiters();
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
+    #[cfg(unix)]
+    {
+        let linked_transcript = h.manager.store_directory().join("sym-transcript.jsonl");
+        std::os::unix::fs::symlink(&rec_path, &linked_transcript).unwrap();
+        h.manager.set_session_path_for_test(
+            &rec_sid,
+            Some(linked_transcript.display().to_string()),
+        );
+        assert!(root_ctrl.read_transcript("/root/build/recovery").is_err());
+        h.manager
+            .set_session_path_for_test(&rec_sid, Some(rec_path));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn overlapping_noop_interrupt_wakes_waiter_without_error_or_taint() {
-        use tools::AgentControl;
+    // 6. stop_failed retention on evict_lru_victim failure!
+    let fail_started = Arc::new(Notify::new());
+    let fail_release = Arc::new(Notify::new());
+    h.manager.set_child_shutdown_test_hold(
+        &rec_sid,
+        Some(ShutdownTestHold {
+            started: Arc::clone(&fail_started),
+            release: Arc::clone(&fail_release),
+            fail_with: Some("simulated-evict-stop-failure".to_string()),
+        }),
+    );
+    let mut excl = HashSet::new();
+    excl.insert(build_sid.clone());
+    excl.insert(alpha_sid.clone());
+    let evict_task = {
+        let mgr = h.manager.clone();
+        let excl_clone = excl.clone();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move { mgr.evict_lru_victim(&excl_clone, &cancel_clone).await })
+    };
+    fail_started.notified().await;
+    fail_release.notify_waiters();
+    let evict_err = evict_task.await.unwrap();
+    assert!(matches!(evict_err, Err(SubagentError::Runtime(_))));
+    assert!(h.manager.snapshot(&rec_sid).unwrap().resident);
+    // Second evict attempt skips stop_failed node without blocking.
+    assert!(!h.manager.evict_lru_victim(&excl, &cancel).await.unwrap());
+    // Clear shutdown failure hold before final cleanup so teardown succeeds.
+    h.manager.set_child_shutdown_test_hold(&rec_sid, None);
 
-        use crate::subagents::root_control;
+    // 7. list_agents exceeding 16 KiB returns ResultTooLarge.
+    for i in 0..220 {
+        let sid = format!("fake-sid-{i:03}");
+        let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
+        let name = format!("long_segment_for_list_cap_check_{i:03}");
+        h.manager
+            .insert_fake_resident_for_list_test(sid, path, name, 9000 + i as u64);
+    }
+    assert!(matches!(
+        root_ctrl.list_agents(None).await,
+        Err(SubagentError::ResultTooLarge(_))
+    ));
+    for i in 0..220 {
+        let sid = format!("fake-sid-{i:03}");
+        let path = format!("/root/long_segment_for_list_cap_check_{i:03}");
+        h.manager.remove_fake_resident_for_list_test(&sid, &path);
+    }
 
-        let worker_started = Arc::new(Notify::new());
-        let worker_release = Arc::new(Notify::new());
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![vec![ScriptedResponse::Gated {
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminate_agent_with_queued_followup_clears_open_agents() {
+    use tools::AgentControl;
+
+    use crate::subagents::root_control;
+
+    let worker_started = Arc::new(Notify::new());
+    let worker_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
                     started: Arc::clone(&worker_started),
                     release: Arc::clone(&worker_release),
                     events: vec![SamplingEvent::Completed {
                         request_id: String::new(),
                         response: ConversationResponse::with_items(vec![
-                            ConversationItem::assistant("worker-finished-before-cancel", vec![]),
+                            ConversationItem::assistant("turn-1-never-finishes", vec![]),
                         ]),
                     }],
-                }]],
-            )],
-        )
-        .await;
-        let cancel = CancellationToken::new();
-        let root_ctrl = root_control(&h.manager);
+                },
+                completed_text_response("followup-must-not-run"),
+            ]],
+        )],
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let root_ctrl = root_control(&h.manager);
 
-        h.begin_root_checkpoint(1);
-        root_ctrl
+    h.begin_root_checkpoint(1);
+    root_ctrl
+        .spawn_agent(
+            "worker",
+            "initial long turn".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("user-1"),
+            "c-term-q-spawn",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    worker_started.notified().await;
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+
+    let queued = root_ctrl
+        .send_agent_message(
+            "/root/worker",
+            "queued followup while running".to_string(),
+            AgentMessageMode::Queue,
+            Some("user-1"),
+            "c-term-q-msg",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(queued.accepted);
+    assert!(h.manager.pending_inbox_len(&worker_sid) > 0);
+    assert!(root_ctrl.has_open_agents());
+
+    let report = root_ctrl.terminate_agent("/root/worker").await.unwrap();
+    assert!(report.is_clean(), "terminate errors: {report:?}");
+
+    let snap = h.manager.snapshot(&worker_sid).unwrap();
+    assert_eq!(snap.status, AgentStatus::Shutdown);
+    assert!(!snap.resident);
+    assert_eq!(h.manager.pending_inbox_len(&worker_sid), 0);
+    assert!(!root_ctrl.has_open_agents());
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_reload_and_spawn_exclude_caller_and_target_ancestors_from_eviction() {
+    use std::collections::HashSet;
+
+    use tools::AgentControl;
+
+    use crate::subagents::root_control;
+
+    let caller_started = Arc::new(Notify::new());
+    let caller_release = Arc::new(Notify::new());
+    let dormant_reload_started = Arc::new(Notify::new());
+    let dormant_reload_release = Arc::new(Notify::new());
+
+    let h = TreeHarness::new_with_actor_batches(
+        3,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                // 0: /root/parent
+                vec![completed_text_response("parent-ok")],
+                // 1: /root/parent/dormant
+                vec![completed_text_response("dormant-init-ok")],
+                // 2: /root/parent/caller (gated so caller remains Running)
+                vec![ScriptedResponse::Gated {
+                    started: Arc::clone(&caller_started),
+                    release: Arc::clone(&caller_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("caller-ok", vec![]),
+                        ]),
+                    }],
+                }],
+                // 3: /root/other
+                vec![completed_text_response("other-ok")],
+                // 4: reload /root/parent/dormant (gated so it stays Running)
+                vec![ScriptedResponse::Gated {
+                    started: Arc::clone(&dormant_reload_started),
+                    release: Arc::clone(&dormant_reload_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("dormant-reloaded-ok", vec![]),
+                        ]),
+                    }],
+                }],
+            ],
+        )],
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let root_ctrl = root_control(&h.manager);
+
+    h.begin_root_checkpoint(1);
+    root_ctrl
+        .spawn_agent(
+            "parent",
+            "parent init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("user-1"),
+            "c-anc-parent",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/parent", AgentStatus::Completed).await;
+    let parent_sid = h.manager.resolve_target(&h.root_id, "/root/parent").unwrap();
+    let parent_ctrl = h.manager.control_for_session(&parent_sid).unwrap();
+
+    parent_ctrl
+        .spawn_agent(
+            "dormant",
+            "dormant init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("p-1"),
+            "c-anc-dormant",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/parent/dormant",
+        AgentStatus::Completed,
+    )
+    .await;
+    let dormant_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/parent/dormant")
+        .unwrap();
+
+    // Evict /root/parent/dormant while keeping /root/parent resident.
+    let mut keep_parent = HashSet::new();
+    keep_parent.insert(parent_sid.clone());
+    assert!(h.manager.evict_lru_victim(&keep_parent, &cancel).await.unwrap());
+    assert!(!h.manager.snapshot(&dormant_sid).unwrap().resident);
+
+    // Spawn /root/parent/caller (Running) and then /root/other (Completed, newer LRU than /root/parent).
+    parent_ctrl
+        .spawn_agent(
+            "caller",
+            "caller run".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("p-2"),
+            "c-anc-caller",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    caller_started.notified().await;
+    let caller_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/parent/caller")
+        .unwrap();
+    let caller_ctrl = h.manager.control_for_session(&caller_sid).unwrap();
+
+    h.begin_root_checkpoint(2);
+    root_ctrl
+        .spawn_agent(
+            "other",
+            "other init".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("user-2"),
+            "c-anc-other",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/other", AgentStatus::Completed).await;
+    let other_sid = h.manager.resolve_target(&h.root_id, "/root/other").unwrap();
+
+    assert!(
+        h.manager.last_used_seq_for_test(&parent_sid)
+            < h.manager.last_used_seq_for_test(&other_sid),
+        "parent must have older last_used_seq than other"
+    );
+
+    // Child reload of /root/parent/dormant at 3/3 capacity must exclude /root/parent and evict /root/other.
+    let wake = caller_ctrl
+        .send_agent_message(
+            "/root/parent/dormant",
+            "wake dormant".to_string(),
+            AgentMessageMode::Queue,
+            Some("caller-t1"),
+            "c-anc-reload",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(wake.accepted);
+    dormant_reload_started.notified().await;
+    assert!(
+        h.manager.snapshot(&parent_sid).unwrap().resident,
+        "caller/target ancestor /root/parent must NOT be evicted during reload"
+    );
+    assert!(
+        !h.manager.snapshot(&other_sid).unwrap().resident,
+        "unrelated /root/other must be evicted instead of /root/parent"
+    );
+    assert!(h.manager.snapshot(&dormant_sid).unwrap().resident);
+
+    // Now slots are 3/3 full with {/root/parent (Idle ancestor), /root/parent/caller (Running),
+    // /root/parent/dormant (Running)}: child spawn must exclude /root/parent and fail with CapacityExceeded.
+    assert!(matches!(
+        caller_ctrl
             .spawn_agent(
-                "worker",
-                "run worker".to_string(),
+                "leaf",
+                "leaf work".to_string(),
                 None,
                 ForkTurns::None,
                 None,
                 None,
-                Some("user-1"),
-                "c-ov-spawn",
+                Some("caller-t1"),
+                "c-anc-spawn-cap",
                 &cancel,
             )
-            .await
-            .unwrap();
-        worker_started.notified().await;
+            .await,
+        Err(SubagentError::CapacityExceeded)
+    ));
+    assert!(h.manager.snapshot(&parent_sid).unwrap().resident);
 
-        let int_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_interrupt_test_gate(Some(int_gate.clone()));
-        h.begin_root_checkpoint(2);
+    caller_release.notify_waiters();
+    dormant_reload_release.notify_waiters();
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
 
-        let ctrl1 = root_ctrl.clone();
-        let c_ov1 = cancel.clone();
-        let int1_task = tokio::spawn(async move {
-            ctrl1
-                .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int", &c_ov1)
-                .await
-        });
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_noop_interrupt_wakes_waiter_without_error_or_taint() {
+    use tools::AgentControl;
 
-        int_gate.entered.notified().await;
-        h.manager.set_interrupt_test_gate(None);
+    use crate::subagents::root_control;
 
-        let ctrl2 = root_ctrl.clone();
-        let c_ov2 = cancel.clone();
-        let int2_task = tokio::spawn(async move {
-            ctrl2
-                .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int", &c_ov2)
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(
-            !int2_task.is_finished(),
-            "concurrent overlapping interrupt must wait on OpWaiter"
-        );
-
-        // Complete the worker normally before the owner resumes to verify `!still_running`.
-        worker_release.notify_waiters();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
-
-        int_gate.release.notify_waiters();
-        let res1 = int1_task.await.unwrap().unwrap();
-        let res2 = int2_task.await.unwrap().unwrap();
-        assert_eq!(res1.previous_status, AgentStatus::Completed);
-        assert_eq!(res2.previous_status, AgentStatus::Completed);
-
-        assert!(
-            h.root_handle
-                .open_checkpoint_taints()
-                .unwrap_or_default()
-                .is_empty(),
-            "no-op overlapping interrupt must record zero caller taint"
-        );
-
-        // Transient ops_table entry was removed cleanly (retrying call_id succeeds without mismatch).
-        let res3 = root_ctrl
-            .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int", &cancel)
-            .await
-            .unwrap();
-        assert_eq!(res3.previous_status, AgentStatus::Completed);
-
-        h.manager.on_host_shutdown_flush().await.unwrap();
-        h.root_handle.shutdown().await.unwrap();
-    }
-
-    fn v2_tool_call(id: &str, name: &str, args: serde_json::Value) -> protocol::ToolCall {
-        protocol::ToolCall {
-            id: id.to_string(),
-            name: name.to_string(),
-            arguments: args.to_string(),
-        }
-    }
-
-    fn v2_calls_response(calls: Vec<protocol::ToolCall>) -> ScriptedResponse {
-        ScriptedResponse::Events(vec![SamplingEvent::Completed {
-            request_id: String::new(),
-            response: ConversationResponse::with_items(vec![ConversationItem::assistant(
-                "",
-                calls,
-            )]),
-        }])
-    }
-
-    async fn prompt_outcome(
-        handle: &SessionHandle,
-        prompt_id: &str,
-        text: &str,
-    ) -> crate::TurnOutcome {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        handle.send(SessionCommand::Prompt {
-            prompt_id: prompt_id.to_string(),
-            text: text.to_string(),
-            route: crate::session::FollowUpRoute::Queue,
-            respond_to: tx,
-            image_spans: Vec::new(),
-        });
-        tokio::time::timeout(Duration::from_secs(10), rx)
-            .await
-            .expect("prompt completion timeout")
-            .expect("prompt channel closed")
-    }
-
-    async fn rewind_outcome(handle: &SessionHandle, target: Option<u64>) -> crate::RewindReport {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        handle.send(SessionCommand::Rewind {
-            target,
-            respond_to: tx,
-        });
-        tokio::time::timeout(Duration::from_secs(5), rx)
-            .await
-            .expect("rewind completion timeout")
-            .expect("rewind channel closed")
-    }
-
-    struct HostV2TreeFixture {
-        _dir: tempfile::TempDir,
-        root_path: std::path::PathBuf,
-        root_chat: ChatStateHandle,
-        root_probe: ScriptedProbe,
-        root_handle: Arc<SessionHandle>,
-        child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>>,
-        child_refs: Arc<Mutex<HashMap<String, SessionRef>>>,
-        child_refs_by_path: Arc<Mutex<HashMap<String, SessionRef>>>,
-        manager: AgentTreeManager,
-    }
-
-    impl HostV2TreeFixture {
-        async fn new(
-            root_scripts: Vec<ScriptedResponse>,
-            child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
-            wiring_fn: impl FnOnce(SessionWiring, std::path::PathBuf) -> SessionWiring,
-        ) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let root_dir = dir.path().to_path_buf();
-            let root_path = root_dir.join("root-host.jsonl");
-            let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
-                .await
-                .unwrap();
-            let (root_sampler, root_probe) = scripted_handle(root_scripts);
-
-            let script_queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
-                Arc::new(Mutex::new(
-                    child_batches
-                        .into_iter()
-                        .map(|(k, v)| (k.to_string(), VecDeque::from(v)))
-                        .collect(),
-                ));
-            let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let child_refs_by_path: Arc<Mutex<HashMap<String, SessionRef>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-
-            let resolver = ScriptedTestResolver::ok();
-            let boot = SubagentBootV2::load(root_path.clone(), resolver.as_ref())
-                .await
-                .unwrap();
-
-            let queues_for_factory = Arc::clone(&script_queues);
-            let probes_for_factory = Arc::clone(&child_probes);
-            let refs_for_observer = Arc::clone(&child_refs);
-            let route = test_route("test-model");
-            let base_wiring = SessionWiring::new(ProviderScope::new(
-                ApiBackend::ChatCompletions,
-                "test",
-                "test-model",
-            ))
-            .with_active_route(route.clone())
-            .with_route_catalog(vec![route], ThinkingLevel::Medium)
-            .with_file_op_lock(FileOpLock::new())
-            .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
-            .with_prepared_subagent_boot(boot)
-            .with_max_resident_subagents(8)
-            .with_wait_bounds(WaitBounds::default())
-            .with_role_catalog(RoleCatalog::builtin())
-            .with_child_sampler_factory(move |cfg| {
-                let mut map = queues_for_factory.lock().unwrap();
-                let next_batch = map
-                    .get_mut(&cfg.role.name)
-                    .and_then(VecDeque::pop_front)
-                    .or_else(|| map.get_mut("default").and_then(VecDeque::pop_front))
-                    .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
-                let (sampler, probe) = scripted_handle(next_batch);
-                probes_for_factory
-                    .lock()
-                    .unwrap()
-                    .entry(cfg.role.name.clone())
-                    .or_default()
-                    .push(probe);
-                sampler
-            })
-            .with_child_observer(move |child| {
-                refs_for_observer
-                    .lock()
-                    .unwrap()
-                    .insert(child.session_id(), child.session_ref());
-            });
-            let wiring = wiring_fn(base_wiring, root_dir.clone());
-            let root_handle = Arc::new(AgentHost::new_session_with_handles(
-                root_dir,
-                AgentDefinition::builtin(),
-                root_sampler,
-                root_chat.clone(),
-                Arc::new(AtomicPermission::allow_all()),
-                wiring,
-            ));
-
-            let manager = root_handle
-                .cleanup_coordinator()
-                .manager()
-                .expect("AgentHost must attach AgentTreeManager to TreeCleanupCoordinator");
-
-            Self {
-                _dir: dir,
-                root_path,
-                root_chat,
-                root_probe,
-                root_handle,
-                child_probes,
-                child_refs,
-                child_refs_by_path,
-                manager,
-            }
-        }
-
-        async fn sync_child_paths(&self) {
-            let snaps = self.root_handle.agent_snapshots().await.unwrap();
-            let refs = self.child_refs.lock().unwrap().clone();
-            let mut by_path = self.child_refs_by_path.lock().unwrap();
-            for snap in snaps {
-                if let Some(r) = refs.get(&snap.session_id) {
-                    by_path.insert(snap.canonical_path, r.clone());
-                }
-            }
-        }
-
-        fn child_ref(&self, canonical_path: &str) -> SessionRef {
-            self.child_refs_by_path
-                .lock()
-                .unwrap()
-                .get(canonical_path)
-                .cloned()
-                .unwrap_or_else(|| panic!("missing handle for {canonical_path}"))
-        }
-    }
-
-    async fn build_three_level_tree_fixture(
-        root_scripts: Vec<ScriptedResponse>,
-        a_scripts: Vec<ScriptedResponse>,
-        b_scripts: Vec<ScriptedResponse>,
-        leaf1_scripts: Vec<ScriptedResponse>,
-        leaf2_scripts: Vec<ScriptedResponse>,
-    ) -> HostV2TreeFixture {
-        let mut full_root_scripts = vec![
-            v2_calls_response(vec![v2_tool_call(
-                "call-a",
-                "spawn_agent",
-                serde_json::json!({
-                    "task_name": "a",
-                    "message": "spawn /root/a/leaf1",
-                    "agent_type": "worker"
-                }),
-            )]),
-            completed_text_response("tree-a-spawned"),
-            v2_calls_response(vec![v2_tool_call(
-                "call-b",
-                "spawn_agent",
-                serde_json::json!({
-                    "task_name": "b",
-                    "message": "spawn /root/b/leaf2",
-                    "agent_type": "worker"
-                }),
-            )]),
-            completed_text_response("tree-b-spawned"),
-        ];
-        full_root_scripts.extend(root_scripts);
-
-        let f = HostV2TreeFixture::new(
-            full_root_scripts,
-            vec![
-                ("worker", vec![a_scripts, b_scripts]),
-                ("default", vec![leaf1_scripts, leaf2_scripts]),
-            ],
-            |w, _| w,
-        )
-        .await;
-        let out_a = prompt_outcome(&f.root_handle, "boot-a", "spawn a").await;
-        assert!(matches!(out_a, crate::TurnOutcome::Completed { .. }), "{out_a:?}");
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/a",
-            AgentStatus::Completed,
-        )
-        .await;
-        let out_b = prompt_outcome(&f.root_handle, "boot-b", "spawn b").await;
-        assert!(matches!(out_b, crate::TurnOutcome::Completed { .. }), "{out_b:?}");
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/b",
-            AgentStatus::Completed,
-        )
-        .await;
-        f.sync_child_paths().await;
-        f
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_reports_partial_failure_for_retry(
-    ) {
-        use crate::session::ShutdownTestHold;
-
-        let leaf1_started = Arc::new(Notify::new());
-        let leaf1_release = Arc::new(Notify::new());
-
-        // Scenario 1: 3-level tree with running grandchild (/root/a/leaf1), in-flight spawn,
-        // parallel sibling verification, post-order verification, root cleanup last, and independent root failure -> retry -> partial unlink failure -> retry.
-        let f1 = build_three_level_tree_fixture(
-            vec![],
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-leaf1",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "leaf1",
-                        "message": "stay running",
-                        "agent_type": "default"
-                    }),
-                )]),
-                completed_text_response("a-done"),
-            ],
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-leaf2",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "leaf2",
-                        "message": "leaf2 finish",
-                        "agent_type": "default"
-                    }),
-                )]),
-                completed_text_response("b-done"),
-            ],
-            vec![ScriptedResponse::Gated {
-                started: Arc::clone(&leaf1_started),
-                release: Arc::clone(&leaf1_release),
+    let worker_started = Arc::new(Notify::new());
+    let worker_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![ScriptedResponse::Gated {
+                started: Arc::clone(&worker_started),
+                release: Arc::clone(&worker_release),
                 events: vec![SamplingEvent::Completed {
                     request_id: String::new(),
-                    response: ConversationResponse::with_items(vec![ConversationItem::assistant(
-                        "leaf1-done",
-                        vec![],
-                    )]),
+                    response: ConversationResponse::with_items(vec![
+                        ConversationItem::assistant("worker-finished-before-cancel", vec![]),
+                    ]),
                 }],
-            }],
-            vec![completed_text_response("leaf2-done")],
+            }]],
+        )],
+    )
+    .await;
+    let cancel = CancellationToken::new();
+    let root_ctrl = root_control(&h.manager);
+
+    h.begin_root_checkpoint(1);
+    root_ctrl
+        .spawn_agent(
+            "worker",
+            "run worker".to_string(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("user-1"),
+            "c-ov-spawn",
+            &cancel,
         )
-        .await;
+        .await
+        .unwrap();
+    worker_started.notified().await;
 
-        leaf1_started.notified().await;
-        wait_for_status(
-            &f1.manager,
-            &f1.root_handle.session_id(),
-            "/root/b/leaf2",
-            AgentStatus::Completed,
-        )
-        .await;
-        f1.sync_child_paths().await;
+    let int_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_interrupt_test_gate(Some(int_gate.clone()));
+    h.begin_root_checkpoint(2);
 
-        let leaf1_ref = f1.child_ref("/root/a/leaf1");
-        let a_ref = f1.child_ref("/root/a");
-        let leaf2_ref = f1.child_ref("/root/b/leaf2");
+    let ctrl1 = root_ctrl.clone();
+    let c_ov1 = cancel.clone();
+    let int1_task = tokio::spawn(async move {
+        ctrl1
+            .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int", &c_ov1)
+            .await
+    });
 
-        // Start an in-flight spawn /root/c paused in BeforeTaint so delete() must freeze admissions & cancel/settle it.
-        f1.root_handle.rewind_state().unwrap().begin_prompt(2);
-        let inflight_gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
-        f1.manager.set_test_gate(Some(inflight_gate.clone()));
-        let ctrl_c = f1.root_handle.agent_control().unwrap();
-        let cancel_c = CancellationToken::new();
-        let inflight_task = tokio::spawn(async move {
-            ctrl_c
-                .spawn_agent(
-                    "c",
-                    "blocked".to_string(),
-                    Some("default"),
-                    ForkTurns::None,
-                    None,
-                    None,
-                    None,
-                    "s-c",
-                    &cancel_c,
-                )
-                .await
+    int_gate.entered.notified().await;
+    h.manager.set_interrupt_test_gate(None);
+
+    let ctrl2 = root_ctrl.clone();
+    let c_ov2 = cancel.clone();
+    let int2_task = tokio::spawn(async move {
+        ctrl2
+            .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int", &c_ov2)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !int2_task.is_finished(),
+        "concurrent overlapping interrupt must wait on OpWaiter"
+    );
+
+    // Complete the worker normally before the owner resumes to verify `!still_running`.
+    worker_release.notify_waiters();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+
+    int_gate.release.notify_waiters();
+    let res1 = int1_task.await.unwrap().unwrap();
+    let res2 = int2_task.await.unwrap().unwrap();
+    assert_eq!(res1.previous_status, AgentStatus::Completed);
+    assert_eq!(res2.previous_status, AgentStatus::Completed);
+
+    assert!(
+        h.root_handle
+            .open_checkpoint_taints()
+            .unwrap_or_default()
+            .is_empty(),
+        "no-op overlapping interrupt must record zero caller taint"
+    );
+
+    // Transient ops_table entry was removed cleanly (retrying call_id succeeds without mismatch).
+    let res3 = root_ctrl
+        .interrupt_agent("/root/worker", Some("user-2"), "c-ov-int", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(res3.previous_status, AgentStatus::Completed);
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    h.root_handle.shutdown().await.unwrap();
+}
+
+fn make_tool_call(id: &str, name: &str, args: serde_json::Value) -> protocol::ToolCall {
+    protocol::ToolCall {
+        id: id.to_string(),
+        name: name.to_string(),
+        arguments: args.to_string(),
+    }
+}
+
+fn calls_response(calls: Vec<protocol::ToolCall>) -> ScriptedResponse {
+    ScriptedResponse::Events(vec![SamplingEvent::Completed {
+        request_id: String::new(),
+        response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+            "",
+            calls,
+        )]),
+    }])
+}
+
+async fn prompt_outcome(
+    handle: &SessionHandle,
+    prompt_id: &str,
+    text: &str,
+) -> crate::TurnOutcome {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: prompt_id.to_string(),
+        text: text.to_string(),
+        route: crate::session::FollowUpRoute::Queue,
+        respond_to: tx,
+        image_spans: Vec::new(),
+    });
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("prompt completion timeout")
+        .expect("prompt channel closed")
+}
+
+async fn rewind_outcome(handle: &SessionHandle, target: Option<u64>) -> crate::RewindReport {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    handle.send(SessionCommand::Rewind {
+        target,
+        respond_to: tx,
+    });
+    tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("rewind completion timeout")
+        .expect("rewind channel closed")
+}
+
+struct HostTreeFixture {
+    _dir: tempfile::TempDir,
+    root_path: std::path::PathBuf,
+    root_chat: ChatStateHandle,
+    root_probe: ScriptedProbe,
+    root_handle: Arc<SessionHandle>,
+    child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>>,
+    child_refs: Arc<Mutex<HashMap<String, SessionRef>>>,
+    child_refs_by_path: Arc<Mutex<HashMap<String, SessionRef>>>,
+    manager: AgentTreeManager,
+}
+
+impl HostTreeFixture {
+    async fn new(
+        root_scripts: Vec<ScriptedResponse>,
+        child_batches: Vec<(&str, Vec<Vec<ScriptedResponse>>)>,
+        wiring_fn: impl FnOnce(SessionWiring, std::path::PathBuf) -> SessionWiring,
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().to_path_buf();
+        let root_path = root_dir.join("root-host.jsonl");
+        let root_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (root_sampler, root_probe) = scripted_handle(root_scripts);
+
+        let script_queues: Arc<Mutex<HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
+            Arc::new(Mutex::new(
+                child_batches
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), VecDeque::from(v)))
+                    .collect(),
+            ));
+        let child_probes: Arc<Mutex<HashMap<String, Vec<ScriptedProbe>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let child_refs_by_path: Arc<Mutex<HashMap<String, SessionRef>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let resolver = ScriptedTestResolver::ok();
+        let boot = SubagentBoot::load(root_path.clone(), resolver.as_ref())
+            .await
+            .unwrap();
+
+        let queues_for_factory = Arc::clone(&script_queues);
+        let probes_for_factory = Arc::clone(&child_probes);
+        let refs_for_observer = Arc::clone(&child_refs);
+        let route = test_route("test-model");
+        let base_wiring = SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        ))
+        .with_active_route(route.clone())
+        .with_route_catalog(vec![route], ThinkingLevel::Medium)
+        .with_file_op_lock(FileOpLock::new())
+        .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+        .with_prepared_subagent_boot(boot)
+        .with_max_resident_subagents(8)
+        .with_wait_bounds(WaitBounds::default())
+        .with_role_catalog(RoleCatalog::builtin())
+        .with_child_sampler_factory(move |cfg| {
+            let mut map = queues_for_factory.lock().unwrap();
+            let next_batch = map
+                .get_mut(&cfg.role.name)
+                .and_then(VecDeque::pop_front)
+                .or_else(|| map.get_mut("default").and_then(VecDeque::pop_front))
+                .unwrap_or_else(|| vec![completed_text_response("child-ok")]);
+            let (sampler, probe) = scripted_handle(next_batch);
+            probes_for_factory
+                .lock()
+                .unwrap()
+                .entry(cfg.role.name.clone())
+                .or_default()
+                .push(probe);
+            sampler
+        })
+        .with_child_observer(move |child| {
+            refs_for_observer
+                .lock()
+                .unwrap()
+                .insert(child.session_id(), child.session_ref());
         });
-        inflight_gate.entered.notified().await;
-        f1.manager.set_test_gate(None);
+        let wiring = wiring_fn(base_wiring, root_dir.clone());
+        let root_handle = Arc::new(AgentHost::new_session_with_handles(
+            root_dir,
+            AgentDefinition::builtin(),
+            root_sampler,
+            root_chat.clone(),
+            Arc::new(AtomicPermission::allow_all()),
+            wiring,
+        ));
 
-        // Hold leaf1 & leaf2 shutdowns simultaneously -> sibling subtrees must run in parallel!
-        // Hold a & root to assert strict post-order: descendant before ancestor, root last.
-        let l1_started = Arc::new(Notify::new());
-        let l1_rel = Arc::new(Notify::new());
-        let l2_started = Arc::new(Notify::new());
-        let l2_rel = Arc::new(Notify::new());
-        f1.manager.set_child_shutdown_test_hold(
-            leaf1_ref.session_id(),
-            Some(ShutdownTestHold {
-                started: Arc::clone(&l1_started),
-                release: Arc::clone(&l1_rel),
-                fail_with: None,
-            }),
-        );
-        f1.manager.set_child_shutdown_test_hold(
-            leaf2_ref.session_id(),
-            Some(ShutdownTestHold {
-                started: Arc::clone(&l2_started),
-                release: Arc::clone(&l2_rel),
-                fail_with: None,
-            }),
-        );
+        let manager = root_handle
+            .cleanup_coordinator()
+            .manager()
+            .expect("AgentHost must attach AgentTreeManager to TreeCleanupCoordinator");
 
-        let a_started = Arc::new(Notify::new());
-        let a_rel = Arc::new(Notify::new());
-        f1.manager.set_child_shutdown_test_hold(
-            a_ref.session_id(),
-            Some(ShutdownTestHold {
-                started: Arc::clone(&a_started),
-                release: Arc::clone(&a_rel),
-                fail_with: None,
-            }),
-        );
+        Self {
+            _dir: dir,
+            root_path,
+            root_chat,
+            root_probe,
+            root_handle,
+            child_probes,
+            child_refs,
+            child_refs_by_path,
+            manager,
+        }
+    }
 
-        let root_started = Arc::new(Notify::new());
-        let root_rel = Arc::new(Notify::new());
-        f1.root_handle
-            .set_shutdown_test_hold(Some(ShutdownTestHold {
-                started: Arc::clone(&root_started),
-                release: Arc::clone(&root_rel),
-                fail_with: Some("injected root cleanup failure".to_string()),
-            }));
+    async fn sync_child_paths(&self) {
+        let snaps = self.root_handle.agent_snapshots().await.unwrap();
+        let refs = self.child_refs.lock().unwrap().clone();
+        let mut by_path = self.child_refs_by_path.lock().unwrap();
+        for snap in snaps {
+            if let Some(r) = refs.get(&snap.session_id) {
+                by_path.insert(snap.canonical_path, r.clone());
+            }
+        }
+    }
 
-        // Trigger delete() directly without calling any separate tree-shutdown helper first.
-        let del_handle = Arc::clone(&f1.root_handle);
-        let delete_task = tokio::spawn(async move { del_handle.delete().await });
-
-        // Both siblings enter shutdown concurrently (before either is released), proving JoinSet parallelism.
-        tokio::time::timeout(Duration::from_secs(3), l1_started.notified())
-            .await
-            .expect("leaf1 shutdown started");
-        tokio::time::timeout(Duration::from_secs(3), l2_started.notified())
-            .await
-            .expect("leaf2 shutdown started in parallel sibling subtree");
-
-        // Admissions are frozen immediately; late spawn fails cleanly and in-flight spawn unblocks!
-        let frozen_spawn = f1
-            .root_handle
-            .agent_control()
+    fn child_ref(&self, canonical_path: &str) -> SessionRef {
+        self.child_refs_by_path
+            .lock()
             .unwrap()
+            .get(canonical_path)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing handle for {canonical_path}"))
+    }
+}
+
+async fn build_three_level_tree_fixture(
+    root_scripts: Vec<ScriptedResponse>,
+    a_scripts: Vec<ScriptedResponse>,
+    b_scripts: Vec<ScriptedResponse>,
+    leaf1_scripts: Vec<ScriptedResponse>,
+    leaf2_scripts: Vec<ScriptedResponse>,
+) -> HostTreeFixture {
+    let mut full_root_scripts = vec![
+        calls_response(vec![make_tool_call(
+            "call-a",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "a",
+                "message": "spawn /root/a/leaf1",
+                "agent_type": "worker"
+            }),
+        )]),
+        completed_text_response("tree-a-spawned"),
+        calls_response(vec![make_tool_call(
+            "call-b",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "b",
+                "message": "spawn /root/b/leaf2",
+                "agent_type": "worker"
+            }),
+        )]),
+        completed_text_response("tree-b-spawned"),
+    ];
+    full_root_scripts.extend(root_scripts);
+
+    let f = HostTreeFixture::new(
+        full_root_scripts,
+        vec![
+            ("worker", vec![a_scripts, b_scripts]),
+            ("default", vec![leaf1_scripts, leaf2_scripts]),
+        ],
+        |w, _| w,
+    )
+    .await;
+    let out_a = prompt_outcome(&f.root_handle, "boot-a", "spawn a").await;
+    assert!(matches!(out_a, crate::TurnOutcome::Completed { .. }), "{out_a:?}");
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/a",
+        AgentStatus::Completed,
+    )
+    .await;
+    let out_b = prompt_outcome(&f.root_handle, "boot-b", "spawn b").await;
+    assert!(matches!(out_b, crate::TurnOutcome::Completed { .. }), "{out_b:?}");
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/b",
+        AgentStatus::Completed,
+    )
+    .await;
+    f.sync_child_paths().await;
+    f
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_order_tree_shutdown_stops_grandchildren_before_children_and_reports_partial_failure_for_retry(
+) {
+    use crate::session::ShutdownTestHold;
+
+    let leaf1_started = Arc::new(Notify::new());
+    let leaf1_release = Arc::new(Notify::new());
+
+    // Scenario 1: 3-level tree with running grandchild (/root/a/leaf1), in-flight spawn,
+    // parallel sibling verification, post-order verification, root cleanup last, and independent root failure -> retry -> partial unlink failure -> retry.
+    let f1 = build_three_level_tree_fixture(
+        vec![],
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-leaf1",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "leaf1",
+                    "message": "stay running",
+                    "agent_type": "default"
+                }),
+            )]),
+            completed_text_response("a-done"),
+        ],
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-leaf2",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "leaf2",
+                    "message": "leaf2 finish",
+                    "agent_type": "default"
+                }),
+            )]),
+            completed_text_response("b-done"),
+        ],
+        vec![ScriptedResponse::Gated {
+            started: Arc::clone(&leaf1_started),
+            release: Arc::clone(&leaf1_release),
+            events: vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::with_items(vec![ConversationItem::assistant(
+                    "leaf1-done",
+                    vec![],
+                )]),
+            }],
+        }],
+        vec![completed_text_response("leaf2-done")],
+    )
+    .await;
+
+    leaf1_started.notified().await;
+    wait_for_status(
+        &f1.manager,
+        &f1.root_handle.session_id(),
+        "/root/b/leaf2",
+        AgentStatus::Completed,
+    )
+    .await;
+    f1.sync_child_paths().await;
+
+    let leaf1_ref = f1.child_ref("/root/a/leaf1");
+    let a_ref = f1.child_ref("/root/a");
+    let leaf2_ref = f1.child_ref("/root/b/leaf2");
+
+    // Start an in-flight spawn /root/c paused in BeforeTaint so delete() must freeze admissions & cancel/settle it.
+    f1.root_handle.rewind_state().unwrap().begin_prompt(2);
+    let inflight_gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
+    f1.manager.set_test_gate(Some(inflight_gate.clone()));
+    let ctrl_c = f1.root_handle.agent_control().unwrap();
+    let cancel_c = CancellationToken::new();
+    let inflight_task = tokio::spawn(async move {
+        ctrl_c
             .spawn_agent(
-                "late",
-                "late".to_string(),
+                "c",
+                "blocked".to_string(),
                 Some("default"),
                 ForkTurns::None,
                 None,
                 None,
                 None,
-                "s-late",
-                &CancellationToken::new(),
+                "s-c",
+                &cancel_c,
             )
-            .await;
-        assert!(frozen_spawn.is_err(), "admissions must freeze first: {frozen_spawn:?}");
-
-        inflight_gate.release.notify_waiters();
-        let inflight_res = tokio::time::timeout(Duration::from_secs(2), inflight_task)
             .await
-            .expect("in-flight spawn must unblock on delete")
-            .unwrap();
-        assert!(inflight_res.is_err(), "in-flight unaccepted spawn must cancel: {inflight_res:?}");
+    });
+    inflight_gate.entered.notified().await;
+    f1.manager.set_test_gate(None);
 
-        // While leaf1 is still held, /root/a and /root must NOT start stopping!
-        tokio::select! {
-            _ = a_started.notified() => panic!("/root/a stopped before /root/a/leaf1 finished"),
-            _ = root_started.notified() => panic!("/root stopped before descendants settled"),
-            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
-        }
-
-        // Release leaf2 and leaf1 -> then /root/a starts stopping ONLY AFTER leaf1 finishes!
-        l2_rel.notify_one();
-        l1_rel.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), a_started.notified())
-            .await
-            .expect("/root/a must start shutdown only after /root/a/leaf1 stops");
-
-        // While /root/a is held, /root must NOT enter shutdown!
-        tokio::select! {
-            _ = root_started.notified() => panic!("/root entered shutdown before /root/a finished"),
-            _ = tokio::time::sleep(Duration::from_millis(40)) => {}
-        }
-        a_rel.notify_one();
-
-        // /root enters shutdown ONLY AFTER all descendants settle!
-        tokio::time::timeout(Duration::from_secs(3), root_started.notified())
-            .await
-            .expect("/root must enter shutdown after descendants");
-
-        // Hold root beyond a caller receipt timeout on shutdown_tree_with_report to test joining in-progress cleanup!
-        f1.root_handle
-            .set_receipt_timeout_for_test(Duration::from_millis(30));
-        let concurrent_report_err = f1.root_handle.shutdown_tree_with_report().await;
-        assert!(
-            concurrent_report_err.is_err(),
-            "short receipt deadline must time out while root cleanup is held: {concurrent_report_err:?}"
-        );
-        f1.root_handle
-            .set_receipt_timeout_for_test(Duration::from_secs(5));
-
-        // Retry joins the single in-progress cleanup (must NOT re-trigger leaf/child stops!).
-        let join_handle = Arc::clone(&f1.root_handle);
-        let retry_join_task =
-            tokio::spawn(async move { join_handle.shutdown_tree_with_report().await });
-
-        // Release root failure -> both delete_task and retry_join_task report /root unconfirmed, zero artifacts deleted!
-        root_rel.notify_one();
-        let del_err = tokio::time::timeout(Duration::from_secs(3), delete_task)
-            .await
-            .expect("delete task finish")
-            .unwrap()
-            .expect_err("root failure must reject delete");
-        assert!(
-            del_err.contains("/root") || del_err.contains("injected root cleanup failure"),
-            "unexpected root delete error: {del_err}"
-        );
-        let joined_report = tokio::time::timeout(Duration::from_secs(3), retry_join_task)
-            .await
-            .expect("retry join finish")
-            .unwrap()
-            .expect("shutdown_tree_with_report returns report");
-        assert_eq!(joined_report.unconfirmed_agent_paths, vec!["/root".to_string()]);
-        assert!(f1.root_path.exists(), "root JSONL must NOT be deleted after root failure");
-        assert!(
-            f1.manager.store_directory().exists(),
-            "child directory must NOT be deleted after root failure"
-        );
-
-        // Clear root fault, inject partial unlink failure on a child artifact first, then retry delete():
-        // Only /root cleanup runs (descendants already confirmed and not re-stopped); child unlink failure stops BEFORE root JSONL!
-        let hold2_started = Arc::new(Notify::new());
-        let hold2_rel = Arc::new(Notify::new());
-        hold2_rel.notify_one();
-        f1.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
-            started: hold2_started,
-            release: hold2_rel,
+    // Hold leaf1 & leaf2 shutdowns simultaneously -> sibling subtrees must run in parallel!
+    // Hold a & root to assert strict post-order: descendant before ancestor, root last.
+    let l1_started = Arc::new(Notify::new());
+    let l1_rel = Arc::new(Notify::new());
+    let l2_started = Arc::new(Notify::new());
+    let l2_rel = Arc::new(Notify::new());
+    f1.manager.set_child_shutdown_test_hold(
+        leaf1_ref.session_id(),
+        Some(ShutdownTestHold {
+            started: Arc::clone(&l1_started),
+            release: Arc::clone(&l1_rel),
             fail_with: None,
+        }),
+    );
+    f1.manager.set_child_shutdown_test_hold(
+        leaf2_ref.session_id(),
+        Some(ShutdownTestHold {
+            started: Arc::clone(&l2_started),
+            release: Arc::clone(&l2_rel),
+            fail_with: None,
+        }),
+    );
+
+    let a_started = Arc::new(Notify::new());
+    let a_rel = Arc::new(Notify::new());
+    f1.manager.set_child_shutdown_test_hold(
+        a_ref.session_id(),
+        Some(ShutdownTestHold {
+            started: Arc::clone(&a_started),
+            release: Arc::clone(&a_rel),
+            fail_with: None,
+        }),
+    );
+
+    let root_started = Arc::new(Notify::new());
+    let root_rel = Arc::new(Notify::new());
+    f1.root_handle
+        .set_shutdown_test_hold(Some(ShutdownTestHold {
+            started: Arc::clone(&root_started),
+            release: Arc::clone(&root_rel),
+            fail_with: Some("injected root cleanup failure".to_string()),
         }));
-        let failed_child_artifact = f1
-            .manager
-            .store_directory()
-            .join(format!("{}.jsonl", leaf1_ref.session_id()));
-        chat::persist_fault::fail_remove_for(failed_child_artifact.clone());
-        let retry_partial = f1.root_handle.delete().await;
-        assert!(
-            retry_partial.is_err(),
-            "injected child artifact unlink failure must fail delete: {retry_partial:?}"
-        );
-        assert!(
-            failed_child_artifact.exists(),
-            "failed child artifact must remain on disk until retry"
-        );
-        assert!(
-            f1.root_path.exists(),
-            "root JSONL must remain on disk until child artifacts finish unlinking"
-        );
-        // Retry same delete() after partial unlink failure (even though ChatActor exited) -> removes child artifacts first and root JSONL last!
-        f1.root_handle.delete().await.expect("final retry delete must succeed");
-        assert!(
-            !f1.manager.store_directory().exists() && !f1.root_path.exists(),
-            "all child artifacts and root JSONL must be deleted after final retry"
-        );
 
-        // Scenario 2: Independent leaf failure -> all siblings attempted, ancestor & leaf reported, clear & retry -> only failed paths retried.
-        let f2 = build_three_level_tree_fixture(
-            vec![],
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-leaf1",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "leaf1",
-                        "message": "finish",
-                        "agent_type": "default"
-                    }),
-                )]),
-                completed_text_response("a-done"),
-            ],
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-leaf2",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "leaf2",
-                        "message": "finish",
-                        "agent_type": "default"
-                    }),
-                )]),
-                completed_text_response("b-done"),
-            ],
-            vec![completed_text_response("leaf1-ok")],
-            vec![completed_text_response("leaf2-ok")],
+    // Trigger delete() directly without calling any separate tree-shutdown helper first.
+    let del_handle = Arc::clone(&f1.root_handle);
+    let delete_task = tokio::spawn(async move { del_handle.delete().await });
+
+    // Both siblings enter shutdown concurrently (before either is released), proving JoinSet parallelism.
+    tokio::time::timeout(Duration::from_secs(3), l1_started.notified())
+        .await
+        .expect("leaf1 shutdown started");
+    tokio::time::timeout(Duration::from_secs(3), l2_started.notified())
+        .await
+        .expect("leaf2 shutdown started in parallel sibling subtree");
+
+    // Admissions are frozen immediately; late spawn fails cleanly and in-flight spawn unblocks!
+    let frozen_spawn = f1
+        .root_handle
+        .agent_control()
+        .unwrap()
+        .spawn_agent(
+            "late",
+            "late".to_string(),
+            Some("default"),
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "s-late",
+            &CancellationToken::new(),
         )
         .await;
-        wait_for_status(
-            &f2.manager,
-            &f2.root_handle.session_id(),
-            "/root/a/leaf1",
-            AgentStatus::Completed,
-        )
-        .await;
-        wait_for_status(
-            &f2.manager,
-            &f2.root_handle.session_id(),
-            "/root/b/leaf2",
-            AgentStatus::Completed,
-        )
-        .await;
-        f2.sync_child_paths().await;
-        let f2_leaf1 = f2.child_ref("/root/a/leaf1");
-        let f2_leaf2 = f2.child_ref("/root/b/leaf2");
-        let f2_b = f2.child_ref("/root/b");
-        let l2_probe = f2_leaf2.actor_exit_probe();
-        let b_probe = f2_b.actor_exit_probe();
+    assert!(frozen_spawn.is_err(), "admissions must freeze first: {frozen_spawn:?}");
 
-        let l1_fail_rel = Arc::new(Notify::new());
-        l1_fail_rel.notify_one();
-        f2.manager.set_child_shutdown_test_hold(
-            f2_leaf1.session_id(),
-            Some(ShutdownTestHold {
-                started: Arc::new(Notify::new()),
-                release: l1_fail_rel,
-                fail_with: Some("leaf1 stop boom".to_string()),
-            }),
-        );
-        let report_leaf_fail = f2.root_handle.shutdown_tree_with_report().await.unwrap();
-        assert!(
-            report_leaf_fail
-                .unconfirmed_agent_paths
-                .contains(&"/root/a/leaf1".to_string()),
-            "must report /root/a/leaf1: {report_leaf_fail:?}"
-        );
-        assert!(
-            report_leaf_fail
-                .unconfirmed_agent_paths
-                .contains(&"/root/a".to_string()),
-            "must keep ancestor /root/a unconfirmed when leaf1 failed: {report_leaf_fail:?}"
-        );
-        // Sibling subtree /root/b/leaf2 and /root/b MUST still have been attempted & confirmed!
-        assert!(
-            !report_leaf_fail
-                .unconfirmed_agent_paths
-                .contains(&"/root/b/leaf2".to_string())
-                && !report_leaf_fail
-                    .unconfirmed_agent_paths
-                    .contains(&"/root/b".to_string()),
-            "sibling subtree /root/b/* must still confirm: {report_leaf_fail:?}"
-        );
-        assert!(l2_probe.exited() && b_probe.exited(), "sibling actors must stop cleanly");
-        assert!(f2.root_path.exists() && f2.manager.store_directory().exists());
+    inflight_gate.release.notify_waiters();
+    let inflight_res = tokio::time::timeout(Duration::from_secs(2), inflight_task)
+        .await
+        .expect("in-flight spawn must unblock on delete")
+        .unwrap();
+    assert!(inflight_res.is_err(), "in-flight unaccepted spawn must cancel: {inflight_res:?}");
 
-        // Clear leaf1 fault -> retry delete() on same coordinator confirms /root/a/leaf1 & /root/a and removes all files.
-        f2.manager.set_child_shutdown_test_hold(f2_leaf1.session_id(), None);
-        f2.root_handle.delete().await.expect("retry after leaf fix must succeed");
-        assert!(!f2.root_path.exists() && !f2.manager.store_directory().exists());
-
-        // Scenario 3: Both leaf failure AND root failure injected together -> ALL siblings attempted, BOTH leaf(+ancestor) and /root reported unconfirmed, retry clears & deletes all!
-        let f3 = build_three_level_tree_fixture(
-            vec![],
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-leaf1",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "leaf1",
-                        "message": "finish",
-                        "agent_type": "default"
-                    }),
-                )]),
-                completed_text_response("a-done"),
-            ],
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-leaf2",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "leaf2",
-                        "message": "finish",
-                        "agent_type": "default"
-                    }),
-                )]),
-                completed_text_response("b-done"),
-            ],
-            vec![completed_text_response("leaf1-ok")],
-            vec![completed_text_response("leaf2-ok")],
-        )
-        .await;
-        wait_for_status(
-            &f3.manager,
-            &f3.root_handle.session_id(),
-            "/root/a/leaf1",
-            AgentStatus::Completed,
-        )
-        .await;
-        wait_for_status(
-            &f3.manager,
-            &f3.root_handle.session_id(),
-            "/root/b/leaf2",
-            AgentStatus::Completed,
-        )
-        .await;
-        f3.sync_child_paths().await;
-        let f3_leaf1 = f3.child_ref("/root/a/leaf1");
-        let f3_b_probe = f3.child_ref("/root/b").actor_exit_probe();
-
-        let rel_l1 = Arc::new(Notify::new());
-        rel_l1.notify_one();
-        let rel_root = Arc::new(Notify::new());
-        rel_root.notify_one();
-        f3.manager.set_child_shutdown_test_hold(
-            f3_leaf1.session_id(),
-            Some(ShutdownTestHold {
-                started: Arc::new(Notify::new()),
-                release: rel_l1,
-                fail_with: Some("leaf1 fail".to_string()),
-            }),
-        );
-        f3.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
-            started: Arc::new(Notify::new()),
-            release: rel_root,
-            fail_with: Some("root fail".to_string()),
-        }));
-        let report_both = f3.root_handle.shutdown_tree_with_report().await.unwrap();
-        assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a/leaf1".to_string()));
-        assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a".to_string()));
-        assert!(report_both.unconfirmed_agent_paths.contains(&"/root".to_string()));
-        assert!(f3_b_probe.exited(), "sibling /root/b must still attempt and confirm");
-        assert!(f3.root_path.exists() && f3.manager.store_directory().exists());
-
-        f3.manager.set_child_shutdown_test_hold(f3_leaf1.session_id(), None);
-        f3.root_handle.set_shutdown_test_hold(None);
-        f3.root_handle
-            .delete()
-            .await
-            .expect("retry after clearing both faults succeeds");
-        assert!(!f3.root_path.exists() && !f3.manager.store_directory().exists());
+    // While leaf1 is still held, /root/a and /root must NOT start stopping!
+    tokio::select! {
+        _ = a_started.notified() => panic!("/root/a stopped before /root/a/leaf1 finished"),
+        _ = root_started.notified() => panic!("/root stopped before descendants settled"),
+        _ = tokio::time::sleep(Duration::from_millis(40)) => {}
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_does_not_taint_later_turn(
-    ) {
-        let leaf_started = Arc::new(Notify::new());
-        let leaf_release = Arc::new(Notify::new());
-        let a_started = Arc::new(Notify::new());
-        let a_release = Arc::new(Notify::new());
+    // Release leaf2 and leaf1 -> then /root/a starts stopping ONLY AFTER leaf1 finishes!
+    l2_rel.notify_one();
+    l1_rel.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), a_started.notified())
+        .await
+        .expect("/root/a must start shutdown only after /root/a/leaf1 stops");
 
-        let f = HostV2TreeFixture::new(
-            vec![
-                // Prompt 1: denied spawn_agent (unknown role), list_agents, wait_agent (missing/unused) -> NO taint!
-                v2_calls_response(vec![
-                    v2_tool_call(
-                        "c-denied-spawn",
-                        "spawn_agent",
-                        serde_json::json!({
-                            "task_name": "nope",
-                            "message": "should fail",
-                            "agent_type": "unknown_role"
-                        }),
-                    ),
-                    v2_tool_call("c-list", "list_agents", serde_json::json!({})),
-                    v2_tool_call("c-wait", "wait_agent", serde_json::json!({"timeout_ms": 50})),
-                ]),
-                completed_text_response("queries-no-taint"),
-                // Prompt 2: active spawn_agent(/root/a) which spawns /root/a/leaf -> TAINTS prompt 2!
-                v2_calls_response(vec![v2_tool_call(
-                    "c-spawn-a",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "a",
-                        "message": "spawn leaf",
-                        "agent_type": "worker"
-                    }),
-                )]),
-                completed_text_response("spawned-a"),
-                // Prompt 3 (after /root/a & /root/a/leaf complete & remain idle resident): edit foo.rs WITHOUT calling subagent tools.
-                v2_calls_response(vec![v2_tool_call(
-                    "c-edit-foo",
-                    "write_file",
-                    serde_json::json!({"path": "foo.rs", "content": "pub fn v2() {}\n"}),
-                )]),
-                completed_text_response("edited-foo"),
-                // Prompt 4: no-op interrupt on idle /root/a + list_agents + wait_agent -> NO taint!
-                v2_calls_response(vec![
-                    v2_tool_call(
-                        "c-noop-int",
-                        "interrupt_agent",
-                        serde_json::json!({"target": "/root/a"}),
-                    ),
-                    v2_tool_call("c-list-2", "list_agents", serde_json::json!({})),
-                    v2_tool_call("c-wait-2", "wait_agent", serde_json::json!({"timeout_ms": 50})),
-                    v2_tool_call(
-                        "c-edit-bar",
-                        "write_file",
-                        serde_json::json!({"path": "bar.rs", "content": "pub fn bar() {}\n"}),
-                    ),
-                ]),
-                completed_text_response("noop-interrupt-clean"),
-            ],
-            vec![
-                (
-                    "worker",
-                    vec![vec![
-                        v2_calls_response(vec![v2_tool_call(
-                            "c-spawn-leaf",
-                            "spawn_agent",
-                            serde_json::json!({
-                                "task_name": "leaf",
-                                "message": "hold leaf",
-                                "agent_type": "default"
-                            }),
-                        )]),
-                        ScriptedResponse::Gated {
-                            started: Arc::clone(&leaf_started),
-                            release: Arc::clone(&a_release),
-                            events: vec![SamplingEvent::Completed {
-                                request_id: String::new(),
-                                response: ConversationResponse::with_items(vec![
-                                    ConversationItem::assistant("a-finished", vec![]),
-                                ]),
-                            }],
-                        },
-                    ]],
-                ),
-                (
-                    "default",
-                    vec![vec![ScriptedResponse::Gated {
-                        started: Arc::clone(&a_started),
-                        release: Arc::clone(&leaf_release),
-                        events: vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("leaf-finished", vec![]),
-                            ]),
-                        }],
-                    }]],
-                ),
-            ],
-            |w, _| {
-                w.with_wait_bounds(WaitBounds {
-                    min_ms: 50,
-                    default_ms: 100,
-                    max_ms: 5_000,
-                })
-            },
-        )
-        .await;
-
-        // 1. Prompt 1: denied spawn_agent + list_agents + wait_agent -> zero CheckpointTaint::Subagent
-        let o1 = prompt_outcome(&f.root_handle, "p1", "try invalid spawn & query").await;
-        assert!(matches!(o1, crate::TurnOutcome::Completed { .. }), "{o1:?}");
-        let points1 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
-            .await
-            .unwrap();
-        assert_eq!(points1.len(), 1);
-        assert!(
-            !points1[0]
-                .taints
-                .iter()
-                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
-            "denied spawn/list/wait must NOT taint prompt 1: {:?}",
-            points1[0].taints
-        );
-
-        // 2. Prompt 2: active spawn_agent -> taints prompt 2, and /rewind 2 refuses pre-flight while subtree stays running.
-        let o2 = prompt_outcome(&f.root_handle, "p2", "spawn running subtree").await;
-        assert!(matches!(o2, crate::TurnOutcome::Completed { .. }), "{o2:?}");
-        a_started.notified().await;
-        leaf_started.notified().await;
-
-        let points2 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
-            .await
-            .unwrap();
-        assert!(
-            points2
-                .iter()
-                .find(|p| p.prompt_index == 2)
-                .expect("prompt 2 point")
-                .taints
-                .iter()
-                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
-            "accepted spawn_agent must taint prompt 2"
-        );
-
-        let refused = rewind_outcome(&f.root_handle, Some(2)).await;
-        assert!(
-            refused.message.contains("Rewind refused"),
-            "expected rewind refusal on prompt 2, got: {refused:?}"
-        );
-        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/a", AgentStatus::Running)
-            .await;
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/a/leaf",
-            AgentStatus::Running,
-        )
-        .await;
-
-        // 3. Release subtree -> both /root/a and /root/a/leaf complete and remain resident + idle.
-        leaf_release.notify_waiters();
-        a_release.notify_waiters();
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/a/leaf",
-            AgentStatus::Completed,
-        )
-        .await;
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/a",
-            AgentStatus::Completed,
-        )
-        .await;
-        let snaps = f.root_handle.agent_snapshots().await.unwrap();
-        assert!(
-            snaps.iter().any(|s| {
-                s.canonical_path == "/root/a" && s.resident && s.status == AgentStatus::Completed
-            }),
-            "/root/a must be idle completed resident: {snaps:?}"
-        );
-
-        // Prompt 3 edits foo.rs WITHOUT calling any subagent tool -> MUST NOT inherit Subagent taint!
-        let o3 = prompt_outcome(&f.root_handle, "p3", "edit foo.rs").await;
-        assert!(matches!(o3, crate::TurnOutcome::Completed { .. }), "{o3:?}");
-        let points3 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
-            .await
-            .unwrap();
-        let p3_point = points3
-            .iter()
-            .find(|p| p.prompt_index == 3)
-            .expect("prompt 3 point");
-        assert!(
-            !p3_point
-                .taints
-                .iter()
-                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
-            "idle completed resident must NOT taint later turn (active-only has_open_agents): {:?}",
-            p3_point.taints
-        );
-
-        // /rewind 3 must succeed while keeping /root/a idle resident!
-        let rew3 = rewind_outcome(&f.root_handle, Some(3)).await;
-        assert_eq!(rew3.message, "rewound", "rewind 3 must succeed: {rew3:?}");
-
-        // 4. Prompt 4: no-op interrupt on idle /root/a + list_agents + wait_agent -> NO taint, rewind 4 succeeds!
-        let o4 = prompt_outcome(&f.root_handle, "p4", "noop interrupt and edit bar.rs").await;
-        assert!(matches!(o4, crate::TurnOutcome::Completed { .. }), "{o4:?}");
-        let points4 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
-            .await
-            .unwrap();
-        let last_point = points4.last().unwrap();
-        assert!(
-            !last_point
-                .taints
-                .iter()
-                .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
-            "no-op interrupt + queries on idle child must NOT taint: {:?}",
-            last_point.taints
-        );
-        let rew4 = rewind_outcome(&f.root_handle, Some(last_point.prompt_index)).await;
-        assert_eq!(rew4.message, "rewound", "rewind after noop interrupt must succeed: {rew4:?}");
-
-        f.root_handle.shutdown().await.unwrap();
+    // While /root/a is held, /root must NOT enter shutdown!
+    tokio::select! {
+        _ = root_started.notified() => panic!("/root entered shutdown before /root/a finished"),
+        _ = tokio::time::sleep(Duration::from_millis(40)) => {}
     }
+    a_rel.notify_one();
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreground_only_bash(
-    ) {
-        let mut catalog = RoleCatalog::builtin();
-        catalog
-            .register(agent::AgentRole {
-                name: "fg_delegator".to_string(),
-                description: "Can delegate and run foreground bash only; no skills".to_string(),
-                instructions: "Respect restricted tool scope.".to_string(),
-                allowed_tools: Some(vec![
-                    "read_file".to_string(),
-                    "bash".to_string(),
-                    "spawn_agent".to_string(),
-                ]),
-                default_model: None,
-                default_reasoning_effort: None,
-                can_delegate: true,
-                can_background_bash: false,
-            })
-            .unwrap();
+    // /root enters shutdown ONLY AFTER all descendants settle!
+    tokio::time::timeout(Duration::from_secs(3), root_started.notified())
+        .await
+        .expect("/root must enter shutdown after descendants");
 
-        let marker_dir = tempfile::tempdir().unwrap();
-        let bash_marker = marker_dir.path().join("bash-running.flag");
-        let marker_cmd = format!(
-            "touch '{}' && sleep 0.35 && echo fg-after-xfer",
-            bash_marker.display()
-        );
+    // Hold root beyond a caller receipt timeout on shutdown_tree_with_report to test joining in-progress cleanup!
+    f1.root_handle
+        .set_receipt_timeout_for_test(Duration::from_millis(30));
+    let concurrent_report_err = f1.root_handle.shutdown_tree_with_report().await;
+    assert!(
+        concurrent_report_err.is_err(),
+        "short receipt deadline must time out while root cleanup is held: {concurrent_report_err:?}"
+    );
+    f1.root_handle
+        .set_receipt_timeout_for_test(Duration::from_secs(5));
 
-        let child_fg_calls = vec![
-            v2_calls_response(vec![
-                // 1. Denied load_skill -> preflight rejects before LoadSkillTool prepared handler.
-                v2_tool_call(
-                    "call-skill",
-                    "load_skill",
-                    serde_json::json!({"skill": "review"}),
-                ),
-                // 2. Foreground bash works cleanly.
-                v2_tool_call(
-                    "call-fg",
-                    "bash",
-                    serde_json::json!({"command": "echo fg-ok"}),
-                ),
-                // 3. Immediate background (block_until_ms: 0) rejected.
-                v2_tool_call(
-                    "call-bg-0",
-                    "bash",
-                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 0}),
-                ),
-                // 4. Delayed background (block_until_ms: 50) rejected.
-                v2_tool_call(
-                    "call-bg-50",
-                    "bash",
-                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 50}),
-                ),
-                // 5. Long foreground bash so test issues live BackgroundActiveBash transfer while running!
-                v2_tool_call(
-                    "call-live-xfer",
-                    "bash",
-                    serde_json::json!({"command": marker_cmd}),
-                ),
-            ]),
-            // Spawn grandchild with `default` role (which normally has all tools + background bash) -> inherits restriction!
-            v2_calls_response(vec![v2_tool_call(
-                "call-spawn-gc",
+    // Retry joins the single in-progress cleanup (must NOT re-trigger leaf/child stops!).
+    let join_handle = Arc::clone(&f1.root_handle);
+    let retry_join_task =
+        tokio::spawn(async move { join_handle.shutdown_tree_with_report().await });
+
+    // Release root failure -> both delete_task and retry_join_task report /root unconfirmed, zero artifacts deleted!
+    root_rel.notify_one();
+    let del_err = tokio::time::timeout(Duration::from_secs(3), delete_task)
+        .await
+        .expect("delete task finish")
+        .unwrap()
+        .expect_err("root failure must reject delete");
+    assert!(
+        del_err.contains("/root") || del_err.contains("injected root cleanup failure"),
+        "unexpected root delete error: {del_err}"
+    );
+    let joined_report = tokio::time::timeout(Duration::from_secs(3), retry_join_task)
+        .await
+        .expect("retry join finish")
+        .unwrap()
+        .expect("shutdown_tree_with_report returns report");
+    assert_eq!(joined_report.unconfirmed_agent_paths, vec!["/root".to_string()]);
+    assert!(f1.root_path.exists(), "root JSONL must NOT be deleted after root failure");
+    assert!(
+        f1.manager.store_directory().exists(),
+        "child directory must NOT be deleted after root failure"
+    );
+
+    // Clear root fault, inject partial unlink failure on a child artifact first, then retry delete():
+    // Only /root cleanup runs (descendants already confirmed and not re-stopped); child unlink failure stops BEFORE root JSONL!
+    let hold2_started = Arc::new(Notify::new());
+    let hold2_rel = Arc::new(Notify::new());
+    hold2_rel.notify_one();
+    f1.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
+        started: hold2_started,
+        release: hold2_rel,
+        fail_with: None,
+    }));
+    let failed_child_artifact = f1
+        .manager
+        .store_directory()
+        .join(format!("{}.jsonl", leaf1_ref.session_id()));
+    chat::persist_fault::fail_remove_for(failed_child_artifact.clone());
+    let retry_partial = f1.root_handle.delete().await;
+    assert!(
+        retry_partial.is_err(),
+        "injected child artifact unlink failure must fail delete: {retry_partial:?}"
+    );
+    assert!(
+        failed_child_artifact.exists(),
+        "failed child artifact must remain on disk until retry"
+    );
+    assert!(
+        f1.root_path.exists(),
+        "root JSONL must remain on disk until child artifacts finish unlinking"
+    );
+    // Retry same delete() after partial unlink failure (even though ChatActor exited) -> removes child artifacts first and root JSONL last!
+    f1.root_handle.delete().await.expect("final retry delete must succeed");
+    assert!(
+        !f1.manager.store_directory().exists() && !f1.root_path.exists(),
+        "all child artifacts and root JSONL must be deleted after final retry"
+    );
+
+    // Scenario 2: Independent leaf failure -> all siblings attempted, ancestor & leaf reported, clear & retry -> only failed paths retried.
+    let f2 = build_three_level_tree_fixture(
+        vec![],
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-leaf1",
                 "spawn_agent",
                 serde_json::json!({
-                    "task_name": "gc",
-                    "message": "exercise grandchild tools",
+                    "task_name": "leaf1",
+                    "message": "finish",
                     "agent_type": "default"
                 }),
             )]),
-            completed_text_response("restricted-child-done"),
-        ];
-
-        let grandchild_calls = vec![
-            v2_calls_response(vec![
-                v2_tool_call(
-                    "gc-skill",
-                    "load_skill",
-                    serde_json::json!({"skill": "review"}),
-                ),
-                v2_tool_call("gc-fg", "bash", serde_json::json!({"command": "echo gc-fg-ok"})),
-                v2_tool_call(
-                    "gc-bg-0",
-                    "bash",
-                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 0}),
-                ),
-                v2_tool_call(
-                    "gc-bg-50",
-                    "bash",
-                    serde_json::json!({"command": "sleep 0.1", "block_until_ms": 50}),
-                ),
-            ]),
-            completed_text_response("restricted-gc-done"),
-        ];
-
-        let f = HostV2TreeFixture::new(
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "root-spawn-worker",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "worker",
-                        "message": "run restricted checks",
-                        "agent_type": "fg_delegator"
-                    }),
-                )]),
-                completed_text_response("root-spawned-worker"),
-            ],
-            vec![
-                ("fg_delegator", vec![child_fg_calls]),
-                ("default", vec![grandchild_calls]),
-            ],
-            |w, root_dir| {
-                // Seed a real project skill so root has `<skill_catalog>` and child's absence proves gating.
-                let skill_dir = root_dir.join(".tandrio").join("skills").join("review");
-                std::fs::create_dir_all(&skill_dir).unwrap();
-                std::fs::write(
-                    skill_dir.join("SKILL.md"),
-                    "---\nname: review\ndescription: review skill\n---\nSECRET_SKILL_BODY\n",
-                )
-                .unwrap();
-                w.with_role_catalog(catalog)
-                    .with_tool_scope(tools::ToolScope::All)
-                    .with_can_background_bash(true)
-            },
-        )
-        .await;
-
-        let spawn_out = prompt_outcome(&f.root_handle, "p-spawn-worker", "spawn worker").await;
-        assert!(matches!(spawn_out, crate::TurnOutcome::Completed { .. }), "{spawn_out:?}");
-        let root_reqs = f.root_probe.captured_requests();
-        let root_sys = match root_reqs[0].items.first() {
-            Some(ConversationItem::System(s)) => s.content.as_str(),
-            other => panic!("root missing system item: {other:?}"),
-        };
-        assert!(
-            root_sys.contains("<skill_catalog>"),
-            "unrestricted root must see <skill_catalog>"
-        );
-
-        // Wait until live bash inside /root/worker creates the marker, then test live BackgroundActiveBash transfer rejection!
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !bash_marker.exists() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for child foreground bash to start"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        f.sync_child_paths().await;
-        let worker_ref = f.child_ref("/root/worker");
-        let (xfer_tx, xfer_rx) = tokio::sync::oneshot::channel();
-        worker_ref.send(SessionCommand::BackgroundActiveBash { respond_to: xfer_tx });
-        let xfer_res = xfer_rx.await.unwrap();
-        assert!(
-            xfer_res.is_err(),
-            "live background transfer request on foreground-only child must fail: {xfer_res:?}"
-        );
-
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/worker",
-            AgentStatus::Completed,
-        )
-        .await;
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/worker/gc",
-            AgentStatus::Completed,
-        )
-        .await;
-        f.sync_child_paths().await;
-
-        let gc_ref = f.child_ref("/root/worker/gc");
-
-        let child_reqs = f.child_probes.lock().unwrap()["fg_delegator"][0].captured_requests();
-        let gc_reqs = f.child_probes.lock().unwrap()["default"][0].captured_requests();
-        for (label, req) in [("worker", &child_reqs[0]), ("grandchild", &gc_reqs[0])] {
-            let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
-            assert!(!tool_names.contains(&"load_skill"), "{label} must omit load_skill: {tool_names:?}");
-            assert!(
-                !tool_names.contains(&"get_task_output"),
-                "{label} must omit get_task_output: {tool_names:?}"
-            );
-            assert!(!tool_names.contains(&"kill_task"), "{label} must omit kill_task: {tool_names:?}");
-            let bash_spec = req.tools.iter().find(|t| t.name == "bash").expect("bash tool present");
-            assert!(
-                bash_spec
-                    .parameters
-                    .get("properties")
-                    .and_then(|p| p.get("block_until_ms"))
-                    .is_none(),
-                "{label} bash schema must omit block_until_ms: {}",
-                bash_spec.parameters
-            );
-            let sys = match req.items.first() {
-                Some(ConversationItem::System(s)) => s.content.as_str(),
-                other => panic!("{label} missing system item: {other:?}"),
-            };
-            assert!(
-                sys.contains("## Agent Capabilities"),
-                "{label} system prompt missing capabilities"
-            );
-            assert!(
-                !sys.contains("<skill_catalog>"),
-                "{label} system prompt must omit <skill_catalog>"
-            );
-            assert!(!sys.contains("SECRET_SKILL_BODY"), "{label} must not see skill body");
-        }
-
-        assert!(
-            f.root_handle.list_tree_tasks().await.unwrap().is_empty(),
-            "zero background tasks must be registered"
-        );
-        assert!(worker_ref.running_tasks().is_empty() && gc_ref.running_tasks().is_empty());
-
-        let worker_snap_req = &child_reqs.last().unwrap().items;
-        let has_fg_ok = worker_snap_req
-            .iter()
-            .any(|item| format!("{item:?}").contains("fg-ok"));
-        let has_xfer_fg_ok = worker_snap_req
-            .iter()
-            .any(|item| format!("{item:?}").contains("fg-after-xfer"));
-        let has_skill_body = worker_snap_req
-            .iter()
-            .any(|item| format!("{item:?}").contains("SECRET_SKILL_BODY"));
-        assert!(has_fg_ok && has_xfer_fg_ok, "foreground bash output missing in worker transcript");
-        assert!(
-            !has_skill_body,
-            "denied load_skill must never reach handler or return skill body"
-        );
-
-        let gc_snap_req = &gc_reqs.last().unwrap().items;
-        let has_gc_fg_ok = gc_snap_req
-            .iter()
-            .any(|item| format!("{item:?}").contains("gc-fg-ok"));
-        assert!(has_gc_fg_ok, "foreground bash output missing in grandchild transcript");
-
-        f.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_index_and_tracks_live_root_status(
-    ) {
-        let root_turn_started = Arc::new(Notify::new());
-        let root_turn_release = Arc::new(Notify::new());
-        let peer_running_started = Arc::new(Notify::new());
-        let peer_running_release = Arc::new(Notify::new());
-
-        let f = HostV2TreeFixture::new(
-            vec![
-                ScriptedResponse::Gated {
-                    started: Arc::clone(&root_turn_started),
-                    release: Arc::clone(&root_turn_release),
-                    events: vec![SamplingEvent::Completed {
-                        request_id: String::new(),
-                        response: ConversationResponse::with_items(vec![
-                            ConversationItem::assistant("root-turn-1", vec![]),
-                        ]),
-                    }],
-                },
-                ScriptedResponse::Events(vec![SamplingEvent::Error {
-                    request_id: String::new(),
-                    error: sampler::SamplingError::Transport {
-                        message: "boom".into(),
-                    },
-                }]),
-                ScriptedResponse::HangUntilCancel,
-            ],
-            vec![
-                (
-                    "worker",
-                    vec![vec![
-                        completed_text_response("lead-init-done"),
-                        v2_calls_response(vec![
-                            // Rejected spawn_agent (unknown role) -> NO mark
-                            v2_tool_call(
-                                "w-bad-spawn",
-                                "spawn_agent",
-                                serde_json::json!({
-                                    "task_name": "bad",
-                                    "message": "nope",
-                                    "agent_type": "no_such_role"
-                                }),
-                            ),
-                            // Accepted spawn_agent (/root/lead/sub) -> 1 mark
-                            v2_tool_call(
-                                "w-good-spawn",
-                                "spawn_agent",
-                                serde_json::json!({
-                                    "task_name": "sub",
-                                    "message": "do sub work",
-                                    "agent_type": "default"
-                                }),
-                            ),
-                            // Accepted send_agent_message to /root/peer_idle (note) -> 1 mark
-                            v2_tool_call(
-                                "w-send-note",
-                                "send_agent_message",
-                                serde_json::json!({
-                                    "target": "/root/peer_idle",
-                                    "message": "fyi note",
-                                    "mode": "note"
-                                }),
-                            ),
-                            // Effective interrupt on /root/peer_running -> 1 mark
-                            v2_tool_call(
-                                "w-int-running",
-                                "interrupt_agent",
-                                serde_json::json!({"target": "/root/peer_running"}),
-                            ),
-                            // No-op interrupt on already-idle /root/peer_idle -> NO mark
-                            v2_tool_call(
-                                "w-int-noop",
-                                "interrupt_agent",
-                                serde_json::json!({"target": "/root/peer_idle"}),
-                            ),
-                        ]),
-                        completed_text_response("lead-wake-done"),
-                    ]],
-                ),
-                (
-                    "default",
-                    vec![
-                        vec![completed_text_response("peer-idle-done")],
-                        vec![ScriptedResponse::Gated {
-                            started: Arc::clone(&peer_running_started),
-                            release: Arc::clone(&peer_running_release),
-                            events: vec![SamplingEvent::Completed {
-                                request_id: String::new(),
-                                response: ConversationResponse::with_items(vec![
-                                    ConversationItem::assistant("peer-running-done", vec![]),
-                                ]),
-                            }],
-                        }],
-                        vec![completed_text_response("lead-sub-done")],
-                    ],
-                ),
-            ],
-            |w, _| w,
-        )
-        .await;
-
-        // 1. Live /root status begins Completed, flips to Running mid-turn, back to Completed, Errored on error, and Interrupted on cancel!
-        let init_snaps = f.root_handle.agent_snapshots().await.unwrap();
-        let init_root = init_snaps
-            .iter()
-            .find(|s| s.canonical_path == "/root")
-            .expect("/root snapshot");
-        assert_eq!(init_root.status, AgentStatus::Completed);
-
-        let r1_task = tokio::spawn({
-            let h = Arc::clone(&f.root_handle);
-            async move { prompt_outcome(&h, "r-p1", "first root prompt").await }
-        });
-        root_turn_started.notified().await;
-        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
-            .await;
-        root_turn_release.notify_waiters();
-        let r1_out = r1_task.await.unwrap();
-        assert!(matches!(r1_out, crate::TurnOutcome::Completed { .. }));
-        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Completed)
-            .await;
-
-        let r2_out = prompt_outcome(&f.root_handle, "r-p2", "error root prompt").await;
-        assert!(matches!(r2_out, crate::TurnOutcome::Error { .. }), "{r2_out:?}");
-        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Errored)
-            .await;
-
-        let r3_task = tokio::spawn({
-            let h = Arc::clone(&f.root_handle);
-            async move { prompt_outcome(&h, "r-p3", "cancel root prompt").await }
-        });
-        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
-            .await;
-        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-        f.root_handle.send(SessionCommand::Cancel {
-            drop_queue: true,
-            quiet_drop: true,
-            respond_to: cancel_tx,
-        });
-        let _ = cancel_rx.await;
-        let r3_out = r3_task.await.unwrap();
-        assert!(matches!(r3_out, crate::TurnOutcome::Cancelled), "{r3_out:?}");
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root",
-            AgentStatus::Interrupted,
-        )
-        .await;
-
-        // 2. Spawn /root/lead (worker), /root/peer_idle (default), and /root/peer_running (default, gated).
-        f.root_handle.rewind_state().unwrap().begin_prompt(4);
-        let ctrl = f.root_handle.agent_control().unwrap();
-        let cancel = CancellationToken::new();
-        ctrl.spawn_agent(
-            "lead",
-            "init lead".to_string(),
-            Some("worker"),
-            ForkTurns::None,
-            None,
-            None,
-            None,
-            "s-lead",
-            &cancel,
-        )
-        .await
-        .unwrap();
-        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
-            .await;
-
-        ctrl.spawn_agent(
-            "peer_idle",
-            "init peer idle".to_string(),
-            Some("default"),
-            ForkTurns::None,
-            None,
-            None,
-            None,
-            "s-pi",
-            &cancel,
-        )
-        .await
-        .unwrap();
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/peer_idle",
-            AgentStatus::Completed,
-        )
-        .await;
-
-        ctrl.spawn_agent(
-            "peer_running",
-            "init peer running".to_string(),
-            Some("default"),
-            ForkTurns::None,
-            None,
-            None,
-            None,
-            "s-pr",
-            &cancel,
-        )
-        .await
-        .unwrap();
-        peer_running_started.notified().await;
-
-        // Wake /root/lead with queue -> executes mixed spawn/send/interrupt!
-        ctrl.send_agent_message(
-            "/root/lead",
-            "run child wake turn".to_string(),
-            AgentMessageMode::Queue,
-            None,
-            "wake-lead",
-            &cancel,
-        )
-        .await
-        .unwrap();
-
-        wait_for_status(
-            &f.manager,
-            &f.root_handle.session_id(),
-            "/root/lead/sub",
-            AgentStatus::Completed,
-        )
-        .await;
-        wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
-            .await;
-
-        // Verify zero new user prompt_index created by child wake on root!
-        let root_items = f.root_chat.items().await.unwrap();
-        let user_prompt_count = root_items
-            .iter()
-            .filter(|i| matches!(i, ConversationItem::User(u) if u.prompt_index.is_some()))
-            .count();
-        assert_eq!(user_prompt_count, 3, "only the 3 explicit user prompts may exist on /root");
-
-        // Inspect /root/lead persisted AgentRecordV2 turn_effects:
-        // Exactly 3 accepted operations under the wake turn_id (SpawnAgent, SendAgentMessage, InterruptAgent),
-        // zero for rejected spawn_agent and zero for no-op interrupt!
-        let lead_sid = f
-            .manager
-            .resolve_target(&f.root_handle.session_id(), "/root/lead")
-            .unwrap();
-        let store = SubagentStore::open(&f.root_path).unwrap();
-        let lead_record = store
-            .read_record_v2(&lead_sid)
-            .expect("lead record exists");
-        let accepted: Vec<_> = lead_record
-            .turn_effects
-            .iter()
-            .filter(|e| e.state == TurnEffectState::Accepted)
-            .collect();
-        assert_eq!(accepted.len(), 3, "expected 3 accepted turn effects, got {accepted:?}");
-        assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SpawnAgent));
-        assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SendAgentMessage));
-        assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::InterruptAgent));
-        let turn_ids: std::collections::BTreeSet<_> =
-            accepted.iter().map(|e| e.turn_id.clone()).collect();
-        assert_eq!(
-            turn_ids.len(),
-            1,
-            "all wake effects must share child wake turn_id: {accepted:?}"
-        );
-
-        peer_running_release.notify_waiters();
-        f.root_handle.shutdown().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subagents_and_terminate_agent(
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let root_dir = dir.path().to_path_buf();
-        let root_path = root_dir.join("async-root.jsonl");
-        let seed_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
-            .await
-            .unwrap();
-        drop(seed_chat);
-
-        let resolver = ScriptedTestResolver::ok();
-        let route = test_route("test-model");
-        let sampler_cfg = crate::sampler_config_from_route(&route, 75).unwrap();
-        let (root_sampler, _root_probe) = scripted_handle(vec![
-            v2_calls_response(vec![
-                v2_tool_call(
-                    "a-spawn-worker",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "worker",
-                        "message": "run capped log bash",
-                        "agent_type": "worker"
-                    }),
-                ),
-                v2_tool_call(
-                    "a-spawn-victim",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "victim",
-                        "message": "victim init",
-                        "agent_type": "default"
-                    }),
-                ),
-            ]),
-            completed_text_response("both-spawned"),
-            completed_text_response("root-still-live-after-shutdown-subagents"),
-        ]);
-
-        let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let refs_obs = Arc::clone(&child_refs);
-        let child_batches: Arc<Mutex<std::collections::HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::from([
-                (
-                    "worker".to_string(),
-                    VecDeque::from(vec![vec![
-                        v2_calls_response(vec![v2_tool_call(
-                            "c-bg-bash",
-                            "bash",
-                            serde_json::json!({
-                                "command": "printf '%01024d' 0",
-                                "block_until_ms": 0
-                            }),
-                        )]),
-                        completed_text_response("worker-bg-launched"),
-                    ]]),
-                ),
-                (
-                    "default".to_string(),
-                    VecDeque::from(vec![vec![completed_text_response("victim-ok")]]),
-                ),
-            ])));
-        let queues = Arc::clone(&child_batches);
-        let custom_bounds = WaitBounds {
-            min_ms: 50,
-            default_ms: 150,
-            max_ms: 2_000,
-        };
-        let wiring = SessionWiring::new(sampler_cfg.provider_scope.clone())
-            .with_active_route(route.clone())
-            .with_route_slots(route.clone(), Arc::new(Mutex::new(route.clone())))
-            .with_route_catalog(vec![route], ThinkingLevel::Medium)
-            .with_sampler_override(root_sampler)
-            .with_file_op_lock(FileOpLock::new())
-            .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
-            .with_max_resident_subagents(3)
-            .with_wait_bounds(custom_bounds)
-            .with_task_log_limits(Some(256), Some(512))
-            .with_child_sampler_factory(move |cfg| {
-                let batch = queues
-                    .lock()
-                    .unwrap()
-                    .get_mut(&cfg.role.name)
-                    .and_then(VecDeque::pop_front)
-                    .unwrap_or_else(|| vec![completed_text_response("fallback")]);
-                let (s, _p) = scripted_handle(batch);
-                s
-            })
-            .with_child_observer(move |h| {
-                refs_obs
-                    .lock()
-                    .unwrap()
-                    .insert(h.session_id(), h.session_ref());
-            });
-
-        let root_handle = AgentHost::new_session_with_max_turns(
-            root_dir,
-            AgentDefinition::builtin(),
-            sampler_cfg,
-            Arc::new(AtomicPermission::allow_all()),
-            Some(root_path.clone()),
-            Some(12),
-            wiring,
-        )
-        .await
-        .expect("async AgentHost::new_session_with_max_turns");
-
-        let root_snap = root_handle.snapshot_for_subagent().await.unwrap();
-        assert_eq!(root_snap.reload_spec.wait_bounds, custom_bounds);
-        assert_eq!(root_snap.reload_spec.max_resident_subagents, 3);
-
-        let out1 = prompt_outcome(&root_handle, "p-spawn", "spawn children").await;
-        assert!(matches!(out1, crate::TurnOutcome::Completed { .. }), "{out1:?}");
-
-        let manager = root_handle
-            .cleanup_coordinator()
-            .manager()
-            .expect("SubagentBootV2 auto-loaded and bound");
-        wait_for_status(
-            &manager,
-            &root_handle.session_id(),
-            "/root/worker",
-            AgentStatus::Completed,
-        )
-        .await;
-        wait_for_status(
-            &manager,
-            &root_handle.session_id(),
-            "/root/victim",
-            AgentStatus::Completed,
-        )
-        .await;
-
-        let worker_sid = manager
-            .resolve_target(&root_handle.session_id(), "/root/worker")
-            .unwrap();
-        let worker_ref = child_refs.lock().unwrap()[&worker_sid].clone();
-        let child_snap = worker_ref.snapshot_for_fork().await.unwrap().child_config;
-        assert_eq!(child_snap.max_turns, 100);
-        assert_eq!(child_snap.reload_spec.max_turns, 100);
-
-        // Wait for child's background bash task to finish so log size cap (256 bytes) is observable.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let task_snap = loop {
-            let tasks = root_handle.list_tree_tasks().await.unwrap();
-            if let Some(t) = tasks
-                .iter()
-                .find(|t| t.owner_session_id.as_deref() == Some(worker_sid.as_str()))
-            {
-                if t.phase == tools::TaskPhase::Terminal {
-                    break t.clone();
-                }
-            }
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for worker bash task");
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        };
-        let page = root_handle
-            .read_tree_task_log_page(Some(&worker_sid), &task_snap.id, 0, 1024)
-            .await
-            .unwrap();
-        assert!(
-            page.total_log_bytes <= 256 && !page.content.is_empty(),
-            "child task log limit 256 from SessionWiring must cap 1024B output: {page:?}"
-        );
-
-        // Explicit terminate_agent marks /root/victim Shutdown and unloads runtime.
-        let term_report = root_handle.terminate_agent("/root/victim").await.unwrap();
-        assert!(term_report.is_clean(), "{term_report:?}");
-        let snaps = root_handle.agent_snapshots().await.unwrap();
-        let victim_snap = snaps
-            .iter()
-            .find(|s| s.canonical_path == "/root/victim")
-            .expect("victim snapshot");
-        assert_eq!(victim_snap.status, AgentStatus::Shutdown);
-        assert!(!victim_snap.resident);
-
-        // shutdown_subagents() stops remaining descendants while keeping /root live!
-        root_handle
-            .shutdown_subagents()
-            .await
-            .expect("shutdown_subagents clean");
-        let after_desc_snaps = root_handle.agent_snapshots().await.unwrap();
-        assert!(
-            after_desc_snaps
-                .iter()
-                .filter(|s| s.canonical_path != "/root")
-                .all(|s| !s.resident),
-            "all descendants must be non-resident after shutdown_subagents: {after_desc_snaps:?}"
-        );
-        let out2 = prompt_outcome(&root_handle, "p-after", "ping live root").await;
-        assert_eq!(
-            out2,
-            crate::TurnOutcome::Completed {
-                final_text: "root-still-live-after-shutdown-subagents".into()
-            }
-        );
-
-        // Follow-up shutdown_tree_with_report stops /root cleanly after DescendantsOnly kept it open.
-        let tree_report = root_handle.shutdown_tree_with_report().await.unwrap();
-        assert!(tree_report.is_clean(), "{tree_report:?}");
-        assert!(root_handle.actor_exit_probe().exited());
-    }
-
-    #[tokio::test]
-    async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstopped_ancestors_usable() {
-        let leaf_calls = vec![
-            v2_calls_response(vec![v2_tool_call(
-                "call-leaf",
+            completed_text_response("a-done"),
+        ],
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-leaf2",
                 "spawn_agent",
                 serde_json::json!({
-                    "task_name": "leaf",
-                    "message": "work under a",
-                    "fork_turns": "none"
+                    "task_name": "leaf2",
+                    "message": "finish",
+                    "agent_type": "default"
                 }),
             )]),
-            completed_text_response("a-spawned-leaf"),
-            completed_text_response("a-followup-ok"),
-        ];
-        let root_scripts = vec![
-            v2_calls_response(vec![v2_tool_call(
-                "r-spawn-a",
+            completed_text_response("b-done"),
+        ],
+        vec![completed_text_response("leaf1-ok")],
+        vec![completed_text_response("leaf2-ok")],
+    )
+    .await;
+    wait_for_status(
+        &f2.manager,
+        &f2.root_handle.session_id(),
+        "/root/a/leaf1",
+        AgentStatus::Completed,
+    )
+    .await;
+    wait_for_status(
+        &f2.manager,
+        &f2.root_handle.session_id(),
+        "/root/b/leaf2",
+        AgentStatus::Completed,
+    )
+    .await;
+    f2.sync_child_paths().await;
+    let f2_leaf1 = f2.child_ref("/root/a/leaf1");
+    let f2_leaf2 = f2.child_ref("/root/b/leaf2");
+    let f2_b = f2.child_ref("/root/b");
+    let l2_probe = f2_leaf2.actor_exit_probe();
+    let b_probe = f2_b.actor_exit_probe();
+
+    let l1_fail_rel = Arc::new(Notify::new());
+    l1_fail_rel.notify_one();
+    f2.manager.set_child_shutdown_test_hold(
+        f2_leaf1.session_id(),
+        Some(ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release: l1_fail_rel,
+            fail_with: Some("leaf1 stop boom".to_string()),
+        }),
+    );
+    let report_leaf_fail = f2.root_handle.shutdown_tree_with_report().await.unwrap();
+    assert!(
+        report_leaf_fail
+            .unconfirmed_agent_paths
+            .contains(&"/root/a/leaf1".to_string()),
+        "must report /root/a/leaf1: {report_leaf_fail:?}"
+    );
+    assert!(
+        report_leaf_fail
+            .unconfirmed_agent_paths
+            .contains(&"/root/a".to_string()),
+        "must keep ancestor /root/a unconfirmed when leaf1 failed: {report_leaf_fail:?}"
+    );
+    // Sibling subtree /root/b/leaf2 and /root/b MUST still have been attempted & confirmed!
+    assert!(
+        !report_leaf_fail
+            .unconfirmed_agent_paths
+            .contains(&"/root/b/leaf2".to_string())
+            && !report_leaf_fail
+                .unconfirmed_agent_paths
+                .contains(&"/root/b".to_string()),
+        "sibling subtree /root/b/* must still confirm: {report_leaf_fail:?}"
+    );
+    assert!(l2_probe.exited() && b_probe.exited(), "sibling actors must stop cleanly");
+    assert!(f2.root_path.exists() && f2.manager.store_directory().exists());
+
+    // Clear leaf1 fault -> retry delete() on same coordinator confirms /root/a/leaf1 & /root/a and removes all files.
+    f2.manager.set_child_shutdown_test_hold(f2_leaf1.session_id(), None);
+    f2.root_handle.delete().await.expect("retry after leaf fix must succeed");
+    assert!(!f2.root_path.exists() && !f2.manager.store_directory().exists());
+
+    // Scenario 3: Both leaf failure AND root failure injected together -> ALL siblings attempted, BOTH leaf(+ancestor) and /root reported unconfirmed, retry clears & deletes all!
+    let f3 = build_three_level_tree_fixture(
+        vec![],
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-leaf1",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "leaf1",
+                    "message": "finish",
+                    "agent_type": "default"
+                }),
+            )]),
+            completed_text_response("a-done"),
+        ],
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-leaf2",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "leaf2",
+                    "message": "finish",
+                    "agent_type": "default"
+                }),
+            )]),
+            completed_text_response("b-done"),
+        ],
+        vec![completed_text_response("leaf1-ok")],
+        vec![completed_text_response("leaf2-ok")],
+    )
+    .await;
+    wait_for_status(
+        &f3.manager,
+        &f3.root_handle.session_id(),
+        "/root/a/leaf1",
+        AgentStatus::Completed,
+    )
+    .await;
+    wait_for_status(
+        &f3.manager,
+        &f3.root_handle.session_id(),
+        "/root/b/leaf2",
+        AgentStatus::Completed,
+    )
+    .await;
+    f3.sync_child_paths().await;
+    let f3_leaf1 = f3.child_ref("/root/a/leaf1");
+    let f3_b_probe = f3.child_ref("/root/b").actor_exit_probe();
+
+    let rel_l1 = Arc::new(Notify::new());
+    rel_l1.notify_one();
+    let rel_root = Arc::new(Notify::new());
+    rel_root.notify_one();
+    f3.manager.set_child_shutdown_test_hold(
+        f3_leaf1.session_id(),
+        Some(ShutdownTestHold {
+            started: Arc::new(Notify::new()),
+            release: rel_l1,
+            fail_with: Some("leaf1 fail".to_string()),
+        }),
+    );
+    f3.root_handle.set_shutdown_test_hold(Some(ShutdownTestHold {
+        started: Arc::new(Notify::new()),
+        release: rel_root,
+        fail_with: Some("root fail".to_string()),
+    }));
+    let report_both = f3.root_handle.shutdown_tree_with_report().await.unwrap();
+    assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a/leaf1".to_string()));
+    assert!(report_both.unconfirmed_agent_paths.contains(&"/root/a".to_string()));
+    assert!(report_both.unconfirmed_agent_paths.contains(&"/root".to_string()));
+    assert!(f3_b_probe.exited(), "sibling /root/b must still attempt and confirm");
+    assert!(f3.root_path.exists() && f3.manager.store_directory().exists());
+
+    f3.manager.set_child_shutdown_test_hold(f3_leaf1.session_id(), None);
+    f3.root_handle.set_shutdown_test_hold(None);
+    f3.root_handle
+        .delete()
+        .await
+        .expect("retry after clearing both faults succeeds");
+    assert!(!f3.root_path.exists() && !f3.manager.store_directory().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_refusal_keeps_running_subtree_alive_and_completed_idle_resident_does_not_taint_later_turn(
+) {
+    let leaf_started = Arc::new(Notify::new());
+    let leaf_release = Arc::new(Notify::new());
+    let a_started = Arc::new(Notify::new());
+    let a_release = Arc::new(Notify::new());
+
+    let f = HostTreeFixture::new(
+        vec![
+            // Prompt 1: denied spawn_agent (unknown role), list_agents, wait_agent (missing/unused) -> NO taint!
+            calls_response(vec![
+                make_tool_call(
+                    "c-denied-spawn",
+                    "spawn_agent",
+                    serde_json::json!({
+                        "task_name": "nope",
+                        "message": "should fail",
+                        "agent_type": "unknown_role"
+                    }),
+                ),
+                make_tool_call("c-list", "list_agents", serde_json::json!({})),
+                make_tool_call("c-wait", "wait_agent", serde_json::json!({"timeout_ms": 50})),
+            ]),
+            completed_text_response("queries-no-taint"),
+            // Prompt 2: active spawn_agent(/root/a) which spawns /root/a/leaf -> TAINTS prompt 2!
+            calls_response(vec![make_tool_call(
+                "c-spawn-a",
                 "spawn_agent",
                 serde_json::json!({
                     "task_name": "a",
                     "message": "spawn leaf",
-                    "fork_turns": "none"
+                    "agent_type": "worker"
                 }),
             )]),
-            v2_calls_response(vec![v2_tool_call(
-                "r-spawn-b",
-                "spawn_agent",
-                serde_json::json!({
-                    "task_name": "b",
-                    "message": "quick child",
-                    "fork_turns": "none"
-                }),
+            completed_text_response("spawned-a"),
+            // Prompt 3 (after /root/a & /root/a/leaf complete & remain idle resident): edit foo.rs WITHOUT calling subagent tools.
+            calls_response(vec![make_tool_call(
+                "c-edit-foo",
+                "write_file",
+                serde_json::json!({"path": "foo.rs", "content": "pub fn v2() {}\n"}),
             )]),
-            completed_text_response("root-tree-ready"),
-            v2_calls_response(vec![
-                v2_tool_call(
-                    "r-msg-a",
-                    "send_agent_message",
-                    serde_json::json!({
-                        "target": "/root/a",
-                        "mode": "queue",
-                        "message": "still alive after leaf failure"
-                    }),
+            completed_text_response("edited-foo"),
+            // Prompt 4: no-op interrupt on idle /root/a + list_agents + wait_agent -> NO taint!
+            calls_response(vec![
+                make_tool_call(
+                    "c-noop-int",
+                    "interrupt_agent",
+                    serde_json::json!({"target": "/root/a"}),
                 ),
-                v2_tool_call(
-                    "r-spawn-fresh",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "fresh",
-                        "message": "new child after failed shutdown_subagents",
-                        "fork_turns": "none"
-                    }),
+                make_tool_call("c-list-2", "list_agents", serde_json::json!({})),
+                make_tool_call("c-wait-2", "wait_agent", serde_json::json!({"timeout_ms": 50})),
+                make_tool_call(
+                    "c-edit-bar",
+                    "write_file",
+                    serde_json::json!({"path": "bar.rs", "content": "pub fn bar() {}\n"}),
                 ),
             ]),
-            completed_text_response("root-used-a-and-fresh"),
-            v2_calls_response(vec![v2_tool_call(
-                "r-spawn-after-clean",
-                "spawn_agent",
-                serde_json::json!({
-                    "task_name": "after_clean",
-                    "message": "spawned after clean shutdown_subagents",
-                    "fork_turns": "none"
-                }),
-            )]),
-            completed_text_response("root-spawned-after-clean"),
-        ];
-        let f = HostV2TreeFixture::new(
-            root_scripts,
-            vec![(
-                "default",
-                vec![
-                    leaf_calls,
-                    vec![completed_text_response("b-ok")],
-                    vec![completed_text_response("leaf-ok")],
-                    vec![completed_text_response("fresh-ok")],
-                    vec![completed_text_response("after-clean-ok")],
-                ],
-            )],
-            |w, _| w,
-        )
-        .await;
-
-        let out1 = prompt_outcome(&f.root_handle, "p1", "build tree").await;
-        assert_eq!(
-            out1,
-            crate::TurnOutcome::Completed {
-                final_text: "root-tree-ready".into()
-            }
-        );
-
-        // Wait until /root/a/leaf and /root/b exist and settle idle before testing shutdown_subagents.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let snaps = f.root_handle.agent_snapshots().await.unwrap();
-            let leaf_done = snaps.iter().any(|s| {
-                s.canonical_path == "/root/a/leaf" && s.status == AgentStatus::Completed
-            });
-            let b_done = snaps.iter().any(|s| {
-                s.canonical_path == "/root/b" && s.status == AgentStatus::Completed
-            });
-            if leaf_done && b_done {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for tree settle: {snaps:?}");
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        f.sync_child_paths().await;
-
-        let a_ref = f.child_ref("/root/a");
-        let leaf_ref = f.child_ref("/root/a/leaf");
-        let b_ref = f.child_ref("/root/b");
-
-        // Fail /root/a/leaf shutdown during DescendantsOnly (shutdown_subagents).
-        let leaf_started = Arc::new(tokio::sync::Notify::new());
-        let leaf_release = Arc::new(tokio::sync::Notify::new());
-        f.manager.set_child_shutdown_test_hold(
-            leaf_ref.session_id(),
-            Some(crate::session::ShutdownTestHold {
-                started: Arc::clone(&leaf_started),
-                release: Arc::clone(&leaf_release),
-                fail_with: Some("leaf cleanup failed".into()),
-            }),
-        );
-        let rel_task = tokio::spawn({
-            let s = Arc::clone(&leaf_started);
-            let r = Arc::clone(&leaf_release);
-            async move {
-                s.notified().await;
-                r.notify_one();
-            }
-        });
-
-        let partial_err = f
-            .root_handle
-            .shutdown_subagents()
-            .await
-            .expect_err("partial failure in shutdown_subagents must return Err");
-        rel_task.await.unwrap();
-        assert!(
-            matches!(
-                partial_err,
-                SubagentError::Runtime(ref msg) if msg.contains("leaf cleanup failed")
-            ),
-            "{partial_err:?}"
-        );
-
-        // /root/b stopped cleanly; /root/a was NOT prematurely marked stopping=true or exited!
-        assert!(b_ref.actor_exit_probe().exited());
-        assert!(!a_ref.actor_exit_probe().exited());
-        assert!(!f.root_handle.actor_exit_probe().exited());
-
-        // /root remains usable AND unstopped ancestor /root/a accepts queued followup & /root can spawn /root/fresh!
-        let out2 = prompt_outcome(&f.root_handle, "p2", "use /root/a and spawn /root/fresh").await;
-        assert_eq!(
-            out2,
-            crate::TurnOutcome::Completed {
-                final_text: "root-used-a-and-fresh".into()
-            }
-        );
-        let wait_a_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let snaps = f.root_handle.agent_snapshots().await.unwrap();
-            let a_snap = snaps.iter().find(|s| s.canonical_path == "/root/a").unwrap();
-            let fresh_snap = snaps.iter().find(|s| s.canonical_path == "/root/fresh");
-            if a_snap.status == AgentStatus::Completed
-                && fresh_snap.is_some_and(|s| s.status == AgentStatus::Completed)
-            {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < wait_a_deadline,
-                "timed out waiting for /root/a and /root/fresh to finish: {snaps:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        f.sync_child_paths().await;
-        let fresh_ref = f.child_ref("/root/fresh");
-
-        // Clear leaf failure and run clean shutdown_subagents() -> stops /root/a/leaf, /root/a, /root/fresh while keeping /root live.
-        f.manager.set_child_shutdown_test_hold(leaf_ref.session_id(), None);
-        f.root_handle
-            .shutdown_subagents()
-            .await
-            .expect("retry shutdown_subagents after clearing hold must succeed");
-        assert!(leaf_ref.actor_exit_probe().exited());
-        assert!(a_ref.actor_exit_probe().exited());
-        assert!(fresh_ref.actor_exit_probe().exited());
-        assert!(!f.root_handle.actor_exit_probe().exited());
-
-        // After clean shutdown_subagents(), /root can STILL spawn new agents AND later delete() stops them!
-        let out3 = prompt_outcome(&f.root_handle, "p3", "spawn after_clean").await;
-        assert_eq!(
-            out3,
-            crate::TurnOutcome::Completed {
-                final_text: "root-spawned-after-clean".into()
-            }
-        );
-        let wait_after = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let snaps = f.root_handle.agent_snapshots().await.unwrap();
-            if snaps
-                .iter()
-                .any(|s| s.canonical_path == "/root/after_clean" && s.status == AgentStatus::Completed)
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < wait_after);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        f.sync_child_paths().await;
-        let after_clean_ref = f.child_ref("/root/after_clean");
-        assert!(!after_clean_ref.actor_exit_probe().exited());
-
-        f.root_handle.delete().await.expect("delete must stop post-clean child and /root");
-        assert!(after_clean_ref.actor_exit_probe().exited());
-        assert!(f.root_handle.actor_exit_probe().exited());
-    }
-
-    #[tokio::test]
-    async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attribution() {
-        // 1. Worker panic resets inflight via RAII Drop guard so subsequent calls succeed.
-        let dir1 = tempfile::tempdir().unwrap();
-        let path1 = dir1.path().join("panic.jsonl");
-        let (s1, _p1) = scripted_handle(vec![completed_text_response("ok")]);
-        let chat1 = ChatStateHandle::spawn(path1, "sys".into()).await.unwrap();
-        let h1 = Arc::new(AgentHost::new_session_with_handles(
-            dir1.path().to_path_buf(),
-            AgentDefinition::builtin(),
-            s1,
-            chat1,
-            Arc::new(AtomicPermission::allow_all()),
-            SessionWiring::new(ProviderScope::new(
-                ApiBackend::ChatCompletions,
-                "test",
-                "test-model",
-            ))
-            .with_subagents(false),
-        ));
-        h1.cleanup_coordinator().force_cleanup_panic_for_test();
-        let panic_err = h1
-            .shutdown_tree_with_report()
-            .await
-            .expect_err("panicking cleanup worker must fail waiter");
-        assert!(panic_err.contains("closed"), "{panic_err}");
-        let recovered = h1
-            .shutdown_tree_with_report()
-            .await
-            .expect("after worker panic, inflight guard must clear so retry succeeds");
-        assert!(recovered.is_clean());
-
-        // 2. Standalone / non-manager child handle error must NOT attribute "/root".
-        let dir2 = tempfile::tempdir().unwrap();
-        let path2 = dir2.path().join("child.jsonl");
-        let (s2, _p2) = scripted_handle(vec![completed_text_response("ok")]);
-        let chat2 = ChatStateHandle::spawn(path2, "sys".into()).await.unwrap();
-        let h2 = Arc::new(AgentHost::new_session_with_handles(
-            dir2.path().to_path_buf(),
-            AgentDefinition::builtin(),
-            s2,
-            chat2,
-            Arc::new(AtomicPermission::allow_all()),
-            SessionWiring::new(ProviderScope::new(
-                ApiBackend::ChatCompletions,
-                "test",
-                "test-model",
-            ))
-            .with_subagents(false),
-        ));
-        let h2_started = Arc::new(tokio::sync::Notify::new());
-        let h2_release = Arc::new(tokio::sync::Notify::new());
-        h2.set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
-            started: Arc::clone(&h2_started),
-            release: Arc::clone(&h2_release),
-            fail_with: Some("child-boom".into()),
-        }));
-        let rel2 = tokio::spawn({
-            let st = Arc::clone(&h2_started);
-            let rl = Arc::clone(&h2_release);
-            async move {
-                st.notified().await;
-                rl.notify_one();
-            }
-        });
-        let h2_report = h2.shutdown_tree_with_report().await.unwrap();
-        rel2.await.unwrap();
-        assert!(
-            h2_report.unconfirmed_agent_paths.is_empty(),
-            "non-manager handle must not mislabel /root: {h2_report:?}"
-        );
-        assert!(
-            !h2_report.errors.iter().any(|(p, _)| p == "/root"),
-            "non-manager error must not attribute /root: {h2_report:?}"
-        );
-        assert!(h2_report.errors.iter().any(|(_, m)| m == "child-boom"));
-        h2.set_shutdown_test_hold(None);
-        assert!(h2.shutdown_tree_with_report().await.unwrap().is_clean());
-
-        // 3. delete() joining an in-flight dirty FullTree fails fast WITHOUT a second cleanup pass.
-        let dir3 = tempfile::tempdir().unwrap();
-        let path3 = dir3.path().join("dirty-join.jsonl");
-        let (s3, _p3) = scripted_handle(vec![completed_text_response("ok")]);
-        let chat3 = ChatStateHandle::spawn(path3, "sys".into()).await.unwrap();
-        let h3 = Arc::new(AgentHost::new_session_with_handles(
-            dir3.path().to_path_buf(),
-            AgentDefinition::builtin(),
-            s3,
-            chat3,
-            Arc::new(AtomicPermission::allow_all()),
-            SessionWiring::new(ProviderScope::new(
-                ApiBackend::ChatCompletions,
-                "test",
-                "test-model",
-            ))
-            .with_subagents(false),
-        ));
-        let s3_started = Arc::new(tokio::sync::Notify::new());
-        let s3_release = Arc::new(tokio::sync::Notify::new());
-        h3.set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
-            started: Arc::clone(&s3_started),
-            release: Arc::clone(&s3_release),
-            fail_with: Some("dirty-fulltree".into()),
-        }));
-        let h3_full = tokio::spawn({
-            let h = Arc::clone(&h3);
-            async move { h.shutdown_tree_with_report().await }
-        });
-        s3_started.notified().await;
-        let h3_del = tokio::spawn({
-            let h = Arc::clone(&h3);
-            async move { h.delete().await }
-        });
-        tokio::task::yield_now().await;
-        // Swap hold to clean BEFORE releasing FullTree; if delete() erroneously ran a second pass it would succeed!
-        h3.set_shutdown_test_hold(None);
-        s3_release.notify_one();
-        let full_res = h3_full.await.unwrap().unwrap();
-        assert!(!full_res.is_clean());
-        let del_err = h3_del
-            .await
-            .unwrap()
-            .expect_err("delete() joining dirty FullTree must fail without running a second pass");
-        assert!(del_err.contains("dirty-fulltree"), "{del_err}");
-        assert!(!h3.actor_exit_probe().exited());
-        h3.delete().await.expect("explicit retry delete after clear must succeed");
-        assert!(h3.actor_exit_probe().exited());
-
-        // 4. Single timeout deadline is shared when delete() joins an active DescendantsOnly run.
-        let f4 = HostV2TreeFixture::new(
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "s4",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "worker",
-                        "message": "go",
-                        "fork_turns": "none"
-                    }),
-                )]),
-                completed_text_response("spawned"),
-            ],
-            vec![("default", vec![vec![completed_text_response("c-ok")]])],
-            |w, _| w,
-        )
-        .await;
-        assert_eq!(
-            prompt_outcome(&f4.root_handle, "p1", "go").await,
-            crate::TurnOutcome::Completed {
-                final_text: "spawned".into()
-            }
-        );
-        let d4 = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let snaps = f4.root_handle.agent_snapshots().await.unwrap();
-            if snaps
-                .iter()
-                .any(|s| s.canonical_path == "/root/worker" && s.status == AgentStatus::Completed)
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < d4);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        f4.sync_child_paths().await;
-        let w4_ref = f4.child_ref("/root/worker");
-
-        let w4_started = Arc::new(tokio::sync::Notify::new());
-        let w4_release = Arc::new(tokio::sync::Notify::new());
-        f4.manager.set_child_shutdown_test_hold(
-            w4_ref.session_id(),
-            Some(crate::session::ShutdownTestHold {
-                started: Arc::clone(&w4_started),
-                release: Arc::clone(&w4_release),
-                fail_with: None,
-            }),
-        );
-        let r4_started = Arc::new(tokio::sync::Notify::new());
-        let r4_release = Arc::new(tokio::sync::Notify::new());
-        f4.root_handle
-            .set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
-                started: Arc::clone(&r4_started),
-                release: Arc::clone(&r4_release),
-                fail_with: None,
-            }));
-        f4.root_handle
-            .set_receipt_timeout_for_test(Duration::from_millis(140));
-
-        let sub_task = tokio::spawn({
-            let h = Arc::clone(&f4.root_handle);
-            async move { h.shutdown_subagents().await }
-        });
-        w4_started.notified().await;
-
-        let t0 = tokio::time::Instant::now();
-        let del_task = tokio::spawn({
-            let h = Arc::clone(&f4.root_handle);
-            async move { h.delete().await }
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        w4_release.notify_one();
-        let del_timeout_err = del_task.await.unwrap().expect_err("must hit shared 140ms budget");
-        let elapsed = t0.elapsed();
-        assert!(del_timeout_err.contains("timed out"), "{del_timeout_err}");
-        assert!(
-            elapsed < Duration::from_millis(220),
-            "timeout budget must NOT reset across join loop (elapsed={elapsed:?})"
-        );
-        let _ = sub_task.await;
-        f4.root_handle
-            .set_receipt_timeout_for_test(Duration::from_secs(5));
-        f4.root_handle.set_shutdown_test_hold(None);
-        r4_release.notify_waiters();
-        f4.root_handle.delete().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn rewind_actively_cancels_paused_uncommitted_spawn_and_reopens_admission() {
-        let root_scripts = vec![
-            completed_text_response("turn-1-ok"),
-            v2_calls_response(vec![v2_tool_call(
-                "post-rw",
-                "spawn_agent",
-                serde_json::json!({
-                    "task_name": "post_rewind",
-                    "message": "hello after rewind",
-                    "fork_turns": "none"
-                }),
-            )]),
-            completed_text_response("post-rewind-spawned"),
-        ];
-        let f = HostV2TreeFixture::new(
-            root_scripts,
-            vec![("default", vec![vec![completed_text_response("child-after")]])],
-            |w, _| w,
-        )
-        .await;
-
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p1", "seed checkpoint 1").await,
-            crate::TurnOutcome::Completed {
-                final_text: "turn-1-ok".into()
-            }
-        );
-
-        let gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
-        f.manager.set_test_gate(Some(gate.clone()));
-        let root_sid = f.root_handle.session_id();
-        let mgr = f.manager.clone();
-        let spawn_cancel = CancellationToken::new();
-        let sc = spawn_cancel.clone();
-        let paused_spawn = tokio::spawn(async move {
-            mgr.spawn_agent(
-                &root_sid,
-                "paused_child",
-                "should be actively cancelled by rewind".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "rewind-paused-call",
-                &sc,
-            )
-            .await
-        });
-
-        gate.entered.notified().await;
-        assert!(
-            f.manager.has_open_agents(),
-            "paused uncommitted spawn holds reservation and open_agents before cancel"
-        );
-
-        let t0 = tokio::time::Instant::now();
-        let rw = rewind_outcome(&f.root_handle, Some(1)).await;
-        let elapsed = t0.elapsed();
-        assert_eq!(rw.message, "rewound", "rewind must succeed cleanly: {rw:?}");
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "rewind must actively cancel uncommitted spawn instead of 5s passive poll (elapsed={elapsed:?})"
-        );
-
-        let spawn_res = paused_spawn.await.unwrap();
-        assert_eq!(spawn_res, Err(SubagentError::ShuttingDown));
-        f.manager.set_test_gate(None);
-        assert!(!f.manager.has_open_agents());
-
-        // Admission must be reopened to AdmissionMode::Open so subsequent spawns succeed.
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p2", "spawn post_rewind").await,
-            crate::TurnOutcome::Completed {
-                final_text: "post-rewind-spawned".into()
-            }
-        );
-        let d = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let snaps = f.root_handle.agent_snapshots().await.unwrap();
-            if snaps
-                .iter()
-                .any(|s| s.canonical_path == "/root/post_rewind" && s.status == AgentStatus::Completed)
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < d);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        f.root_handle.delete().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_subagents_or_rewind() {
-        let f = HostV2TreeFixture::new(
-            vec![
-                completed_text_response("turn-1-ok"),
-                v2_calls_response(vec![v2_tool_call(
-                    "after-early-rw",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "fresh_child",
-                        "message": "alive after early rewind + shutdown_subagents",
-                        "fork_turns": "none"
-                    }),
-                )]),
-                completed_text_response("after-ok"),
-            ],
-            vec![("default", vec![vec![completed_text_response("child-ok")]])],
-            |w, _| w,
-        )
-        .await;
-
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p1", "seed checkpoint 1").await,
-            crate::TurnOutcome::Completed {
-                final_text: "turn-1-ok".into()
-            }
-        );
-
-        // 1. Park an uncommitted spawn holding (Token, T1) at BeforeTaint.
-        let gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
-        f.manager.set_test_gate(Some(gate.clone()));
-        let root_sid = f.root_handle.session_id();
-        let mgr = f.manager.clone();
-        let spawn_cancel = CancellationToken::new();
-        let sc = spawn_cancel.clone();
-        let paused_spawn = tokio::spawn(async move {
-            mgr.spawn_agent(
-                &root_sid,
-                "orphaned_candidate",
-                "must still cancel on later barrier".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "early-abort-orphan-call",
-                &sc,
-            )
-            .await
-        });
-        gate.entered.notified().await;
-
-        // 2. Start a /rewind that enters (hooks.close)() barrier, pauses at recheck_hold, then
-        // fails at load_points BEFORE calling (hooks.cancel_uncommitted)(), dropping ReopenAdmission.
-        let recheck_started = Arc::new(tokio::sync::Notify::new());
-        let recheck_release = Arc::new(tokio::sync::Notify::new());
-        f.root_handle
-            .set_rewind_recheck_hold(Some(crate::session::RewindRecheckHold {
-                started: Arc::clone(&recheck_started),
-                release: Arc::clone(&recheck_release),
-            }));
-        let (rw1_tx, rw1_rx) = tokio::sync::oneshot::channel();
-        f.root_handle.send(SessionCommand::Rewind {
-            target: Some(1),
-            respond_to: rw1_tx,
-        });
-        recheck_started.notified().await;
-
-        let points_path = f.root_handle.rewind_state().unwrap().points_path();
-        let original_points_bytes = tokio::fs::read(&points_path).await.unwrap();
-        tokio::fs::write(&points_path, b"{corrupt\n").await.unwrap();
-        recheck_release.notify_one();
-
-        let rw1 = rw1_rx.await.unwrap();
-        assert!(
-            rw1.message.contains("rewind history is unavailable"),
-            "expected early rewind abort before cancel_uncommitted: {rw1:?}"
-        );
-        tokio::fs::write(&points_path, &original_points_bytes)
-            .await
-            .unwrap();
-        f.root_handle.set_rewind_recheck_hold(None);
-        f.manager.set_test_gate(None);
-
-        // Spawn must still be suspended on T1 (not cancelled by early-aborted rewind).
-        tokio::task::yield_now().await;
-        assert!(!paused_spawn.is_finished());
-
-        // 3. Subsequent shutdown_subagents() MUST wake & cancel T1 promptly instead of hanging.
-        tokio::time::timeout(Duration::from_secs(2), f.root_handle.shutdown_subagents())
-            .await
-            .expect("shutdown_subagents must not hang on orphaned T1")
-            .expect("shutdown_subagents clean after cancelling orphaned spawn");
-        assert_eq!(paused_spawn.await.unwrap(), Err(SubagentError::ShuttingDown));
-
-        // 4. Also verify a second parked spawn + successful /rewind works without deadlock.
-        let gate2 = SpawnTestGate::new(SpawnPause::BeforeTaint);
-        f.manager.set_test_gate(Some(gate2.clone()));
-        let root_sid2 = f.root_handle.session_id();
-        let mgr2 = f.manager.clone();
-        let sc2 = CancellationToken::new();
-        let paused_spawn2 = tokio::spawn({
-            let c = sc2.clone();
-            async move {
-                mgr2.spawn_agent(
-                    &root_sid2,
-                    "second_candidate",
-                    "must cancel on second rewind".into(),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    None,
-                    "second-rw-call",
-                    &c,
-                )
-                .await
-            }
-        });
-        gate2.entered.notified().await;
-        let rw2 = tokio::time::timeout(
-            Duration::from_secs(2),
-            rewind_outcome(&f.root_handle, Some(1)),
-        )
-        .await
-        .expect("second rewind must not hit 5s Barrier deadlock");
-        assert_eq!(rw2.message, "rewound", "{rw2:?}");
-        assert_eq!(paused_spawn2.await.unwrap(), Err(SubagentError::ShuttingDown));
-        f.manager.set_test_gate(None);
-        assert!(!f.manager.has_open_agents());
-
-        // /root stays open & usable afterward.
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p2", "spawn after recovery").await,
-            crate::TurnOutcome::Completed {
-                final_text: "after-ok".into()
-            }
-        );
-        let d = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let snaps = f.root_handle.agent_snapshots().await.unwrap();
-            if snaps
-                .iter()
-                .any(|s| s.canonical_path == "/root/fresh_child" && s.status == AgentStatus::Completed)
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < d);
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-        f.root_handle.delete().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn queue_keeps_active_task_line_until_claimed_and_steer_commits_and_emits() {
-        let seg1_started = Arc::new(Notify::new());
-        let seg1_release = Arc::new(Notify::new());
-        let seg2_started = Arc::new(Notify::new());
-        let seg2_release = Arc::new(Notify::new());
-        let h = V2Harness::new_with_actor_batches(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
+            completed_text_response("noop-interrupt-clean"),
+        ],
+        vec![
+            (
+                "worker",
                 vec![vec![
+                    calls_response(vec![make_tool_call(
+                        "c-spawn-leaf",
+                        "spawn_agent",
+                        serde_json::json!({
+                            "task_name": "leaf",
+                            "message": "hold leaf",
+                            "agent_type": "default"
+                        }),
+                    )]),
                     ScriptedResponse::Gated {
-                        started: Arc::clone(&seg1_started),
-                        release: Arc::clone(&seg1_release),
+                        started: Arc::clone(&leaf_started),
+                        release: Arc::clone(&a_release),
                         events: vec![SamplingEvent::Completed {
                             request_id: String::new(),
                             response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("seg1-done", vec![]),
-                            ]),
-                        }],
-                    },
-                    ScriptedResponse::Gated {
-                        started: Arc::clone(&seg2_started),
-                        release: Arc::clone(&seg2_release),
-                        events: vec![SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("seg2-done", vec![]),
+                                ConversationItem::assistant("a-finished", vec![]),
                             ]),
                         }],
                     },
                 ]],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        let spawned = h
-            .manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "initial-task-line".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-task-line",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let child_sid = h.manager.resolve_target(&h.root_id, &spawned.task_name).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), seg1_started.notified())
-            .await
-            .unwrap();
-
-        let mut events = h.root_handle.subscribe().unwrap();
-        while events.try_recv().is_ok() {}
-
-        let queued = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/worker",
-                AgentMessageMode::Queue,
-                "queued-task-line".into(),
-                None,
-                "call-queue-task-line",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert!(queued.accepted);
-
-        assert_eq!(
-            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
-            Some("initial-task-line")
-        );
-        assert_eq!(
-            h.manager
-                .store()
-                .read_record_v2(&child_sid)
-                .unwrap()
-                .snapshot
-                .task_line
-                .as_deref(),
-            Some("initial-task-line")
-        );
-        while let Ok(ev) = events.try_recv() {
-            if let crate::SessionEvent::SubagentUpdated { snapshot } = ev {
-                assert_ne!(snapshot.task_line.as_deref(), Some("queued-task-line"));
-            }
-        }
-
-        seg1_release.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), seg2_started.notified())
-            .await
-            .unwrap();
-        assert_eq!(
-            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
-            Some("queued-task-line")
-        );
-        assert_eq!(
-            h.manager
-                .store()
-                .read_record_v2(&child_sid)
-                .unwrap()
-                .snapshot
-                .task_line
-                .as_deref(),
-            Some("queued-task-line")
-        );
-        async fn wait_task_line_event(
-            events: &mut crate::session::SessionEventReceiver,
-            sid: &str,
-            expected: &str,
-        ) -> bool {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                loop {
-                    match events.recv().await {
-                        Some(crate::SessionEvent::SubagentUpdated { snapshot })
-                            if snapshot.session_id == sid
-                                && snapshot.task_line.as_deref() == Some(expected) =>
-                        {
-                            return true;
-                        }
-                        Some(_) => continue,
-                        None => return false,
-                    }
-                }
+            ),
+            (
+                "default",
+                vec![vec![ScriptedResponse::Gated {
+                    started: Arc::clone(&a_started),
+                    release: Arc::clone(&leaf_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("leaf-finished", vec![]),
+                        ]),
+                    }],
+                }]],
+            ),
+        ],
+        |w, _| {
+            w.with_wait_bounds(WaitBounds {
+                min_ms: 50,
+                default_ms: 100,
+                max_ms: 5_000,
             })
-            .await
-            .expect("timed out waiting for SubagentUpdated")
-        }
+        },
+    )
+    .await;
 
-        let saw_queued_update =
-            wait_task_line_event(&mut events, &child_sid, "queued-task-line").await;
-        assert!(saw_queued_update);
+    // 1. Prompt 1: denied spawn_agent + list_agents + wait_agent -> zero CheckpointTaint::Subagent
+    let o1 = prompt_outcome(&f.root_handle, "p1", "try invalid spawn & query").await;
+    assert!(matches!(o1, crate::TurnOutcome::Completed { .. }), "{o1:?}");
+    let points1 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
+    assert_eq!(points1.len(), 1);
+    assert!(
+        !points1[0]
+            .taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+        "denied spawn/list/wait must NOT taint prompt 1: {:?}",
+        points1[0].taints
+    );
 
-        while events.try_recv().is_ok() {}
-        let commit_gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(commit_gate.clone()));
-        let mgr = h.manager.clone();
-        let root_id = h.root_id.clone();
-        let steer_task = tokio::spawn(async move {
-            mgr.send_agent_message(
-                &root_id,
-                "/root/worker",
-                AgentMessageMode::Steer,
-                "steered-task-line".into(),
-                None,
-                "call-steer-task-line",
-                &CancellationToken::new(),
+    // 2. Prompt 2: active spawn_agent -> taints prompt 2, and /rewind 2 refuses pre-flight while subtree stays running.
+    let o2 = prompt_outcome(&f.root_handle, "p2", "spawn running subtree").await;
+    assert!(matches!(o2, crate::TurnOutcome::Completed { .. }), "{o2:?}");
+    a_started.notified().await;
+    leaf_started.notified().await;
+
+    let points2 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
+    assert!(
+        points2
+            .iter()
+            .find(|p| p.prompt_index == 2)
+            .expect("prompt 2 point")
+            .taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+        "accepted spawn_agent must taint prompt 2"
+    );
+
+    let refused = rewind_outcome(&f.root_handle, Some(2)).await;
+    assert!(
+        refused.message.contains("Rewind refused"),
+        "expected rewind refusal on prompt 2, got: {refused:?}"
+    );
+    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/a", AgentStatus::Running)
+        .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/a/leaf",
+        AgentStatus::Running,
+    )
+    .await;
+
+    // 3. Release subtree -> both /root/a and /root/a/leaf complete and remain resident + idle.
+    leaf_release.notify_waiters();
+    a_release.notify_waiters();
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/a/leaf",
+        AgentStatus::Completed,
+    )
+    .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/a",
+        AgentStatus::Completed,
+    )
+    .await;
+    let snaps = f.root_handle.agent_snapshots().await.unwrap();
+    assert!(
+        snaps.iter().any(|s| {
+            s.canonical_path == "/root/a" && s.resident && s.status == AgentStatus::Completed
+        }),
+        "/root/a must be idle completed resident: {snaps:?}"
+    );
+
+    // Prompt 3 edits foo.rs WITHOUT calling any subagent tool -> MUST NOT inherit Subagent taint!
+    let o3 = prompt_outcome(&f.root_handle, "p3", "edit foo.rs").await;
+    assert!(matches!(o3, crate::TurnOutcome::Completed { .. }), "{o3:?}");
+    let points3 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
+    let p3_point = points3
+        .iter()
+        .find(|p| p.prompt_index == 3)
+        .expect("prompt 3 point");
+    assert!(
+        !p3_point
+            .taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+        "idle completed resident must NOT taint later turn (active-only has_open_agents): {:?}",
+        p3_point.taints
+    );
+
+    // /rewind 3 must succeed while keeping /root/a idle resident!
+    let rew3 = rewind_outcome(&f.root_handle, Some(3)).await;
+    assert_eq!(rew3.message, "rewound", "rewind 3 must succeed: {rew3:?}");
+
+    // 4. Prompt 4: no-op interrupt on idle /root/a + list_agents + wait_agent -> NO taint, rewind 4 succeeds!
+    let o4 = prompt_outcome(&f.root_handle, "p4", "noop interrupt and edit bar.rs").await;
+    assert!(matches!(o4, crate::TurnOutcome::Completed { .. }), "{o4:?}");
+    let points4 = chat::rewind::load_points(&chat::rewind::rewind_points_path(&f.root_path))
+        .await
+        .unwrap();
+    let last_point = points4.last().unwrap();
+    assert!(
+        !last_point
+            .taints
+            .iter()
+            .any(|t| matches!(t, chat::rewind::CheckpointTaint::Subagent { .. })),
+        "no-op interrupt + queries on idle child must NOT taint: {:?}",
+        last_point.taints
+    );
+    let rew4 = rewind_outcome(&f.root_handle, Some(last_point.prompt_index)).await;
+    assert_eq!(rew4.message, "rewound", "rewind after noop interrupt must succeed: {rew4:?}");
+
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_wired_restricted_child_and_grandchild_enforce_tool_scope_and_foreground_only_bash(
+) {
+    let mut catalog = RoleCatalog::builtin();
+    catalog
+        .register(agent::AgentRole {
+            name: "fg_delegator".to_string(),
+            description: "Can delegate and run foreground bash only; no skills".to_string(),
+            instructions: "Respect restricted tool scope.".to_string(),
+            allowed_tools: Some(vec![
+                "read_file".to_string(),
+                "bash".to_string(),
+                "spawn_agent".to_string(),
+            ]),
+            default_model: None,
+            default_reasoning_effort: None,
+            can_delegate: true,
+            can_background_bash: false,
+        })
+        .unwrap();
+
+    let marker_dir = tempfile::tempdir().unwrap();
+    let bash_marker = marker_dir.path().join("bash-running.flag");
+    let marker_cmd = format!(
+        "touch '{}' && sleep 0.35 && echo fg-after-xfer",
+        bash_marker.display()
+    );
+
+    let child_fg_calls = vec![
+        calls_response(vec![
+            // 1. Denied load_skill -> preflight rejects before LoadSkillTool prepared handler.
+            make_tool_call(
+                "call-skill",
+                "load_skill",
+                serde_json::json!({"skill": "review"}),
+            ),
+            // 2. Foreground bash works cleanly.
+            make_tool_call(
+                "call-fg",
+                "bash",
+                serde_json::json!({"command": "echo fg-ok"}),
+            ),
+            // 3. Immediate background (block_until_ms: 0) rejected.
+            make_tool_call(
+                "call-bg-0",
+                "bash",
+                serde_json::json!({"command": "sleep 0.1", "block_until_ms": 0}),
+            ),
+            // 4. Delayed background (block_until_ms: 50) rejected.
+            make_tool_call(
+                "call-bg-50",
+                "bash",
+                serde_json::json!({"command": "sleep 0.1", "block_until_ms": 50}),
+            ),
+            // 5. Long foreground bash so test issues live BackgroundActiveBash transfer while running!
+            make_tool_call(
+                "call-live-xfer",
+                "bash",
+                serde_json::json!({"command": marker_cmd}),
+            ),
+        ]),
+        // Spawn grandchild with `default` role (which normally has all tools + background bash) -> inherits restriction!
+        calls_response(vec![make_tool_call(
+            "call-spawn-gc",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "gc",
+                "message": "exercise grandchild tools",
+                "agent_type": "default"
+            }),
+        )]),
+        completed_text_response("restricted-child-done"),
+    ];
+
+    let grandchild_calls = vec![
+        calls_response(vec![
+            make_tool_call(
+                "gc-skill",
+                "load_skill",
+                serde_json::json!({"skill": "review"}),
+            ),
+            make_tool_call("gc-fg", "bash", serde_json::json!({"command": "echo gc-fg-ok"})),
+            make_tool_call(
+                "gc-bg-0",
+                "bash",
+                serde_json::json!({"command": "sleep 0.1", "block_until_ms": 0}),
+            ),
+            make_tool_call(
+                "gc-bg-50",
+                "bash",
+                serde_json::json!({"command": "sleep 0.1", "block_until_ms": 50}),
+            ),
+        ]),
+        completed_text_response("restricted-gc-done"),
+    ];
+
+    let f = HostTreeFixture::new(
+        vec![
+            calls_response(vec![make_tool_call(
+                "root-spawn-worker",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "worker",
+                    "message": "run restricted checks",
+                    "agent_type": "fg_delegator"
+                }),
+            )]),
+            completed_text_response("root-spawned-worker"),
+        ],
+        vec![
+            ("fg_delegator", vec![child_fg_calls]),
+            ("default", vec![grandchild_calls]),
+        ],
+        |w, root_dir| {
+            // Seed a real project skill so root has `<skill_catalog>` and child's absence proves gating.
+            let skill_dir = root_dir.join(".tandrio").join("skills").join("review");
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\nname: review\ndescription: review skill\n---\nSECRET_SKILL_BODY\n",
             )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), commit_gate.entered.notified())
-            .await
             .unwrap();
-        assert_eq!(
-            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
-            Some("queued-task-line"),
-            "steer must not mutate task_line before commit"
-        );
-        commit_gate.release.notify_waiters();
-        h.manager.set_test_gate(None);
-        assert!(steer_task.await.unwrap().unwrap().accepted);
+            w.with_role_catalog(catalog)
+                .with_tool_scope(tools::ToolScope::All)
+                .with_can_background_bash(true)
+        },
+    )
+    .await;
 
-        assert_eq!(
-            h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
-            Some("steered-task-line")
-        );
-        assert_eq!(
-            h.manager
-                .store()
-                .read_record_v2(&child_sid)
-                .unwrap()
-                .snapshot
-                .task_line
-                .as_deref(),
-            Some("steered-task-line")
-        );
-        let saw_steered_update =
-            wait_task_line_event(&mut events, &child_sid, "steered-task-line").await;
-        assert!(saw_steered_update);
+    let spawn_out = prompt_outcome(&f.root_handle, "p-spawn-worker", "spawn worker").await;
+    assert!(matches!(spawn_out, crate::TurnOutcome::Completed { .. }), "{spawn_out:?}");
+    let root_reqs = f.root_probe.captured_requests();
+    let root_sys = match root_reqs[0].items.first() {
+        Some(ConversationItem::System(s)) => s.content.as_str(),
+        other => panic!("root missing system item: {other:?}"),
+    };
+    assert!(
+        root_sys.contains("<skill_catalog>"),
+        "unrestricted root must see <skill_catalog>"
+    );
 
-        seg2_release.notify_one();
-        h.manager.shutdown_descendants().await.unwrap();
+    // Wait until live bash inside /root/worker creates the marker, then test live BackgroundActiveBash transfer rejection!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !bash_marker.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for child foreground bash to start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    f.sync_child_paths().await;
+    let worker_ref = f.child_ref("/root/worker");
+    let (xfer_tx, xfer_rx) = tokio::sync::oneshot::channel();
+    worker_ref.send(SessionCommand::BackgroundActiveBash { respond_to: xfer_tx });
+    let xfer_res = xfer_rx.await.unwrap();
+    assert!(
+        xfer_res.is_err(),
+        "live background transfer request on foreground-only child must fail: {xfer_res:?}"
+    );
+
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/worker/gc",
+        AgentStatus::Completed,
+    )
+    .await;
+    f.sync_child_paths().await;
+
+    let gc_ref = f.child_ref("/root/worker/gc");
+
+    let child_reqs = f.child_probes.lock().unwrap()["fg_delegator"][0].captured_requests();
+    let gc_reqs = f.child_probes.lock().unwrap()["default"][0].captured_requests();
+    for (label, req) in [("worker", &child_reqs[0]), ("grandchild", &gc_reqs[0])] {
+        let tool_names: Vec<&str> = req.tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(!tool_names.contains(&"load_skill"), "{label} must omit load_skill: {tool_names:?}");
+        assert!(
+            !tool_names.contains(&"get_task_output"),
+            "{label} must omit get_task_output: {tool_names:?}"
+        );
+        assert!(!tool_names.contains(&"kill_task"), "{label} must omit kill_task: {tool_names:?}");
+        let bash_spec = req.tools.iter().find(|t| t.name == "bash").expect("bash tool present");
+        assert!(
+            bash_spec
+                .parameters
+                .get("properties")
+                .and_then(|p| p.get("block_until_ms"))
+                .is_none(),
+            "{label} bash schema must omit block_until_ms: {}",
+            bash_spec.parameters
+        );
+        let sys = match req.items.first() {
+            Some(ConversationItem::System(s)) => s.content.as_str(),
+            other => panic!("{label} missing system item: {other:?}"),
+        };
+        assert!(
+            sys.contains("## Agent Capabilities"),
+            "{label} system prompt missing capabilities"
+        );
+        assert!(
+            !sys.contains("<skill_catalog>"),
+            "{label} system prompt must omit <skill_catalog>"
+        );
+        assert!(!sys.contains("SECRET_SKILL_BODY"), "{label} must not see skill body");
     }
 
-    #[tokio::test]
-    async fn wake_idle_pre_accept_rollback_restores_prev_task_line() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("first-done")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        h.manager
-            .spawn_agent(
-                &h.root_id,
+    assert!(
+        f.root_handle.list_tree_tasks().await.unwrap().is_empty(),
+        "zero background tasks must be registered"
+    );
+    assert!(worker_ref.running_tasks().is_empty() && gc_ref.running_tasks().is_empty());
+
+    let worker_snap_req = &child_reqs.last().unwrap().items;
+    let has_fg_ok = worker_snap_req
+        .iter()
+        .any(|item| format!("{item:?}").contains("fg-ok"));
+    let has_xfer_fg_ok = worker_snap_req
+        .iter()
+        .any(|item| format!("{item:?}").contains("fg-after-xfer"));
+    let has_skill_body = worker_snap_req
+        .iter()
+        .any(|item| format!("{item:?}").contains("SECRET_SKILL_BODY"));
+    assert!(has_fg_ok && has_xfer_fg_ok, "foreground bash output missing in worker transcript");
+    assert!(
+        !has_skill_body,
+        "denied load_skill must never reach handler or return skill body"
+    );
+
+    let gc_snap_req = &gc_reqs.last().unwrap().items;
+    let has_gc_fg_ok = gc_snap_req
+        .iter()
+        .any(|item| format!("{item:?}").contains("gc-fg-ok"));
+    assert!(has_gc_fg_ok, "foreground bash output missing in grandchild transcript");
+
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_wired_child_wake_records_agent_turn_effects_without_user_prompt_index_and_tracks_live_root_status(
+) {
+    let root_turn_started = Arc::new(Notify::new());
+    let root_turn_release = Arc::new(Notify::new());
+    let peer_running_started = Arc::new(Notify::new());
+    let peer_running_release = Arc::new(Notify::new());
+
+    let f = HostTreeFixture::new(
+        vec![
+            ScriptedResponse::Gated {
+                started: Arc::clone(&root_turn_started),
+                release: Arc::clone(&root_turn_release),
+                events: vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::with_items(vec![
+                        ConversationItem::assistant("root-turn-1", vec![]),
+                    ]),
+                }],
+            },
+            ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: sampler::SamplingError::Transport {
+                    message: "boom".into(),
+                },
+            }]),
+            ScriptedResponse::HangUntilCancel,
+        ],
+        vec![
+            (
                 "worker",
-                "initial-task-line".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-wake-rb",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let child_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            if h.manager.snapshot(&child_sid).unwrap().status == AgentStatus::Completed {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-
-        let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(gate.clone()));
-        let cancel = CancellationToken::new();
-        let task_cancel = cancel.clone();
-        let mgr = h.manager.clone();
-        let root_id = h.root_id.clone();
-        let wake_task = tokio::spawn(async move {
-            mgr.send_agent_message(
-                &root_id,
-                "/root/worker",
-                AgentMessageMode::Steer,
-                "cancelled-wake-line".into(),
-                None,
-                "call-wake-rb",
-                &task_cancel,
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
-            .await
-            .unwrap();
-        cancel.cancel();
-        gate.release.notify_waiters();
-        h.manager.set_test_gate(None);
-        assert_eq!(wake_task.await.unwrap(), Err(SubagentError::Cancelled));
-
-        let snap = h.manager.snapshot(&child_sid).unwrap();
-        assert_eq!(snap.status, AgentStatus::Completed);
-        assert_eq!(snap.task_line.as_deref(), Some("initial-task-line"));
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![
-                ("default", vec![completed_text_response("worker-1-done")]),
-                ("default", vec![completed_text_response("worker-2-done")]),
-            ],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        // Part 1: Shutdown node must stay Shutdown & !resumable in memory and on disk across purge.
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "shut_worker",
-                "go".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-shut-purge",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let shut_sid = h.manager.resolve_target(&h.root_id, "/root/shut_worker").unwrap();
-        let shut_gen = h.manager.runtime_gen_for_test(&shut_sid).unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/shut_worker", AgentStatus::Completed).await;
-
-        let report = h.manager.terminate_agent("/root/shut_worker").await.unwrap();
-        assert!(report.is_clean(), "{report:?}");
-        assert_eq!(h.manager.snapshot(&shut_sid).unwrap().status, AgentStatus::Shutdown);
-        assert!(!h.manager.snapshot(&shut_sid).unwrap().resumable);
-
-        let settled = h.manager.turn_settled_notify_for_test();
-        let notified = settled.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        h.manager.purge_dead_child_runtime_for_test(&shut_sid, shut_gen);
-
-        tokio::time::timeout(Duration::from_millis(500), notified)
-            .await
-            .expect("purge_dead_child_runtime must notify turn_settled");
-        let snap = h.manager.snapshot(&shut_sid).unwrap();
-        assert_eq!(snap.status, AgentStatus::Shutdown);
-        assert!(!snap.resumable);
-        assert!(!snap.resident);
-        let rec = h.manager.store().read_record_v2(&shut_sid).unwrap();
-        assert_eq!(rec.status, AgentStatus::Shutdown);
-        assert!(!rec.resumable);
-        assert!(!rec.snapshot.resident);
-
-        // Part 2: Waiting interrupt_agent caller wakes immediately when purge_dead_child_runtime runs.
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "hang_worker",
-                "go".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-hang-purge",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let hang_sid = h.manager.resolve_target(&h.root_id, "/root/hang_worker").unwrap();
-        let hang_gen = h.manager.runtime_gen_for_test(&hang_sid).unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/hang_worker", AgentStatus::Completed).await;
-
-        let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(wake_gate.clone()));
-        let mgr_send = h.manager.clone();
-        let root_send = h.root_id.clone();
-        let wake_cancel = CancellationToken::new();
-        let wake_cancel_bg = wake_cancel.clone();
-        let wake_task = tokio::spawn(async move {
-            mgr_send
-                .send_agent_message(
-                    &root_send,
-                    "/root/hang_worker",
-                    AgentMessageMode::Queue,
-                    "paused before submit".into(),
-                    None,
-                    "call-wake-hang-purge",
-                    &wake_cancel_bg,
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
-            .await
-            .unwrap();
-        h.manager.set_test_gate(None);
-
-        let mgr_int = h.manager.clone();
-        let root_int = h.root_id.clone();
-        let int_task = tokio::spawn(async move {
-            mgr_int
-                .interrupt_agent(
-                    &root_int,
-                    "/root/hang_worker",
-                    None,
-                    "call-int-hang-purge",
-                    &CancellationToken::new(),
-                )
-                .await
-        });
-        // Wait until interrupt_agent has entered turn_settled.notified() wait.
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(!int_task.is_finished(), "interrupt_agent should be waiting on turn_settled");
-
-        let removed_handle = h.manager.remove_live_handle_for_test(&hang_sid);
-        h.manager.purge_dead_child_runtime_for_test(&hang_sid, hang_gen);
-
-        let int_res = tokio::time::timeout(Duration::from_millis(500), int_task)
-            .await
-            .expect("interrupt_agent must wake when purge_dead_child_runtime notifies turn_settled")
-            .unwrap();
-        assert!(int_res.is_ok(), "expected clean interrupt wake, got {int_res:?}");
-
-        wake_cancel.cancel();
-        wake_gate.release.notify_waiters();
-        let _ = wake_task.await.unwrap();
-        if let Some(handle) = removed_handle {
-            let _ = handle.shutdown().await;
-        }
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurrecting_shutdown(
-    ) {
-        let h = V2Harness::new_with_actor_batches(
-            1,
-            WaitBounds::default(),
-            vec![],
-            vec![(
+                vec![vec![
+                    completed_text_response("lead-init-done"),
+                    calls_response(vec![
+                        // Rejected spawn_agent (unknown role) -> NO mark
+                        make_tool_call(
+                            "w-bad-spawn",
+                            "spawn_agent",
+                            serde_json::json!({
+                                "task_name": "bad",
+                                "message": "nope",
+                                "agent_type": "no_such_role"
+                            }),
+                        ),
+                        // Accepted spawn_agent (/root/lead/sub) -> 1 mark
+                        make_tool_call(
+                            "w-good-spawn",
+                            "spawn_agent",
+                            serde_json::json!({
+                                "task_name": "sub",
+                                "message": "do sub work",
+                                "agent_type": "default"
+                            }),
+                        ),
+                        // Accepted send_agent_message to /root/peer_idle (note) -> 1 mark
+                        make_tool_call(
+                            "w-send-note",
+                            "send_agent_message",
+                            serde_json::json!({
+                                "target": "/root/peer_idle",
+                                "message": "fyi note",
+                                "mode": "note"
+                            }),
+                        ),
+                        // Effective interrupt on /root/peer_running -> 1 mark
+                        make_tool_call(
+                            "w-int-running",
+                            "interrupt_agent",
+                            serde_json::json!({"target": "/root/peer_running"}),
+                        ),
+                        // No-op interrupt on already-idle /root/peer_idle -> NO mark
+                        make_tool_call(
+                            "w-int-noop",
+                            "interrupt_agent",
+                            serde_json::json!({"target": "/root/peer_idle"}),
+                        ),
+                    ]),
+                    completed_text_response("lead-wake-done"),
+                ]],
+            ),
+            (
                 "default",
                 vec![
-                    vec![completed_text_response("a-done")],
-                    vec![completed_text_response("b-done")],
-                    vec![completed_text_response("a-reloaded-unused")],
+                    vec![completed_text_response("peer-idle-done")],
+                    vec![ScriptedResponse::Gated {
+                        started: Arc::clone(&peer_running_started),
+                        release: Arc::clone(&peer_running_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("peer-running-done", vec![]),
+                            ]),
+                        }],
+                    }],
+                    vec![completed_text_response("lead-sub-done")],
                 ],
-            )],
-        )
+            ),
+        ],
+        |w, _| w,
+    )
+    .await;
+
+    // 1. Live /root status begins Completed, flips to Running mid-turn, back to Completed, Errored on error, and Interrupted on cancel!
+    let init_snaps = f.root_handle.agent_snapshots().await.unwrap();
+    let init_root = init_snaps
+        .iter()
+        .find(|s| s.canonical_path == "/root")
+        .expect("/root snapshot");
+    assert_eq!(init_root.status, AgentStatus::Completed);
+
+    let r1_task = tokio::spawn({
+        let h = Arc::clone(&f.root_handle);
+        async move { prompt_outcome(&h, "r-p1", "first root prompt").await }
+    });
+    root_turn_started.notified().await;
+    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
         .await;
-        h.begin_root_checkpoint(1);
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "a",
-                "first".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-a",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let a_sid = h.manager.resolve_target(&h.root_id, "/root/a").unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/a", AgentStatus::Completed).await;
-
-        // Spawning /root/b with max_resident=1 evicts /root/a.
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "b",
-                "evictor".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-b",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/b", AgentStatus::Completed).await;
-        assert!(!h.manager.snapshot(&a_sid).unwrap().resident);
-        assert!(h.manager.snapshot(&a_sid).unwrap().resumable);
-
-        // Pause reload of /root/a at AfterActorCreated (right after live_handles insert, before commit).
-        let reload_gate = SpawnTestGate::new(SpawnPause::AfterActorCreated);
-        h.manager.set_test_gate(Some(reload_gate.clone()));
-
-        let mgr_reload = h.manager.clone();
-        let a_sid_bg = a_sid.clone();
-        let reload_task = tokio::spawn(async move {
-            mgr_reload
-                .ensure_resident_and_pinned_for_test(&a_sid_bg, &CancellationToken::new())
-                .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), reload_gate.entered.notified())
-            .await
-            .unwrap();
-        h.manager.set_test_gate(None);
-
-        // Concurrently terminate /root/a while reload is in flight.
-        let mgr_term = h.manager.clone();
-        let term_task = tokio::spawn(async move { mgr_term.terminate_agent("/root/a").await });
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if h.manager.snapshot(&a_sid).unwrap().status == AgentStatus::Shutdown {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::task::yield_now().await;
-        }
-
-        // Release reload -> must fail cleanly, roll back actor + live_handles + slot_guard, and NOT resurrect Shutdown!
-        reload_gate.release.notify_waiters();
-        let reload_res = tokio::time::timeout(Duration::from_secs(2), reload_task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(reload_res, Err(SubagentError::NotResumable(_)) | Err(SubagentError::ShuttingDown)),
-            "reload raced with terminate_agent must fail, got {reload_res:?}"
-        );
-        let term_res = tokio::time::timeout(Duration::from_secs(2), term_task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(term_res.is_clean(), "{term_res:?}");
-
-        let snap = h.manager.snapshot(&a_sid).unwrap();
-        assert_eq!(snap.status, AgentStatus::Shutdown);
-        assert!(!snap.resident);
-        assert!(!snap.resumable);
-
-        let rec = h.manager.store().read_record_v2(&a_sid).unwrap();
-        assert_eq!(rec.status, AgentStatus::Shutdown);
-        assert!(!rec.resumable);
-        assert!(!rec.snapshot.resident);
-
-        assert!(!h.manager.has_live_handle_for_test(&a_sid));
-        assert_eq!(h.manager.resident_subagent_count(), 0);
-        assert_eq!(h.manager.reserved_slots(), 0);
-        let reloaded_ref = h.child_handles.lock().unwrap().get(&a_sid).cloned().unwrap();
-        let exit_probe = reloaded_ref.actor_exit_probe();
-        let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !exit_probe.exited() {
-            assert!(
-                tokio::time::Instant::now() < exit_deadline,
-                "rolled-back reloaded child actor must exit cleanly"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_shutdown_record(
-    ) {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![
-                ("default", vec![completed_text_response("parent-done")]),
-                ("default", vec![completed_text_response("child-unused")]),
-            ],
-        )
+    root_turn_release.notify_waiters();
+    let r1_out = r1_task.await.unwrap();
+    assert!(matches!(r1_out, crate::TurnOutcome::Completed { .. }));
+    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Completed)
         .await;
-        h.begin_root_checkpoint(1);
 
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "parent",
-                "go".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-parent",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let parent_sid = h.manager.resolve_target(&h.root_id, "/root/parent").unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/parent", AgentStatus::Completed).await;
+    let r2_out = prompt_outcome(&f.root_handle, "r-p2", "error root prompt").await;
+    assert!(matches!(r2_out, crate::TurnOutcome::Error { .. }), "{r2_out:?}");
+    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Errored)
+        .await;
 
-        // Pause child spawn right after inserting uncommitted node into nodes_by_session (ReservedPlaceholder).
-        let spawn_gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
-        h.manager.set_test_gate(Some(spawn_gate.clone()));
-        let mgr_child = h.manager.clone();
-        let parent_bg = parent_sid.clone();
-        let child_task = tokio::spawn(async move {
-            mgr_child
-                .spawn_agent(
-                    &parent_bg,
-                    "uncommitted",
-                    "should not commit".into(),
-                    None,
-                    ForkTurns::None,
-                    None,
-                    None,
-                    None,
-                    "call-spawn-uncommitted",
-                    &CancellationToken::new(),
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), spawn_gate.entered.notified())
-            .await
-            .unwrap();
-        h.manager.set_test_gate(None);
+    let r3_task = tokio::spawn({
+        let h = Arc::clone(&f.root_handle);
+        async move { prompt_outcome(&h, "r-p3", "cancel root prompt").await }
+    });
+    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root", AgentStatus::Running)
+        .await;
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    f.root_handle.send(SessionCommand::Cancel {
+        drop_queue: true,
+        quiet_drop: true,
+        respond_to: cancel_tx,
+    });
+    let _ = cancel_rx.await;
+    let r3_out = r3_task.await.unwrap();
+    assert!(matches!(r3_out, crate::TurnOutcome::Cancelled), "{r3_out:?}");
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root",
+        AgentStatus::Interrupted,
+    )
+    .await;
 
-        // Terminate /root/parent while /root/parent/uncommitted is still an uncommitted placeholder.
-        let report = h.manager.terminate_agent("/root/parent").await.unwrap();
-        assert!(report.is_clean(), "{report:?}");
+    // 2. Spawn /root/lead (worker), /root/peer_idle (default), and /root/peer_running (default, gated).
+    f.root_handle.rewind_state().unwrap().begin_prompt(4);
+    let ctrl = f.root_handle.agent_control().unwrap();
+    let cancel = CancellationToken::new();
+    ctrl.spawn_agent(
+        "lead",
+        "init lead".to_string(),
+        Some("worker"),
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-lead",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
+        .await;
 
-        // The uncommitted child's PendingInit record on disk must NOT have been overwritten to Shutdown!
-        let agent_meta_sids = || -> Vec<String> {
-            h.manager
-                .store()
-                .list_meta_paths()
+    ctrl.spawn_agent(
+        "peer_idle",
+        "init peer idle".to_string(),
+        Some("default"),
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-pi",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/peer_idle",
+        AgentStatus::Completed,
+    )
+    .await;
+
+    ctrl.spawn_agent(
+        "peer_running",
+        "init peer running".to_string(),
+        Some("default"),
+        ForkTurns::None,
+        None,
+        None,
+        None,
+        "s-pr",
+        &cancel,
+    )
+    .await
+    .unwrap();
+    peer_running_started.notified().await;
+
+    // Wake /root/lead with queue -> executes mixed spawn/send/interrupt!
+    ctrl.send_agent_message(
+        "/root/lead",
+        "run child wake turn".to_string(),
+        AgentMessageMode::Queue,
+        None,
+        "wake-lead",
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    wait_for_status(
+        &f.manager,
+        &f.root_handle.session_id(),
+        "/root/lead/sub",
+        AgentStatus::Completed,
+    )
+    .await;
+    wait_for_status(&f.manager, &f.root_handle.session_id(), "/root/lead", AgentStatus::Completed)
+        .await;
+
+    // Verify zero new user prompt_index created by child wake on root!
+    let root_items = f.root_chat.items().await.unwrap();
+    let user_prompt_count = root_items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::User(u) if u.prompt_index.is_some()))
+        .count();
+    assert_eq!(user_prompt_count, 3, "only the 3 explicit user prompts may exist on /root");
+
+    // Inspect /root/lead persisted AgentRecord turn_effects:
+    // Exactly 3 accepted operations under the wake turn_id (SpawnAgent, SendAgentMessage, InterruptAgent),
+    // zero for rejected spawn_agent and zero for no-op interrupt!
+    let lead_sid = f
+        .manager
+        .resolve_target(&f.root_handle.session_id(), "/root/lead")
+        .unwrap();
+    let store = SubagentStore::open(&f.root_path).unwrap();
+    let lead_record = store
+        .read_record(&lead_sid)
+        .expect("lead record exists");
+    let accepted: Vec<_> = lead_record
+        .turn_effects
+        .iter()
+        .filter(|e| e.state == TurnEffectState::Accepted)
+        .collect();
+    assert_eq!(accepted.len(), 3, "expected 3 accepted turn effects, got {accepted:?}");
+    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SpawnAgent));
+    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::SendAgentMessage));
+    assert!(accepted.iter().any(|e| e.kind == TurnEffectKind::InterruptAgent));
+    let turn_ids: std::collections::BTreeSet<_> =
+        accepted.iter().map(|e| e.turn_id.clone()).collect();
+    assert_eq!(
+        turn_ids.len(),
+        1,
+        "all wake effects must share child wake turn_id: {accepted:?}"
+    );
+
+    peer_running_release.notify_waiters();
+    f.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_wired_new_session_with_max_turns_propagates_limits_shutdown_subagents_and_terminate_agent(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().to_path_buf();
+    let root_path = root_dir.join("async-root.jsonl");
+    let seed_chat = ChatStateHandle::spawn(root_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    drop(seed_chat);
+
+    let resolver = ScriptedTestResolver::ok();
+    let route = test_route("test-model");
+    let sampler_cfg = crate::sampler_config_from_route(&route, 75).unwrap();
+    let (root_sampler, _root_probe) = scripted_handle(vec![
+        calls_response(vec![
+            make_tool_call(
+                "a-spawn-worker",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "worker",
+                    "message": "run capped log bash",
+                    "agent_type": "worker"
+                }),
+            ),
+            make_tool_call(
+                "a-spawn-victim",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "victim",
+                    "message": "victim init",
+                    "agent_type": "default"
+                }),
+            ),
+        ]),
+        completed_text_response("both-spawned"),
+        completed_text_response("root-still-live-after-shutdown-subagents"),
+    ]);
+
+    let child_refs: Arc<Mutex<HashMap<String, SessionRef>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let refs_obs = Arc::clone(&child_refs);
+    let child_batches: Arc<Mutex<std::collections::HashMap<String, VecDeque<Vec<ScriptedResponse>>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::from([
+            (
+                "worker".to_string(),
+                VecDeque::from(vec![vec![
+                    calls_response(vec![make_tool_call(
+                        "c-bg-bash",
+                        "bash",
+                        serde_json::json!({
+                            "command": "printf '%01024d' 0",
+                            "block_until_ms": 0
+                        }),
+                    )]),
+                    completed_text_response("worker-bg-launched"),
+                ]]),
+            ),
+            (
+                "default".to_string(),
+                VecDeque::from(vec![vec![completed_text_response("victim-ok")]]),
+            ),
+        ])));
+    let queues = Arc::clone(&child_batches);
+    let custom_bounds = WaitBounds {
+        min_ms: 50,
+        default_ms: 150,
+        max_ms: 2_000,
+    };
+    let wiring = SessionWiring::new(sampler_cfg.provider_scope.clone())
+        .with_active_route(route.clone())
+        .with_route_slots(route.clone(), Arc::new(Mutex::new(route.clone())))
+        .with_route_catalog(vec![route], ThinkingLevel::Medium)
+        .with_sampler_override(root_sampler)
+        .with_file_op_lock(FileOpLock::new())
+        .with_child_config_resolver(Arc::clone(&resolver) as Arc<dyn ChildConfigResolver>)
+        .with_max_resident_subagents(3)
+        .with_wait_bounds(custom_bounds)
+        .with_task_log_limits(Some(256), Some(512))
+        .with_child_sampler_factory(move |cfg| {
+            let batch = queues
+                .lock()
                 .unwrap()
-                .into_iter()
-                .filter_map(|p| {
-                    let fname = p.file_name()?.to_str()?;
-                    if fname.ends_with(".jsonl.meta.json") {
-                        None
-                    } else {
-                        fname.strip_suffix(".meta.json").map(str::to_string)
-                    }
-                })
-                .collect()
-        };
-        let meta_sids = agent_meta_sids();
-        assert_eq!(meta_sids.len(), 2, "unexpected agent meta files: {meta_sids:?}");
-        for sid in meta_sids {
-            let rec = h.manager.store().read_record_v2(&sid).unwrap();
-            if sid == parent_sid {
-                assert_eq!(rec.status, AgentStatus::Shutdown);
-            } else {
-                assert_eq!(
-                    rec.status,
-                    AgentStatus::PendingInit,
-                    "terminate_agent must skip uncommitted placeholder node"
-                );
+                .get_mut(&cfg.role.name)
+                .and_then(VecDeque::pop_front)
+                .unwrap_or_else(|| vec![completed_text_response("fallback")]);
+            let (s, _p) = scripted_handle(batch);
+            s
+        })
+        .with_child_observer(move |h| {
+            refs_obs
+                .lock()
+                .unwrap()
+                .insert(h.session_id(), h.session_ref());
+        });
+
+    let root_handle = AgentHost::new_session_with_max_turns(
+        root_dir,
+        AgentDefinition::builtin(),
+        sampler_cfg,
+        Arc::new(AtomicPermission::allow_all()),
+        Some(root_path.clone()),
+        Some(12),
+        wiring,
+    )
+    .await
+    .expect("async AgentHost::new_session_with_max_turns");
+
+    let root_snap = root_handle.snapshot_for_subagent().await.unwrap();
+    assert_eq!(root_snap.reload_spec.wait_bounds, custom_bounds);
+    assert_eq!(root_snap.reload_spec.max_resident_subagents, 3);
+
+    let out1 = prompt_outcome(&root_handle, "p-spawn", "spawn children").await;
+    assert!(matches!(out1, crate::TurnOutcome::Completed { .. }), "{out1:?}");
+
+    let manager = root_handle
+        .cleanup_coordinator()
+        .manager()
+        .expect("SubagentBoot auto-loaded and bound");
+    wait_for_status(
+        &manager,
+        &root_handle.session_id(),
+        "/root/worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    wait_for_status(
+        &manager,
+        &root_handle.session_id(),
+        "/root/victim",
+        AgentStatus::Completed,
+    )
+    .await;
+
+    let worker_sid = manager
+        .resolve_target(&root_handle.session_id(), "/root/worker")
+        .unwrap();
+    let worker_ref = child_refs.lock().unwrap()[&worker_sid].clone();
+    let child_snap = worker_ref.snapshot_for_fork().await.unwrap().child_config;
+    assert_eq!(child_snap.max_turns, 100);
+    assert_eq!(child_snap.reload_spec.max_turns, 100);
+
+    // Wait for child's background bash task to finish so log size cap (256 bytes) is observable.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let task_snap = loop {
+        let tasks = root_handle.list_tree_tasks().await.unwrap();
+        if let Some(t) = tasks
+            .iter()
+            .find(|t| t.owner_session_id.as_deref() == Some(worker_sid.as_str()))
+        {
+            if t.phase == tools::TaskPhase::Terminal {
+                break t.clone();
             }
         }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for worker bash task");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    let page = root_handle
+        .read_tree_task_log_page(Some(&worker_sid), &task_snap.id, 0, 1024)
+        .await
+        .unwrap();
+    assert!(
+        page.total_log_bytes <= 256 && !page.content.is_empty(),
+        "child task log limit 256 from SessionWiring must cap 1024B output: {page:?}"
+    );
 
-        // Release spawn -> sees parent is Shutdown, rolls back cleanly with zero orphaned records on disk.
-        spawn_gate.release.notify_waiters();
-        let child_res = tokio::time::timeout(Duration::from_secs(2), child_task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(child_res.is_err(), "child spawn of terminated parent must fail: {child_res:?}");
+    // Explicit terminate_agent marks /root/victim Shutdown and unloads runtime.
+    let term_report = root_handle.terminate_agent("/root/victim").await.unwrap();
+    assert!(term_report.is_clean(), "{term_report:?}");
+    let snaps = root_handle.agent_snapshots().await.unwrap();
+    let victim_snap = snaps
+        .iter()
+        .find(|s| s.canonical_path == "/root/victim")
+        .expect("victim snapshot");
+    assert_eq!(victim_snap.status, AgentStatus::Shutdown);
+    assert!(!victim_snap.resident);
 
-        let remaining = agent_meta_sids();
-        assert_eq!(remaining.len(), 1, "no orphaned Shutdown record may remain: {remaining:?}");
-        h.manager.shutdown_descendants().await.unwrap();
+    // shutdown_subagents() stops remaining descendants while keeping /root live!
+    root_handle
+        .shutdown_subagents()
+        .await
+        .expect("shutdown_subagents clean");
+    let after_desc_snaps = root_handle.agent_snapshots().await.unwrap();
+    assert!(
+        after_desc_snaps
+            .iter()
+            .filter(|s| s.canonical_path != "/root")
+            .all(|s| !s.resident),
+        "all descendants must be non-resident after shutdown_subagents: {after_desc_snaps:?}"
+    );
+    let out2 = prompt_outcome(&root_handle, "p-after", "ping live root").await;
+    assert_eq!(
+        out2,
+        crate::TurnOutcome::Completed {
+            final_text: "root-still-live-after-shutdown-subagents".into()
+        }
+    );
+
+    // Follow-up shutdown_tree_with_report stops /root cleanly after DescendantsOnly kept it open.
+    let tree_report = root_handle.shutdown_tree_with_report().await.unwrap();
+    assert!(tree_report.is_clean(), "{tree_report:?}");
+    assert!(root_handle.actor_exit_probe().exited());
+}
+
+#[tokio::test]
+async fn shutdown_subagents_partial_failure_and_clean_abort_keep_root_and_unstopped_ancestors_usable() {
+    let leaf_calls = vec![
+        calls_response(vec![make_tool_call(
+            "call-leaf",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "leaf",
+                "message": "work under a",
+                "fork_turns": "none"
+            }),
+        )]),
+        completed_text_response("a-spawned-leaf"),
+        completed_text_response("a-followup-ok"),
+    ];
+    let root_scripts = vec![
+        calls_response(vec![make_tool_call(
+            "r-spawn-a",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "a",
+                "message": "spawn leaf",
+                "fork_turns": "none"
+            }),
+        )]),
+        calls_response(vec![make_tool_call(
+            "r-spawn-b",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "b",
+                "message": "quick child",
+                "fork_turns": "none"
+            }),
+        )]),
+        completed_text_response("root-tree-ready"),
+        calls_response(vec![
+            make_tool_call(
+                "r-msg-a",
+                "send_agent_message",
+                serde_json::json!({
+                    "target": "/root/a",
+                    "mode": "queue",
+                    "message": "still alive after leaf failure"
+                }),
+            ),
+            make_tool_call(
+                "r-spawn-fresh",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "fresh",
+                    "message": "new child after failed shutdown_subagents",
+                    "fork_turns": "none"
+                }),
+            ),
+        ]),
+        completed_text_response("root-used-a-and-fresh"),
+        calls_response(vec![make_tool_call(
+            "r-spawn-after-clean",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "after_clean",
+                "message": "spawned after clean shutdown_subagents",
+                "fork_turns": "none"
+            }),
+        )]),
+        completed_text_response("root-spawned-after-clean"),
+    ];
+    let f = HostTreeFixture::new(
+        root_scripts,
+        vec![(
+            "default",
+            vec![
+                leaf_calls,
+                vec![completed_text_response("b-ok")],
+                vec![completed_text_response("leaf-ok")],
+                vec![completed_text_response("fresh-ok")],
+                vec![completed_text_response("after-clean-ok")],
+            ],
+        )],
+        |w, _| w,
+    )
+    .await;
+
+    let out1 = prompt_outcome(&f.root_handle, "p1", "build tree").await;
+    assert_eq!(
+        out1,
+        crate::TurnOutcome::Completed {
+            final_text: "root-tree-ready".into()
+        }
+    );
+
+    // Wait until /root/a/leaf and /root/b exist and settle idle before testing shutdown_subagents.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = f.root_handle.agent_snapshots().await.unwrap();
+        let leaf_done = snaps.iter().any(|s| {
+            s.canonical_path == "/root/a/leaf" && s.status == AgentStatus::Completed
+        });
+        let b_done = snaps.iter().any(|s| {
+            s.canonical_path == "/root/b" && s.status == AgentStatus::Completed
+        });
+        if leaf_done && b_done {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for tree settle: {snaps:?}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
+    f.sync_child_paths().await;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rollback_unstarted_turn_and_missing_target_ref_handoff_notify_and_emit_status() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("first-done")])],
+    let a_ref = f.child_ref("/root/a");
+    let leaf_ref = f.child_ref("/root/a/leaf");
+    let b_ref = f.child_ref("/root/b");
+
+    // Fail /root/a/leaf shutdown during DescendantsOnly (shutdown_subagents).
+    let leaf_started = Arc::new(tokio::sync::Notify::new());
+    let leaf_release = Arc::new(tokio::sync::Notify::new());
+    f.manager.set_child_shutdown_test_hold(
+        leaf_ref.session_id(),
+        Some(crate::session::ShutdownTestHold {
+            started: Arc::clone(&leaf_started),
+            release: Arc::clone(&leaf_release),
+            fail_with: Some("leaf cleanup failed".into()),
+        }),
+    );
+    let rel_task = tokio::spawn({
+        let s = Arc::clone(&leaf_started);
+        let r = Arc::clone(&leaf_release);
+        async move {
+            s.notified().await;
+            r.notify_one();
+        }
+    });
+
+    let partial_err = f
+        .root_handle
+        .shutdown_subagents()
+        .await
+        .expect_err("partial failure in shutdown_subagents must return Err");
+    rel_task.await.unwrap();
+    assert!(
+        matches!(
+            partial_err,
+            SubagentError::Runtime(ref msg) if msg.contains("leaf cleanup failed")
+        ),
+        "{partial_err:?}"
+    );
+
+    // /root/b stopped cleanly; /root/a was NOT prematurely marked stopping=true or exited!
+    assert!(b_ref.actor_exit_probe().exited());
+    assert!(!a_ref.actor_exit_probe().exited());
+    assert!(!f.root_handle.actor_exit_probe().exited());
+
+    // /root remains usable AND unstopped ancestor /root/a accepts queued followup & /root can spawn /root/fresh!
+    let out2 = prompt_outcome(&f.root_handle, "p2", "use /root/a and spawn /root/fresh").await;
+    assert_eq!(
+        out2,
+        crate::TurnOutcome::Completed {
+            final_text: "root-used-a-and-fresh".into()
+        }
+    );
+    let wait_a_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = f.root_handle.agent_snapshots().await.unwrap();
+        let a_snap = snaps.iter().find(|s| s.canonical_path == "/root/a").unwrap();
+        let fresh_snap = snaps.iter().find(|s| s.canonical_path == "/root/fresh");
+        if a_snap.status == AgentStatus::Completed
+            && fresh_snap.is_some_and(|s| s.status == AgentStatus::Completed)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_a_deadline,
+            "timed out waiting for /root/a and /root/fresh to finish: {snaps:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    f.sync_child_paths().await;
+    let fresh_ref = f.child_ref("/root/fresh");
+
+    // Clear leaf failure and run clean shutdown_subagents() -> stops /root/a/leaf, /root/a, /root/fresh while keeping /root live.
+    f.manager.set_child_shutdown_test_hold(leaf_ref.session_id(), None);
+    f.root_handle
+        .shutdown_subagents()
+        .await
+        .expect("retry shutdown_subagents after clearing hold must succeed");
+    assert!(leaf_ref.actor_exit_probe().exited());
+    assert!(a_ref.actor_exit_probe().exited());
+    assert!(fresh_ref.actor_exit_probe().exited());
+    assert!(!f.root_handle.actor_exit_probe().exited());
+
+    // After clean shutdown_subagents(), /root can STILL spawn new agents AND later delete() stops them!
+    let out3 = prompt_outcome(&f.root_handle, "p3", "spawn after_clean").await;
+    assert_eq!(
+        out3,
+        crate::TurnOutcome::Completed {
+            final_text: "root-spawned-after-clean".into()
+        }
+    );
+    let wait_after = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = f.root_handle.agent_snapshots().await.unwrap();
+        if snaps
+            .iter()
+            .any(|s| s.canonical_path == "/root/after_clean" && s.status == AgentStatus::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < wait_after);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    f.sync_child_paths().await;
+    let after_clean_ref = f.child_ref("/root/after_clean");
+    assert!(!after_clean_ref.actor_exit_probe().exited());
+
+    f.root_handle.delete().await.expect("delete must stop post-clean child and /root");
+    assert!(after_clean_ref.actor_exit_probe().exited());
+    assert!(f.root_handle.actor_exit_probe().exited());
+}
+
+#[tokio::test]
+async fn tree_cleanup_coordinator_panic_dirty_join_deadline_and_child_error_attribution() {
+    // 1. Worker panic resets inflight via RAII Drop guard so subsequent calls succeed.
+    let dir1 = tempfile::tempdir().unwrap();
+    let path1 = dir1.path().join("panic.jsonl");
+    let (s1, _p1) = scripted_handle(vec![completed_text_response("ok")]);
+    let chat1 = ChatStateHandle::spawn(path1, "sys".into()).await.unwrap();
+    let h1 = Arc::new(AgentHost::new_session_with_handles(
+        dir1.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        s1,
+        chat1,
+        Arc::new(AtomicPermission::allow_all()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        ))
+        .with_subagents(false),
+    ));
+    h1.cleanup_coordinator().force_cleanup_panic_for_test();
+    let panic_err = h1
+        .shutdown_tree_with_report()
+        .await
+        .expect_err("panicking cleanup worker must fail waiter");
+    assert!(panic_err.contains("closed"), "{panic_err}");
+    let recovered = h1
+        .shutdown_tree_with_report()
+        .await
+        .expect("after worker panic, inflight guard must clear so retry succeeds");
+    assert!(recovered.is_clean());
+
+    // 2. Standalone / non-manager child handle error must NOT attribute "/root".
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().join("child.jsonl");
+    let (s2, _p2) = scripted_handle(vec![completed_text_response("ok")]);
+    let chat2 = ChatStateHandle::spawn(path2, "sys".into()).await.unwrap();
+    let h2 = Arc::new(AgentHost::new_session_with_handles(
+        dir2.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        s2,
+        chat2,
+        Arc::new(AtomicPermission::allow_all()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        ))
+        .with_subagents(false),
+    ));
+    let h2_started = Arc::new(tokio::sync::Notify::new());
+    let h2_release = Arc::new(tokio::sync::Notify::new());
+    h2.set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
+        started: Arc::clone(&h2_started),
+        release: Arc::clone(&h2_release),
+        fail_with: Some("child-boom".into()),
+    }));
+    let rel2 = tokio::spawn({
+        let st = Arc::clone(&h2_started);
+        let rl = Arc::clone(&h2_release);
+        async move {
+            st.notified().await;
+            rl.notify_one();
+        }
+    });
+    let h2_report = h2.shutdown_tree_with_report().await.unwrap();
+    rel2.await.unwrap();
+    assert!(
+        h2_report.unconfirmed_agent_paths.is_empty(),
+        "non-manager handle must not mislabel /root: {h2_report:?}"
+    );
+    assert!(
+        !h2_report.errors.iter().any(|(p, _)| p == "/root"),
+        "non-manager error must not attribute /root: {h2_report:?}"
+    );
+    assert!(h2_report.errors.iter().any(|(_, m)| m == "child-boom"));
+    h2.set_shutdown_test_hold(None);
+    assert!(h2.shutdown_tree_with_report().await.unwrap().is_clean());
+
+    // 3. delete() joining an in-flight dirty FullTree fails fast WITHOUT a second cleanup pass.
+    let dir3 = tempfile::tempdir().unwrap();
+    let path3 = dir3.path().join("dirty-join.jsonl");
+    let (s3, _p3) = scripted_handle(vec![completed_text_response("ok")]);
+    let chat3 = ChatStateHandle::spawn(path3, "sys".into()).await.unwrap();
+    let h3 = Arc::new(AgentHost::new_session_with_handles(
+        dir3.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        s3,
+        chat3,
+        Arc::new(AtomicPermission::allow_all()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        ))
+        .with_subagents(false),
+    ));
+    let s3_started = Arc::new(tokio::sync::Notify::new());
+    let s3_release = Arc::new(tokio::sync::Notify::new());
+    h3.set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
+        started: Arc::clone(&s3_started),
+        release: Arc::clone(&s3_release),
+        fail_with: Some("dirty-fulltree".into()),
+    }));
+    let h3_full = tokio::spawn({
+        let h = Arc::clone(&h3);
+        async move { h.shutdown_tree_with_report().await }
+    });
+    s3_started.notified().await;
+    let h3_del = tokio::spawn({
+        let h = Arc::clone(&h3);
+        async move { h.delete().await }
+    });
+    tokio::task::yield_now().await;
+    // Swap hold to clean BEFORE releasing FullTree; if delete() erroneously ran a second pass it would succeed!
+    h3.set_shutdown_test_hold(None);
+    s3_release.notify_one();
+    let full_res = h3_full.await.unwrap().unwrap();
+    assert!(!full_res.is_clean());
+    let del_err = h3_del
+        .await
+        .unwrap()
+        .expect_err("delete() joining dirty FullTree must fail without running a second pass");
+    assert!(del_err.contains("dirty-fulltree"), "{del_err}");
+    assert!(!h3.actor_exit_probe().exited());
+    h3.delete().await.expect("explicit retry delete after clear must succeed");
+    assert!(h3.actor_exit_probe().exited());
+
+    // 4. Single timeout deadline is shared when delete() joins an active DescendantsOnly run.
+    let f4 = HostTreeFixture::new(
+        vec![
+            calls_response(vec![make_tool_call(
+                "s4",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "worker",
+                    "message": "go",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("spawned"),
+        ],
+        vec![("default", vec![vec![completed_text_response("c-ok")]])],
+        |w, _| w,
+    )
+    .await;
+    assert_eq!(
+        prompt_outcome(&f4.root_handle, "p1", "go").await,
+        crate::TurnOutcome::Completed {
+            final_text: "spawned".into()
+        }
+    );
+    let d4 = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = f4.root_handle.agent_snapshots().await.unwrap();
+        if snaps
+            .iter()
+            .any(|s| s.canonical_path == "/root/worker" && s.status == AgentStatus::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < d4);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    f4.sync_child_paths().await;
+    let w4_ref = f4.child_ref("/root/worker");
+
+    let w4_started = Arc::new(tokio::sync::Notify::new());
+    let w4_release = Arc::new(tokio::sync::Notify::new());
+    f4.manager.set_child_shutdown_test_hold(
+        w4_ref.session_id(),
+        Some(crate::session::ShutdownTestHold {
+            started: Arc::clone(&w4_started),
+            release: Arc::clone(&w4_release),
+            fail_with: None,
+        }),
+    );
+    let r4_started = Arc::new(tokio::sync::Notify::new());
+    let r4_release = Arc::new(tokio::sync::Notify::new());
+    f4.root_handle
+        .set_shutdown_test_hold(Some(crate::session::ShutdownTestHold {
+            started: Arc::clone(&r4_started),
+            release: Arc::clone(&r4_release),
+            fail_with: None,
+        }));
+    f4.root_handle
+        .set_receipt_timeout_for_test(Duration::from_millis(140));
+
+    let sub_task = tokio::spawn({
+        let h = Arc::clone(&f4.root_handle);
+        async move { h.shutdown_subagents().await }
+    });
+    w4_started.notified().await;
+
+    let t0 = tokio::time::Instant::now();
+    let del_task = tokio::spawn({
+        let h = Arc::clone(&f4.root_handle);
+        async move { h.delete().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    w4_release.notify_one();
+    let del_timeout_err = del_task.await.unwrap().expect_err("must hit shared 140ms budget");
+    let elapsed = t0.elapsed();
+    assert!(del_timeout_err.contains("timed out"), "{del_timeout_err}");
+    assert!(
+        elapsed < Duration::from_millis(220),
+        "timeout budget must NOT reset across join loop (elapsed={elapsed:?})"
+    );
+    let _ = sub_task.await;
+    f4.root_handle
+        .set_receipt_timeout_for_test(Duration::from_secs(5));
+    f4.root_handle.set_shutdown_test_hold(None);
+    r4_release.notify_waiters();
+    f4.root_handle.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn rewind_actively_cancels_paused_uncommitted_spawn_and_reopens_admission() {
+    let root_scripts = vec![
+        completed_text_response("turn-1-ok"),
+        calls_response(vec![make_tool_call(
+            "post-rw",
+            "spawn_agent",
+            serde_json::json!({
+                "task_name": "post_rewind",
+                "message": "hello after rewind",
+                "fork_turns": "none"
+            }),
+        )]),
+        completed_text_response("post-rewind-spawned"),
+    ];
+    let f = HostTreeFixture::new(
+        root_scripts,
+        vec![("default", vec![vec![completed_text_response("child-after")]])],
+        |w, _| w,
+    )
+    .await;
+
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p1", "seed checkpoint 1").await,
+        crate::TurnOutcome::Completed {
+            final_text: "turn-1-ok".into()
+        }
+    );
+
+    let gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
+    f.manager.set_test_gate(Some(gate.clone()));
+    let root_sid = f.root_handle.session_id();
+    let mgr = f.manager.clone();
+    let spawn_cancel = CancellationToken::new();
+    let sc = spawn_cancel.clone();
+    let paused_spawn = tokio::spawn(async move {
+        mgr.spawn_agent(
+            &root_sid,
+            "paused_child",
+            "should be actively cancelled by rewind".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "rewind-paused-call",
+            &sc,
         )
-        .await;
-        h.begin_root_checkpoint(1);
+        .await
+    });
 
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "initial".into(),
+    gate.entered.notified().await;
+    assert!(
+        f.manager.has_open_agents(),
+        "paused uncommitted spawn holds reservation and open_agents before cancel"
+    );
+
+    let t0 = tokio::time::Instant::now();
+    let rw = rewind_outcome(&f.root_handle, Some(1)).await;
+    let elapsed = t0.elapsed();
+    assert_eq!(rw.message, "rewound", "rewind must succeed cleanly: {rw:?}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "rewind must actively cancel uncommitted spawn instead of 5s passive poll (elapsed={elapsed:?})"
+    );
+
+    let spawn_res = paused_spawn.await.unwrap();
+    assert_eq!(spawn_res, Err(SubagentError::ShuttingDown));
+    f.manager.set_test_gate(None);
+    assert!(!f.manager.has_open_agents());
+
+    // Admission must be reopened to AdmissionMode::Open so subsequent spawns succeed.
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p2", "spawn post_rewind").await,
+        crate::TurnOutcome::Completed {
+            final_text: "post-rewind-spawned".into()
+        }
+    );
+    let d = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = f.root_handle.agent_snapshots().await.unwrap();
+        if snaps
+            .iter()
+            .any(|s| s.canonical_path == "/root/post_rewind" && s.status == AgentStatus::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < d);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    f.root_handle.delete().await.unwrap();
+}
+
+#[tokio::test]
+async fn early_aborted_rewind_does_not_orphan_paused_spawn_for_later_shutdown_subagents_or_rewind() {
+    let f = HostTreeFixture::new(
+        vec![
+            completed_text_response("turn-1-ok"),
+            calls_response(vec![make_tool_call(
+                "after-early-rw",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "fresh_child",
+                    "message": "alive after early rewind + shutdown_subagents",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("after-ok"),
+        ],
+        vec![("default", vec![vec![completed_text_response("child-ok")]])],
+        |w, _| w,
+    )
+    .await;
+
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p1", "seed checkpoint 1").await,
+        crate::TurnOutcome::Completed {
+            final_text: "turn-1-ok".into()
+        }
+    );
+
+    // 1. Park an uncommitted spawn holding (Token, T1) at BeforeTaint.
+    let gate = SpawnTestGate::new(SpawnPause::BeforeTaint);
+    f.manager.set_test_gate(Some(gate.clone()));
+    let root_sid = f.root_handle.session_id();
+    let mgr = f.manager.clone();
+    let spawn_cancel = CancellationToken::new();
+    let sc = spawn_cancel.clone();
+    let paused_spawn = tokio::spawn(async move {
+        mgr.spawn_agent(
+            &root_sid,
+            "orphaned_candidate",
+            "must still cancel on later barrier".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "early-abort-orphan-call",
+            &sc,
+        )
+        .await
+    });
+    gate.entered.notified().await;
+
+    // 2. Start a /rewind that enters (hooks.close)() barrier, pauses at recheck_hold, then
+    // fails at load_points BEFORE calling (hooks.cancel_uncommitted)(), dropping ReopenAdmission.
+    let recheck_started = Arc::new(tokio::sync::Notify::new());
+    let recheck_release = Arc::new(tokio::sync::Notify::new());
+    f.root_handle
+        .set_rewind_recheck_hold(Some(crate::session::RewindRecheckHold {
+            started: Arc::clone(&recheck_started),
+            release: Arc::clone(&recheck_release),
+        }));
+    let (rw1_tx, rw1_rx) = tokio::sync::oneshot::channel();
+    f.root_handle.send(SessionCommand::Rewind {
+        target: Some(1),
+        respond_to: rw1_tx,
+    });
+    recheck_started.notified().await;
+
+    let points_path = f.root_handle.rewind_state().unwrap().points_path();
+    let original_points_bytes = tokio::fs::read(&points_path).await.unwrap();
+    tokio::fs::write(&points_path, b"{corrupt\n").await.unwrap();
+    recheck_release.notify_one();
+
+    let rw1 = rw1_rx.await.unwrap();
+    assert!(
+        rw1.message.contains("rewind history is unavailable"),
+        "expected early rewind abort before cancel_uncommitted: {rw1:?}"
+    );
+    tokio::fs::write(&points_path, &original_points_bytes)
+        .await
+        .unwrap();
+    f.root_handle.set_rewind_recheck_hold(None);
+    f.manager.set_test_gate(None);
+
+    // Spawn must still be suspended on T1 (not cancelled by early-aborted rewind).
+    tokio::task::yield_now().await;
+    assert!(!paused_spawn.is_finished());
+
+    // 3. Subsequent shutdown_subagents() MUST wake & cancel T1 promptly instead of hanging.
+    tokio::time::timeout(Duration::from_secs(2), f.root_handle.shutdown_subagents())
+        .await
+        .expect("shutdown_subagents must not hang on orphaned T1")
+        .expect("shutdown_subagents clean after cancelling orphaned spawn");
+    assert_eq!(paused_spawn.await.unwrap(), Err(SubagentError::ShuttingDown));
+
+    // 4. Also verify a second parked spawn + successful /rewind works without deadlock.
+    let gate2 = SpawnTestGate::new(SpawnPause::BeforeTaint);
+    f.manager.set_test_gate(Some(gate2.clone()));
+    let root_sid2 = f.root_handle.session_id();
+    let mgr2 = f.manager.clone();
+    let sc2 = CancellationToken::new();
+    let paused_spawn2 = tokio::spawn({
+        let c = sc2.clone();
+        async move {
+            mgr2.spawn_agent(
+                &root_sid2,
+                "second_candidate",
+                "must cancel on second rewind".into(),
                 None,
                 ForkTurns::None,
                 None,
                 None,
                 None,
-                "call-spawn-handoff-rb",
-                &CancellationToken::new(),
+                "second-rw-call",
+                &c,
             )
             .await
-            .unwrap();
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+        }
+    });
+    gate2.entered.notified().await;
+    let rw2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        rewind_outcome(&f.root_handle, Some(1)),
+    )
+    .await
+    .expect("second rewind must not hit 5s Barrier deadlock");
+    assert_eq!(rw2.message, "rewound", "{rw2:?}");
+    assert_eq!(paused_spawn2.await.unwrap(), Err(SubagentError::ShuttingDown));
+    f.manager.set_test_gate(None);
+    assert!(!f.manager.has_open_agents());
 
-        // Case 1: rollback_or_handoff_idle_send -> rollback_unstarted_turn notifies turn_settled.
-        let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(gate.clone()));
-        let cancel1 = CancellationToken::new();
-        let cancel1_bg = cancel1.clone();
-        let mgr1 = h.manager.clone();
-        let root1 = h.root_id.clone();
-        let wake1 = tokio::spawn(async move {
-            mgr1.send_agent_message(
-                &root1,
-                "/root/worker",
-                AgentMessageMode::Queue,
-                "wake-1".into(),
-                None,
-                "call-wake-1-rb",
-                &cancel1_bg,
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
-            .await
-            .unwrap();
-        h.manager.set_test_gate(None);
+    // /root stays open & usable afterward.
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p2", "spawn after recovery").await,
+        crate::TurnOutcome::Completed {
+            final_text: "after-ok".into()
+        }
+    );
+    let d = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snaps = f.root_handle.agent_snapshots().await.unwrap();
+        if snaps
+            .iter()
+            .any(|s| s.canonical_path == "/root/fresh_child" && s.status == AgentStatus::Completed)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < d);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    f.root_handle.delete().await.unwrap();
+}
 
-        let settled = h.manager.turn_settled_notify_for_test();
-        let notified1 = settled.notified();
-        tokio::pin!(notified1);
-        notified1.as_mut().enable();
+#[tokio::test]
+async fn queue_keeps_active_task_line_until_claimed_and_steer_commits_and_emits() {
+    let seg1_started = Arc::new(Notify::new());
+    let seg1_release = Arc::new(Notify::new());
+    let seg2_started = Arc::new(Notify::new());
+    let seg2_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&seg1_started),
+                    release: Arc::clone(&seg1_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("seg1-done", vec![]),
+                        ]),
+                    }],
+                },
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&seg2_started),
+                    release: Arc::clone(&seg2_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("seg2-done", vec![]),
+                        ]),
+                    }],
+                },
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
 
-        cancel1.cancel();
-        gate.release.notify_waiters();
-        assert_eq!(wake1.await.unwrap(), Err(SubagentError::Cancelled));
-        tokio::time::timeout(Duration::from_millis(500), notified1)
-            .await
-            .expect("rollback_unstarted_turn must notify turn_settled");
-        assert_eq!(h.manager.snapshot(&worker_sid).unwrap().status, AgentStatus::Completed);
+    let spawned = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "initial-task-line".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-task-line",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let child_sid = h.manager.resolve_target(&h.root_id, &spawned.task_name).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), seg1_started.notified())
+        .await
+        .unwrap();
 
-        // Case 2: dispatch_handoff_wake with missing target_ref restores status, notifies turn_settled,
-        // and emits SubagentUpdated so observers don't stay stuck on Running.
-        let gate2 = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(gate2.clone()));
-        let cancel2 = CancellationToken::new();
-        let cancel2_bg = cancel2.clone();
-        let mgr2 = h.manager.clone();
-        let root2 = h.root_id.clone();
-        let wake2 = tokio::spawn(async move {
-            mgr2.send_agent_message(
-                &root2,
-                "/root/worker",
-                AgentMessageMode::Queue,
-                "wake-2".into(),
-                None,
-                "call-wake-2-handoff",
-                &cancel2_bg,
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), gate2.entered.notified())
-            .await
-            .unwrap();
-        h.manager.set_test_gate(None);
+    let mut events = h.root_handle.subscribe().unwrap();
+    while events.try_recv().is_ok() {}
 
-        // Enqueue a second message while worker is Running so wake2's rollback hands off to dispatch_handoff_wake.
-        let queued = h
-            .manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/worker",
-                AgentMessageMode::Queue,
-                "queued-handoff".into(),
-                None,
-                "call-wake-3-queued",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert!(queued.accepted);
+    let queued = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "queued-task-line".into(),
+            None,
+            "call-queue-task-line",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(queued.accepted);
 
-        let mut events = h.root_handle.subscribe().unwrap();
-        let notified2 = settled.notified();
-        tokio::pin!(notified2);
-        notified2.as_mut().enable();
+    assert_eq!(
+        h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+        Some("initial-task-line")
+    );
+    assert_eq!(
+        h.manager
+            .store()
+            .read_record(&child_sid)
+            .unwrap()
+            .snapshot
+            .task_line
+            .as_deref(),
+        Some("initial-task-line")
+    );
+    while let Ok(ev) = events.try_recv() {
+        if let crate::SessionEvent::SubagentUpdated { snapshot } = ev {
+            assert_ne!(snapshot.task_line.as_deref(), Some("queued-task-line"));
+        }
+    }
 
-        let removed_handle = h.manager.remove_live_handle_for_test(&worker_sid);
-        cancel2.cancel();
-        gate2.release.notify_waiters();
-        assert_eq!(wake2.await.unwrap(), Err(SubagentError::Cancelled));
-
-        tokio::time::timeout(Duration::from_millis(500), notified2)
-            .await
-            .expect("dispatch_handoff_wake missing target_ref rollback must notify turn_settled");
-        let saw_restored_event = tokio::time::timeout(Duration::from_secs(2), async {
+    seg1_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), seg2_started.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+        Some("queued-task-line")
+    );
+    assert_eq!(
+        h.manager
+            .store()
+            .read_record(&child_sid)
+            .unwrap()
+            .snapshot
+            .task_line
+            .as_deref(),
+        Some("queued-task-line")
+    );
+    async fn wait_task_line_event(
+        events: &mut crate::session::SessionEventReceiver,
+        sid: &str,
+        expected: &str,
+    ) -> bool {
+        tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 match events.recv().await {
                     Some(crate::SessionEvent::SubagentUpdated { snapshot })
-                        if snapshot.session_id == worker_sid
-                            && snapshot.status == AgentStatus::Completed =>
+                        if snapshot.session_id == sid
+                            && snapshot.task_line.as_deref() == Some(expected) =>
                     {
                         return true;
                     }
@@ -7343,1578 +6706,2169 @@ mod v2_tests {
             }
         })
         .await
-        .expect("timed out waiting for SubagentUpdated after dispatch_handoff_wake rollback");
-        assert!(saw_restored_event);
-        assert_eq!(h.manager.snapshot(&worker_sid).unwrap().status, AgentStatus::Completed);
-        if let Some(handle) = removed_handle {
-            let _ = handle.shutdown().await;
-        }
-        h.manager.shutdown_descendants().await.unwrap();
+        .expect("timed out waiting for SubagentUpdated")
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persist_shutdown_node_write_failure_adds_path_to_unconfirmed_agent_paths() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("done")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
+    let saw_queued_update =
+        wait_task_line_event(&mut events, &child_sid, "queued-task-line").await;
+    assert!(saw_queued_update);
 
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "go".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-persist-err",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
-        // Wait for background route_turn_terminal_shared record write to settle before corrupting .meta.json.
-        let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
-        let settle_dl = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if store.read_record_v2(&worker_sid).unwrap().status == AgentStatus::Completed {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < settle_dl);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Corrupt the persisted record on disk so write_record_v2 fails during persist_shutdown_node.
-        let meta_path = h
-            .manager
-            .store_directory()
-            .join(format!("{worker_sid}.meta.json"));
-        std::fs::write(&meta_path, b"not-valid-json").unwrap();
-
-        let report = h.manager.terminate_agent("/root/worker").await.unwrap();
-        assert!(
-            report.errors.iter().any(|(path, _)| path == "/root/worker"),
-            "expected write failure error for /root/worker: {report:?}"
-        );
-        assert!(
-            report
-                .unconfirmed_agent_paths
-                .contains(&"/root/worker".to_string()),
-            "write_record_v2 failure in persist_shutdown_node must add path to unconfirmed_agent_paths: {report:?}"
-        );
-
-        // Clean up corrupt file before teardown.
-        let _ = std::fs::remove_file(&meta_path);
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("done")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "go".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-spawn-sym-tasks",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
-
-        // Terminate /root/worker so it is unloaded and list_tree_tasks hits the disk fallback.
-        let term = h.manager.terminate_agent("/root/worker").await.unwrap();
-        assert!(term.is_clean(), "{term:?}");
-
-        // Create an outside directory with a fake persisted task and symlink a directory inside store to it.
-        let outside_dir = tempfile::tempdir().unwrap();
-        let outside_tx = outside_dir.path().join("escape.jsonl");
-        std::fs::write(&outside_tx, "{\"schema_version\":4}\n").unwrap();
-        let outside_tasks_dir = tools::task_dir_for(&outside_tx);
-        std::fs::create_dir_all(&outside_tasks_dir).unwrap();
-        let fake_meta = tools::task_logs::PersistedTasksMeta {
-            tasks: vec![tools::TaskRecordSnapshot {
-                id: "evil-task".to_string(),
-                tool_call_id: None,
-                owner_session_id: None,
-                owner_agent_path: None,
-                command: "echo pwn".to_string(),
-                description: None,
-                cwd: None,
-                started_at_ms: 1,
-                finished_at_ms: Some(2),
-                phase: tools::TaskPhase::Terminal,
-                termination: Some(tools::TerminationReason::Exited(0)),
-                cleanup_unconfirmed: false,
-                output_drain_incomplete: false,
-                log_availability: tools::LogAvailability::Available,
-                output_bytes: 0,
-                tail_preview: String::new(),
-                needs_model_delivery: false,
-                origin_branch_active: true,
-            }],
-        };
-        std::fs::write(
-            tools::tasks_meta_path_for(&outside_tx),
-            serde_json::to_vec(&fake_meta).unwrap(),
-        )
-        .unwrap();
-
-        let sym_dir = h.manager.store_directory().join("symdir");
-        std::os::unix::fs::symlink(outside_dir.path(), &sym_dir).unwrap();
-        let escaped_session_path = sym_dir.join("escape.jsonl");
-        h.manager
-            .set_session_path_for_test(&worker_sid, Some(escaped_session_path.display().to_string()));
-
-        let res = h.manager.list_tree_tasks().await;
-        assert!(
-            matches!(res, Err(SubagentError::Persistence(_))),
-            "list_tree_tasks must reject symlinked session_path escaping store, got {res:?}"
-        );
-
-        let _ = std::fs::remove_file(&sym_dir);
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn idle_non_wake_drain_never_consumes_uncommitted_wake_followup() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![
-                    completed_text_response("turn-1-done"),
-                    completed_text_response("unexpected-turn-2"),
-                ],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "init".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-c3-spawn",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
-
-        // 1. Pause DrainAgentInbox { wake_if_idle: false } inside drain_gate for an idle Note.
-        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_drain_gate(Some(drain_gate.clone()));
-        let mgr_note = h.manager.clone();
-        let root_note = h.root_id.clone();
-        let note_task = tokio::spawn(async move {
-            mgr_note
-                .send_agent_message(
-                    &root_note,
-                    "/root/worker",
-                    AgentMessageMode::Note,
-                    "idle-note-1".into(),
-                    None,
-                    "call-c3-note",
-                    &CancellationToken::new(),
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
-            .await
-            .unwrap();
-
-        // 2. Enqueue a WakeIdle Followup and pause it at BeforeInitialSubmit (uncommitted!).
-        let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        h.manager.set_test_gate(Some(wake_gate.clone()));
-        let mgr_wake = h.manager.clone();
-        let root_wake = h.root_id.clone();
-        let wake_cancel = CancellationToken::new();
-        let wc = wake_cancel.clone();
-        let wake_task = tokio::spawn(async move {
-            mgr_wake
-                .send_agent_message(
-                    &root_wake,
-                    "/root/worker",
-                    AgentMessageMode::Queue,
-                    "cancelled-uncommitted-followup".into(),
-                    None,
-                    "call-c3-wake",
-                    &wc,
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
-            .await
-            .unwrap();
-
-        // 3. Let the idle non-wake drain complete while uncommitted Followup sits in node.inbox.
-        h.manager.set_drain_gate(None);
-        drain_gate.release.notify_waiters();
-        let note_res = tokio::time::timeout(Duration::from_secs(2), note_task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(note_res.is_ok(), "idle note must succeed: {note_res:?}");
-
-        // 4. Cancel the uncommitted WakeIdle Followup so it rolls back.
-        wake_cancel.cancel();
-        h.manager.set_test_gate(None);
-        wake_gate.release.notify_waiters();
-        let wake_res = wake_task.await.unwrap();
-        assert_eq!(wake_res, Err(SubagentError::Cancelled));
-
-        h.manager.terminate_agent("/root/worker").await.unwrap();
-        let transcript = h.manager.read_transcript("/root/worker").unwrap();
-        let agent_msgs: Vec<_> = transcript
-            .iter()
-            .filter_map(|item| match item {
-                ConversationItem::AgentMessage(m) => Some((m.kind, m.body.clone())),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            agent_msgs.iter().any(|(_, b)| b == "idle-note-1"),
-            "idle note must be persisted: {agent_msgs:?}"
-        );
-        assert!(
-            !agent_msgs
-                .iter()
-                .any(|(_, b)| b == "cancelled-uncommitted-followup"),
-            "idle non-wake drain must NEVER ghost-persist uncommitted Followup: {agent_msgs:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn manager_node_persist_seq_increments_monotonically_across_snapshots() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("done")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "seq_worker",
-                "go".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-i4-spawn",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let sid = h
-            .manager
-            .resolve_target(&h.root_id, "/root/seq_worker")
-            .unwrap();
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/seq_worker",
-            AgentStatus::Completed,
-        )
-        .await;
-        // Wait for background terminal record persistence to land on disk.
-        let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let rec_completed = loop {
-            let rec = store.read_record_v2(&sid).unwrap();
-            if rec.status == AgentStatus::Completed {
-                break rec;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert!(
-            rec_completed.persist_seq >= 2,
-            "expected monotonic persist_seq >= 2 on completed child, got {}",
-            rec_completed.persist_seq
-        );
-
-        h.manager.terminate_agent("/root/seq_worker").await.unwrap();
-        let rec_shutdown = store.read_record_v2(&sid).unwrap();
-        assert_eq!(rec_shutdown.status, AgentStatus::Shutdown);
-        assert!(
-            rec_shutdown.persist_seq > rec_completed.persist_seq,
-            "shutdown persist_seq ({}) must exceed completed ({})",
-            rec_shutdown.persist_seq,
-            rec_completed.persist_seq
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finalize_spawn_commit_error_rolls_back_without_self_deadlock() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("done")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(gate.clone()));
-        let mgr = h.manager.clone();
-        let root_id = h.root_id.clone();
-        let spawn_task = tokio::spawn(async move {
-            mgr.spawn_agent(
-                &root_id,
-                "broken_commit",
-                "go".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-i2-spawn",
-                &CancellationToken::new(),
-            )
-            .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
-            .await
-            .unwrap();
-
-        // Remove the ReservedPlaceholder while parked at AfterAcceptBeforeCommit to force a commit error.
-        h.manager
-            .remove_fake_resident_for_list_test("nonexistent", "/root/broken_commit");
-        h.manager.set_test_gate(None);
-        gate.release.notify_waiters();
-
-        let res = tokio::time::timeout(Duration::from_secs(2), spawn_task)
-            .await
-            .expect("finalize_spawn_commit must not self-deadlock on shared.tree.lock()")
-            .expect("spawn_task must not panic/abort");
-        assert!(res.is_err(), "expected commit failure: {res:?}");
-
-        // Full rollback must have cleaned up nodes, handles, reserved slots, and disk records!
-        assert!(h.manager.resolve_target(&h.root_id, "/root/broken_commit").is_err());
-        assert!(!h.manager.has_open_agents());
-        assert_eq!(h.manager.reserved_slots(), 0);
-        let snaps = h.manager.snapshots().await.unwrap();
-        assert_eq!(snaps.len(), 1);
-        assert_eq!(snaps[0].canonical_path, "/root");
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cancelled_turn_ended_routes_streamed_partial_text_before_notifying_fallback_task() {
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "default",
-                vec![ScriptedResponse::PrefixGated {
-                    prefix: vec![SamplingEvent::TextDelta {
-                        request_id: String::new(),
-                        text: "streamed-partial-before-cancel".into(),
-                    }],
-                    started: Arc::clone(&started),
-                    release: Arc::clone(&release),
-                    suffix: vec![],
-                }],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "streamer",
-                "stream something".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-i6-spawn",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let sid = h
-            .manager
-            .resolve_target(&h.root_id, "/root/streamer")
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), started.notified())
-            .await
-            .unwrap();
-        // Give child event loop a moment to process TextDelta before interrupting.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        let event_done = h.manager.child_event_done_for_test(&sid).unwrap();
-        let notified = event_done.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-
-        // Pause /root's idle inbox drain so route_turn_terminal_shared pauses mid-execution.
-        // event_done.notify_waiters() MUST NOT fire until AFTER route_turn_terminal_shared completes!
-        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_drain_gate(Some(drain_gate.clone()));
-
-        let mgr_int = h.manager.clone();
-        let root_int = h.root_id.clone();
-        let int_task = tokio::spawn(async move {
-            mgr_int
-                .interrupt_agent(
-                    &root_int,
-                    "/root/streamer",
-                    None,
-                    "call-i6-int",
-                    &CancellationToken::new(),
-                )
-                .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
-            .await
-            .expect("route_turn_terminal_shared should enter parent idle drain");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(40), &mut notified)
-                .await
-                .is_err(),
-            "event_done MUST NOT wake fallback terminal_tasks before route_turn_terminal_shared finishes!"
-        );
-        h.manager.set_drain_gate(None);
-        drain_gate.release.notify_waiters();
-
-        tokio::time::timeout(Duration::from_secs(2), notified)
-            .await
-            .expect("TurnEnded must notify event_done after routing completes");
-        int_task.await.unwrap().unwrap();
-        let snap = h.manager.snapshot(&sid).unwrap();
-        assert_eq!(
-            snap.message.as_deref(),
-            Some("streamed-partial-before-cancel"),
-            "partial text must be routed BEFORE event_done.notify_waiters() wakes fallback task: {snap:?}"
-        );
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_ids() {
-        let f = HostV2TreeFixture::new(
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-i7-spawn",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "worker",
-                        "message": "produce result",
-                        "fork_turns": "none"
-                    }),
-                )]),
-                completed_text_response("turn-1-ok"),
-                completed_text_response(&"valid summary ".repeat(50)),
-            ],
-            vec![("default", vec![vec![completed_text_response("worker-result-1")]])],
-            |w, _| w,
-        )
-        .await;
-        let root_sid = f.root_handle.session_id();
-
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p1", "seed turn 1").await,
-            crate::TurnOutcome::Completed {
-                final_text: "turn-1-ok".into()
-            }
-        );
-        let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
-        wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
-
-        // Wait until worker's TurnResult is flushed to root_chat.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let items = f.root_chat.items().await.unwrap();
-            if items
-                .iter()
-                .any(|it| matches!(it, ConversationItem::AgentMessage(_)))
-            {
-                break;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
-        // Open a temporary checkpoint for Part A's direct send_agent_message call.
-        f.root_handle.rewind_state().unwrap().begin_prompt(99);
-        // Part A: While worker has an in-flight idle Note, historical/inherited message IDs
-        // must NOT pollute `sampled_before_push`!
-        let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        f.manager.set_test_gate(Some(gate.clone()));
-        let mgr_note = f.manager.clone();
-        let root_note = root_sid.clone();
-        let note_cancel = CancellationToken::new();
-        let nc = note_cancel.clone();
-        let note_task = tokio::spawn(async move {
-            mgr_note
-                .send_agent_message(
-                    &root_note,
-                    "/root/worker",
-                    AgentMessageMode::Note,
-                    "in-flight-note".into(),
-                    None,
-                    "call-i7-note",
-                    &nc,
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
-            .await
-            .unwrap();
-        assert_eq!(f.manager.in_flight_delivery_count(&worker_sid), 1);
-        f.manager.simulate_sampling_submitted_for_test(
-            &worker_sid,
-            &[
-                "inherited-fork-msg-1".to_string(),
-                "historical-msg-2".to_string(),
-            ],
-        );
-        assert_eq!(
-            f.manager.sampled_before_push_len(&worker_sid),
-            0,
-            "non-in-flight historical/inherited message IDs must not enter sampled_before_push"
-        );
-        note_cancel.cancel();
-        f.manager.set_test_gate(None);
-        gate.release.notify_waiters();
-        let _ = note_task.await.unwrap();
-
-        // Part B: Append a newer user/assistant pair so the TurnResult AgentMessage sits before
-        // last_turn_anchor_index and gets summarized away by /compact without a prior sampling turn.
-        f.root_chat.push_user_message("p2".into()).await.unwrap();
-        f.root_chat
-            .push_assistant(protocol::AssistantItem {
-                content: "a2".into(),
-                tool_calls: vec![],
-                created_at: None,
-            })
-            .await
-            .unwrap();
-
-        let (ctx_tx, ctx_rx) = tokio::sync::oneshot::channel();
-        f.root_handle.send(SessionCommand::Compact {
-            focus: None,
-            respond_to: ctx_tx,
-        });
-        let compact_res = tokio::time::timeout(Duration::from_secs(5), ctx_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(compact_res, Ok(true));
-
-        // Now if /compact advanced activity_log.cursor for summarized AgentMessages,
-        // wait_agent parks with zero unobserved activity and times out with "no new agent activity"!
-        let parked = Arc::new(Notify::new());
-        let fire_timeout = Arc::new(Notify::new());
-        f.manager.set_wait_hooks(WaitTestHooks {
-            parked: Some(Arc::clone(&parked)),
-            timeout_fire: Some(Arc::clone(&fire_timeout)),
-            ..Default::default()
-        });
-        let mgr_wait = f.manager.clone();
-        let root_wait = root_sid.clone();
-        let wait_task = tokio::spawn(async move {
-            mgr_wait
-                .wait_agent(&root_wait, Some(10_000), &CancellationToken::new())
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), parked.notified())
-            .await
-            .expect("wait_agent should park because compacted activity was already marked seen");
-        fire_timeout.notify_one();
-        let wait_res = wait_task.await.unwrap().unwrap();
-        assert!(
-            wait_res.timed_out && wait_res.message.contains("no new agent activity"),
-            "compacted AgentMessage must advance activity_log cursor, got: {wait_res:?}"
-        );
-        f.manager.set_wait_hooks(WaitTestHooks::default());
-        f.root_handle.delete().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stranded_followup_wakes_on_barrier_exit_and_dead_handoff_purges_runtime() {
-        let turn1_started = Arc::new(Notify::new());
-        let turn1_release = Arc::new(Notify::new());
-        let f = HostV2TreeFixture::new(
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-c2-spawn",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "worker",
-                        "message": "run turn 1",
-                        "fork_turns": "none"
-                    }),
-                )]),
-                completed_text_response("root-t1"),
-                v2_calls_response(vec![v2_tool_call(
-                    "call-c2-queue",
-                    "send_agent_message",
-                    serde_json::json!({
-                        "target": "/root/worker",
-                        "mode": "queue",
-                        "message": "run turn 2 after barrier"
-                    }),
-                )]),
-                completed_text_response("root-t2"),
-            ],
-            vec![(
-                "default",
-                vec![
-                    vec![
-                        ScriptedResponse::Gated {
-                            started: Arc::clone(&turn1_started),
-                            release: Arc::clone(&turn1_release),
-                            events: vec![SamplingEvent::Completed {
-                                request_id: String::new(),
-                                response: ConversationResponse::with_items(vec![
-                                    ConversationItem::assistant("child-turn-1", vec![]),
-                                ]),
-                            }],
-                        },
-                        completed_text_response("child-turn-2-after-barrier"),
-                    ],
-                    vec![completed_text_response("dead-actor-reloaded-ok")],
-                ],
-            )],
-            |w, _| w,
-        )
-        .await;
-        let root_sid = f.root_handle.session_id();
-
-        // 1. Prompt 1 spawns /root/worker; wait until turn 1 has drained its initial inbox and
-        // parked inside sampling, THEN enqueue a Queue Followup so it stays held in worker.inbox!
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p1", "checkpoint 1").await,
-            crate::TurnOutcome::Completed {
-                final_text: "root-t1".into()
-            }
-        );
-        tokio::time::timeout(Duration::from_secs(2), turn1_started.notified())
-            .await
-            .unwrap();
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p2", "queue while turn 1 sampling").await,
-            crate::TurnOutcome::Completed {
-                final_text: "root-t2".into()
-            }
-        );
-
-        // 2. Enter TreeBarrierScope via the real RewindAdmission.close() hook, finish worker's
-        // turn 1 while in AdmissionMode::Barrier, then call RewindAdmission.restore()!
-        let adm = f
-            .root_handle
-            .rewind_state()
-            .unwrap()
-            .admission()
-            .expect("rewind admission wired");
-        (adm.close)();
-
-        // 3. While inside AdmissionMode::Barrier, finish worker's turn 1!
-        // finish_turn_and_claim_next sees Barrier and leaves the queued Followup in worker.inbox!
-        turn1_release.notify_waiters();
-        wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
-
-        // 4. Exit TreeBarrierScope via RewindAdmission.restore().
-        (adm.restore)();
-
-        // 5. TreeBarrierScope::drop MUST wake the stranded Followup and complete turn 2!
-        let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let snap = f.manager.snapshot(&worker_sid).unwrap();
-            if snap.message.as_deref() == Some("child-turn-2-after-barrier") {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "stranded Followup was never woken after TreeBarrierScope exited: {snap:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-
-        // 6. Part B of [C-2]: If a child actor has already shut down when dispatch_handoff_wake
-        // receives Err("session shut down") on accept_rx, it MUST purge the dead runtime so the
-        // node becomes non-resident + resumable!
-        f.root_handle.rewind_state().unwrap().begin_prompt(99);
-        let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        f.manager.set_test_gate(Some(wake_gate.clone()));
-        let mgr_w1 = f.manager.clone();
-        let root_w1 = root_sid.clone();
-        let cancel_w1 = CancellationToken::new();
-        let cw1 = cancel_w1.clone();
-        let w1_task = tokio::spawn(async move {
-            mgr_w1
-                .send_agent_message(
-                    &root_w1,
-                    "/root/worker",
-                    AgentMessageMode::Queue,
-                    "cancelled-first-wake".into(),
-                    None,
-                    "call-c2-w1",
-                    &cw1,
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
-            .await
-            .unwrap();
-        f.manager.set_test_gate(None);
-        // Enqueue a second accepted Followup while w1 holds active_turn_id!
-        f.manager
-            .send_agent_message(
-                &root_sid,
-                "/root/worker",
-                AgentMessageMode::Queue,
-                "second-handoff-followup".into(),
-                None,
-                "call-c2-w2",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        // Shut down the underlying child SessionActor behind the scenes so DrainAgentInbox returns
-        // Err("session shut down") when w1 rolls back and hands off to w2!
-        let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
-        child_ref
-            .command_sender()
-            .send(SessionCommand::Shutdown {})
-            .unwrap();
-        let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
-        let _ = child_ref
-            .command_sender()
-            .send(SessionCommand::ConfirmShutdown { respond_to: sd_tx });
-        let _ = sd_rx.await;
-
-        cancel_w1.cancel();
-        wake_gate.release.notify_waiters();
-        let _ = w1_task.await.unwrap();
-
-        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let snap = f.manager.snapshot(&worker_sid).unwrap();
-            if !snap.resident {
-                assert!(snap.resumable, "purged dead runtime must stay resumable: {snap:?}");
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline2,
-                "dispatch_handoff_wake on shut-down child actor must purge dead runtime: {snap:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-
-        f.root_handle.delete().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupt_agent_releases_residency_pin_before_settle_and_rewind_error_reopens_barrier() {
-        let f = HostV2TreeFixture::new(
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-c1-spawn",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "stuck_mutator",
-                        "message": "init",
-                        "fork_turns": "none"
-                    }),
-                )]),
-                completed_text_response("root-t1"),
-            ],
-            vec![(
-                "default",
-                vec![
-                    vec![completed_text_response("w1-done")],
-                    vec![completed_text_response("w2-after-rewind-err")],
-                ],
-            )],
-            |w, _| w,
-        )
-        .await;
-        let root_sid = f.root_handle.session_id();
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p1", "checkpoint 1").await,
-            crate::TurnOutcome::Completed {
-                final_text: "root-t1".into()
-            }
-        );
-
-        // Part A: Simulate a child stuck in a mutating tool (active_turn_id stays Some across Cancel,
-        // only clearing when terminate_agent runs shutdown_with_report behind residency_gate.write_owned).
-        let sid = f
-            .manager
-            .resolve_target(&root_sid, "/root/stuck_mutator")
-            .unwrap();
-        wait_for_status(
-            &f.manager,
-            &root_sid,
-            "/root/stuck_mutator",
-            AgentStatus::Completed,
-        )
-        .await;
-
-        f.root_handle.rewind_state().unwrap().begin_prompt(99);
-        f.manager
-            .set_active_turn_id_for_test(&sid, Some("mutating-turn-1".into()));
-        let mgr_int = f.manager.clone();
-        let root_int = root_sid.clone();
-        let int_task = tokio::spawn(async move {
-            mgr_int
-                .interrupt_agent(
-                    &root_int,
-                    "/root/stuck_mutator",
-                    None,
-                    "call-c1-int",
-                    &CancellationToken::new(),
-                )
-                .await
-        });
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(!int_task.is_finished());
-
-        // terminate_agent MUST NOT deadlock on residency_gate.write_owned()!
-        let term = tokio::time::timeout(
-            Duration::from_millis(800),
-            f.manager.terminate_agent("/root/stuck_mutator"),
+    while events.try_recv().is_ok() {}
+    let commit_gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(commit_gate.clone()));
+    let mgr = h.manager.clone();
+    let root_id = h.root_id.clone();
+    let steer_task = tokio::spawn(async move {
+        mgr.send_agent_message(
+            &root_id,
+            "/root/worker",
+            AgentMessageMode::Steer,
+            "steered-task-line".into(),
+            None,
+            "call-steer-task-line",
+            &CancellationToken::new(),
         )
         .await
-        .expect("terminate_agent deadlocked with interrupt_agent holding residency pin!")
+    });
+    tokio::time::timeout(Duration::from_secs(2), commit_gate.entered.notified())
+        .await
         .unwrap();
-        assert!(term.is_clean(), "{term:?}");
-        let _ = tokio::time::timeout(Duration::from_millis(800), int_task)
-            .await
-            .expect("interrupt_agent must wake when terminate_agent unloads runtime")
-            .unwrap();
+    assert_eq!(
+        h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+        Some("queued-task-line"),
+        "steer must not mutate task_line before commit"
+    );
+    commit_gate.release.notify_waiters();
+    h.manager.set_test_gate(None);
+    assert!(steer_task.await.unwrap().unwrap().accepted);
 
-        // Part B: If hooks.cancel_uncommitted returns Err during run_rewind, ReopenAdmission MUST
-        // still call restore() rather than leaking the admission barrier!
-        let close_count = Arc::new(AtomicUsize::new(0));
-        let restore_count = Arc::new(AtomicUsize::new(0));
-        let cc = Arc::clone(&close_count);
-        let rc = Arc::clone(&restore_count);
-        let custom_dir = tempfile::tempdir().unwrap();
-        let custom_path = custom_dir.path().join("rw.jsonl");
-        let custom_chat = ChatStateHandle::spawn(custom_path.clone(), "sys".into())
-            .await
-            .unwrap();
-        let (custom_sampler, _) = scripted_handle(vec![completed_text_response("ok")]);
-        let custom_handle = AgentHost::new_session_with_handles(
-            custom_dir.path().to_path_buf(),
-            AgentDefinition::builtin(),
-            custom_sampler,
-            custom_chat,
-            Arc::new(AtomicPermission::allow_all()),
-            SessionWiring::new(ProviderScope::new(
-                ApiBackend::ChatCompletions,
-                "test",
-                "test-model",
-            )),
-        );
-        assert_eq!(
-            prompt_outcome(&custom_handle, "rw-p1", "hello").await,
-            crate::TurnOutcome::Completed {
-                final_text: "ok".into()
-            }
-        );
-        custom_handle
-            .rewind_state()
-            .unwrap()
-            .set_admission(Some(crate::session::rewind_state::RewindAdmission {
-                close: Arc::new(move || {
-                    cc.fetch_add(1, Ordering::SeqCst);
-                }),
-                restore: Arc::new(move || {
-                    rc.fetch_add(1, Ordering::SeqCst);
-                }),
-                cancel_uncommitted: Arc::new(|| {
-                    Box::pin(async { Err("in-flight subagent attempt did not finish".into()) })
-                }),
-            }));
-        let rw_err = rewind_outcome(&custom_handle, Some(1)).await;
-        assert!(rw_err
-            .message
-            .contains("in-flight subagent attempt did not finish"));
-        assert_eq!(close_count.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            restore_count.load(Ordering::SeqCst),
-            1,
-            "run_rewind must NOT leak TreeBarrierScope when cancel_uncommitted returns Err"
-        );
-
-        custom_handle.shutdown().await.unwrap();
-        f.root_handle.delete().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn pending_init_staged_tombstone_stays_unresumable_across_host_shutdown_flush_and_reboot() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("ok")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-
-        // Spawn one real child just to capture a valid PersistedChildConfig template.
+    assert_eq!(
+        h.manager.snapshot(&child_sid).unwrap().task_line.as_deref(),
+        Some("steered-task-line")
+    );
+    assert_eq!(
         h.manager
-            .spawn_agent(
-                &h.root_id,
-                "template_child",
-                "seed".into(),
-                None,
-                ForkTurns::None,
-                None,
-                None,
-                None,
-                "call-i3-seed",
-                &CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        let template_sid = h
-            .manager
-            .resolve_target(&h.root_id, "/root/template_child")
-            .unwrap();
-        wait_for_status(
-            &h.manager,
+            .store()
+            .read_record(&child_sid)
+            .unwrap()
+            .snapshot
+            .task_line
+            .as_deref(),
+        Some("steered-task-line")
+    );
+    let saw_steered_update =
+        wait_task_line_event(&mut events, &child_sid, "steered-task-line").await;
+    assert!(saw_steered_update);
+
+    seg2_release.notify_one();
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_idle_pre_accept_rollback_restores_prev_task_line() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("first-done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    h.manager
+        .spawn_agent(
             &h.root_id,
-            "/root/template_child",
-            AgentStatus::Completed,
+            "worker",
+            "initial-task-line".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-wake-rb",
+            &CancellationToken::new(),
         )
-        .await;
-        let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
-        let template_rec = store.read_record_v2(&template_sid).unwrap();
-        h.manager.on_host_shutdown_flush().await.unwrap();
-
-        // Seed a crashed PendingInit record WITH a staged .jsonl file on disk.
-        let crash_sid = "0193a2b4-1234-7000-8000-000000000499";
-        let staged_tx = store.directory().join(format!("{crash_sid}.jsonl"));
-        std::fs::write(&staged_tx, "{\"schema_version\":4}\n").unwrap();
-        let mut crash_rec = template_rec.clone();
-        crash_rec.session_id = crash_sid.to_string();
-        crash_rec.canonical_path = "/root/crashed_pending".to_string();
-        crash_rec.task_name = "crashed_pending".to_string();
-        crash_rec.status = AgentStatus::PendingInit;
-        crash_rec.resumable = false;
-        crash_rec.reload_failure = None;
-        crash_rec.persist_seq = 1;
-        crash_rec.uninitialized_tombstone = false;
-        crash_rec.snapshot.session_id = crash_sid.to_string();
-        crash_rec.snapshot.canonical_path = "/root/crashed_pending".to_string();
-        crash_rec.snapshot.task_name = "crashed_pending".to_string();
-        crash_rec.snapshot.status = AgentStatus::PendingInit;
-        crash_rec.snapshot.resident = false;
-        crash_rec.snapshot.resumable = false;
-        crash_rec.snapshot.session_path = Some(staged_tx.display().to_string());
-        crash_rec.snapshot.reload_failure = None;
-        store.write_record_v2(&crash_rec).unwrap();
-
-        // Boot 1 -> AgentTreeManager -> on_host_shutdown_flush -> Boot 2!
-        let boot1 = SubagentBootV2::load(h.root_handle.session_path(), h.resolver.as_ref())
-            .await
-            .unwrap();
-        let boot1_rec = boot1
-            .records
-            .iter()
-            .find(|r| r.session_id == crash_sid)
-            .unwrap();
-        assert!(boot1_rec.uninitialized_tombstone);
-        assert!(!boot1_rec.resumable);
-
-        let mgr1 = AgentTreeManager::new(
-            &h.root_handle,
-            h.factory.clone(),
-            boot1,
-            Arc::clone(&h.resolver) as Arc<dyn ChildConfigResolver>,
-            AgentTreeManagerConfig::default(),
-        );
-        mgr1.on_host_shutdown_flush().await.unwrap();
-
-        let disk_after_flush = store.read_record_v2(crash_sid).unwrap();
-        assert!(
-            disk_after_flush.uninitialized_tombstone && !disk_after_flush.resumable,
-            "on_host_shutdown_flush must NOT promote uninitialized PendingInit tombstone to resumable=true: {disk_after_flush:?}"
-        );
-
-        let boot2 = SubagentBootV2::load(h.root_handle.session_path(), h.resolver.as_ref())
-            .await
-            .unwrap();
-        let boot2_rec = boot2
-            .records
-            .iter()
-            .find(|r| r.session_id == crash_sid)
-            .unwrap();
-        assert_eq!(boot2_rec.status, AgentStatus::Interrupted);
-        assert!(boot2_rec.uninitialized_tombstone);
-        assert!(!boot2_rec.resumable);
-        assert!(!boot2_rec.snapshot.resumable);
-
-        h.root_handle.shutdown().await.unwrap();
+        .await
+        .unwrap();
+    let child_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if h.manager.snapshot(&child_sid).unwrap().status == AgentStatus::Completed {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stall() {
-        let f = HostV2TreeFixture::new(
-            vec![
-                v2_calls_response(vec![v2_tool_call(
-                    "call-c2b-spawn",
-                    "spawn_agent",
-                    serde_json::json!({
-                        "task_name": "worker",
-                        "message": "turn 1",
-                        "fork_turns": "none"
-                    }),
-                )]),
-                completed_text_response("root-done"),
-            ],
-            vec![(
-                "default",
-                vec![vec![
-                    completed_text_response("worker-t1"),
-                    completed_text_response("worker-t2-after-barrier"),
-                ]],
-            )],
-            |w, _| w,
+    let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(gate.clone()));
+    let cancel = CancellationToken::new();
+    let task_cancel = cancel.clone();
+    let mgr = h.manager.clone();
+    let root_id = h.root_id.clone();
+    let wake_task = tokio::spawn(async move {
+        mgr.send_agent_message(
+            &root_id,
+            "/root/worker",
+            AgentMessageMode::Steer,
+            "cancelled-wake-line".into(),
+            None,
+            "call-wake-rb",
+            &task_cancel,
         )
-        .await;
-        let root_sid = f.root_handle.session_id();
-        assert_eq!(
-            prompt_outcome(&f.root_handle, "p1", "spawn worker").await,
-            crate::TurnOutcome::Completed {
-                final_text: "root-done".into()
-            }
-        );
-        let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
-        wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    cancel.cancel();
+    gate.release.notify_waiters();
+    h.manager.set_test_gate(None);
+    assert_eq!(wake_task.await.unwrap(), Err(SubagentError::Cancelled));
 
-        f.root_handle.rewind_state().unwrap().begin_prompt(99);
+    let snap = h.manager.snapshot(&child_sid).unwrap();
+    assert_eq!(snap.status, AgentStatus::Completed);
+    assert_eq!(snap.task_line.as_deref(), Some("initial-task-line"));
+    h.manager.shutdown_descendants().await.unwrap();
+}
 
-        // 1. Park WakeIdle #1 at BeforeInitialSubmit so it holds active_turn_id, then enqueue an
-        // accepted Running Followup #2 behind it.
-        let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
-        f.manager.set_test_gate(Some(wake_gate.clone()));
-        let mgr_w1 = f.manager.clone();
-        let root_w1 = root_sid.clone();
-        let cancel_w1 = CancellationToken::new();
-        let cw1 = cancel_w1.clone();
-        let w1_task = tokio::spawn(async move {
-            mgr_w1
-                .send_agent_message(
-                    &root_w1,
-                    "/root/worker",
-                    AgentMessageMode::Queue,
-                    "cancelled-wake-1".into(),
-                    None,
-                    "call-c2b-w1",
-                    &cw1,
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
-            .await
-            .unwrap();
-        f.manager.set_test_gate(None);
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purge_dead_child_runtime_preserves_shutdown_and_wakes_interrupt_waiter() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            ("default", vec![completed_text_response("worker-1-done")]),
+            ("default", vec![completed_text_response("worker-2-done")]),
+        ],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
 
-        f.manager
+    // Part 1: Shutdown node must stay Shutdown & !resumable in memory and on disk across purge.
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "shut_worker",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-shut-purge",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let shut_sid = h.manager.resolve_target(&h.root_id, "/root/shut_worker").unwrap();
+    let shut_gen = h.manager.runtime_gen_for_test(&shut_sid).unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/shut_worker", AgentStatus::Completed).await;
+
+    let report = h.manager.terminate_agent("/root/shut_worker").await.unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(h.manager.snapshot(&shut_sid).unwrap().status, AgentStatus::Shutdown);
+    assert!(!h.manager.snapshot(&shut_sid).unwrap().resumable);
+
+    let settled = h.manager.turn_settled_notify_for_test();
+    let notified = settled.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    h.manager.purge_dead_child_runtime_for_test(&shut_sid, shut_gen);
+
+    tokio::time::timeout(Duration::from_millis(500), notified)
+        .await
+        .expect("purge_dead_child_runtime must notify turn_settled");
+    let snap = h.manager.snapshot(&shut_sid).unwrap();
+    assert_eq!(snap.status, AgentStatus::Shutdown);
+    assert!(!snap.resumable);
+    assert!(!snap.resident);
+    let rec = h.manager.store().read_record(&shut_sid).unwrap();
+    assert_eq!(rec.status, AgentStatus::Shutdown);
+    assert!(!rec.resumable);
+    assert!(!rec.snapshot.resident);
+
+    // Part 2: Waiting interrupt_agent caller wakes immediately when purge_dead_child_runtime runs.
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "hang_worker",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-hang-purge",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let hang_sid = h.manager.resolve_target(&h.root_id, "/root/hang_worker").unwrap();
+    let hang_gen = h.manager.runtime_gen_for_test(&hang_sid).unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/hang_worker", AgentStatus::Completed).await;
+
+    let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(wake_gate.clone()));
+    let mgr_send = h.manager.clone();
+    let root_send = h.root_id.clone();
+    let wake_cancel = CancellationToken::new();
+    let wake_cancel_bg = wake_cancel.clone();
+    let wake_task = tokio::spawn(async move {
+        mgr_send
             .send_agent_message(
-                &root_sid,
-                "/root/worker",
+                &root_send,
+                "/root/hang_worker",
                 AgentMessageMode::Queue,
-                "handoff-followup-2".into(),
+                "paused before submit".into(),
                 None,
-                "call-c2b-w2",
+                "call-wake-hang-purge",
+                &wake_cancel_bg,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
+
+    let mgr_int = h.manager.clone();
+    let root_int = h.root_id.clone();
+    let int_task = tokio::spawn(async move {
+        mgr_int
+            .interrupt_agent(
+                &root_int,
+                "/root/hang_worker",
+                None,
+                "call-int-hang-purge",
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
+    });
+    // Wait until interrupt_agent has entered turn_settled.notified() wait.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!int_task.is_finished(), "interrupt_agent should be waiting on turn_settled");
 
-        // 2. Park the child SessionActor inside drain_gate (via an idle non-wake drain queued on
-        // its command channel) so a subsequent DrainAgentInbox { wake_if_idle: true } sits unread
-        // in command_rx and leaves accept_rx unanswered!
-        // First enqueue a Note so drain_ready actually reaches drain_gate (drain_gate is before inbox read!).
-        let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        f.manager.set_drain_gate(Some(drain_gate.clone()));
-        let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
-        let (noop_tx, _noop_rx) = tokio::sync::oneshot::channel();
-        child_ref
-            .command_sender()
-            .send(SessionCommand::DrainAgentInbox {
-                wake_if_idle: false,
-                turn_id: None,
-                origin_message_id: None,
-                execution_permit: None,
-                accept: noop_tx,
-            })
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
+    let removed_handle = h.manager.remove_live_handle_for_test(&hang_sid);
+    h.manager.purge_dead_child_runtime_for_test(&hang_sid, hang_gen);
+
+    let int_res = tokio::time::timeout(Duration::from_millis(500), int_task)
+        .await
+        .expect("interrupt_agent must wake when purge_dead_child_runtime notifies turn_settled")
+        .unwrap();
+    assert!(int_res.is_ok(), "expected clean interrupt wake, got {int_res:?}");
+
+    wake_cancel.cancel();
+    wake_gate.release.notify_waiters();
+    let _ = wake_task.await.unwrap();
+    if let Some(handle) = removed_handle {
+        let _ = handle.shutdown().await;
+    }
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ensure_resident_and_pinned_rejects_concurrent_terminate_without_resurrecting_shutdown(
+) {
+    let h = TreeHarness::new_with_actor_batches(
+        1,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                vec![completed_text_response("a-done")],
+                vec![completed_text_response("b-done")],
+                vec![completed_text_response("a-reloaded-unused")],
+            ],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "a",
+            "first".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-a",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let a_sid = h.manager.resolve_target(&h.root_id, "/root/a").unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/a", AgentStatus::Completed).await;
+
+    // Spawning /root/b with max_resident=1 evicts /root/a.
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "b",
+            "evictor".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-b",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/b", AgentStatus::Completed).await;
+    assert!(!h.manager.snapshot(&a_sid).unwrap().resident);
+    assert!(h.manager.snapshot(&a_sid).unwrap().resumable);
+
+    // Pause reload of /root/a at AfterActorCreated (right after live_handles insert, before commit).
+    let reload_gate = SpawnTestGate::new(SpawnPause::AfterActorCreated);
+    h.manager.set_test_gate(Some(reload_gate.clone()));
+
+    let mgr_reload = h.manager.clone();
+    let a_sid_bg = a_sid.clone();
+    let reload_task = tokio::spawn(async move {
+        mgr_reload
+            .ensure_resident_and_pinned_for_test(&a_sid_bg, &CancellationToken::new())
             .await
-            .unwrap();
+    });
 
-        // 3. Cancel WakeIdle #1 -> spawns dispatch_handoff_wake for Followup #2, which parks on accept_rx!
-        cancel_w1.cancel();
-        wake_gate.release.notify_waiters();
-        let _ = w1_task.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(Duration::from_secs(2), reload_gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
 
-        // 4. Enter rewind admission barrier and call cancel_uncommitted(): MUST abort
-        // dispatch_handoff_wake immediately (< 500ms), NOT stall for 5s ACCEPT_RECEIPT_TIMEOUT!
-        let adm = f
-            .root_handle
-            .rewind_state()
-            .unwrap()
-            .admission()
-            .expect("rewind admission");
-        (adm.close)();
-        let cancel_res =
-            tokio::time::timeout(Duration::from_millis(500), (adm.cancel_uncommitted)())
-                .await
-                .expect("dispatch_handoff_wake stalled fence.wait() instead of aborting on barrier_cancel!");
-        assert!(cancel_res.is_ok(), "{cancel_res:?}");
+    // Concurrently terminate /root/a while reload is in flight.
+    let mgr_term = h.manager.clone();
+    let term_task = tokio::spawn(async move { mgr_term.terminate_agent("/root/a").await });
 
-        // 5. Release drain_gate and restore barrier -> TreeBarrierScope::drop wakes Followup #2!
-        f.manager.set_drain_gate(None);
-        drain_gate.release.notify_waiters();
-        (adm.restore)();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let snap = f.manager.snapshot(&worker_sid).unwrap();
-            if snap.message.as_deref() == Some("worker-t2-after-barrier") {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "expected Followup #2 to wake after barrier exit: {snap:?}"
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if h.manager.snapshot(&a_sid).unwrap().status == AgentStatus::Shutdown {
+            break;
         }
-
-        f.root_handle.delete().await.unwrap();
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::task::yield_now().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn on_messages_compacted_marks_in_flight_idle_note_sampled_before_activity_push() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("default", vec![completed_text_response("done")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
+    // Release reload -> must fail cleanly, roll back actor + live_handles + slot_guard, and NOT resurrect Shutdown!
+    reload_gate.release.notify_waiters();
+    let reload_res = tokio::time::timeout(Duration::from_secs(2), reload_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(reload_res, Err(SubagentError::NotResumable(_)) | Err(SubagentError::ShuttingDown)),
+        "reload raced with terminate_agent must fail, got {reload_res:?}"
+    );
+    let term_res = tokio::time::timeout(Duration::from_secs(2), term_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(term_res.is_clean(), "{term_res:?}");
 
-        h.manager
+    let snap = h.manager.snapshot(&a_sid).unwrap();
+    assert_eq!(snap.status, AgentStatus::Shutdown);
+    assert!(!snap.resident);
+    assert!(!snap.resumable);
+
+    let rec = h.manager.store().read_record(&a_sid).unwrap();
+    assert_eq!(rec.status, AgentStatus::Shutdown);
+    assert!(!rec.resumable);
+    assert!(!rec.snapshot.resident);
+
+    assert!(!h.manager.has_live_handle_for_test(&a_sid));
+    assert_eq!(h.manager.resident_subagent_count(), 0);
+    assert_eq!(h.manager.reserved_slots(), 0);
+    let reloaded_ref = h.child_handles.lock().unwrap().get(&a_sid).cloned().unwrap();
+    let exit_probe = reloaded_ref.actor_exit_probe();
+    let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !exit_probe.exited() {
+        assert!(
+            tokio::time::Instant::now() < exit_deadline,
+            "rolled-back reloaded child actor must exit cleanly"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminate_agent_skips_uncommitted_spawn_placeholder_without_persisting_shutdown_record(
+) {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            ("default", vec![completed_text_response("parent-done")]),
+            ("default", vec![completed_text_response("child-unused")]),
+        ],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "parent",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-parent",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let parent_sid = h.manager.resolve_target(&h.root_id, "/root/parent").unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/parent", AgentStatus::Completed).await;
+
+    // Pause child spawn right after inserting uncommitted node into nodes_by_session (ReservedPlaceholder).
+    let spawn_gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    h.manager.set_test_gate(Some(spawn_gate.clone()));
+    let mgr_child = h.manager.clone();
+    let parent_bg = parent_sid.clone();
+    let child_task = tokio::spawn(async move {
+        mgr_child
             .spawn_agent(
-                &h.root_id,
-                "worker",
-                "init".into(),
+                &parent_bg,
+                "uncommitted",
+                "should not commit".into(),
                 None,
                 ForkTurns::None,
                 None,
                 None,
                 None,
-                "call-i7b-spawn",
+                "call-spawn-uncommitted",
                 &CancellationToken::new(),
             )
             .await
-            .unwrap();
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
-        // Consume initial TurnResult activity on root; check worker's own activity_log via idle Note.
-        let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
-        h.manager.set_test_gate(Some(gate.clone()));
-        let mgr_note = h.manager.clone();
-        let root_note = h.root_id.clone();
-        let note_task = tokio::spawn(async move {
-            mgr_note
-                .send_agent_message(
-                    &root_note,
-                    "/root/worker",
-                    AgentMessageMode::Note,
-                    "compacted-before-activity-push".into(),
-                    None,
-                    "call-i7b-note",
-                    &CancellationToken::new(),
-                )
-                .await
-        });
-        tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
-            .await
-            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(2), spawn_gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
 
-        // Wait until DrainAgentInbox { wake_if_idle: false } has persisted the Note to worker's .jsonl
-        // while send_agent_message is still paused BEFORE record_accepted_send_activity!
-        let worker_tx_path = std::path::PathBuf::from(
-            h.manager
-                .snapshot(&worker_sid)
-                .unwrap()
-                .session_path
-                .unwrap(),
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let note_msg_id = loop {
-            let raw = std::fs::read_to_string(&worker_tx_path).unwrap_or_default();
-            let mut found = None;
-            for line in raw.lines() {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-                    if val.get("body").and_then(|v| v.as_str())
-                        == Some("compacted-before-activity-push")
-                    {
-                        found = val
-                            .get("message_id")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
-                    }
-                }
-            }
-            if let Some(id) = found {
-                break id;
-            }
-            assert!(tokio::time::Instant::now() < deadline);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert_eq!(h.manager.in_flight_delivery_count(&worker_sid), 1);
+    // Terminate /root/parent while /root/parent/uncommitted is still an uncommitted placeholder.
+    let report = h.manager.terminate_agent("/root/parent").await.unwrap();
+    assert!(report.is_clean(), "{report:?}");
 
-        // Simulate compaction summarizing `note_msg_id` BEFORE record_accepted_send_activity runs!
+    // The uncommitted child's PendingInit record on disk must NOT have been overwritten to Shutdown!
+    let agent_meta_sids = || -> Vec<String> {
         h.manager
-            .simulate_messages_compacted_for_test(&worker_sid, std::slice::from_ref(&note_msg_id));
-
-        // Now let send_agent_message finish (calling record_accepted_send_activity).
-        h.manager.set_test_gate(None);
-        gate.release.notify_waiters();
-        let send_res = note_task.await.unwrap().unwrap();
-        assert_eq!(send_res.message_id, note_msg_id);
-        assert_eq!(h.manager.sampled_before_push_len(&worker_sid), 0);
-
-        // Worker's activity_log MUST have marked `note_msg_id` seen via sampled_before_push, so
-        // wait_agent on `worker_sid` parks instead of returning a phantom unobserved note!
-        let parked = Arc::new(Notify::new());
-        let fire_timeout = Arc::new(Notify::new());
-        h.manager.set_wait_hooks(WaitTestHooks {
-            parked: Some(Arc::clone(&parked)),
-            timeout_fire: Some(Arc::clone(&fire_timeout)),
-            ..Default::default()
-        });
-        let mgr_wait = h.manager.clone();
-        let wsid = worker_sid.clone();
-        let wait_task = tokio::spawn(async move {
-            mgr_wait
-                .wait_agent(&wsid, Some(10_000), &CancellationToken::new())
-                .await
-        });
-        tokio::time::timeout(Duration::from_millis(500), parked.notified())
-            .await
-            .expect("on_messages_compacted failed to record sampled_before_push; wait_agent returned phantom unobserved note!");
-        fire_timeout.notify_one();
-        let wait_res = wait_task.await.unwrap().unwrap();
-        assert!(wait_res.timed_out);
-        h.manager.set_wait_hooks(WaitTestHooks::default());
-
-        h.manager.shutdown_descendants().await.unwrap();
+            .store()
+            .list_meta_paths()
+            .unwrap()
+            .into_iter()
+            .filter_map(|p| {
+                let fname = p.file_name()?.to_str()?;
+                if fname.ends_with(".jsonl.meta.json") {
+                    None
+                } else {
+                    fname.strip_suffix(".meta.json").map(str::to_string)
+                }
+            })
+            .collect()
+    };
+    let meta_sids = agent_meta_sids();
+    assert_eq!(meta_sids.len(), 2, "unexpected agent meta files: {meta_sids:?}");
+    for sid in meta_sids {
+        let rec = h.manager.store().read_record(&sid).unwrap();
+        if sid == parent_sid {
+            assert_eq!(rec.status, AgentStatus::Shutdown);
+        } else {
+            assert_eq!(
+                rec.status,
+                AgentStatus::PendingInit,
+                "terminate_agent must skip uncommitted placeholder node"
+            );
+        }
     }
 
-    #[test]
-    fn mirrored_child_event_forwards_task_started_and_task_completed() {
-        let started = crate::SessionEvent::TaskStarted {
-            session_id: "sid-child-1".into(),
-            task_id: "task-child-1".into(),
+    // Release spawn -> sees parent is Shutdown, rolls back cleanly with zero orphaned records on disk.
+    spawn_gate.release.notify_waiters();
+    let child_res = tokio::time::timeout(Duration::from_secs(2), child_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(child_res.is_err(), "child spawn of terminated parent must fail: {child_res:?}");
+
+    let remaining = agent_meta_sids();
+    assert_eq!(remaining.len(), 1, "no orphaned Shutdown record may remain: {remaining:?}");
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rollback_unstarted_turn_and_missing_target_ref_handoff_notify_and_emit_status() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("first-done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "initial".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-handoff-rb",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+
+    // Case 1: rollback_or_handoff_idle_send -> rollback_unstarted_turn notifies turn_settled.
+    let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(gate.clone()));
+    let cancel1 = CancellationToken::new();
+    let cancel1_bg = cancel1.clone();
+    let mgr1 = h.manager.clone();
+    let root1 = h.root_id.clone();
+    let wake1 = tokio::spawn(async move {
+        mgr1.send_agent_message(
+            &root1,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "wake-1".into(),
+            None,
+            "call-wake-1-rb",
+            &cancel1_bg,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
+
+    let settled = h.manager.turn_settled_notify_for_test();
+    let notified1 = settled.notified();
+    tokio::pin!(notified1);
+    notified1.as_mut().enable();
+
+    cancel1.cancel();
+    gate.release.notify_waiters();
+    assert_eq!(wake1.await.unwrap(), Err(SubagentError::Cancelled));
+    tokio::time::timeout(Duration::from_millis(500), notified1)
+        .await
+        .expect("rollback_unstarted_turn must notify turn_settled");
+    assert_eq!(h.manager.snapshot(&worker_sid).unwrap().status, AgentStatus::Completed);
+
+    // Case 2: dispatch_handoff_wake with missing target_ref restores status, notifies turn_settled,
+    // and emits SubagentUpdated so observers don't stay stuck on Running.
+    let gate2 = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(gate2.clone()));
+    let cancel2 = CancellationToken::new();
+    let cancel2_bg = cancel2.clone();
+    let mgr2 = h.manager.clone();
+    let root2 = h.root_id.clone();
+    let wake2 = tokio::spawn(async move {
+        mgr2.send_agent_message(
+            &root2,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "wake-2".into(),
+            None,
+            "call-wake-2-handoff",
+            &cancel2_bg,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate2.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
+
+    // Enqueue a second message while worker is Running so wake2's rollback hands off to dispatch_handoff_wake.
+    let queued = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "queued-handoff".into(),
+            None,
+            "call-wake-3-queued",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(queued.accepted);
+
+    let mut events = h.root_handle.subscribe().unwrap();
+    let notified2 = settled.notified();
+    tokio::pin!(notified2);
+    notified2.as_mut().enable();
+
+    let removed_handle = h.manager.remove_live_handle_for_test(&worker_sid);
+    cancel2.cancel();
+    gate2.release.notify_waiters();
+    assert_eq!(wake2.await.unwrap(), Err(SubagentError::Cancelled));
+
+    tokio::time::timeout(Duration::from_millis(500), notified2)
+        .await
+        .expect("dispatch_handoff_wake missing target_ref rollback must notify turn_settled");
+    let saw_restored_event = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match events.recv().await {
+                Some(crate::SessionEvent::SubagentUpdated { snapshot })
+                    if snapshot.session_id == worker_sid
+                        && snapshot.status == AgentStatus::Completed =>
+                {
+                    return true;
+                }
+                Some(_) => continue,
+                None => return false,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for SubagentUpdated after dispatch_handoff_wake rollback");
+    assert!(saw_restored_event);
+    assert_eq!(h.manager.snapshot(&worker_sid).unwrap().status, AgentStatus::Completed);
+    if let Some(handle) = removed_handle {
+        let _ = handle.shutdown().await;
+    }
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persist_shutdown_node_write_failure_adds_path_to_unconfirmed_agent_paths() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-persist-err",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    // Wait for background route_turn_terminal_shared record write to settle before corrupting .meta.json.
+    let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
+    let settle_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if store.read_record(&worker_sid).unwrap().status == AgentStatus::Completed {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < settle_dl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Corrupt the persisted record on disk so write_record fails during persist_shutdown_node.
+    let meta_path = h
+        .manager
+        .store_directory()
+        .join(format!("{worker_sid}.meta.json"));
+    std::fs::write(&meta_path, b"not-valid-json").unwrap();
+
+    let report = h.manager.terminate_agent("/root/worker").await.unwrap();
+    assert!(
+        report.errors.iter().any(|(path, _)| path == "/root/worker"),
+        "expected write failure error for /root/worker: {report:?}"
+    );
+    assert!(
+        report
+            .unconfirmed_agent_paths
+            .contains(&"/root/worker".to_string()),
+        "write_record failure in persist_shutdown_node must add path to unconfirmed_agent_paths: {report:?}"
+    );
+
+    // Clean up corrupt file before teardown.
+    let _ = std::fs::remove_file(&meta_path);
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_tree_tasks_rejects_symlinked_session_path_escaping_store() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-spawn-sym-tasks",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+
+    // Terminate /root/worker so it is unloaded and list_tree_tasks hits the disk fallback.
+    let term = h.manager.terminate_agent("/root/worker").await.unwrap();
+    assert!(term.is_clean(), "{term:?}");
+
+    // Create an outside directory with a fake persisted task and symlink a directory inside store to it.
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside_tx = outside_dir.path().join("escape.jsonl");
+    std::fs::write(&outside_tx, "{\"schema_version\":4}\n").unwrap();
+    let outside_tasks_dir = tools::task_dir_for(&outside_tx);
+    std::fs::create_dir_all(&outside_tasks_dir).unwrap();
+    let fake_meta = tools::task_logs::PersistedTasksMeta {
+        tasks: vec![tools::TaskRecordSnapshot {
+            id: "evil-task".to_string(),
             tool_call_id: None,
-            command: "sleep 10".into(),
+            owner_session_id: None,
+            owner_agent_path: None,
+            command: "echo pwn".to_string(),
             description: None,
             cwd: None,
             started_at_ms: 1,
-            correlation: None,
-        };
-        let completed = crate::SessionEvent::TaskCompleted {
-            session_id: "sid-child-1".into(),
-            task_id: "task-child-1".into(),
-            tool_call_id: None,
-            label: "sleep 10".into(),
-            duration_ms: 100,
-            termination: tools::TerminationReason::Exited(0),
-            output_drain_incomplete: false,
+            finished_at_ms: Some(2),
+            phase: tools::TaskPhase::Terminal,
+            termination: Some(tools::TerminationReason::Exited(0)),
             cleanup_unconfirmed: false,
+            output_drain_incomplete: false,
             log_availability: tools::LogAvailability::Available,
-            summary: "ok".into(),
-            correlation: None,
-        };
-        assert!(
-            super::super::mirrored_child_event(&started),
-            "TaskStarted must be mirrored to parent event stream for /tasks refresh"
-        );
-        assert!(
-            super::super::mirrored_child_event(&completed),
-            "TaskCompleted must be mirrored to parent event stream for /tasks refresh"
-        );
-    }
+            output_bytes: 0,
+            tail_preview: String::new(),
+            needs_model_delivery: false,
+            origin_branch_active: true,
+        }],
+    };
+    std::fs::write(
+        tools::tasks_meta_path_for(&outside_tx),
+        serde_json::to_vec(&fake_meta).unwrap(),
+    )
+    .unwrap();
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_initial_turns() {
-        let h = V2Harness::new(
-            4,
-            WaitBounds::default(),
-            vec![],
-            vec![("worker", vec![completed_text_response("lead-ok")])],
+    let sym_dir = h.manager.store_directory().join("symdir");
+    std::os::unix::fs::symlink(outside_dir.path(), &sym_dir).unwrap();
+    let escaped_session_path = sym_dir.join("escape.jsonl");
+    h.manager
+        .set_session_path_for_test(&worker_sid, Some(escaped_session_path.display().to_string()));
+
+    let res = h.manager.list_tree_tasks().await;
+    assert!(
+        matches!(res, Err(SubagentError::Persistence(_))),
+        "list_tree_tasks must reject symlinked session_path escaping store, got {res:?}"
+    );
+
+    let _ = std::fs::remove_file(&sym_dir);
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_non_wake_drain_never_consumes_uncommitted_wake_followup() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![
+                completed_text_response("turn-1-done"),
+                completed_text_response("unexpected-turn-2"),
+            ],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "init".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-c3-spawn",
+            &CancellationToken::new(),
         )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
 
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "lead",
-                "lead turn".into(),
-                Some("worker"),
-                ForkTurns::None,
+    // 1. Pause DrainAgentInbox { wake_if_idle: false } inside drain_gate for an idle Note.
+    let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    let mgr_note = h.manager.clone();
+    let root_note = h.root_id.clone();
+    let note_task = tokio::spawn(async move {
+        mgr_note
+            .send_agent_message(
+                &root_note,
+                "/root/worker",
+                AgentMessageMode::Note,
+                "idle-note-1".into(),
                 None,
-                None,
-                Some("u1"),
-                "c-lead",
-                &cancel,
+                "call-c3-note",
+                &CancellationToken::new(),
             )
             .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/lead", AgentStatus::Completed).await;
-        let lead_sid = h.manager.resolve_target(&h.root_id, "/root/lead").unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
+        .await
+        .unwrap();
 
-        let return_gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
-        h.factory.set_return_gate(Some(return_gate.clone()));
-        let mgr = h.manager.clone();
-        let lead_for_task = lead_sid.clone();
-        let c_spawn = cancel.clone();
-        let spawn_task = tokio::spawn(async move {
-            mgr.spawn_agent(
-                &lead_for_task,
-                "grand",
-                "grand work".into(),
+    // 2. Enqueue a WakeIdle Followup and pause it at BeforeInitialSubmit (uncommitted!).
+    let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(wake_gate.clone()));
+    let mgr_wake = h.manager.clone();
+    let root_wake = h.root_id.clone();
+    let wake_cancel = CancellationToken::new();
+    let wc = wake_cancel.clone();
+    let wake_task = tokio::spawn(async move {
+        mgr_wake
+            .send_agent_message(
+                &root_wake,
+                "/root/worker",
+                AgentMessageMode::Queue,
+                "cancelled-uncommitted-followup".into(),
                 None,
-                ForkTurns::None,
-                None,
-                None,
-                Some("lead-t1"),
-                "c-grand",
-                &c_spawn,
+                "call-c3-wake",
+                &wc,
             )
             .await
-        });
+    });
+    tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
+        .await
+        .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(2), return_gate.entered.notified())
-            .await
-            .unwrap();
-        h.factory.set_return_gate(None);
+    // 3. Let the idle non-wake drain complete while uncommitted Followup sits in node.inbox.
+    h.manager.set_drain_gate(None);
+    drain_gate.release.notify_waiters();
+    let note_res = tokio::time::timeout(Duration::from_secs(2), note_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(note_res.is_ok(), "idle note must succeed: {note_res:?}");
 
-        // Simulate caller (/root/lead) transitioning to Shutdown right before spawn_agent's post-create check.
-        h.manager.mark_node_shutdown_for_test(&lead_sid);
-        return_gate.release.notify_waiters();
+    // 4. Cancel the uncommitted WakeIdle Followup so it rolls back.
+    wake_cancel.cancel();
+    h.manager.set_test_gate(None);
+    wake_gate.release.notify_waiters();
+    let wake_res = wake_task.await.unwrap();
+    assert_eq!(wake_res, Err(SubagentError::Cancelled));
 
-        let err = spawn_task.await.unwrap().unwrap_err();
-        assert_eq!(err, SubagentError::ShuttingDown);
+    h.manager.terminate_agent("/root/worker").await.unwrap();
+    let transcript = h.manager.read_transcript("/root/worker").unwrap();
+    let agent_msgs: Vec<_> = transcript
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::AgentMessage(m) => Some((m.kind, m.body.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        agent_msgs.iter().any(|(_, b)| b == "idle-note-1"),
+        "idle note must be persisted: {agent_msgs:?}"
+    );
+    assert!(
+        !agent_msgs
+            .iter()
+            .any(|(_, b)| b == "cancelled-uncommitted-followup"),
+        "idle non-wake drain must NEVER ghost-persist uncommitted Followup: {agent_msgs:?}"
+    );
+}
 
-        // Clean rollback must leave neither live_handles nor pending_initial_turns for the aborted grandchild.
-        assert!(
-            h.manager.pending_initial_turns_empty_for_test(),
-            "caller_shutting_down must clean pending_initial_turns"
-        );
-        let live_sids = h.manager.live_handle_sids_for_test();
-        assert!(
-            live_sids.iter().all(|sid| sid == &h.root_id || sid == &lead_sid),
-            "caller_shutting_down leaked child actor in live_handles: {live_sids:?}"
-        );
-        h.manager.shutdown_descendants().await.unwrap();
-    }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manager_node_persist_seq_increments_monotonically_across_snapshots() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
-        let h = V2Harness::new(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "worker",
-                vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "seq_worker",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-i4-spawn",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/seq_worker")
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/seq_worker",
+        AgentStatus::Completed,
+    )
+    .await;
+    // Wait for background terminal record persistence to land on disk.
+    let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let rec_completed = loop {
+        let rec = store.read_record(&sid).unwrap();
+        if rec.status == AgentStatus::Completed {
+            break rec;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(
+        rec_completed.persist_seq >= 2,
+        "expected monotonic persist_seq >= 2 on completed child, got {}",
+        rec_completed.persist_seq
+    );
+
+    h.manager.terminate_agent("/root/seq_worker").await.unwrap();
+    let rec_shutdown = store.read_record(&sid).unwrap();
+    assert_eq!(rec_shutdown.status, AgentStatus::Shutdown);
+    assert!(
+        rec_shutdown.persist_seq > rec_completed.persist_seq,
+        "shutdown persist_seq ({}) must exceed completed ({})",
+        rec_shutdown.persist_seq,
+        rec_completed.persist_seq
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finalize_spawn_commit_error_rolls_back_without_self_deadlock() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate.clone()));
+    let mgr = h.manager.clone();
+    let root_id = h.root_id.clone();
+    let spawn_task = tokio::spawn(async move {
+        mgr.spawn_agent(
+            &root_id,
+            "broken_commit",
+            "go".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-i2-spawn",
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+
+    // Remove the ReservedPlaceholder while parked at AfterAcceptBeforeCommit to force a commit error.
+    h.manager
+        .remove_fake_resident_for_list_test("nonexistent", "/root/broken_commit");
+    h.manager.set_test_gate(None);
+    gate.release.notify_waiters();
+
+    let res = tokio::time::timeout(Duration::from_secs(2), spawn_task)
+        .await
+        .expect("finalize_spawn_commit must not self-deadlock on shared.tree.lock()")
+        .expect("spawn_task must not panic/abort");
+    assert!(res.is_err(), "expected commit failure: {res:?}");
+
+    // Full rollback must have cleaned up nodes, handles, reserved slots, and disk records!
+    assert!(h.manager.resolve_target(&h.root_id, "/root/broken_commit").is_err());
+    assert!(!h.manager.has_open_agents());
+    assert_eq!(h.manager.reserved_slots(), 0);
+    let snaps = h.manager.snapshots().await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].canonical_path, "/root");
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_turn_ended_routes_streamed_partial_text_before_notifying_fallback_task() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![ScriptedResponse::PrefixGated {
+                prefix: vec![SamplingEvent::TextDelta {
                     request_id: String::new(),
-                    error: sampler::SamplingError::Transport {
-                        message: "early boom".into(),
-                    },
-                }])],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
+                    text: "streamed-partial-before-cancel".into(),
+                }],
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                suffix: vec![],
+            }],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
 
-        let commit_gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
-        h.manager.set_test_gate(Some(commit_gate.clone()));
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "streamer",
+            "stream something".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-i6-spawn",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/streamer")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    // Give child event loop a moment to process TextDelta before interrupting.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let event_done = h.manager.child_event_done_for_test(&sid).unwrap();
+    let notified = event_done.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
+    // Pause /root's idle inbox drain so route_turn_terminal_shared pauses mid-execution.
+    // event_done.notify_waiters() MUST NOT fire until AFTER route_turn_terminal_shared completes!
+    let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_drain_gate(Some(drain_gate.clone()));
+
+    let mgr_int = h.manager.clone();
+    let root_int = h.root_id.clone();
+    let int_task = tokio::spawn(async move {
+        mgr_int
+            .interrupt_agent(
+                &root_int,
+                "/root/streamer",
+                None,
+                "call-i6-int",
+                &CancellationToken::new(),
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
+        .await
+        .expect("route_turn_terminal_shared should enter parent idle drain");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut notified)
+            .await
+            .is_err(),
+        "event_done MUST NOT wake fallback terminal_tasks before route_turn_terminal_shared finishes!"
+    );
+    h.manager.set_drain_gate(None);
+    drain_gate.release.notify_waiters();
+
+    tokio::time::timeout(Duration::from_secs(2), notified)
+        .await
+        .expect("TurnEnded must notify event_done after routing completes");
+    int_task.await.unwrap().unwrap();
+    let snap = h.manager.snapshot(&sid).unwrap();
+    assert_eq!(
+        snap.message.as_deref(),
+        Some("streamed-partial-before-cancel"),
+        "partial text must be routed BEFORE event_done.notify_waiters() wakes fallback task: {snap:?}"
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_advances_activity_cursor_and_sampling_tracks_only_in_flight_ids() {
+    let f = HostTreeFixture::new(
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-i7-spawn",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "worker",
+                    "message": "produce result",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("turn-1-ok"),
+            completed_text_response(&"valid summary ".repeat(50)),
+        ],
+        vec![("default", vec![vec![completed_text_response("worker-result-1")]])],
+        |w, _| w,
+    )
+    .await;
+    let root_sid = f.root_handle.session_id();
+
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p1", "seed turn 1").await,
+        crate::TurnOutcome::Completed {
+            final_text: "turn-1-ok".into()
+        }
+    );
+    let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
+    wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+
+    // Wait until worker's TurnResult is flushed to root_chat.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let items = f.root_chat.items().await.unwrap();
+        if items
+            .iter()
+            .any(|it| matches!(it, ConversationItem::AgentMessage(_)))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Open a temporary checkpoint for Part A's direct send_agent_message call.
+    f.root_handle.rewind_state().unwrap().begin_prompt(99);
+    // Part A: While worker has an in-flight idle Note, historical/inherited message IDs
+    // must NOT pollute `sampled_before_push`!
+    let gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    f.manager.set_test_gate(Some(gate.clone()));
+    let mgr_note = f.manager.clone();
+    let root_note = root_sid.clone();
+    let note_cancel = CancellationToken::new();
+    let nc = note_cancel.clone();
+    let note_task = tokio::spawn(async move {
+        mgr_note
+            .send_agent_message(
+                &root_note,
+                "/root/worker",
+                AgentMessageMode::Note,
+                "in-flight-note".into(),
+                None,
+                "call-i7-note",
+                &nc,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(f.manager.in_flight_delivery_count(&worker_sid), 1);
+    f.manager.simulate_sampling_submitted_for_test(
+        &worker_sid,
+        &[
+            "inherited-fork-msg-1".to_string(),
+            "historical-msg-2".to_string(),
+        ],
+    );
+    assert_eq!(
+        f.manager.sampled_before_push_len(&worker_sid),
+        0,
+        "non-in-flight historical/inherited message IDs must not enter sampled_before_push"
+    );
+    note_cancel.cancel();
+    f.manager.set_test_gate(None);
+    gate.release.notify_waiters();
+    let _ = note_task.await.unwrap();
+
+    // Part B: Append a newer user/assistant pair so the TurnResult AgentMessage sits before
+    // last_turn_anchor_index and gets summarized away by /compact without a prior sampling turn.
+    f.root_chat.push_user_message("p2".into()).await.unwrap();
+    f.root_chat
+        .push_assistant(protocol::AssistantItem {
+            content: "a2".into(),
+            tool_calls: vec![],
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+    let (ctx_tx, ctx_rx) = tokio::sync::oneshot::channel();
+    f.root_handle.send(SessionCommand::Compact {
+        focus: None,
+        respond_to: ctx_tx,
+    });
+    let compact_res = tokio::time::timeout(Duration::from_secs(5), ctx_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(compact_res, Ok(true));
+
+    // Now if /compact advanced activity_log.cursor for summarized AgentMessages,
+    // wait_agent parks with zero unobserved activity and times out with "no new agent activity"!
+    let parked = Arc::new(Notify::new());
+    let fire_timeout = Arc::new(Notify::new());
+    f.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked)),
+        timeout_fire: Some(Arc::clone(&fire_timeout)),
+        ..Default::default()
+    });
+    let mgr_wait = f.manager.clone();
+    let root_wait = root_sid.clone();
+    let wait_task = tokio::spawn(async move {
+        mgr_wait
+            .wait_agent(&root_wait, Some(10_000), &CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), parked.notified())
+        .await
+        .expect("wait_agent should park because compacted activity was already marked seen");
+    fire_timeout.notify_one();
+    let wait_res = wait_task.await.unwrap().unwrap();
+    assert!(
+        wait_res.timed_out && wait_res.message.contains("no new agent activity"),
+        "compacted AgentMessage must advance activity_log cursor, got: {wait_res:?}"
+    );
+    f.manager.set_wait_hooks(WaitTestHooks::default());
+    f.root_handle.delete().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stranded_followup_wakes_on_barrier_exit_and_dead_handoff_purges_runtime() {
+    let turn1_started = Arc::new(Notify::new());
+    let turn1_release = Arc::new(Notify::new());
+    let f = HostTreeFixture::new(
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-c2-spawn",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "worker",
+                    "message": "run turn 1",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("root-t1"),
+            calls_response(vec![make_tool_call(
+                "call-c2-queue",
+                "send_agent_message",
+                serde_json::json!({
+                    "target": "/root/worker",
+                    "mode": "queue",
+                    "message": "run turn 2 after barrier"
+                }),
+            )]),
+            completed_text_response("root-t2"),
+        ],
+        vec![(
+            "default",
+            vec![
+                vec![
+                    ScriptedResponse::Gated {
+                        started: Arc::clone(&turn1_started),
+                        release: Arc::clone(&turn1_release),
+                        events: vec![SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("child-turn-1", vec![]),
+                            ]),
+                        }],
+                    },
+                    completed_text_response("child-turn-2-after-barrier"),
+                ],
+                vec![completed_text_response("dead-actor-reloaded-ok")],
+            ],
+        )],
+        |w, _| w,
+    )
+    .await;
+    let root_sid = f.root_handle.session_id();
+
+    // 1. Prompt 1 spawns /root/worker; wait until turn 1 has drained its initial inbox and
+    // parked inside sampling, THEN enqueue a Queue Followup so it stays held in worker.inbox!
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p1", "checkpoint 1").await,
+        crate::TurnOutcome::Completed {
+            final_text: "root-t1".into()
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(2), turn1_started.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p2", "queue while turn 1 sampling").await,
+        crate::TurnOutcome::Completed {
+            final_text: "root-t2".into()
+        }
+    );
+
+    // 2. Enter TreeBarrierScope via the real RewindAdmission.close() hook, finish worker's
+    // turn 1 while in AdmissionMode::Barrier, then call RewindAdmission.restore()!
+    let adm = f
+        .root_handle
+        .rewind_state()
+        .unwrap()
+        .admission()
+        .expect("rewind admission wired");
+    (adm.close)();
+
+    // 3. While inside AdmissionMode::Barrier, finish worker's turn 1!
+    // finish_turn_and_claim_next sees Barrier and leaves the queued Followup in worker.inbox!
+    turn1_release.notify_waiters();
+    wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+
+    // 4. Exit TreeBarrierScope via RewindAdmission.restore().
+    (adm.restore)();
+
+    // 5. TreeBarrierScope::drop MUST wake the stranded Followup and complete turn 2!
+    let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = f.manager.snapshot(&worker_sid).unwrap();
+        if snap.message.as_deref() == Some("child-turn-2-after-barrier") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stranded Followup was never woken after TreeBarrierScope exited: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // 6. Part B of [C-2]: If a child actor has already shut down when dispatch_handoff_wake
+    // receives Err("session shut down") on accept_rx, it MUST purge the dead runtime so the
+    // node becomes non-resident + resumable!
+    f.root_handle.rewind_state().unwrap().begin_prompt(99);
+    let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    f.manager.set_test_gate(Some(wake_gate.clone()));
+    let mgr_w1 = f.manager.clone();
+    let root_w1 = root_sid.clone();
+    let cancel_w1 = CancellationToken::new();
+    let cw1 = cancel_w1.clone();
+    let w1_task = tokio::spawn(async move {
+        mgr_w1
+            .send_agent_message(
+                &root_w1,
+                "/root/worker",
+                AgentMessageMode::Queue,
+                "cancelled-first-wake".into(),
+                None,
+                "call-c2-w1",
+                &cw1,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
+        .await
+        .unwrap();
+    f.manager.set_test_gate(None);
+    // Enqueue a second accepted Followup while w1 holds active_turn_id!
+    f.manager
+        .send_agent_message(
+            &root_sid,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "second-handoff-followup".into(),
+            None,
+            "call-c2-w2",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    // Shut down the underlying child SessionActor behind the scenes so DrainAgentInbox returns
+    // Err("session shut down") when w1 rolls back and hands off to w2!
+    let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
+    child_ref
+        .command_sender()
+        .send(SessionCommand::Shutdown {})
+        .unwrap();
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
+    let _ = child_ref
+        .command_sender()
+        .send(SessionCommand::ConfirmShutdown { respond_to: sd_tx });
+    let _ = sd_rx.await;
+
+    cancel_w1.cancel();
+    wake_gate.release.notify_waiters();
+    let _ = w1_task.await.unwrap();
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = f.manager.snapshot(&worker_sid).unwrap();
+        if !snap.resident {
+            assert!(snap.resumable, "purged dead runtime must stay resumable: {snap:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "dispatch_handoff_wake on shut-down child actor must purge dead runtime: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    f.root_handle.delete().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_releases_residency_pin_before_settle_and_rewind_error_reopens_barrier() {
+    let f = HostTreeFixture::new(
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-c1-spawn",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "stuck_mutator",
+                    "message": "init",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("root-t1"),
+        ],
+        vec![(
+            "default",
+            vec![
+                vec![completed_text_response("w1-done")],
+                vec![completed_text_response("w2-after-rewind-err")],
+            ],
+        )],
+        |w, _| w,
+    )
+    .await;
+    let root_sid = f.root_handle.session_id();
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p1", "checkpoint 1").await,
+        crate::TurnOutcome::Completed {
+            final_text: "root-t1".into()
+        }
+    );
+
+    // Part A: Simulate a child stuck in a mutating tool (active_turn_id stays Some across Cancel,
+    // only clearing when terminate_agent runs shutdown_with_report behind residency_gate.write_owned).
+    let sid = f
+        .manager
+        .resolve_target(&root_sid, "/root/stuck_mutator")
+        .unwrap();
+    wait_for_status(
+        &f.manager,
+        &root_sid,
+        "/root/stuck_mutator",
+        AgentStatus::Completed,
+    )
+    .await;
+
+    f.root_handle.rewind_state().unwrap().begin_prompt(99);
+    f.manager
+        .set_active_turn_id_for_test(&sid, Some("mutating-turn-1".into()));
+    let mgr_int = f.manager.clone();
+    let root_int = root_sid.clone();
+    let int_task = tokio::spawn(async move {
+        mgr_int
+            .interrupt_agent(
+                &root_int,
+                "/root/stuck_mutator",
+                None,
+                "call-c1-int",
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(!int_task.is_finished());
+
+    // terminate_agent MUST NOT deadlock on residency_gate.write_owned()!
+    let term = tokio::time::timeout(
+        Duration::from_millis(800),
+        f.manager.terminate_agent("/root/stuck_mutator"),
+    )
+    .await
+    .expect("terminate_agent deadlocked with interrupt_agent holding residency pin!")
+    .unwrap();
+    assert!(term.is_clean(), "{term:?}");
+    let _ = tokio::time::timeout(Duration::from_millis(800), int_task)
+        .await
+        .expect("interrupt_agent must wake when terminate_agent unloads runtime")
+        .unwrap();
+
+    // Part B: If hooks.cancel_uncommitted returns Err during run_rewind, ReopenAdmission MUST
+    // still call restore() rather than leaking the admission barrier!
+    let close_count = Arc::new(AtomicUsize::new(0));
+    let restore_count = Arc::new(AtomicUsize::new(0));
+    let cc = Arc::clone(&close_count);
+    let rc = Arc::clone(&restore_count);
+    let custom_dir = tempfile::tempdir().unwrap();
+    let custom_path = custom_dir.path().join("rw.jsonl");
+    let custom_chat = ChatStateHandle::spawn(custom_path.clone(), "sys".into())
+        .await
+        .unwrap();
+    let (custom_sampler, _) = scripted_handle(vec![completed_text_response("ok")]);
+    let custom_handle = AgentHost::new_session_with_handles(
+        custom_dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        custom_sampler,
+        custom_chat,
+        Arc::new(AtomicPermission::allow_all()),
+        SessionWiring::new(ProviderScope::new(
+            ApiBackend::ChatCompletions,
+            "test",
+            "test-model",
+        )),
+    );
+    assert_eq!(
+        prompt_outcome(&custom_handle, "rw-p1", "hello").await,
+        crate::TurnOutcome::Completed {
+            final_text: "ok".into()
+        }
+    );
+    custom_handle
+        .rewind_state()
+        .unwrap()
+        .set_admission(Some(crate::session::rewind_state::RewindAdmission {
+            close: Arc::new(move || {
+                cc.fetch_add(1, Ordering::SeqCst);
+            }),
+            restore: Arc::new(move || {
+                rc.fetch_add(1, Ordering::SeqCst);
+            }),
+            cancel_uncommitted: Arc::new(|| {
+                Box::pin(async { Err("in-flight subagent attempt did not finish".into()) })
+            }),
+        }));
+    let rw_err = rewind_outcome(&custom_handle, Some(1)).await;
+    assert!(rw_err
+        .message
+        .contains("in-flight subagent attempt did not finish"));
+    assert_eq!(close_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        restore_count.load(Ordering::SeqCst),
+        1,
+        "run_rewind must NOT leak TreeBarrierScope when cancel_uncommitted returns Err"
+    );
+
+    custom_handle.shutdown().await.unwrap();
+    f.root_handle.delete().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_init_staged_tombstone_stays_unresumable_across_host_shutdown_flush_and_reboot() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("ok")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    // Spawn one real child just to capture a valid PersistedChildConfig template.
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "template_child",
+            "seed".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-i3-seed",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let template_sid = h
+        .manager
+        .resolve_target(&h.root_id, "/root/template_child")
+        .unwrap();
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/template_child",
+        AgentStatus::Completed,
+    )
+    .await;
+    let store = SubagentStore::open(h.root_handle.session_path()).unwrap();
+    let template_rec = store.read_record(&template_sid).unwrap();
+    h.manager.on_host_shutdown_flush().await.unwrap();
+
+    // Seed a crashed PendingInit record WITH a staged .jsonl file on disk.
+    let crash_sid = "0193a2b4-1234-7000-8000-000000000499";
+    let staged_tx = store.directory().join(format!("{crash_sid}.jsonl"));
+    std::fs::write(&staged_tx, "{\"schema_version\":4}\n").unwrap();
+    let mut crash_rec = template_rec.clone();
+    crash_rec.session_id = crash_sid.to_string();
+    crash_rec.canonical_path = "/root/crashed_pending".to_string();
+    crash_rec.task_name = "crashed_pending".to_string();
+    crash_rec.status = AgentStatus::PendingInit;
+    crash_rec.resumable = false;
+    crash_rec.reload_failure = None;
+    crash_rec.persist_seq = 1;
+    crash_rec.uninitialized_tombstone = false;
+    crash_rec.snapshot.session_id = crash_sid.to_string();
+    crash_rec.snapshot.canonical_path = "/root/crashed_pending".to_string();
+    crash_rec.snapshot.task_name = "crashed_pending".to_string();
+    crash_rec.snapshot.status = AgentStatus::PendingInit;
+    crash_rec.snapshot.resident = false;
+    crash_rec.snapshot.resumable = false;
+    crash_rec.snapshot.session_path = Some(staged_tx.display().to_string());
+    crash_rec.snapshot.reload_failure = None;
+    store.write_record(&crash_rec).unwrap();
+
+    // Boot 1 -> AgentTreeManager -> on_host_shutdown_flush -> Boot 2!
+    let boot1 = SubagentBoot::load(h.root_handle.session_path(), h.resolver.as_ref())
+        .await
+        .unwrap();
+    let boot1_rec = boot1
+        .records
+        .iter()
+        .find(|r| r.session_id == crash_sid)
+        .unwrap();
+    assert!(boot1_rec.uninitialized_tombstone);
+    assert!(!boot1_rec.resumable);
+
+    let mgr1 = AgentTreeManager::new(
+        &h.root_handle,
+        h.factory.clone(),
+        boot1,
+        Arc::clone(&h.resolver) as Arc<dyn ChildConfigResolver>,
+        AgentTreeManagerConfig::default(),
+    );
+    mgr1.on_host_shutdown_flush().await.unwrap();
+
+    let disk_after_flush = store.read_record(crash_sid).unwrap();
+    assert!(
+        disk_after_flush.uninitialized_tombstone && !disk_after_flush.resumable,
+        "on_host_shutdown_flush must NOT promote uninitialized PendingInit tombstone to resumable=true: {disk_after_flush:?}"
+    );
+
+    let boot2 = SubagentBoot::load(h.root_handle.session_path(), h.resolver.as_ref())
+        .await
+        .unwrap();
+    let boot2_rec = boot2
+        .records
+        .iter()
+        .find(|r| r.session_id == crash_sid)
+        .unwrap();
+    assert_eq!(boot2_rec.status, AgentStatus::Interrupted);
+    assert!(boot2_rec.uninitialized_tombstone);
+    assert!(!boot2_rec.resumable);
+    assert!(!boot2_rec.snapshot.resumable);
+
+    h.root_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stall() {
+    let f = HostTreeFixture::new(
+        vec![
+            calls_response(vec![make_tool_call(
+                "call-c2b-spawn",
+                "spawn_agent",
+                serde_json::json!({
+                    "task_name": "worker",
+                    "message": "turn 1",
+                    "fork_turns": "none"
+                }),
+            )]),
+            completed_text_response("root-done"),
+        ],
+        vec![(
+            "default",
+            vec![vec![
+                completed_text_response("worker-t1"),
+                completed_text_response("worker-t2-after-barrier"),
+            ]],
+        )],
+        |w, _| w,
+    )
+    .await;
+    let root_sid = f.root_handle.session_id();
+    assert_eq!(
+        prompt_outcome(&f.root_handle, "p1", "spawn worker").await,
+        crate::TurnOutcome::Completed {
+            final_text: "root-done".into()
+        }
+    );
+    let worker_sid = f.manager.resolve_target(&root_sid, "/root/worker").unwrap();
+    wait_for_status(&f.manager, &root_sid, "/root/worker", AgentStatus::Completed).await;
+
+    f.root_handle.rewind_state().unwrap().begin_prompt(99);
+
+    // 1. Park WakeIdle #1 at BeforeInitialSubmit so it holds active_turn_id, then enqueue an
+    // accepted Running Followup #2 behind it.
+    let wake_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    f.manager.set_test_gate(Some(wake_gate.clone()));
+    let mgr_w1 = f.manager.clone();
+    let root_w1 = root_sid.clone();
+    let cancel_w1 = CancellationToken::new();
+    let cw1 = cancel_w1.clone();
+    let w1_task = tokio::spawn(async move {
+        mgr_w1
+            .send_agent_message(
+                &root_w1,
+                "/root/worker",
+                AgentMessageMode::Queue,
+                "cancelled-wake-1".into(),
+                None,
+                "call-c2b-w1",
+                &cw1,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), wake_gate.entered.notified())
+        .await
+        .unwrap();
+    f.manager.set_test_gate(None);
+
+    f.manager
+        .send_agent_message(
+            &root_sid,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "handoff-followup-2".into(),
+            None,
+            "call-c2b-w2",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // 2. Park the child SessionActor inside drain_gate (via an idle non-wake drain queued on
+    // its command channel) so a subsequent DrainAgentInbox { wake_if_idle: true } sits unread
+    // in command_rx and leaves accept_rx unanswered!
+    // First enqueue a Note so drain_ready actually reaches drain_gate (drain_gate is before inbox read!).
+    let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    f.manager.set_drain_gate(Some(drain_gate.clone()));
+    let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
+    let (noop_tx, _noop_rx) = tokio::sync::oneshot::channel();
+    child_ref
+        .command_sender()
+        .send(SessionCommand::DrainAgentInbox {
+            wake_if_idle: false,
+            turn_id: None,
+            origin_message_id: None,
+            execution_permit: None,
+            accept: noop_tx,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
+        .await
+        .unwrap();
+
+    // 3. Cancel WakeIdle #1 -> spawns dispatch_handoff_wake for Followup #2, which parks on accept_rx!
+    cancel_w1.cancel();
+    wake_gate.release.notify_waiters();
+    let _ = w1_task.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 4. Enter rewind admission barrier and call cancel_uncommitted(): MUST abort
+    // dispatch_handoff_wake immediately (< 500ms), NOT stall for 5s ACCEPT_RECEIPT_TIMEOUT!
+    let adm = f
+        .root_handle
+        .rewind_state()
+        .unwrap()
+        .admission()
+        .expect("rewind admission");
+    (adm.close)();
+    let cancel_res =
+        tokio::time::timeout(Duration::from_millis(500), (adm.cancel_uncommitted)())
+            .await
+            .expect("dispatch_handoff_wake stalled fence.wait() instead of aborting on barrier_cancel!");
+    assert!(cancel_res.is_ok(), "{cancel_res:?}");
+
+    // 5. Release drain_gate and restore barrier -> TreeBarrierScope::drop wakes Followup #2!
+    f.manager.set_drain_gate(None);
+    drain_gate.release.notify_waiters();
+    (adm.restore)();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let snap = f.manager.snapshot(&worker_sid).unwrap();
+        if snap.message.as_deref() == Some("worker-t2-after-barrier") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected Followup #2 to wake after barrier exit: {snap:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    f.root_handle.delete().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_messages_compacted_marks_in_flight_idle_note_sampled_before_activity_push() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("default", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "init".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            None,
+            "call-i7b-spawn",
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+    // Consume initial TurnResult activity on root; check worker's own activity_log via idle Note.
+    let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    h.manager.set_test_gate(Some(gate.clone()));
+    let mgr_note = h.manager.clone();
+    let root_note = h.root_id.clone();
+    let note_task = tokio::spawn(async move {
+        mgr_note
+            .send_agent_message(
+                &root_note,
+                "/root/worker",
+                AgentMessageMode::Note,
+                "compacted-before-activity-push".into(),
+                None,
+                "call-i7b-note",
+                &CancellationToken::new(),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+
+    // Wait until DrainAgentInbox { wake_if_idle: false } has persisted the Note to worker's .jsonl
+    // while send_agent_message is still paused BEFORE record_accepted_send_activity!
+    let worker_tx_path = std::path::PathBuf::from(
+        h.manager
+            .snapshot(&worker_sid)
+            .unwrap()
+            .session_path
+            .unwrap(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let note_msg_id = loop {
+        let raw = std::fs::read_to_string(&worker_tx_path).unwrap_or_default();
+        let mut found = None;
+        for line in raw.lines() {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                if val.get("body").and_then(|v| v.as_str())
+                    == Some("compacted-before-activity-push")
+                {
+                    found = val
+                        .get("message_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                }
+            }
+        }
+        if let Some(id) = found {
+            break id;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(h.manager.in_flight_delivery_count(&worker_sid), 1);
+
+    // Simulate compaction summarizing `note_msg_id` BEFORE record_accepted_send_activity runs!
+    h.manager
+        .simulate_messages_compacted_for_test(&worker_sid, std::slice::from_ref(&note_msg_id));
+
+    // Now let send_agent_message finish (calling record_accepted_send_activity).
+    h.manager.set_test_gate(None);
+    gate.release.notify_waiters();
+    let send_res = note_task.await.unwrap().unwrap();
+    assert_eq!(send_res.message_id, note_msg_id);
+    assert_eq!(h.manager.sampled_before_push_len(&worker_sid), 0);
+
+    // Worker's activity_log MUST have marked `note_msg_id` seen via sampled_before_push, so
+    // wait_agent on `worker_sid` parks instead of returning a phantom unobserved note!
+    let parked = Arc::new(Notify::new());
+    let fire_timeout = Arc::new(Notify::new());
+    h.manager.set_wait_hooks(WaitTestHooks {
+        parked: Some(Arc::clone(&parked)),
+        timeout_fire: Some(Arc::clone(&fire_timeout)),
+        ..Default::default()
+    });
+    let mgr_wait = h.manager.clone();
+    let wsid = worker_sid.clone();
+    let wait_task = tokio::spawn(async move {
+        mgr_wait
+            .wait_agent(&wsid, Some(10_000), &CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_millis(500), parked.notified())
+        .await
+        .expect("on_messages_compacted failed to record sampled_before_push; wait_agent returned phantom unobserved note!");
+    fire_timeout.notify_one();
+    let wait_res = wait_task.await.unwrap().unwrap();
+    assert!(wait_res.timed_out);
+    h.manager.set_wait_hooks(WaitTestHooks::default());
+
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[test]
+fn mirrored_child_event_forwards_task_started_and_task_completed() {
+    let started = crate::SessionEvent::TaskStarted {
+        session_id: "sid-child-1".into(),
+        task_id: "task-child-1".into(),
+        tool_call_id: None,
+        command: "sleep 10".into(),
+        description: None,
+        cwd: None,
+        started_at_ms: 1,
+        correlation: None,
+    };
+    let completed = crate::SessionEvent::TaskCompleted {
+        session_id: "sid-child-1".into(),
+        task_id: "task-child-1".into(),
+        tool_call_id: None,
+        label: "sleep 10".into(),
+        duration_ms: 100,
+        termination: tools::TerminationReason::Exited(0),
+        output_drain_incomplete: false,
+        cleanup_unconfirmed: false,
+        log_availability: tools::LogAvailability::Available,
+        summary: "ok".into(),
+        correlation: None,
+    };
+    assert!(
+        super::mirrored_child_event(&started),
+        "TaskStarted must be mirrored to parent event stream for /tasks refresh"
+    );
+    assert!(
+        super::mirrored_child_event(&completed),
+        "TaskCompleted must be mirrored to parent event stream for /tasks refresh"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_initial_turns() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![completed_text_response("lead-ok")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "lead",
+            "lead turn".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-lead",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/lead", AgentStatus::Completed).await;
+    let lead_sid = h.manager.resolve_target(&h.root_id, "/root/lead").unwrap();
+
+    let return_gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
+    h.factory.set_return_gate(Some(return_gate.clone()));
+    let mgr = h.manager.clone();
+    let lead_for_task = lead_sid.clone();
+    let c_spawn = cancel.clone();
+    let spawn_task = tokio::spawn(async move {
+        mgr.spawn_agent(
+            &lead_for_task,
+            "grand",
+            "grand work".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("lead-t1"),
+            "c-grand",
+            &c_spawn,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), return_gate.entered.notified())
+        .await
+        .unwrap();
+    h.factory.set_return_gate(None);
+
+    // Simulate caller (/root/lead) transitioning to Shutdown right before spawn_agent's post-create check.
+    h.manager.mark_node_shutdown_for_test(&lead_sid);
+    return_gate.release.notify_waiters();
+
+    let err = spawn_task.await.unwrap().unwrap_err();
+    assert_eq!(err, SubagentError::ShuttingDown);
+
+    // Clean rollback must leave neither live_handles nor pending_initial_turns for the aborted grandchild.
+    assert!(
+        h.manager.pending_initial_turns_empty_for_test(),
+        "caller_shutting_down must clean pending_initial_turns"
+    );
+    let live_sids = h.manager.live_handle_sids_for_test();
+    assert!(
+        live_sids.iter().all(|sid| sid == &h.root_id || sid == &lead_sid),
+        "caller_shutting_down leaked child actor in live_handles: {live_sids:?}"
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "worker",
+            vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+                request_id: String::new(),
+                error: sampler::SamplingError::Transport {
+                    message: "early boom".into(),
+                },
+            }])],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    let commit_gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(commit_gate.clone()));
+    let mgr = h.manager.clone();
+    let r_id = h.root_id.clone();
+    let c_spawn = cancel.clone();
+    let spawn_task = tokio::spawn(async move {
+        mgr.spawn_agent(
+            &r_id,
+            "early_err",
+            "fail fast".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-early-err",
+            &c_spawn,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), commit_gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_test_gate(None);
+
+    // Wait until the worker hits early terminal AND queue another message into its inbox while still uncommitted.
+    let child_sid = loop {
+        if let Some(sid) = h.manager.first_early_terminal_sid_for_test() {
+            break sid;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    h.manager.enqueue_followup_raw_for_test(
+        &child_sid,
+        protocol::AgentMessageDraft {
+            message_id: "queued-during-early".into(),
+            sender_session_id: h.root_id.clone(),
+            sender_path: "/root".into(),
+            recipient_session_id: child_sid.clone(),
+            recipient_path: "/root/early_err".into(),
+            kind: AgentMessageKind::Followup,
+            turn_id: None,
+            status: None,
+            body: "follow up".into(),
+            truncated: false,
+        },
+    );
+    commit_gate.release.notify_waiters();
+
+    let spawned = spawn_task.await.unwrap().unwrap();
+    assert_eq!(spawned.task_name, "/root/early_err");
+
+    wait_for_status(&h.manager, &h.root_id, "/root/early_err", AgentStatus::Errored).await;
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idempotent() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![completed_text_response("worker-ok")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    let observe_gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    h.manager.set_test_gate(Some(observe_gate.clone()));
+
+    {
         let mgr = h.manager.clone();
         let r_id = h.root_id.clone();
         let c_spawn = cancel.clone();
-        let spawn_task = tokio::spawn(async move {
+        let mut spawn_fut = Box::pin(async move {
             mgr.spawn_agent(
                 &r_id,
-                "early_err",
-                "fail fast".into(),
-                Some("worker"),
-                ForkTurns::None,
-                None,
-                None,
-                Some("u1"),
-                "c-early-err",
-                &c_spawn,
-            )
-            .await
-        });
-
-        tokio::time::timeout(Duration::from_secs(2), commit_gate.entered.notified())
-            .await
-            .unwrap();
-        h.manager.set_test_gate(None);
-
-        // Wait until the worker hits early terminal AND queue another message into its inbox while still uncommitted.
-        let child_sid = loop {
-            if let Some(sid) = h.manager.first_early_terminal_sid_for_test() {
-                break sid;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        h.manager.enqueue_followup_raw_for_test(
-            &child_sid,
-            protocol::AgentMessageDraft {
-                message_id: "queued-during-early".into(),
-                sender_session_id: h.root_id.clone(),
-                sender_path: "/root".into(),
-                recipient_session_id: child_sid.clone(),
-                recipient_path: "/root/early_err".into(),
-                kind: AgentMessageKind::Followup,
-                turn_id: None,
-                status: None,
-                body: "follow up".into(),
-                truncated: false,
-            },
-        );
-        commit_gate.release.notify_waiters();
-
-        let spawned = spawn_task.await.unwrap().unwrap();
-        assert_eq!(spawned.task_name, "/root/early_err");
-
-        wait_for_status(&h.manager, &h.root_id, "/root/early_err", AgentStatus::Errored).await;
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idempotent() {
-        let h = V2Harness::new(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![("worker", vec![completed_text_response("worker-ok")])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        let observe_gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
-        h.manager.set_test_gate(Some(observe_gate.clone()));
-
-        {
-            let mgr = h.manager.clone();
-            let r_id = h.root_id.clone();
-            let c_spawn = cancel.clone();
-            let mut spawn_fut = Box::pin(async move {
-                mgr.spawn_agent(
-                    &r_id,
-                    "accepted_drop",
-                    "work".into(),
-                    Some("worker"),
-                    ForkTurns::None,
-                    None,
-                    None,
-                    Some("u1"),
-                    "c-drop-accept",
-                    &c_spawn,
-                )
-                .await
-            });
-            tokio::select! {
-                _ = &mut spawn_fut => panic!("spawn_agent should wait on BeforeAcceptObserve gate"),
-                _ = observe_gate.entered.notified() => {}
-            }
-            h.manager.set_test_gate(None);
-
-            // Wait for the child SessionActor to process DrainAgentInbox and start sampling (meaning accept_tx was sent!).
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                let has_probe = {
-                    let probes = h.child_probes.lock().unwrap();
-                    probes
-                        .get("worker")
-                        .is_some_and(|v| !v.is_empty() && !v[0].captured_requests().is_empty())
-                };
-                if has_probe {
-                    break;
-                }
-                assert!(tokio::time::Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            // Drop `spawn_fut` while paused at BeforeAcceptObserve BEFORE releasing the gate.
-            drop(spawn_fut);
-        }
-        // Release the gate in case anything waits; wait briefly for detached drop commit task.
-        observe_gate.release.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(40)).await;
-
-        // Retrying with the exact same caller_call_id must return the committed child without creating a duplicate.
-        let retry = h
-            .manager
-            .spawn_agent(
-                &h.root_id,
                 "accepted_drop",
                 "work".into(),
                 Some("worker"),
@@ -8923,272 +8877,316 @@ mod v2_tests {
                 None,
                 Some("u1"),
                 "c-drop-accept",
-                &cancel,
+                &c_spawn,
             )
             .await
-            .expect("retry after post-accept Future drop must recover committed spawn receipt");
-        assert_eq!(retry.task_name, "/root/accepted_drop");
-        assert_eq!(
-            h.factory.create_count(),
-            1,
-            "must NOT spawn a duplicate child after post-accept drop"
-        );
-        wait_for_status(
-            &h.manager,
-            &h.root_id,
-            "/root/accepted_drop",
-            AgentStatus::Completed,
-        )
-        .await;
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
-        let h = V2Harness::new(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![("worker", vec![ScriptedResponse::HangUntilCancel])],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "hang".into(),
-                Some("worker"),
-                ForkTurns::None,
-                None,
-                None,
-                Some("u1"),
-                "c-spawn-int",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        let worker_ref = h.child_handles.lock().unwrap()[&worker_sid].clone();
-
-        // Wait until worker is actively running.
-        tokio::time::sleep(Duration::from_millis(25)).await;
-
-        // Park the worker's actor loop in answer_mark_subagent_taint so SessionCommand::Cancel queues without being read yet.
-        let hold_started = Arc::new(Notify::new());
-        let hold_release = Arc::new(Notify::new());
-        h.manager.set_child_taint_test_hold(
-            &worker_sid,
-            Some(crate::session::SubagentTaintTestHold {
-                started: Arc::clone(&hold_started),
-                release: Arc::clone(&hold_release),
-            }),
-        );
-        let (taint_tx, _taint_rx) = tokio::sync::oneshot::channel();
-        worker_ref
-            .command_sender()
-            .send(SessionCommand::MarkSubagentTaint {
-                reason: "hold".into(),
-                rollback: false,
-                preserve: None,
-                max_epoch: None,
-                epoch_out: None,
-                respond_to: taint_tx,
-            })
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), hold_started.notified())
-            .await
-            .unwrap();
-
-        {
-            let mgr = h.manager.clone();
-            let r_id = h.root_id.clone();
-            let c_int = cancel.clone();
-            let mut int_fut = Box::pin(async move {
-                mgr.interrupt_agent(&r_id, "/root/worker", Some("u2"), "c-post-cancel-drop", &c_int)
-                    .await
-            });
-            tokio::select! {
-                _ = &mut int_fut => panic!("interrupt_agent should block waiting on Cancel ack while actor is held"),
-                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
-            }
-            drop(int_fut);
+        });
+        tokio::select! {
+            _ = &mut spawn_fut => panic!("spawn_agent should wait on BeforeAcceptObserve gate"),
+            _ = observe_gate.entered.notified() => {}
         }
+        h.manager.set_test_gate(None);
 
-        h.manager.set_child_taint_test_hold(&worker_sid, None);
-        hold_release.notify_waiters();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
-
-        let retry = h
-            .manager
-            .interrupt_agent(
-                &h.root_id,
-                "/root/worker",
-                Some("u2"),
-                "c-post-cancel-drop",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            retry.previous_status,
-            AgentStatus::Running,
-            "retry after drop post-Cancel must observe cached previous_status=Running"
-        );
-        h.manager.shutdown_descendants().await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
-        let turn2_started = Arc::new(Notify::new());
-        let turn2_release = Arc::new(Notify::new());
-        let h = V2Harness::new_with_actor_batches(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![(
-                "worker",
-                vec![vec![
-                    ScriptedResponse::Events(vec![
-                        SamplingEvent::TextDelta {
-                            request_id: String::new(),
-                            text: "turn1-only".into(),
-                        },
-                        SamplingEvent::Completed {
-                            request_id: String::new(),
-                            response: ConversationResponse::with_items(vec![
-                                ConversationItem::assistant("turn1-only", vec![]),
-                            ]),
-                        },
-                    ]),
-                    ScriptedResponse::PrefixGated {
-                        prefix: vec![SamplingEvent::TextDelta {
-                            request_id: String::new(),
-                            text: "turn2-partial".into(),
-                        }],
-                        started: Arc::clone(&turn2_started),
-                        release: Arc::clone(&turn2_release),
-                        suffix: vec![],
-                    },
-                ]],
-            )],
-        )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
-
-        // Pause Turn 1's route_turn_terminal_shared BEFORE Turn 1's TurnEnded clears partial_text!
-        let route_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-        h.manager.set_terminal_route_gate(Some(route_gate.clone()));
-
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "turn 1".into(),
-                Some("worker"),
-                ForkTurns::None,
-                None,
-                None,
-                Some("u1"),
-                "c-t1",
-                &cancel,
-            )
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), route_gate.entered.notified())
-            .await
-            .unwrap();
-        h.manager.set_terminal_route_gate(None);
-        // Turn 1 finished turn execution and settled node to Completed; TurnEnded handler is STILL blocked before partial_text.clear()!
-        // Start Turn 2 which emits TextDelta("turn2-partial").
-        h.manager
-            .send_agent_message(
-                &h.root_id,
-                "/root/worker",
-                AgentMessageMode::Queue,
-                "turn 2".into(),
-                Some("u1"),
-                "c-t2-msg",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), turn2_started.notified())
-            .await
-            .unwrap();
-
-        // Release Turn 1's route_turn_terminal_shared AFTER Turn 2 already emitted TextDelta("turn2-partial"),
-        // then cancel Turn 2. Turn 2's interrupted result MUST still preserve "turn2-partial"!
-        route_gate.release.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        h.manager
-            .interrupt_agent(&h.root_id, "/root/worker", Some("u2"), "c-t2-int", &cancel)
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
-
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        let msg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        let last_turn_message = loop {
-            if let Some(msg) = h.manager.last_turn_message_for_test(&worker_sid) {
-                break Some(msg);
+        // Wait for the child SessionActor to process DrainAgentInbox and start sampling (meaning accept_tx was sent!).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let has_probe = {
+                let probes = h.child_probes.lock().unwrap();
+                probes
+                    .get("worker")
+                    .is_some_and(|v| !v.is_empty() && !v[0].captured_requests().is_empty())
+            };
+            if has_probe {
+                break;
             }
-            if tokio::time::Instant::now() >= msg_deadline {
-                break None;
-            }
+            assert!(tokio::time::Instant::now() < deadline);
             tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        assert_eq!(
-            last_turn_message.as_deref(),
-            Some("turn2-partial"),
-            "Turn 1 late TurnEnded must not wipe Turn 2 partial_text: {:?}",
-            last_turn_message
-        );
-        h.manager.shutdown_descendants().await.unwrap();
+        }
+        // Drop `spawn_fut` while paused at BeforeAcceptObserve BEFORE releasing the gate.
+        drop(spawn_fut);
     }
+    // Release the gate in case anything waits; wait briefly for detached drop commit task.
+    observe_gate.release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn undelivered_result_reason_persists_across_boot_load() {
-        let h = V2Harness::new(
-            2,
-            WaitBounds::default(),
-            vec![],
-            vec![("worker", vec![completed_text_response("done")])],
+    // Retrying with the exact same caller_call_id must return the committed child without creating a duplicate.
+    let retry = h
+        .manager
+        .spawn_agent(
+            &h.root_id,
+            "accepted_drop",
+            "work".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-drop-accept",
+            &cancel,
         )
-        .await;
-        h.begin_root_checkpoint(1);
-        let cancel = CancellationToken::new();
+        .await
+        .expect("retry after post-accept Future drop must recover committed spawn receipt");
+    assert_eq!(retry.task_name, "/root/accepted_drop");
+    assert_eq!(
+        h.factory.create_count(),
+        1,
+        "must NOT spawn a duplicate child after post-accept drop"
+    );
+    wait_for_status(
+        &h.manager,
+        &h.root_id,
+        "/root/accepted_drop",
+        AgentStatus::Completed,
+    )
+    .await;
+    h.manager.shutdown_descendants().await.unwrap();
+}
 
-        h.manager
-            .spawn_agent(
-                &h.root_id,
-                "worker",
-                "work".into(),
-                Some("worker"),
-                ForkTurns::None,
-                None,
-                None,
-                Some("u1"),
-                "c-undeliv",
-                &cancel,
-            )
-            .await
-            .unwrap();
-        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![ScriptedResponse::HangUntilCancel])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
 
-        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
-        h.manager
-            .set_undelivered_reason_and_persist_for_test(&worker_sid, Some("parent queue full".into()));
-        let (rec_reason, restored_reason) = h
-            .manager
-            .reload_boot_and_node_for_test(&worker_sid)
-            .await;
-        assert_eq!(rec_reason.as_deref(), Some("parent queue full"));
-        assert_eq!(restored_reason.as_deref(), Some("parent queue full"));
-        h.manager.shutdown_descendants().await.unwrap();
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "hang".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-int",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let worker_ref = h.child_handles.lock().unwrap()[&worker_sid].clone();
+
+    // Wait until worker is actively running.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Park the worker's actor loop in answer_mark_subagent_taint so SessionCommand::Cancel queues without being read yet.
+    let hold_started = Arc::new(Notify::new());
+    let hold_release = Arc::new(Notify::new());
+    h.manager.set_child_taint_test_hold(
+        &worker_sid,
+        Some(crate::session::SubagentTaintTestHold {
+            started: Arc::clone(&hold_started),
+            release: Arc::clone(&hold_release),
+        }),
+    );
+    let (taint_tx, _taint_rx) = tokio::sync::oneshot::channel();
+    worker_ref
+        .command_sender()
+        .send(SessionCommand::MarkSubagentTaint {
+            reason: "hold".into(),
+            rollback: false,
+            preserve: None,
+            max_epoch: None,
+            epoch_out: None,
+            respond_to: taint_tx,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), hold_started.notified())
+        .await
+        .unwrap();
+
+    {
+        let mgr = h.manager.clone();
+        let r_id = h.root_id.clone();
+        let c_int = cancel.clone();
+        let mut int_fut = Box::pin(async move {
+            mgr.interrupt_agent(&r_id, "/root/worker", Some("u2"), "c-post-cancel-drop", &c_int)
+                .await
+        });
+        tokio::select! {
+            _ = &mut int_fut => panic!("interrupt_agent should block waiting on Cancel ack while actor is held"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+        drop(int_fut);
     }
+
+    h.manager.set_child_taint_test_hold(&worker_sid, None);
+    hold_release.notify_waiters();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
+
+    let retry = h
+        .manager
+        .interrupt_agent(
+            &h.root_id,
+            "/root/worker",
+            Some("u2"),
+            "c-post-cancel-drop",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retry.previous_status,
+        AgentStatus::Running,
+        "retry after drop post-Cancel must observe cached previous_status=Running"
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
+    let turn2_started = Arc::new(Notify::new());
+    let turn2_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "worker",
+            vec![vec![
+                ScriptedResponse::Events(vec![
+                    SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "turn1-only".into(),
+                    },
+                    SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: ConversationResponse::with_items(vec![
+                            ConversationItem::assistant("turn1-only", vec![]),
+                        ]),
+                    },
+                ]),
+                ScriptedResponse::PrefixGated {
+                    prefix: vec![SamplingEvent::TextDelta {
+                        request_id: String::new(),
+                        text: "turn2-partial".into(),
+                    }],
+                    started: Arc::clone(&turn2_started),
+                    release: Arc::clone(&turn2_release),
+                    suffix: vec![],
+                },
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    // Pause Turn 1's route_turn_terminal_shared BEFORE Turn 1's TurnEnded clears partial_text!
+    let route_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+    h.manager.set_terminal_route_gate(Some(route_gate.clone()));
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "turn 1".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-t1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), route_gate.entered.notified())
+        .await
+        .unwrap();
+    h.manager.set_terminal_route_gate(None);
+    // Turn 1 finished turn execution and settled node to Completed; TurnEnded handler is STILL blocked before partial_text.clear()!
+    // Start Turn 2 which emits TextDelta("turn2-partial").
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/worker",
+            AgentMessageMode::Queue,
+            "turn 2".into(),
+            Some("u1"),
+            "c-t2-msg",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), turn2_started.notified())
+        .await
+        .unwrap();
+
+    // Release Turn 1's route_turn_terminal_shared AFTER Turn 2 already emitted TextDelta("turn2-partial"),
+    // then cancel Turn 2. Turn 2's interrupted result MUST still preserve "turn2-partial"!
+    route_gate.release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    h.manager
+        .interrupt_agent(&h.root_id, "/root/worker", Some("u2"), "c-t2-int", &cancel)
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
+
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    let msg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let last_turn_message = loop {
+        if let Some(msg) = h.manager.last_turn_message_for_test(&worker_sid) {
+            break Some(msg);
+        }
+        if tokio::time::Instant::now() >= msg_deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    assert_eq!(
+        last_turn_message.as_deref(),
+        Some("turn2-partial"),
+        "Turn 1 late TurnEnded must not wipe Turn 2 partial_text: {:?}",
+        last_turn_message
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undelivered_result_reason_persists_across_boot_load() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "worker",
+            "work".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-undeliv",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+    h.manager
+        .set_undelivered_reason_and_persist_for_test(&worker_sid, Some("parent queue full".into()));
+    let (rec_reason, restored_reason) = h
+        .manager
+        .reload_boot_and_node_for_test(&worker_sid)
+        .await;
+    assert_eq!(rec_reason.as_deref(), Some("parent queue full"));
+    assert_eq!(restored_reason.as_deref(), Some("parent queue full"));
+    h.manager.shutdown_descendants().await.unwrap();
 }

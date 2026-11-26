@@ -1153,7 +1153,7 @@ fn saved_child(
     skills.disabled.push("kept-skill".into());
     let role = shell::default_child_role();
     PersistedChildConfig {
-        version: 2,
+        version: shell::AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&AgentDefinition::builtin()),
         policy: PersistedSessionPolicy::from_policy(&SessionPolicy::default()),

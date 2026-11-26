@@ -1,4 +1,4 @@
-//! Task 6 (V2): enabled-root assembly, prompts, permission attribution, and resume.
+//! Task 6: enabled-root assembly, prompts, permission attribution, and resume.
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,24 +14,24 @@ use sampler::{
     scripted_handle, EndpointUpdate, SamplerConfig, SamplingEvent, ScriptedProbe, ScriptedResponse,
 };
 use shell::{
-    definition_fingerprint, AgentHost, AgentRecordV2, ChildConfigResolver, ChildSessionConfig,
+    definition_fingerprint, AgentHost, AgentRecord, ChildConfigResolver, ChildSessionConfig,
     ConfigRef, ConfigSourceRef, CredentialRef, FollowUpRoute, PersistedAgentDefinition,
     PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy, ProviderOrigin,
     ReloadConfigError, RouteSnapshot, SessionCommand, SessionEvent, SessionHandle, SessionWiring,
-    SubagentBootV2, SubagentOrigins, SubagentStore, TurnOutcome, AGENT_RECORD_V2_VERSION,
+    SubagentBoot, SubagentOrigins, SubagentStore, TurnOutcome, AGENT_RECORD_VERSION,
 };
 use skills::{DiscoveryRoots, SkillsConfig};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tools::{
-    canonicalize_nearest_existing, AgentMessageMode, AgentSnapshotV2, AgentStatus,
+    canonicalize_nearest_existing, AgentMessageMode, AgentSnapshot, AgentStatus,
     AtomicPermission, FileOpLock, ForkTurns, PermissionDecision, PermissionGrant,
     PermissionHandle, PermissionPreview, SubagentError,
 };
 
 const ROOT_PHRASES: [&str; 9] = [
-    "# Multi-Agent Coordination (V2)",
+    "# Multi-Agent Coordination",
     "Your canonical path in this agent tree is `/root`.",
     "`spawn_agent`:",
     "`send_agent_message`:",
@@ -473,7 +473,7 @@ async fn subagent_resume_loads_records() {
     }
 
     store
-        .write_record_v2(&seeded_v2(
+        .write_record(&seeded_record(
             parent_id,
             &sid1,
             "pending_no_tx",
@@ -484,7 +484,7 @@ async fn subagent_resume_loads_records() {
         ))
         .unwrap();
     store
-        .write_record_v2(&seeded_v2(
+        .write_record(&seeded_record(
             parent_id,
             &sid2,
             "was_running",
@@ -495,7 +495,7 @@ async fn subagent_resume_loads_records() {
         ))
         .unwrap();
     store
-        .write_record_v2(&seeded_v2(
+        .write_record(&seeded_record(
             parent_id,
             &sid3,
             "was_completed",
@@ -506,7 +506,7 @@ async fn subagent_resume_loads_records() {
         ))
         .unwrap();
     store
-        .write_record_v2(&seeded_v2(
+        .write_record(&seeded_record(
             parent_id,
             &sid4,
             "was_errored",
@@ -517,7 +517,7 @@ async fn subagent_resume_loads_records() {
         ))
         .unwrap();
     store
-        .write_record_v2(&seeded_v2(
+        .write_record(&seeded_record(
             parent_id,
             &sid5,
             "bad_cfg",
@@ -528,7 +528,7 @@ async fn subagent_resume_loads_records() {
         ))
         .unwrap();
     store
-        .write_record_v2(&seeded_v2(
+        .write_record(&seeded_record(
             parent_id,
             &sid6,
             "was_shutdown",
@@ -858,7 +858,7 @@ async fn subagent_resume_loads_records() {
     .with_active_route(plain_route("startup", "startup-model", false))
     .with_file_op_lock(FileOpLock::new())
     .with_child_config_resolver(Arc::new(SpecResolver))
-    .with_prepared_subagent_boot(SubagentBootV2::empty(bind_store))
+    .with_prepared_subagent_boot(SubagentBoot::empty(bind_store))
     .with_fail_subagent_bind();
     let bind_handle = AgentHost::new_session_with_handles_and_max_turns(
         bind_dir.path().to_path_buf(),
@@ -903,7 +903,7 @@ async fn reload_failure_emits_when_cache_is_full() {
     let config = seed_config(&cwd, &origin, &revision);
     let target_sid = test_uuid(0x1000);
     std::fs::write(store.directory().join("target.jsonl"), "{\"schema_version\":4}\n").unwrap();
-    let mut target_record = seeded_v2(
+    let mut target_record = seeded_record(
         parent_id,
         &target_sid,
         "target",
@@ -913,12 +913,12 @@ async fn reload_failure_emits_when_cache_is_full() {
         &config,
     );
     target_record.updated_at = "2026-10-07T00:00:00Z".into();
-    store.write_record_v2(&target_record).unwrap();
+    store.write_record(&target_record).unwrap();
     for index in 1..=64u128 {
         let id = test_uuid(0x2000 + index);
         let jpath = store.directory().join(format!("{index:04x}.jsonl"));
         std::fs::write(&jpath, "{\"schema_version\":4}\n").unwrap();
-        let mut record = seeded_v2(
+        let mut record = seeded_record(
             parent_id,
             &id,
             &format!("peer_{index}"),
@@ -928,7 +928,7 @@ async fn reload_failure_emits_when_cache_is_full() {
             &config,
         );
         record.updated_at = "2026-10-08T00:00:00Z".into();
-        store.write_record_v2(&record).unwrap();
+        store.write_record(&record).unwrap();
     }
     let fail = Arc::new(AtomicBool::new(false));
     let (sampler, _probe) = scripted_handle(vec![super::completed("seed")]);
@@ -1099,10 +1099,10 @@ async fn subagent_prompt_matches_runtime_tools() {
         .expect("child request");
     let child_system = system_text(&child_request);
     let child_tools = serde_json::to_string(&child_request.tools).unwrap();
-    assert!(!child_system.contains("# Multi-Agent Coordination (V2)"), "{child_system}");
+    assert!(!child_system.contains("# Multi-Agent Coordination"), "{child_system}");
     assert!(!child_system.contains("spawn_agent"), "{child_system}");
     assert!(!child_system.contains("spawn_subagent"), "{child_system}");
-    for name in super::V2_TOOLS {
+    for name in super::COORD_TOOLS {
         assert!(!child_tools.contains(name), "{child_tools}");
     }
     child_release.notify_one();
@@ -1247,7 +1247,7 @@ fn assert_prompt_tools(request: &ConversationRequest, enabled: bool) {
     assert!(!blob.contains("spawn_subagent"), "{blob}");
     assert!(!blob.contains("wait_subagent"), "{blob}");
     if enabled {
-        for name in super::V2_TOOLS {
+        for name in super::COORD_TOOLS {
             assert!(system.contains(name), "system missing {name}: {system}");
             assert!(tools.contains(name), "schema missing {name}: {tools}");
         }
@@ -1258,7 +1258,7 @@ fn assert_prompt_tools(request: &ConversationRequest, enabled: bool) {
     } else {
         assert!(!system.contains("spawn_agent"), "{system}");
         assert!(!tools.contains("spawn_agent"), "{tools}");
-        assert!(!system.contains("# Multi-Agent Coordination (V2)"), "{system}");
+        assert!(!system.contains("# Multi-Agent Coordination"), "{system}");
     }
 }
 
@@ -1387,7 +1387,7 @@ fn system_text(request: &ConversationRequest) -> String {
 }
 
 fn five_tools_present(names: &[String]) -> bool {
-    super::V2_TOOLS
+    super::COORD_TOOLS
         .iter()
         .all(|name| names.iter().any(|have| have == name))
 }
@@ -1418,7 +1418,7 @@ fn tool_outcomes(path: &Path) -> Vec<InvocationOutcome> {
     outcomes
 }
 
-fn assert_snapshot(snaps: &[AgentSnapshotV2], sid: &str, status: AgentStatus, resumable: bool) {
+fn assert_snapshot(snaps: &[AgentSnapshot], sid: &str, status: AgentStatus, resumable: bool) {
     let snap = snaps.iter().find(|snap| snap.session_id == sid).expect(sid);
     assert_eq!(snap.status, status, "{sid}");
     assert_eq!(snap.resumable, resumable, "{sid}");
@@ -1727,7 +1727,7 @@ fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfi
     let policy = tools::SessionPolicy::default();
     let role = shell::default_child_role();
     PersistedChildConfig {
-        version: 2,
+        version: AGENT_RECORD_VERSION,
         cwd: cwd.to_path_buf(),
         definition: PersistedAgentDefinition::from_definition(&definition),
         policy: PersistedSessionPolicy::from_policy(&policy),
@@ -1759,7 +1759,7 @@ fn seed_config(cwd: &Path, origin: &Path, revision: &str) -> PersistedChildConfi
     }
 }
 
-fn seeded_v2(
+fn seeded_record(
     parent_id: &str,
     session_id: &str,
     task_name: &str,
@@ -1767,11 +1767,11 @@ fn seeded_v2(
     resumable: bool,
     session_path: Option<PathBuf>,
     config: &PersistedChildConfig,
-) -> AgentRecordV2 {
+) -> AgentRecord {
     let canonical_path = format!("/root/{task_name}");
     let session_path_str = session_path.map(|path| path.display().to_string());
-    AgentRecordV2 {
-        version: AGENT_RECORD_V2_VERSION,
+    AgentRecord {
+        version: AGENT_RECORD_VERSION,
         root_session_id: parent_id.into(),
         session_id: session_id.into(),
         parent_session_id: parent_id.into(),
@@ -1785,7 +1785,7 @@ fn seeded_v2(
         resumable,
         reload_failure: None,
         creation_config: config.clone(),
-        snapshot: AgentSnapshotV2 {
+        snapshot: AgentSnapshot {
             root_session_id: parent_id.into(),
             session_id: session_id.into(),
             parent_session_id: parent_id.into(),

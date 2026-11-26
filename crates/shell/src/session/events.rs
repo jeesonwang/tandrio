@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use protocol::{ImageSpan, InvocationOutcome, InvocationPhase, SkillInvocationDisplay};
 use tokio::sync::mpsc;
-use tools::{AgentSnapshotV2, LogAvailability, TerminationReason, ToolDisplayData};
+use tools::{AgentSnapshot, LogAvailability, TerminationReason, ToolDisplayData};
 
 use super::commands::{ExtensionOperationKind, TurnKey, TurnPreparation};
 use super::TurnOutcome;
@@ -176,7 +176,7 @@ pub enum SessionEvent {
     /// Aggregate child status. Child display events travel as `SubagentTranscript`
     /// and are not parent text. Usage stays off this channel.
     SubagentUpdated {
-        snapshot: AgentSnapshotV2,
+        snapshot: AgentSnapshot,
     },
     /// One child display event. The inner event is boxed so it cannot nest directly.
     SubagentTranscript {

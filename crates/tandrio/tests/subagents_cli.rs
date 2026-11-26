@@ -14,7 +14,7 @@ use shell::{
 use tandrio::{run_headless, run_headless_with_event_observer, HeadlessPermission};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use tools::{AgentControl, AgentSnapshotV2, AgentStatus, AtomicPermission, ForkTurns};
+use tools::{AgentControl, AgentSnapshot, AgentStatus, AtomicPermission, ForkTurns};
 
 struct MemWrite(Arc<Mutex<Vec<u8>>>);
 
@@ -169,7 +169,7 @@ fn hold(
 async fn wait_snapshot(
     control: &Arc<dyn AgentControl>,
     canonical_path: &str,
-    pred: impl Fn(&AgentSnapshotV2) -> bool,
+    pred: impl Fn(&AgentSnapshot) -> bool,
 ) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -759,7 +759,7 @@ async fn headless_unconfirmed_grandchild_cleanup_prints_path_to_stderr_and_exits
         "unified shutdown_tree_with_report must not emit duplicate session shutdown failed line:\n{stderr_str}"
     );
 
-    // Verify V2 AgentSnapshotV2 fields on captured SubagentUpdated events.
+    // Verify AgentSnapshot fields on captured SubagentUpdated events.
     let recovery_snapshot = captured_events
         .iter()
         .rev()
@@ -771,7 +771,7 @@ async fn headless_unconfirmed_grandchild_cleanup_prints_path_to_stderr_and_exits
             }
             _ => None,
         })
-        .expect("expected SubagentUpdated AgentSnapshotV2 for /root/build/recovery");
+        .expect("expected SubagentUpdated AgentSnapshot for /root/build/recovery");
     assert_eq!(recovery_snapshot.root_session_id, root_session_id);
     assert!(!recovery_snapshot.parent_session_id.is_empty());
     assert_eq!(recovery_snapshot.task_name, "recovery");

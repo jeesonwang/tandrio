@@ -1,4 +1,4 @@
-//! Task 5 (V2): shutdown, parent rewind, store recovery, eviction, and disk reload.
+//! Task 5: shutdown, parent rewind, store recovery, eviction, and disk reload.
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -11,14 +11,14 @@ use protocol::{TokenUsage, UsageCompleteness};
 use sampler::{SamplingError, SamplingEvent, ScriptedResponse};
 use shell::session::{RewindRecheckHold, RewindReport, ShutdownTestHold};
 use shell::{
-    AgentRecordV2, AgentTreeManager, ChildConfigResolver, ChildSessionConfig, ConfigRef,
+    AgentRecord, AgentTreeManager, ChildConfigResolver, ChildSessionConfig, ConfigRef,
     ConfigSourceRef, CredentialRef, PersistedChildConfig, ReloadConfigError, SessionCommand,
-    SpawnPause, SubagentBootV2, SubagentError, SubagentStore, AGENT_RECORD_V2_VERSION,
+    SpawnPause, SubagentBoot, SubagentError, SubagentStore, AGENT_RECORD_VERSION,
 };
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tools::{AgentMessageMode, AgentSnapshotV2, AgentStatus, ForkTurns, PermissionHandle};
+use tools::{AgentMessageMode, AgentSnapshot, AgentStatus, ForkTurns, PermissionHandle};
 
 use super::{completed, gate, wait_until, ParentFixture};
 
@@ -156,7 +156,7 @@ async fn subagent_pending_recovery_is_idempotent() {
         .reload_spec;
     let sid = test_uuid(0x3001);
     let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
-    let record = sample_record_v2(
+    let record = sample_record(
         &fixture.handle.session_id(),
         &sid,
         "pending_orphan",
@@ -166,10 +166,10 @@ async fn subagent_pending_recovery_is_idempotent() {
         None,
         "2026-10-11T00:00:00.000Z",
     );
-    store.write_record_v2(&record).unwrap();
+    store.write_record(&record).unwrap();
 
     for pass in 1..=3 {
-        let boot = SubagentBootV2::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+        let boot = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
             .await
             .unwrap_or_else(|err| panic!("recovery pass {pass}: {err:?}"));
         let manager = fixture.manager_with_boot(boot, Arc::clone(&fixture.resolver));
@@ -208,7 +208,7 @@ async fn subagent_recovery_rejects_missing_paths_outside_uncommitted_tombstones(
         .reload_spec;
     let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
     let sid = test_uuid(0x3002);
-    let base = sample_record_v2(
+    let base = sample_record(
         &fixture.handle.session_id(),
         &sid,
         "bad_missing_path",
@@ -251,8 +251,8 @@ async fn subagent_recovery_rejects_missing_paths_outside_uncommitted_tombstones(
     cases.push(snapshot_failure);
 
     for record in cases {
-        store.write_record_v2(&record).unwrap();
-        let error = SubagentBootV2::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+        store.write_record(&record).unwrap();
+        let error = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
             .await
             .err()
             .expect("missing transcript is corrupt");
@@ -422,7 +422,7 @@ async fn unloaded_completed_reloads_from_store() {
     let template = fixture.handle.snapshot_for_subagent().await.unwrap();
     let resolver: Arc<dyn ChildConfigResolver> = Arc::new(KeepTemplateResolver(template));
     let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
-    let manager = fixture.manager_with_boot(SubagentBootV2::empty(store), resolver);
+    let manager = fixture.manager_with_boot(SubagentBoot::empty(store), resolver);
     let target = spawn_ok(&manager, "remember_config").await;
     wait_status(&manager, &target, AgentStatus::Completed).await;
     for index in 0..3 {
@@ -588,7 +588,7 @@ async fn subagent_shutdown_record_crash_recovery_is_not_resumable() {
     let sid = test_uuid(0x4001);
     let tx_path = fixture.store_dir.join("child.jsonl");
     std::fs::write(&tx_path, "{\"schema_version\":4}\n").unwrap();
-    let record = sample_record_v2(
+    let record = sample_record(
         &fixture.handle.session_id(),
         &sid,
         "shutdown_node",
@@ -599,10 +599,10 @@ async fn subagent_shutdown_record_crash_recovery_is_not_resumable() {
         "2026-10-12T00:00:00.000Z",
     );
     let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
-    store.write_record_v2(&record).unwrap();
+    store.write_record(&record).unwrap();
 
     for pass in 1..=2 {
-        let boot = SubagentBootV2::load(fixture.handle.session_path(), fixture.resolver.as_ref())
+        let boot = SubagentBoot::load(fixture.handle.session_path(), fixture.resolver.as_ref())
             .await
             .unwrap_or_else(|err| panic!("recovery pass {pass}: {err:?}"));
         let manager = fixture.manager_with_boot(boot, Arc::clone(&fixture.resolver));
@@ -1248,7 +1248,7 @@ async fn subagent_store_recovery_and_reload() {
     let sid_interrupted = test_uuid(0x10a);
     let sid_env_rotated = test_uuid(0x10b);
 
-    let mut good = sample_record_v2(
+    let mut good = sample_record(
         &parent_id,
         &sid_good,
         "good",
@@ -1259,7 +1259,7 @@ async fn subagent_store_recovery_and_reload() {
         "2026-03-01T00:00:10.000Z",
     );
     good.creation_config.definition.permission_mode = "bypass_permissions".into();
-    let good_again = sample_record_v2(
+    let good_again = sample_record(
         &parent_id,
         &sid_good_again,
         "good_again",
@@ -1269,7 +1269,7 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_text.clone()),
         "2026-03-01T00:00:11.000Z",
     );
-    let ephemeral = sample_record_v2(
+    let ephemeral = sample_record(
         &parent_id,
         &sid_ephemeral,
         "ephemeral",
@@ -1279,7 +1279,7 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_text.clone()),
         "2026-03-01T00:00:12.000Z",
     );
-    let changed = sample_record_v2(
+    let changed = sample_record(
         &parent_id,
         &sid_changed,
         "changed",
@@ -1289,7 +1289,7 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_text.clone()),
         "2026-03-01T00:00:13.000Z",
     );
-    let source_missing = sample_record_v2(
+    let source_missing = sample_record(
         &parent_id,
         &sid_source_missing,
         "source_missing",
@@ -1299,7 +1299,7 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_text.clone()),
         "2026-03-01T00:00:14.000Z",
     );
-    let credential = sample_record_v2(
+    let credential = sample_record(
         &parent_id,
         &sid_credential,
         "credential",
@@ -1317,7 +1317,7 @@ async fn subagent_store_recovery_and_reload() {
     );
     let (_env_child_id, env_child_path) =
         chat::create_session_file(&fixture.store_dir).expect("env credential jsonl");
-    let env_rotated = sample_record_v2(
+    let env_rotated = sample_record(
         &parent_id,
         &sid_env_rotated,
         "env_rotated",
@@ -1335,7 +1335,7 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_display(&env_child_path)),
         "2026-03-01T00:00:19.000Z",
     );
-    let pending = sample_record_v2(
+    let pending = sample_record(
         &parent_id,
         &sid_pending,
         "pending",
@@ -1345,7 +1345,7 @@ async fn subagent_store_recovery_and_reload() {
         None,
         "2026-03-01T00:00:16.000Z",
     );
-    let mut missing_tx = sample_record_v2(
+    let mut missing_tx = sample_record(
         &parent_id,
         &sid_missing_tx,
         "missing_tx",
@@ -1361,7 +1361,7 @@ async fn subagent_store_recovery_and_reload() {
         ),
         "2026-03-01T00:00:17.000Z",
     );
-    let shutdown_rec = sample_record_v2(
+    let shutdown_rec = sample_record(
         &parent_id,
         &sid_shutdown,
         "shutdown_node",
@@ -1371,7 +1371,7 @@ async fn subagent_store_recovery_and_reload() {
         Some(child_path_display(&child_path)),
         "2026-03-01T00:00:18.000Z",
     );
-    let interrupted_rec = sample_record_v2(
+    let interrupted_rec = sample_record(
         &parent_id,
         &sid_interrupted,
         "interrupted_node",
@@ -1393,7 +1393,7 @@ async fn subagent_store_recovery_and_reload() {
         &shutdown_rec,
         &interrupted_rec,
     ] {
-        store.write_record_v2(record).unwrap();
+        store.write_record(record).unwrap();
     }
     for index in 1..=65u128 {
         let mut filler = good.clone();
@@ -1408,16 +1408,16 @@ async fn subagent_store_recovery_and_reload() {
         filler.snapshot.resumable = false;
         filler.updated_at = format!("2026-01-01T00:00:{:02}.000Z", index % 60);
         filler.created_at = filler.updated_at.clone();
-        store.write_record_v2(&filler).unwrap();
+        store.write_record(&filler).unwrap();
     }
 
-    // Check corrupt / bad files abort SubagentBootV2::load cleanly.
+    // Check corrupt / bad files abort SubagentBoot::load cleanly.
     let bad_sid = test_uuid(0xb001);
     missing_tx.session_id = bad_sid.clone();
     missing_tx.snapshot.session_id = bad_sid.clone();
-    store.write_record_v2(&missing_tx).unwrap();
+    store.write_record(&missing_tx).unwrap();
     let missing_file_err =
-        SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+        SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
     assert!(missing_file_err.is_err(), "missing transcript must abort");
     store.remove_record(&bad_sid).unwrap();
 
@@ -1430,14 +1430,14 @@ async fn subagent_store_recovery_and_reload() {
     other_parent.snapshot.canonical_path = "/root/other_parent".into();
     other_parent.parent_session_id = "other-parent".into();
     other_parent.snapshot.parent_session_id = "other-parent".into();
-    store.write_record_v2(&other_parent).unwrap();
+    store.write_record(&other_parent).unwrap();
     let wrong_parent =
-        SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+        SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
     assert!(wrong_parent.is_err(), "unreachable parent must abort");
     store.remove_record(&bad_sid).unwrap();
 
     std::fs::write(fixture.store_dir.join(format!("{bad_sid}.meta.json")), b"{").unwrap();
-    let corrupt = SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+    let corrupt = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
     assert!(corrupt.is_err(), "corrupt metadata must abort");
     std::fs::remove_file(fixture.store_dir.join(format!("{bad_sid}.meta.json"))).unwrap();
 
@@ -1447,7 +1447,7 @@ async fn subagent_store_recovery_and_reload() {
     )
     .unwrap();
     let unsupported =
-        SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref()).await;
+        SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref()).await;
     assert!(unsupported.is_err(), "unsupported metadata must abort");
     std::fs::remove_file(fixture.store_dir.join(format!("{bad_sid}.meta.json"))).unwrap();
 
@@ -1456,7 +1456,7 @@ async fn subagent_store_recovery_and_reload() {
     let bypass_before = fixture.counting.bypass_sets();
     let accept_before = fixture.counting.accept_sets();
 
-    let boot = SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref())
+    let boot = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref())
         .await
         .expect("boot");
     assert_eq!(fixture.factory.create_count(), creates);
@@ -1658,7 +1658,7 @@ fn spec_with(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sample_record_v2(
+fn sample_record(
     root_id: &str,
     sid: &str,
     task_name: &str,
@@ -1667,10 +1667,10 @@ fn sample_record_v2(
     resumable: bool,
     session_path: Option<String>,
     stamp: &str,
-) -> AgentRecordV2 {
+) -> AgentRecord {
     let canonical_path = format!("/root/{task_name}");
-    AgentRecordV2 {
-        version: AGENT_RECORD_V2_VERSION,
+    AgentRecord {
+        version: AGENT_RECORD_VERSION,
         root_session_id: root_id.into(),
         session_id: sid.into(),
         parent_session_id: root_id.into(),
@@ -1684,7 +1684,7 @@ fn sample_record_v2(
         resumable,
         reload_failure: None,
         creation_config: spec.clone(),
-        snapshot: AgentSnapshotV2 {
+        snapshot: AgentSnapshot {
             root_session_id: root_id.into(),
             session_id: sid.into(),
             parent_session_id: root_id.into(),
@@ -1831,7 +1831,7 @@ async fn spawn_ok(manager: &AgentTreeManager, task_name: &str) -> String {
         .unwrap_or_else(|err| panic!("spawn {task_name}: {err:?}"))
 }
 
-async fn lookup_by_path(manager: &AgentTreeManager, path: &str) -> AgentSnapshotV2 {
+async fn lookup_by_path(manager: &AgentTreeManager, path: &str) -> AgentSnapshot {
     manager
         .snapshots()
         .await
@@ -2023,7 +2023,7 @@ async fn subagent_disk_only_resumable_record_accepts_send() {
     });
     let (_child_id, child_path) = chat::create_session_file(&fixture.store_dir).expect("jsonl");
     let target_sid = test_uuid(0x2001);
-    let target = sample_record_v2(
+    let target = sample_record(
         &parent_id,
         &target_sid,
         "disk_target",
@@ -2034,7 +2034,7 @@ async fn subagent_disk_only_resumable_record_accepts_send() {
         "2020-01-01T00:00:00.000Z",
     );
     let store = SubagentStore::open(fixture.handle.session_path()).unwrap();
-    store.write_record_v2(&target).unwrap();
+    store.write_record(&target).unwrap();
     for index in 1..=64u128 {
         let mut filler = target.clone();
         let fid = test_uuid(0x2100 + index);
@@ -2048,9 +2048,9 @@ async fn subagent_disk_only_resumable_record_accepts_send() {
         filler.snapshot.resumable = false;
         filler.updated_at = format!("2024-06-01T00:00:{:02}.000Z", index % 60);
         filler.created_at = filler.updated_at.clone();
-        store.write_record_v2(&filler).unwrap();
+        store.write_record(&filler).unwrap();
     }
-    let boot = SubagentBootV2::load(fixture.handle.session_path(), resolver.as_ref())
+    let boot = SubagentBoot::load(fixture.handle.session_path(), resolver.as_ref())
         .await
         .expect("boot");
     let manager =

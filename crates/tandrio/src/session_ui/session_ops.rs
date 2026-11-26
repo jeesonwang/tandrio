@@ -14,7 +14,7 @@ use shell::{
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
-use tools::{AgentSnapshotV2, AgentStatus, PermissionDecision};
+use tools::{AgentSnapshot, AgentStatus, PermissionDecision};
 
 use crate::permission_ui::{InteractivePermission, PermissionAsk};
 use crate::tui::{skill_slash_entries, SystemKind};
@@ -888,7 +888,7 @@ pub(crate) fn permission_should_drop(status: AgentStatus, resident: bool) -> boo
 /// Drop permission asks only when the manager's current row says this agent
 /// is no longer running. A stale terminal event must not cancel a newer segment.
 pub(crate) fn current_agent_should_drop_permissions(
-    rows: &[AgentSnapshotV2],
+    rows: &[AgentSnapshot],
     agent_id: &str,
 ) -> bool {
     let Some(row) = rows

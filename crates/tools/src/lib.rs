@@ -84,9 +84,9 @@ pub use shell_state::{private_state_file, ShellState};
 pub use skills::{InvocationSource, LoadedSkill, PreparedSkillCall, SkillCatalog, SkillError};
 pub use subagents::{
     AgentControl, AgentInterruptResult, AgentListResult, AgentListRow, AgentMessageMode,
-    AgentSendResult, AgentSnapshotV2, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
+    AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus, AgentWaitResult, ForkTurns,
     InterruptAgentTool, ListAgentsTool, SendAgentMessageTool, SpawnAgentTool, SubagentError,
-    ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds, V2_AGENT_COORDINATION_TOOLS,
+    ToolScope, TreeCleanupReport, WaitAgentTool, WaitBounds, AGENT_COORDINATION_TOOLS,
 };
 pub use task_logs::{
     remove_task_sidecar_dir, task_dir_for, tasks_meta_path_for, TaskLogConfig, TaskLogError,

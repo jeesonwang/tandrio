@@ -11,7 +11,7 @@ use protocol::{ConversationItem, ImageSpan, ToolSpec};
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot, watch};
 use tools::{
-    AgentControl, AgentSnapshotV2, FileOpLock, KillOutcome, PermissionHandle, SessionPolicy,
+    AgentControl, AgentSnapshot, FileOpLock, KillOutcome, PermissionHandle, SessionPolicy,
     SubagentError, TaskLogPage, TaskRecordSnapshot, ToolBridge, TreeCleanupReport,
 };
 
@@ -495,7 +495,7 @@ impl TreeCleanupCoordinator {
             return Ok(());
         }
         let timeout = self.cleanup_timeout();
-        let use_v1_delete_cmd = {
+        let use_direct_delete_cmd = {
             let t = self.target.lock().unwrap_or_else(|p| p.into_inner());
             let has_hook = t.hub.as_ref().is_some_and(|h| {
                 h.before_delete
@@ -505,7 +505,7 @@ impl TreeCleanupCoordinator {
             });
             t.manager.is_none() && (has_hook || t.chat.is_none())
         };
-        if use_v1_delete_cmd {
+        if use_direct_delete_cmd {
             let (tx, rx) = oneshot::channel();
             self.cmd_tx
                 .send(SessionCommand::Delete { respond_to: tx })
@@ -1120,7 +1120,7 @@ impl SessionHandle {
             .and_then(|bridge| bridge.agent_control())
     }
 
-    pub async fn agent_snapshots(&self) -> Result<Vec<AgentSnapshotV2>, SubagentError> {
+    pub async fn agent_snapshots(&self) -> Result<Vec<AgentSnapshot>, SubagentError> {
         if let Some(manager) = self.cleanup_coordinator.manager() {
             return manager.snapshots().await;
         }
