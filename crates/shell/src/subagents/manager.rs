@@ -1613,7 +1613,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         let Some(session_id) = self.resolve_session_id() else {
             return Err("staged child session id unavailable".into());
         };
-        let session_ref = {
+        let check_live_runtime = || -> Result<SessionRef, String> {
             let handles = shared
                 .live_handles
                 .lock()
@@ -1624,8 +1624,9 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             if live.runtime_gen != self.runtime_gen && session_id != shared.root_session_id {
                 return Err("stale session runtime".into());
             }
-            live.session_ref.clone()
+            Ok(live.session_ref.clone())
         };
+        let _ = check_live_runtime()?;
         let drain_lock = {
             let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let Some(node) = state.nodes_by_session.get(&session_id) else {
@@ -1635,6 +1636,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         };
         let _drain_guard = drain_lock.lock().await;
         park_scoped_gate(&shared.drain_gate, &session_id).await;
+        let _ = check_live_runtime()?;
 
         #[cfg(test)]
         if !for_running_turn {
@@ -1669,6 +1671,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
 
         let mut count = 0usize;
         for env in envelopes {
+            let session_ref = check_live_runtime()?;
             session_ref.append_agent_message(env.draft).await?;
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
@@ -4360,9 +4363,17 @@ impl AgentTreeManager {
                     })
                 });
 
+            let mut reload_origins = self.shared.origins.clone();
+            if let Some(live_providers) = self
+                .shared
+                .config_resolver
+                .live_catalog_provider_origins()
+            {
+                reload_origins.providers = live_providers;
+            }
             let reload_req = ReloadRequest {
                 config,
-                origins: self.shared.origins.clone(),
+                origins: reload_origins,
                 session_path,
                 root_session_id: self.shared.root_session_id.clone(),
                 parent_session_id,
@@ -4675,7 +4686,7 @@ impl AgentTreeManager {
         if cancel.is_cancelled() {
             return Err(SubagentError::Cancelled);
         }
-        let (_fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
+        let (fence_token, barrier_cancel) = self.shared.fence.admit_start_with_barrier()?;
 
         let op_key = IdempotencyKey::new(caller_session_id, caller_call_id);
         let op_fp = OpFingerprint::interrupt(caller_session_id, target);
@@ -4947,6 +4958,7 @@ impl AgentTreeManager {
         struct PostCancelInterruptGuard {
             op_guard: Option<OpGuard>,
             taint_guard: Option<ProvisionalTaintGuard>,
+            fence_token: Option<TaskTrackerToken>,
         }
 
         impl PostCancelInterruptGuard {
@@ -4957,6 +4969,7 @@ impl AgentTreeManager {
 
         impl Drop for PostCancelInterruptGuard {
             fn drop(&mut self) {
+                let fence_token = self.fence_token.take();
                 if let Some(op_guard) = self.op_guard.take() {
                     op_guard.commit(CachedOpResult::Interrupt(AgentInterruptResult {
                         previous_status: AgentStatus::Running,
@@ -4965,6 +4978,7 @@ impl AgentTreeManager {
                 if let Some(taint_guard) = self.taint_guard.take() {
                     if let Ok(rt) = tokio::runtime::Handle::try_current() {
                         rt.spawn(async move {
+                            let _fence_token = fence_token;
                             let _ = taint_guard.finalize().await;
                         });
                     }
@@ -4975,6 +4989,7 @@ impl AgentTreeManager {
         let mut post_cancel_guard = PostCancelInterruptGuard {
             op_guard: Some(op_guard),
             taint_guard: Some(taint_guard),
+            fence_token: Some(fence_token),
         };
 
         let settle_deadline = tokio::time::Instant::now() + ACCEPT_RECEIPT_TIMEOUT;
@@ -5173,6 +5188,7 @@ impl AgentTreeManager {
     ) -> Result<AgentListResult, SubagentError> {
         let agents = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            ensure_open(&state)?;
             state.list_resident_agents(caller_session_id, path_prefix)?
         };
         let result = AgentListResult { agents };
@@ -7317,6 +7333,7 @@ fn validate_committed_open_caller(
         return Err(SubagentError::ShuttingDown);
     }
     if caller_node.status == AgentStatus::PendingInit
+        || caller_node.uninitialized_tombstone
         || (!caller_node.is_root()
             && !matches!(
                 state.path_to_session.get(&caller_node.canonical_path),
@@ -7398,6 +7415,9 @@ fn mark_reload_failed(
         let Some(node) = state.nodes_by_session.get_mut(session_id) else {
             return;
         };
+        if node.status == AgentStatus::Shutdown {
+            return;
+        }
         node.resumable = false;
         node.reload_failure = Some(reload_err);
         node.updated_at = utc_now();

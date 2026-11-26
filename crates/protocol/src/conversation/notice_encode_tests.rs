@@ -792,4 +792,67 @@ fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_b
             );
         }
     }
+
+    // [Reasoning, AgentMessage, Assistant(tool_calls), ToolResult] delays AgentMessage without splitting reasoning from tool_calls.
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        let reasoning_agent_items = vec![
+            ConversationItem::Reasoning(ReasoningItem {
+                scope: scope(backend),
+                text: Some("think-with-agent-prefix".into()),
+                encrypted: None,
+                id: Some("rs_prefix_1".into()),
+                raw: None,
+                duration_ms: None,
+            }),
+            ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 11,
+                message_id: "msg-prefix-11".into(),
+                sender_session_id: "sess-child".into(),
+                sender_path: "/root/child".into(),
+                recipient_session_id: "sess-root".into(),
+                recipient_path: "/root".into(),
+                kind: AgentMessageKind::Message,
+                turn_id: None,
+                status: None,
+                body: "agent-prefix-marker".into(),
+                truncated: false,
+            }),
+            assistant_calls("call-prefix", &["call-p1"]),
+            ConversationItem::tool_result("call-p1", "result-p1-marker"),
+        ];
+        let normalized = super::notice::normalize_notices(&reasoning_agent_items).unwrap();
+        assert!(matches!(normalized[0], ConversationItem::Reasoning(_)));
+        assert!(matches!(normalized[1], ConversationItem::Assistant(_)));
+        assert!(matches!(normalized[2], ConversationItem::ToolResult(_)));
+        assert!(matches!(normalized[3], ConversationItem::AgentMessage(_)));
+
+        let messages_only = blob(
+            &encode_messages(&request(backend, reasoning_agent_items.clone()))
+                .expect("encode_messages with reasoning + agent prefix"),
+        );
+        if backend == ApiBackend::Messages {
+            let p_think = messages_only.find("think-with-agent-prefix").expect(&messages_only);
+            let p_call = messages_only.find("call-prefix").expect(&messages_only);
+            let p_res = messages_only.find("result-p1-marker").expect(&messages_only);
+            let p_agent = messages_only.find("agent-prefix-marker").expect(&messages_only);
+            assert!(
+                p_think < p_call && p_call < p_res && p_res < p_agent,
+                "reasoning split from tool_calls for Messages: {messages_only}"
+            );
+        }
+        for encoded in encode_all(backend, &reasoning_agent_items) {
+            let body = blob(&encoded.expect("reasoning + agent prefix"));
+            let p_call = body.find("call-prefix").expect(&body);
+            let p_res = body.find("result-p1-marker").expect(&body);
+            let p_agent = body.find("agent-prefix-marker").expect(&body);
+            assert!(
+                p_call < p_res && p_res < p_agent,
+                "unexpected order for {backend:?}: {body}"
+            );
+        }
+    }
 }

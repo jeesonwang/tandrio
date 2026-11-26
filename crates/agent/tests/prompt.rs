@@ -724,4 +724,25 @@ fn foreground_only_bash_prompt_and_schema_agree() {
     assert!(bash_only_agent.system_prompt.contains("block_until_ms"));
     assert!(!bash_only_agent.system_prompt.contains("get_task_output"));
     assert!(!bash_only_agent.system_prompt.contains("kill_task"));
+
+    // Custom role with write_file + search_replace but without read_file must not mention read_file.
+    let edit_no_read_bridge = Arc::new(ToolBridge::mvp());
+    let edit_no_read_caps = agent::AgentCapabilities {
+        self_path: "/root/edit-no-read".to_string(),
+        role_name: "editor".to_string(),
+        role_instructions: String::new(),
+        registered_tools: BTreeSet::from(["write_file".to_string(), "search_replace".to_string()]),
+        can_background_bash: false,
+        max_resident_subagents: 0,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+    };
+    let edit_no_read_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .tools(edit_no_read_bridge)
+        .with_capabilities(edit_no_read_caps)
+        .build();
+    assert!(edit_no_read_agent.system_prompt.contains("write_file"));
+    assert!(edit_no_read_agent.system_prompt.contains("search_replace"));
+    assert!(!edit_no_read_agent.system_prompt.contains("read_file"));
 }

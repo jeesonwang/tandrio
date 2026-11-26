@@ -10200,6 +10200,24 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
         );
         shut.status = AgentStatus::Shutdown;
         state.nodes_by_session.insert("shutdown-caller".into(), shut);
+
+        let mut tomb = super::TreeNode::new_child(
+            h.root_id.clone(),
+            "tomb-caller".into(),
+            h.root_id.clone(),
+            "/root/tomb".into(),
+            "tomb".into(),
+            "worker".into(),
+            ForkTurns::None,
+            tools::ToolScope::All,
+        );
+        tomb.status = AgentStatus::Interrupted;
+        tomb.resumable = false;
+        tomb.uninitialized_tombstone = true;
+        state.nodes_by_session.insert("tomb-caller".into(), tomb);
+        state
+            .path_to_session
+            .insert("/root/tomb".into(), crate::subagents::PathEntry::Committed("tomb-caller".into()));
     }
 
     let cancel = CancellationToken::new();
@@ -10207,11 +10225,43 @@ async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
     assert!(matches!(pending_list, Err(SubagentError::Runtime(_))));
     let shut_list = h.manager.list_agents("shutdown-caller", None).await;
     assert_eq!(shut_list, Err(SubagentError::ShuttingDown));
+    let tomb_list = h.manager.list_agents("tomb-caller", None).await;
+    assert!(matches!(tomb_list, Err(SubagentError::Runtime(_))));
 
     let pending_wait = h.manager.wait_agent("pending-caller", None, &cancel).await;
     assert!(matches!(pending_wait, Err(SubagentError::Runtime(_))));
     let shut_wait = h.manager.wait_agent("shutdown-caller", None, &cancel).await;
     assert_eq!(shut_wait, Err(SubagentError::ShuttingDown));
+    let tomb_wait = h.manager.wait_agent("tomb-caller", None, &cancel).await;
+    assert!(matches!(tomb_wait, Err(SubagentError::Runtime(_))));
+    let tomb_reserve =
+        super::TreeState::reserve_path(&h.manager.shared.tree, "tomb-caller", "leaf");
+    assert!(matches!(tomb_reserve, Err(SubagentError::Runtime(_))));
+
+    // mark_reload_failed must skip already-Shutdown nodes.
+    super::mark_reload_failed(
+        &h.manager.shared,
+        "shutdown-caller",
+        super::ReloadConfigError::ConfigChanged,
+    );
+    assert!(
+        h.manager
+            .shared
+            .tree
+            .lock()
+            .unwrap()
+            .nodes_by_session
+            .get("shutdown-caller")
+            .unwrap()
+            .reload_failure
+            .is_none(),
+        "mark_reload_failed must not taint Shutdown node"
+    );
+
+    // list_agents must return ShuttingDown after permanent host shutdown flush.
+    h.manager.on_host_shutdown_flush().await.unwrap();
+    let closed_list = h.manager.list_agents(&h.root_id, None).await;
+    assert_eq!(closed_list, Err(SubagentError::ShuttingDown));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10321,4 +10371,177 @@ async fn drain_ready_abort_mid_batch_keeps_first_envelope_committed() {
         pending.contains(&seq2),
         "second aborted envelope must remain pending in node.inbox: {pending:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_gen1_drain_ready_waiting_on_drain_lock_rejects_after_purge_and_reload() {
+    let cancel = CancellationToken::new();
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            ("default", vec![vec![completed_text_response("gen1-done")]]),
+            ("default", vec![vec![completed_text_response("gen2-done")]]),
+        ],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "w",
+            "init".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-i7",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w", AgentStatus::Completed).await;
+    let w_sid = h.manager.resolve_target(&h.root_id, "/root/w").unwrap();
+    let (gen1, drain_lock) = {
+        let state = h.manager.shared.tree.lock().unwrap();
+        let rt_gen = state.runtimes_by_session.get(&w_sid).unwrap().runtime_gen;
+        let lock = Arc::clone(&state.nodes_by_session.get(&w_sid).unwrap().drain_lock);
+        (rt_gen, lock)
+    };
+
+    // Hold TreeNode::drain_lock while gen1 worker starts drain_ready (passes pre-lock check, then blocks on drain_lock).
+    let held = drain_lock.lock().await;
+    let drainer_gen1 = super::NodeInboxDrainer::for_session(&h.manager.shared, w_sid.clone(), gen1);
+    let drain_task = tokio::spawn(async move {
+        drainer_gen1.drain_ready(false, false, "").await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Purge gen1 runtime and trigger gen2 reload + enqueue via send_agent_message(Queue) while gen1 is parked on drain_lock.
+    super::purge_dead_child_runtime(&h.manager.shared, &w_sid, gen1);
+    let mgr_gen2 = h.manager.clone();
+    let root_gen2 = h.root_id.clone();
+    let cancel_gen2 = cancel.clone();
+    let reload_task = tokio::spawn(async move {
+        mgr_gen2
+            .send_agent_message(
+                &root_gen2,
+                "/root/w",
+                AgentMessageMode::Queue,
+                "for-gen2".into(),
+                Some("u2"),
+                "c-send-gen2-i7",
+                &cancel_gen2,
+            )
+            .await
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ready = {
+            let state = h.manager.shared.tree.lock().unwrap();
+            let gen2_ok = state
+                .runtimes_by_session
+                .get(&w_sid)
+                .is_some_and(|rt| rt.runtime_gen > gen1);
+            let has_msg = state
+                .nodes_by_session
+                .get(&w_sid)
+                .is_some_and(|n| !n.inbox.pending_envelopes().is_empty());
+            gen2_ok && has_msg
+        };
+        if ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for gen2 reload + enqueue while drain_lock is held"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(held);
+
+    let err = drain_task
+        .await
+        .unwrap()
+        .expect_err("stale gen1 drainer waking after purge+reload must reject instead of stealing gen2 inbox");
+    assert!(
+        err.contains("stale session runtime"),
+        "unexpected error for stale gen1 drain_ready: {err}"
+    );
+    reload_task.await.unwrap().unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w", AgentStatus::Completed).await;
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_agent_dropped_after_cancel_keeps_fence_until_provisional_effect_finalizes() {
+    let cancel = CancellationToken::new();
+    let child_started = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![(
+            "default",
+            vec![vec![
+                completed_text_response("child-init"),
+                ScriptedResponse::Gated {
+                    started: Arc::clone(&child_started),
+                    release: Arc::clone(&child_release),
+                    events: vec![SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: protocol::ConversationResponse::assistant("late", Vec::new()),
+                    }],
+                },
+            ]],
+        )],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "w",
+            "init".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-i8",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w", AgentStatus::Completed).await;
+
+    h.begin_root_checkpoint(2);
+    h.manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/w",
+            AgentMessageMode::Queue,
+            "stay running".into(),
+            Some("u2"),
+            "c-send-i8",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    child_started.notified().await;
+
+    // Issue interrupt and drop its future once Cancel has been dispatched; PostCancelInterruptGuard::drop must track the fence.
+    let mgr = h.manager.clone();
+    let root_id = h.root_id.clone();
+    let intr_cancel = cancel.clone();
+    let intr_fut = mgr.interrupt_agent(&root_id, "/root/w", Some("u2"), "c-intr-i8", &intr_cancel);
+    tokio::pin!(intr_fut);
+    let _ = tokio::time::timeout(Duration::from_millis(5), &mut intr_fut).await;
+    drop(intr_fut);
+    child_release.notify_waiters();
+
+    h.manager.on_host_shutdown_flush().await.unwrap();
 }

@@ -228,10 +228,17 @@ fn render_tools_section(registered_tools: &BTreeSet<String>, can_background_bash
 
     match (has_write, has_replace) {
         (true, true) => {
-            bullets.push(
-                "- Create or overwrite with `write_file`. Edit with `search_replace`; never pass an empty `old_string`. `read_file` prefixes lines with `LINE_NUMBER|` — that prefix is not part of the file, so do not include it in `old_string`."
-                    .to_string(),
-            );
+            if has_read {
+                bullets.push(
+                    "- Create or overwrite with `write_file`. Edit with `search_replace`; never pass an empty `old_string`. `read_file` prefixes lines with `LINE_NUMBER|` — that prefix is not part of the file, so do not include it in `old_string`."
+                        .to_string(),
+                );
+            } else {
+                bullets.push(
+                    "- Create or overwrite with `write_file`. Edit with `search_replace`; never pass an empty `old_string`."
+                        .to_string(),
+                );
+            }
         }
         (true, false) => {
             bullets.push("- Create or overwrite with `write_file`.".to_string());

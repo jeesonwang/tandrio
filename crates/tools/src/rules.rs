@@ -401,14 +401,29 @@ impl PermissionPolicy {
     }
 
     pub fn evaluate_all(&self, accesses: &[ToolAccess], cwd: &Path) -> PolicyEvaluation {
+        let has_non_read = accesses
+            .iter()
+            .any(|access| !matches!(access, ToolAccess::Read(_)));
         combine_evaluations(accesses.iter().map(|access| match access {
             ToolAccess::Bash(command) => PolicyEvaluation {
                 verdict: self.evaluate_bash(command),
                 ask_matches: Vec::new(),
             },
             ToolAccess::Edit(path) => self.evaluate_path_inner(path, cwd, RuleTool::Edit),
-            ToolAccess::Read(Some(path)) => self.evaluate_path_inner(path, cwd, RuleTool::Read),
-            ToolAccess::Read(None) => self.evaluate_pathless(RuleTool::Read),
+            ToolAccess::Read(Some(path)) => {
+                let mut ev = self.evaluate_path_inner(path, cwd, RuleTool::Read);
+                if has_non_read && ev.verdict.is_none() {
+                    ev.verdict = Some(PolicyVerdict::Allow);
+                }
+                ev
+            }
+            ToolAccess::Read(None) => {
+                let mut ev = self.evaluate_pathless(RuleTool::Read);
+                if has_non_read && ev.verdict.is_none() {
+                    ev.verdict = Some(PolicyVerdict::Allow);
+                }
+                ev
+            }
             ToolAccess::Mcp { server, tool } => self.evaluate_mcp(server, tool),
         }))
     }
@@ -610,6 +625,9 @@ impl PermissionPolicy {
                 } else {
                     None
                 }
+            }
+            Some(segments) if segments.is_empty() => {
+                Self::evaluate_bash_segment_layer(rules, offset, "")
             }
             Some(segments) => combine_evaluations(segments.into_iter().map(|segment| PolicyEvaluation {
                 verdict: Self::evaluate_bash_segment_layer(rules, offset, &segment),
@@ -1577,5 +1595,107 @@ mod tests {
             None,
             "tighten_with of disjoint bash allow rules must not allow compound join"
         );
+    }
+
+    #[test]
+    fn search_replace_allow_edit_allows_while_read_deny_ask_and_read_only_allow_still_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let target = cwd.join("src/lib.rs");
+
+        let allow_edit = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Edit,
+            pattern: Some("src/**".into()),
+        }])
+        .unwrap();
+        assert_eq!(
+            allow_edit
+                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target.clone())], cwd)
+                .verdict,
+            Some(PolicyVerdict::Allow),
+            "Allow(Edit) must auto-allow search_replace when Read has no explicit rule"
+        );
+        assert_eq!(
+            allow_edit.evaluate(&ToolAccess::Read(Some(target.clone())), cwd),
+            None,
+            "pure Read without explicit rule must remain None"
+        );
+
+        let deny_read_allow_edit = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Deny,
+                tool: RuleTool::Read,
+                pattern: Some("src/**".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/**".into()),
+            },
+        ])
+        .unwrap();
+        assert!(matches!(
+            deny_read_allow_edit
+                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target.clone())], cwd)
+                .verdict,
+            Some(PolicyVerdict::Deny(_))
+        ));
+
+        let ask_read_allow_edit = PermissionPolicy::compile(&[
+            PermissionRule {
+                action: RuleAction::Ask,
+                tool: RuleTool::Read,
+                pattern: Some("src/**".into()),
+            },
+            PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/**".into()),
+            },
+        ])
+        .unwrap();
+        assert!(matches!(
+            ask_read_allow_edit
+                .evaluate_all(&[ToolAccess::Read(Some(target.clone())), ToolAccess::Edit(target)], cwd)
+                .verdict,
+            Some(PolicyVerdict::Ask(_))
+        ));
+    }
+
+    #[test]
+    fn empty_or_separator_only_bash_respects_patternless_deny_and_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let deny_bash = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Deny,
+            tool: RuleTool::Bash,
+            pattern: None,
+        }])
+        .unwrap();
+        let ask_any = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Any,
+            pattern: None,
+        }])
+        .unwrap();
+
+        for cmd in ["", "   ", ";", "&&", "\n"] {
+            assert!(
+                matches!(
+                    deny_bash.evaluate(&ToolAccess::Bash(cmd.into()), cwd),
+                    Some(PolicyVerdict::Deny(_))
+                ),
+                "empty/separator command {cmd:?} must be denied"
+            );
+            assert!(
+                matches!(
+                    ask_any.evaluate(&ToolAccess::Bash(cmd.into()), cwd),
+                    Some(PolicyVerdict::Ask(_))
+                ),
+                "empty/separator command {cmd:?} must ask"
+            );
+        }
     }
 }

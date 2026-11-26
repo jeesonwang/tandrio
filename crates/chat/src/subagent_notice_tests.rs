@@ -2293,3 +2293,122 @@ async fn repair_and_build_and_snapshot_for_compact_reject_poisoned_session_after
         .expect_err("committed rewrite that fails reopen must poison and fail snapshot_for_compact");
     assert!(matches!(compact_err, ChatError::PersistenceFailed(_)));
 }
+
+#[tokio::test]
+async fn poisoned_reopen_failure_preserves_meta_sidecar_and_returns_errors_across_all_writers() {
+    use crate::persist_fault::fail_reopen_after_rewrite_for;
+    use crate::usage::{meta_path_for, read_meta};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. push_items_batch: double reopen failure keeps disk items aligned, preserves session_path for future/delete, and returns Err.
+    let path_batch = dir.path().join("poison-batch.jsonl");
+    let chat_batch = ChatStateHandle::spawn(path_batch.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_batch.push_user_message("u1".into()).await.unwrap();
+    fail_reopen_after_rewrite_for(path_batch.clone());
+    fail_reopen_after_rewrite_for(path_batch.clone());
+    let err = chat_batch
+        .push_items_batch(vec![ConversationItem::interjection_user("steer")])
+        .await
+        .expect_err("double reopen failure in push_batch must return Err");
+    assert!(matches!(err, ChatError::PersistenceFailed(_)));
+    chat_batch
+        .delete()
+        .await
+        .expect("poisoned session must retain session_path so delete succeeds");
+
+    // 2. commit_sample: double reopen failure persists updated .meta.json usage & receipts AND returns Err.
+    let path_sample = dir.path().join("poison-sample.jsonl");
+    let chat_sample = ChatStateHandle::spawn(path_sample.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_sample.push_user_message("ask".into()).await.unwrap();
+    let built = chat_sample.build_request(Vec::new(), scope()).await.unwrap();
+    fail_reopen_after_rewrite_for(path_sample.clone());
+    fail_reopen_after_rewrite_for(path_sample.clone());
+    let sample_err = chat_sample
+        .commit_sample(
+            built.anchor,
+            vec![ConversationItem::assistant("reply", Vec::new())],
+            TokenUsage {
+                total_tokens: Some(420),
+                completeness: UsageCompleteness::Complete,
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .expect_err("double reopen failure in commit_sample must return Err");
+    assert!(matches!(sample_err, ChatError::PersistenceFailed(_)));
+    let meta_sample = read_meta(&meta_path_for(&path_sample))
+        .expect("meta read")
+        .expect("poisoned commit_sample must still write .meta.json");
+    assert_eq!(meta_sample.usage.authoritative_total, Some(420));
+
+    // 3. replace_items: double reopen failure persists updated .meta.json (incremented history_epoch) AND returns Err.
+    let path_replace = dir.path().join("poison-replace.jsonl");
+    let chat_replace = ChatStateHandle::spawn(path_replace.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_replace.push_user_message("old".into()).await.unwrap();
+    fail_reopen_after_rewrite_for(path_replace.clone());
+    fail_reopen_after_rewrite_for(path_replace.clone());
+    let replace_err = chat_replace
+        .replace_items(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("replaced"),
+        ])
+        .await
+        .expect_err("double reopen failure in replace must return Err");
+    assert!(matches!(replace_err, ChatError::PersistenceFailed(_)));
+    let meta_replace = read_meta(&meta_path_for(&path_replace))
+        .expect("meta read")
+        .expect("poisoned replace must still write .meta.json");
+    assert!(meta_replace.history_epoch >= 1);
+
+    // 4. commit_compact: double reopen failure persists .meta.json AND returns Err.
+    let path_compact = dir.path().join("poison-compact.jsonl");
+    let chat_compact = ChatStateHandle::spawn(path_compact.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_compact.push_user_message("long".into()).await.unwrap();
+    let snap = chat_compact.snapshot_for_compact().await.unwrap();
+    fail_reopen_after_rewrite_for(path_compact.clone());
+    fail_reopen_after_rewrite_for(path_compact.clone());
+    let compact_err = chat_compact
+        .commit_compact(
+            snap,
+            vec![ConversationItem::system("sys"), ConversationItem::user("summary")],
+            CompactCommitBudget {
+                context_window: 10_000,
+                estimate: Arc::new(|_| 10),
+            },
+        )
+        .await
+        .expect_err("double reopen failure in commit_compact must return Err");
+    assert!(matches!(compact_err, ChatError::PersistenceFailed(_)));
+    assert!(read_meta(&meta_path_for(&path_compact)).unwrap().is_some());
+
+    // 5. append_agent_message v4 upgrade on v3 JSONL: double reopen failure returns Err.
+    let path_v3 = dir.path().join("poison-v3-upgrade.jsonl");
+    std::fs::write(
+        &path_v3,
+        concat!(
+            "{\"tandrio_chat_schema\":3}\n",
+            "{\"type\":\"system\",\"content\":\"sys\"}\n"
+        ),
+    )
+    .unwrap();
+    let chat_v3 = ChatStateHandle::spawn(path_v3.clone(), "sys".into())
+        .await
+        .unwrap();
+    fail_reopen_after_rewrite_for(path_v3.clone());
+    fail_reopen_after_rewrite_for(path_v3);
+    let upgrade_err = chat_v3
+        .append_agent_message(draft("child", "t1", "done"))
+        .await
+        .expect_err("double reopen failure in v4 upgrade push must return Err");
+    assert!(matches!(upgrade_err, ChatError::PersistenceFailed(_)));
+}

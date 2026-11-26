@@ -5003,4 +5003,102 @@ async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_poin
         "BackgroundWake without subagent calls must not append extra RewindPoint: {clean_points:?}"
     );
     f_clean.root_handle.shutdown().await.unwrap();
+
+    // 3. [I-3] Non-contiguous prompt_index [1, 3] rewound at 3: BackgroundWake must anchor at 1 (not phantom 2),
+    //    and [I-5] Shutdown during active BackgroundWake after accepted spawn must persist Subagent taint on prompt 1.
+    let hold_wake_started = Arc::new(Notify::new());
+    let hold_wake_release = Arc::new(Notify::new());
+    let f_rew = HostFixture::new(
+        vec![
+            // p1: background task stays running while p2 and p3 finish.
+            calls_response(vec![tool_call(
+                "c-bg-slow",
+                "bash",
+                json!({"command": "sleep 1.2", "block_until_ms": 0}),
+            )]),
+            completed("p1-done"),
+            // p2 (will be rewound)
+            completed("p2-done"),
+            // p3 (gets prompt_index = 3; will also be rewound before slow task exits)
+            completed("p3-done"),
+            // BackgroundWake after /rewind 3: spawns child, then pauses until test shuts down host.
+            calls_response(vec![tool_call(
+                "c-wake-spawn-shut",
+                "spawn_agent",
+                json!({"task_name": "shut_worker", "message": "do work", "agent_type": "worker", "fork_turns": "none"}),
+            )]),
+            gated_text(
+                Arc::clone(&hold_wake_started),
+                Arc::clone(&hold_wake_release),
+                "wake-after-shut",
+            ),
+        ],
+        vec![("worker", vec![vec![completed("child-shut-done")]])],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let mut ev_rew = f_rew.root_handle.subscribe().unwrap();
+    assert!(matches!(
+        prompt_outcome(&f_rew.root_handle, "p1", "start bg").await,
+        TurnOutcome::Completed { .. }
+    ));
+    assert!(matches!(
+        prompt_outcome(&f_rew.root_handle, "p2", "turn two").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let (rw2_tx, rw2_rx) = oneshot::channel();
+    f_rew.root_handle.send(SessionCommand::Rewind {
+        target: Some(2),
+        respond_to: rw2_tx,
+    });
+    assert_eq!(rw2_rx.await.unwrap().message, "rewound");
+
+    assert!(matches!(
+        prompt_outcome(&f_rew.root_handle, "p3", "turn three").await,
+        TurnOutcome::Completed { .. }
+    ));
+    let (rw3_tx, rw3_rx) = oneshot::channel();
+    f_rew.root_handle.send(SessionCommand::Rewind {
+        target: Some(3),
+        respond_to: rw3_tx,
+    });
+    assert_eq!(rw3_rx.await.unwrap().message, "rewound");
+
+    // Wait for slow bg task to complete and trigger BackgroundWake -> spawn_agent -> hold before wake finishes.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match ev_rew.recv().await.expect("event channel") {
+                SessionEvent::SubagentUpdated { snapshot }
+                    if snapshot.canonical_path == "/root/shut_worker" =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for BackgroundWake spawn during rewound session");
+    timeout(Duration::from_secs(5), hold_wake_started.notified())
+        .await
+        .expect("timed out waiting for paused wake follow-up sample");
+
+    // Shut down while BackgroundWake is still open. Prompt 1 (NOT phantom 2) must carry Subagent taint on disk.
+    f_rew.root_handle.shutdown().await.unwrap();
+    let final_points = load_points(&rewind_points_path(&f_rew.root_path))
+        .await
+        .unwrap();
+    assert_eq!(
+        final_points.iter().map(|p| p.prompt_index).collect::<Vec<_>>(),
+        vec![1],
+        "rewound non-contiguous history must anchor BackgroundWake at prompt 1 without phantom point 2: {final_points:?}"
+    );
+    assert!(
+        final_points[0]
+            .taints
+            .iter()
+            .any(|t| matches!(t, CheckpointTaint::Subagent { .. })),
+        "Shutdown during active BackgroundWake must persist Subagent taint on prompt 1: {final_points:?}"
+    );
 }

@@ -316,6 +316,14 @@ pub trait ChildConfigResolver: Send + Sync {
 
     /// Synchronize updated catalog routes after runtime reloads such as `/model`.
     fn sync_catalog_routes(&self, _routes: &[crate::session::RouteSnapshot]) {}
+
+    /// Synchronize updated catalog provider origins after runtime catalog refreshes.
+    fn sync_catalog_provider_origins(&self, _providers: &BTreeMap<String, ProviderOrigin>) {}
+
+    /// Read the current live catalog provider origins if available.
+    fn live_catalog_provider_origins(&self) -> Option<BTreeMap<String, ProviderOrigin>> {
+        None
+    }
 }
 
 pub(crate) fn sanitize_base_url(url: &str) -> String {

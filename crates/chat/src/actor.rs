@@ -24,6 +24,9 @@ pub(crate) enum ChatPersistence {
         writer: tokio::fs::File,
         format: persist::PersistenceFormat,
     },
+    Poisoned {
+        path: PathBuf,
+    },
     Injected(Box<dyn AsyncWrite + Unpin + Send>),
 }
 
@@ -45,7 +48,7 @@ impl ChatPersistence {
                 writer.sync_data().await?;
                 Ok(())
             }
-            Self::Injected(_) => Ok(()),
+            Self::Poisoned { .. } | Self::Injected(_) => Ok(()),
         }
     }
 
@@ -57,6 +60,9 @@ impl ChatPersistence {
                 }
                 persist::write_item(writer, item).await
             }
+            Self::Poisoned { .. } => Err(ChatError::PersistenceFailed(
+                "session persistence writer is closed".into(),
+            )),
             Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
         }
     }
@@ -87,6 +93,9 @@ impl ChatPersistence {
                     Err(err) => Err(BatchRewriteError::Committed(err.into())),
                 }
             }
+            Self::Poisoned { .. } => Err(BatchRewriteError::Uncommitted(
+                ChatError::PersistenceFailed("session persistence writer is closed".into()),
+            )),
             Self::Injected(_) => Err(BatchRewriteError::Uncommitted(
                 ChatError::AtomicBatchUnsupported,
             )),
@@ -104,6 +113,9 @@ impl ChatPersistence {
                 *writer = persist::open_private_append(path).await?;
                 Ok(())
             }
+            Self::Poisoned { .. } => Err(ChatError::PersistenceFailed(
+                "session persistence writer is closed".into(),
+            )),
             Self::Injected(_) => Err(ChatError::PersistenceFailed(
                 "cannot reopen an injected append-only writer".into(),
             )),
@@ -112,7 +124,7 @@ impl ChatPersistence {
 
     fn session_path(&self) -> Option<&std::path::Path> {
         match self {
-            Self::File { path, .. } => Some(path),
+            Self::File { path, .. } | Self::Poisoned { path } => Some(path),
             Self::Injected(_) => None,
         }
     }
@@ -585,7 +597,11 @@ async fn recover_committed_rewrite(
         Err(BatchRewriteError::Committed(err)) => {
             if persistence.reopen_file_writer().await.is_err() {
                 *failed = Some(err.to_string());
-                *persistence = ChatPersistence::Injected(Box::new(tokio::io::sink()));
+                if let Some(path) = persistence.session_path().map(PathBuf::from) {
+                    *persistence = ChatPersistence::Poisoned { path };
+                } else {
+                    *persistence = ChatPersistence::Injected(Box::new(tokio::io::sink()));
+                }
             }
             Ok(true)
         }
@@ -617,7 +633,10 @@ async fn push_batch(
     if batch.is_empty() {
         return Ok(());
     }
-    if matches!(persistence, ChatPersistence::Injected(_)) {
+    if matches!(
+        persistence,
+        ChatPersistence::Injected(_) | ChatPersistence::Poisoned { .. }
+    ) {
         return Err(ChatError::AtomicBatchUnsupported);
     }
     for item in &mut batch {
@@ -637,6 +656,9 @@ async fn push_batch(
         }
         *items = next;
     }
+    if let Some(message) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(message.clone()));
+    }
     Ok(())
 }
 
@@ -650,7 +672,7 @@ fn route_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
             format,
             persist::PersistenceFormat::LegacyV1 | persist::PersistenceFormat::SchemaV2
         ),
-        ChatPersistence::Injected(_) => false,
+        ChatPersistence::Poisoned { .. } | ChatPersistence::Injected(_) => false,
     }
 }
 
@@ -662,7 +684,7 @@ fn v4_file_needs_upgrade(persistence: &ChatPersistence) -> bool {
                 | persist::PersistenceFormat::SchemaV2
                 | persist::PersistenceFormat::SchemaV3
         ),
-        ChatPersistence::Injected(_) => false,
+        ChatPersistence::Poisoned { .. } | ChatPersistence::Injected(_) => false,
     }
 }
 
@@ -690,6 +712,9 @@ async fn append_route(
         let rewrite = persistence.rewrite(&next).await;
         if recover_committed_rewrite(persistence, rewrite, failed).await? {
             *items = next;
+        }
+        if let Some(message) = failed.as_ref() {
+            return Err(ChatError::PersistenceFailed(message.clone()));
         }
         return Ok(());
     }
@@ -786,6 +811,9 @@ async fn push(
             }
             *items = next;
         }
+        if let Some(message) = failed.as_ref() {
+            return Err(ChatError::PersistenceFailed(message.clone()));
+        }
         return Ok(());
     }
     match persistence.append(&item).await {
@@ -835,6 +863,9 @@ async fn replace(
                 *history_epoch,
                 notices,
             );
+            if let Some(message) = failed.as_ref() {
+                return Err(ChatError::PersistenceFailed(message.clone()));
+            }
             Ok(())
         }
         Ok(false) => Ok(()),
@@ -1711,6 +1742,9 @@ async fn commit_sample(
             return Err(ChatError::PersistenceFailed(error.to_string()));
         }
     }
+    if let Some(message) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(message.clone()));
+    }
     Ok(())
 }
 
@@ -1760,6 +1794,9 @@ async fn commit_compact(
                 *history_epoch,
                 notices,
             );
+            if let Some(message) = failed.as_ref() {
+                return Err(ChatError::PersistenceFailed(message.clone()));
+            }
             Ok(merged)
         }
         Ok(false) => Ok(items.clone()),

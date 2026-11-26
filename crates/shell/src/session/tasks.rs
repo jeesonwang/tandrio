@@ -610,7 +610,8 @@ impl SessionTaskCoordinator {
             }
         }
 
-        self.last_committed_prompt_index = Some(target_prompt_index.saturating_sub(1));
+        self.last_committed_prompt_index =
+            chat::rewind::indexed_prompt_indices(surviving_items).last().copied();
     }
 }
 

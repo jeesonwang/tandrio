@@ -157,7 +157,11 @@ fn is_group_start_prefix(item: &ConversationItem) -> bool {
 }
 
 fn is_prefix_token(item: &ConversationItem) -> bool {
-    is_group_start_prefix(item) || matches!(item, ConversationItem::BackgroundTaskNotice(_))
+    is_group_start_prefix(item)
+        || matches!(
+            item,
+            ConversationItem::BackgroundTaskNotice(_) | ConversationItem::AgentMessage(_)
+        )
 }
 
 fn is_tool_assistant(item: &ConversationItem) -> bool {

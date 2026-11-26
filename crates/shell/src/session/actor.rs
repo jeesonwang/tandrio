@@ -1107,13 +1107,13 @@ impl SessionActor {
             Ok(receipt) => {
                 let mut anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
                 if anchor.is_none() {
-                    anchor = self
-                        .turn_ctx
-                        .chat
-                        .items()
-                        .await
-                        .ok()
-                        .and_then(|items| chat::rewind::indexed_prompt_indices(&items).last().copied());
+                    anchor = match self.turn_ctx.chat.items().await {
+                        Ok(items) => chat::rewind::indexed_prompt_indices(&items).last().copied(),
+                        Err(_) => chat::rewind::load_points(&self.turn_ctx.rewind.points_path())
+                            .await
+                            .ok()
+                            .and_then(|pts| pts.last().map(|point| point.prompt_index)),
+                    };
                     if let Some(idx) = anchor {
                         self.coordinator
                             .lock()
@@ -1725,6 +1725,7 @@ impl SessionActor {
             run.supervisor_join.abort();
         }
         let _ = run.supervisor_join.await;
+        let _ = self.turn_ctx.rewind.finalize().await;
         let outcome = TurnOutcome::Error {
             message: super::SHUTDOWN_TURN_ERROR.into(),
         };
@@ -2359,6 +2360,9 @@ impl SessionActor {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::MarkSubagentTaint { respond_to, .. } => {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
+            SessionCommand::PersistAcceptedBackgroundWakeTaint { respond_to, .. } => {
                 let _ = respond_to.send(Err("session shut down".into()));
             }
             SessionCommand::ConfirmShutdown { respond_to } => {
@@ -3314,6 +3318,18 @@ impl SessionActor {
                         )
                         .await;
                     }
+                    Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                        checkpoint_id,
+                        respond_to,
+                    }) => {
+                        let res = self
+                            .turn_ctx
+                            .rewind
+                            .persist_accepted_background_wake_taint(checkpoint_id)
+                            .await
+                            .map_err(|err| err.to_string());
+                        let _ = respond_to.send(res);
+                    }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
                         text,
@@ -3660,6 +3676,18 @@ impl SessionActor {
                             respond_to,
                         )
                         .await;
+                    }
+                    Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                        checkpoint_id,
+                        respond_to,
+                    }) => {
+                        let res = self
+                            .turn_ctx
+                            .rewind
+                            .persist_accepted_background_wake_taint(checkpoint_id)
+                            .await
+                            .map_err(|err| err.to_string());
+                        let _ = respond_to.send(res);
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -4300,6 +4328,18 @@ impl SessionActor {
                         respond_to,
                     )
                     .await;
+                }
+                Some(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                    checkpoint_id,
+                    respond_to,
+                }) => {
+                    let res = self
+                        .turn_ctx
+                        .rewind
+                        .persist_accepted_background_wake_taint(checkpoint_id)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = respond_to.send(res);
                 }
                 Some(SessionCommand::SubmitSubagentPrompt {
                     prompt_id,

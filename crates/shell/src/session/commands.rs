@@ -355,6 +355,10 @@ pub enum SessionCommand {
         epoch_out: Option<Arc<std::sync::atomic::AtomicU64>>,
         respond_to: oneshot::Sender<Result<u64, String>>,
     },
+    PersistAcceptedBackgroundWakeTaint {
+        checkpoint_id: u64,
+        respond_to: oneshot::Sender<Result<(), String>>,
+    },
     SubmitSubagentPrompt {
         prompt_id: String,
         text: String,

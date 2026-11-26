@@ -131,6 +131,8 @@ pub trait UserCheckpointTaint: Send + Sync {
         preserve: Option<u64>,
         max_epoch: Option<u64>,
     ) -> Result<(), String>;
+
+    async fn on_accepted(&self, _checkpoint_id: u64) {}
 }
 
 /// Routes user-turn checkpoint taints through the session actor's `MarkSubagentTaint` command.
@@ -184,6 +186,20 @@ impl UserCheckpointTaint for SessionCheckpointTaint {
             .map_err(|_| "session actor closed".to_string())?;
         let _ = rx.await.map_err(|_| "session actor closed".to_string())??;
         Ok(())
+    }
+
+    async fn on_accepted(&self, checkpoint_id: u64) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(SessionCommand::PersistAcceptedBackgroundWakeTaint {
+                checkpoint_id,
+                respond_to: tx,
+            })
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
     }
 }
 
@@ -328,7 +344,7 @@ impl UserCheckpointLedger {
         self.inflight_unassigned += 1;
     }
 
-    fn bind_pending(&mut self, id: u64, epoch: u64) {
+    fn bind_pending(&mut self, id: u64, epoch: u64) -> CheckpointRollback {
         self.inflight_unassigned = self.inflight_unassigned.saturating_sub(1);
         let deferred_max = self
             .deferred_clears
@@ -341,6 +357,23 @@ impl UserCheckpointLedger {
         let entry = self.checkpoints.entry(id).or_default();
         entry.pending += 1;
         entry.max_epoch = entry.max_epoch.max(epoch).max(deferred_max);
+        if self.inflight_unassigned > 0 || self.deferred_clears.is_empty() {
+            return CheckpointRollback::No;
+        }
+        let pending_clears: Vec<(u64, u64)> = self.deferred_clears.drain(..).collect();
+        let target_clear = pending_clears
+            .iter()
+            .filter(|(c, _)| !self.checkpoints.contains_key(c))
+            .copied()
+            .max_by_key(|&(c, e)| (c, e));
+        if let Some((target_id, max_epoch)) = target_clear {
+            return CheckpointRollback::Clear {
+                target: Some(target_id),
+                preserve: self.checkpoints.keys().next_back().copied(),
+                max_epoch: Some(max_epoch),
+            };
+        }
+        CheckpointRollback::No
     }
 
     fn discard_unassigned(&mut self) -> CheckpointRollback {
@@ -424,6 +457,7 @@ impl ProvisionalTaintGuard {
         match target {
             GuardTarget::UserCheckpoint {
                 checkpoint_id,
+                checkpoint,
                 ledger,
                 ..
             } => {
@@ -431,6 +465,7 @@ impl ProvisionalTaintGuard {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .keep(checkpoint_id);
+                checkpoint.on_accepted(checkpoint_id).await;
                 Ok(())
             }
             GuardTarget::AgentEffect {
@@ -513,20 +548,28 @@ impl UnassignedPreGuard {
         }
     }
 
-    fn into_provisional_guard(mut self, checkpoint_id: u64, epoch: u64) -> ProvisionalTaintGuard {
-        self.ledger
+    fn into_provisional_guard(
+        mut self,
+        checkpoint_id: u64,
+        epoch: u64,
+    ) -> (ProvisionalTaintGuard, CheckpointRollback) {
+        let rollback = self
+            .ledger
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .bind_pending(checkpoint_id, epoch);
         self.active = false;
-        ProvisionalTaintGuard {
-            target: Some(GuardTarget::UserCheckpoint {
-                checkpoint_id,
-                epoch,
-                checkpoint: Arc::clone(&self.checkpoint),
-                ledger: Arc::clone(&self.ledger),
-            }),
-        }
+        (
+            ProvisionalTaintGuard {
+                target: Some(GuardTarget::UserCheckpoint {
+                    checkpoint_id,
+                    epoch,
+                    checkpoint: Arc::clone(&self.checkpoint),
+                    ledger: Arc::clone(&self.ledger),
+                }),
+            },
+            rollback,
+        )
     }
 
     fn release_unassigned(mut self) -> CheckpointRollback {
@@ -605,7 +648,17 @@ impl CallerTaintCoordinator {
                 );
                 match checkpoint.mark_provisional(SUBAGENT_TAINT_REASON).await {
                     Ok((checkpoint_id, epoch)) => {
-                        Ok(pre_guard.into_provisional_guard(checkpoint_id, epoch))
+                        let (guard, rollback) =
+                            pre_guard.into_provisional_guard(checkpoint_id, epoch);
+                        if let CheckpointRollback::Clear {
+                            target,
+                            preserve,
+                            max_epoch,
+                        } = rollback
+                        {
+                            let _ = checkpoint.clear_unless(target, preserve, max_epoch).await;
+                        }
+                        Ok(guard)
                     }
                     Err(err) => {
                         let rollback = pre_guard.release_unassigned();
@@ -1379,6 +1432,26 @@ mod tests {
                 ..
             } => assert_eq!(max_e, 2),
             _ => panic!("expected Clear for checkpoint 10 with folded max_epoch=2"),
+        }
+    }
+
+    #[test]
+    fn bind_pending_flushes_cross_prompt_deferred_clears_when_inflight_reaches_zero() {
+        let mut ledger = UserCheckpointLedger::default();
+        ledger.begin_unassigned();
+        ledger.begin_unassigned();
+        // Prompt 11 binds first and rolls back while prompt 10's unassigned call is still in-flight.
+        assert!(matches!(ledger.bind_pending(11, 2), CheckpointRollback::No));
+        assert!(matches!(ledger.discard_pending(11, 2), CheckpointRollback::No));
+
+        // When prompt 10 finally binds, inflight_unassigned reaches 0 and must flush checkpoint 11 clear.
+        match ledger.bind_pending(10, 1) {
+            CheckpointRollback::Clear {
+                target: Some(11),
+                preserve: Some(10),
+                max_epoch: Some(2),
+            } => {}
+            _ => panic!("expected Clear for deferred checkpoint 11 when inflight_unassigned hits 0"),
         }
     }
 

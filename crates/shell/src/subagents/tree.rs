@@ -1180,6 +1180,7 @@ impl TreeState {
             return Err(SubagentError::ShuttingDown);
         }
         if parent_node.status == AgentStatus::PendingInit
+            || parent_node.uninitialized_tombstone
             || (!parent_node.is_root()
                 && !matches!(
                     state.path_to_session.get(&parent_node.canonical_path),
@@ -1297,6 +1298,7 @@ impl TreeState {
             return Err(SubagentError::ShuttingDown);
         }
         if caller_node.status == AgentStatus::PendingInit
+            || caller_node.uninitialized_tombstone
             || (!caller_node.is_root()
                 && !matches!(
                     self.path_to_session.get(&caller_node.canonical_path),
