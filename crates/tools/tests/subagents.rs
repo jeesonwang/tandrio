@@ -469,7 +469,26 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
     assert!(!no_call_id.ok);
     assert_eq!(fake.calls().len(), before);
 
-    // spawn_agent trims agent_type & fork_turns; whitespace-only normalizes to None / All.
+    // Explicit blank fork_turns is rejected with invalid_arguments, while omitted defaults to All.
+    for bad in ["", " \t "] {
+        let blank_fork = bridge
+            .call(
+                ctx().with_turn_id(Some("turn-7".into())),
+                "spawn_agent",
+                json!({
+                    "task_name": "build",
+                    "message": "run tests",
+                    "fork_turns": bad,
+                }),
+                "c-spawn-blank-fork",
+            )
+            .await;
+        assert!(!blank_fork.ok, "blank fork_turns {bad:?} must fail");
+        assert_eq!(blank_fork.summary, "invalid_arguments", "{bad:?}");
+    }
+    assert_eq!(fake.calls().len(), before);
+
+    // spawn_agent trims optional string fields and defaults omitted fork_turns to All.
     let spawn_res = parse_success(
         &bridge
             .call(
@@ -479,7 +498,6 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
                     "task_name": "build",
                     "message": "run tests",
                     "agent_type": "   ",
-                    "fork_turns": " \t ",
                     "model": "  ",
                     "reasoning_effort": " "
                 }),
@@ -558,7 +576,7 @@ async fn coordination_tools_validate_args_and_wait_bounds() {
         json!({"agents": [{"agent_name": "/root/build", "agent_status": "completed"}]})
     );
 
-    // list_agents with non-path V1 IDs (UUID or agent-123) returns not_found, while malformed paths return invalid_arguments.
+    // list_agents with non-path IDs (UUID or agent-123) returns not_found, while malformed paths return invalid_arguments.
     let list_calls_before = fake.calls().len();
     for non_path_prefix in ["550e8400-e29b-41d4-a716-446655440000", "agent-123"] {
         let non_path_list = bridge

@@ -632,7 +632,7 @@ impl Tool for SpawnAgentTool {
             return invalid_arguments(rejected);
         }
         let agent_type = normalize_optional_trimmed(args.agent_type);
-        let fork_turns = match normalize_optional_trimmed(args.fork_turns).as_deref() {
+        let fork_turns = match args.fork_turns.as_deref().map(str::trim) {
             None | Some("all") => ForkTurns::All,
             Some("none") => ForkTurns::None,
             Some(other) => {

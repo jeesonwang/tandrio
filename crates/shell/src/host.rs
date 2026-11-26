@@ -621,10 +621,9 @@ pub(crate) fn finish_child_session(
     provider_scope: ProviderScope,
     child_wiring: ChildSessionWiring,
 ) -> SessionHandle {
-    let subagents_enabled = config.reload_spec.can_delegate
-        && AGENT_COORDINATION_TOOLS
-            .iter()
-            .any(|name| config.effective_tool_scope.allows(name));
+    let subagents_enabled = AGENT_COORDINATION_TOOLS
+        .iter()
+        .any(|name| config.effective_tool_scope.allows(name));
     finish_child_session_inner(
         config,
         loaded,

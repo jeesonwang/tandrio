@@ -423,7 +423,11 @@ fn walk_rel_from_fd(
                     Err(err)
                         if err.kind() == io::ErrorKind::NotFound && matches!(mkdir, Mkdir::Yes) =>
                     {
-                        mkdirat(current.as_raw_fd_unix(), &cname)?;
+                        match mkdirat(current.as_raw_fd_unix(), &cname) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(e),
+                        }
                         openat_dir(current.as_raw_fd_unix(), &cname)?
                     }
                     Err(err) => return Err(err),

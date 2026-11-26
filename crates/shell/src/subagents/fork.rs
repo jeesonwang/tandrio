@@ -323,10 +323,7 @@ pub(crate) fn build_child_config_for_spawn(
         tighten_scope_for_background_bash(base_scope, can_background_bash),
         parent_config.reload_spec.max_resident_subagents,
     );
-    let coord_allowed = tools::AGENT_COORDINATION_TOOLS
-        .iter()
-        .any(|name| effective_tool_scope.allows(name));
-    let can_delegate = role.can_delegate && coord_allowed;
+    let can_delegate = role.can_delegate && effective_tool_scope.allows("spawn_agent");
 
     let policy = match live_root_policy {
         Some(live) => tighten_session_policy(
@@ -405,7 +402,7 @@ pub(crate) fn build_child_tool_bridge_and_agent(
     let coord_allowed = tools::AGENT_COORDINATION_TOOLS
         .iter()
         .any(|name| effective_scope.allows(name));
-    if config.reload_spec.can_delegate && coord_allowed {
+    if coord_allowed {
         if let Some(slot) = child_control_slot {
             bridge.register_agents(slot, config.reload_spec.wait_bounds);
         }
@@ -1676,7 +1673,7 @@ mod tests {
         assert!(!exp_sys.contains("- Available models:"), "{exp_sys}");
         assert!(!exp_sys.contains("# Multi-Agent Coordination"), "{exp_sys}");
 
-        // 4. worker with can_delegate = false also omits role/model catalogs and coordination section.
+        // 4. worker with can_delegate = false omits spawn_agent and role/model catalogs.
         let mut non_delegating_worker = catalog.get("worker").unwrap().clone();
         non_delegating_worker.can_delegate = false;
         let nd_worker_cfg = build_child_config_for_spawn(
@@ -1749,7 +1746,7 @@ mod tests {
             &SubagentOrigins::default(),
             default_role,
             ForkTurns::None,
-            route,
+            route.clone(),
             None,
             None,
         );
@@ -1760,7 +1757,7 @@ mod tests {
             FileOpLock::new(),
             "/root/zero_child",
             &catalog,
-            Some(slot),
+            Some(Arc::clone(&slot)),
         );
         let zero_names: BTreeSet<String> = zero_bridge
             .tool_definitions()
@@ -1787,6 +1784,76 @@ mod tests {
         assert!(zero_agent
             .system_prompt
             .contains("# Multi-Agent Coordination"));
+
+        // 7. Custom role with can_delegate = false and explicit non-spawn coordination tools
+        //    registers those tools via effective_tool_scope while excluding spawn_agent and catalogs.
+        let non_delegating_coord_role = agent::AgentRole {
+            name: "coordinator_only".to_string(),
+            description: "Coordinates without spawning".to_string(),
+            instructions: String::new(),
+            allowed_tools: Some(vec![
+                "read_file".to_string(),
+                "send_agent_message".to_string(),
+                "wait_agent".to_string(),
+                "list_agents".to_string(),
+            ]),
+            default_model: None,
+            default_reasoning_effort: None,
+            can_delegate: false,
+            can_background_bash: false,
+        };
+        let non_delegating_coord_cfg = build_child_config_for_spawn(
+            &parent_cfg,
+            &SubagentOrigins::default(),
+            non_delegating_coord_role,
+            ForkTurns::None,
+            route,
+            None,
+            None,
+        );
+        assert!(!non_delegating_coord_cfg.reload_spec.can_delegate);
+        assert!(!non_delegating_coord_cfg
+            .effective_tool_scope
+            .allows("spawn_agent"));
+        for kept in ["send_agent_message", "wait_agent", "list_agents"] {
+            assert!(
+                non_delegating_coord_cfg.effective_tool_scope.allows(kept),
+                "effective_tool_scope should allow {kept}"
+            );
+        }
+        let (nd_coord_agent, nd_coord_bridge) = build_child_tool_bridge_and_agent(
+            &non_delegating_coord_cfg,
+            FileOpLock::new(),
+            "/root/coord_only",
+            &catalog,
+            Some(slot),
+        );
+        let nd_coord_names: BTreeSet<String> = nd_coord_bridge
+            .tool_definitions()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!nd_coord_names.contains("spawn_agent"), "{nd_coord_names:?}");
+        for kept in ["send_agent_message", "wait_agent", "list_agents"] {
+            assert!(
+                nd_coord_names.contains(kept),
+                "bridge should register {kept}: {nd_coord_names:?}"
+            );
+        }
+        let nd_coord_caps = build_child_capabilities(
+            &non_delegating_coord_cfg,
+            "/root/coord_only",
+            &nd_coord_bridge,
+            &catalog,
+        );
+        assert!(nd_coord_caps.available_roles.is_empty());
+        assert!(nd_coord_caps.available_models.is_empty());
+        assert!(nd_coord_agent
+            .system_prompt
+            .contains("# Multi-Agent Coordination"));
+        assert!(!nd_coord_agent.system_prompt.contains("spawn_agent"));
+        assert!(!nd_coord_agent.system_prompt.contains("- Available roles:"));
+        assert!(!nd_coord_agent.system_prompt.contains("- Available models:"));
     }
 
     #[cfg(unix)]

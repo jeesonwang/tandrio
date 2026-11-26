@@ -1419,7 +1419,7 @@ fn fork_all_turn_anchor_ignores_inherited_user_and_parent_followup_in_real_fork_
 }
 
 #[test]
-fn multi_compaction_v2_child_merge_rewind_history_preserves_all_turns_without_continuation_leak() {
+fn multi_compaction_child_merge_rewind_history_preserves_all_turns_without_continuation_leak() {
     let sys = ConversationItem::system("child sys");
     let env = ConversationItem::user(format!(
         "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
@@ -1898,4 +1898,216 @@ async fn forked_aborted_unpaired_tool_call_compacts_without_concurrent_mutation(
     chat.commit_compact(snapshot, assembled, budget(10_000, 10))
         .await
         .expect("build_request between snapshot_for_compact and commit_compact must not fail with ConcurrentMutation");
+}
+
+#[tokio::test]
+async fn repair_failure_does_not_mutate_in_memory_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path_compact = dir.path().join("repair-compact-atomic.jsonl");
+    let chat_compact = ChatStateHandle::spawn(path_compact.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_compact.push_user_message("ask".into()).await.unwrap();
+    chat_compact
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-mid-call")],
+        ))
+        .await
+        .unwrap();
+    chat_compact
+        .push_item(ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        }))
+        .await
+        .unwrap();
+    let before_compact = chat_compact.items().await.unwrap();
+
+    fail_atomic_replace_for(path_compact);
+    assert!(
+        chat_compact.snapshot_for_compact().await.is_err(),
+        "snapshot_for_compact should fail when repair rewrite fails"
+    );
+    assert_eq!(
+        chat_compact.items().await.unwrap(),
+        before_compact,
+        "failed repair in snapshot_for_compact must not mutate in-memory items"
+    );
+
+    let path_req = dir.path().join("repair-request-atomic.jsonl");
+    let chat_req = ChatStateHandle::spawn(path_req.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_req.push_user_message("ask".into()).await.unwrap();
+    chat_req
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-trailing-call")],
+        ))
+        .await
+        .unwrap();
+    let before_req = chat_req.items().await.unwrap();
+
+    fail_atomic_replace_for(path_req);
+    assert!(
+        chat_req.build_request(Vec::new(), scope()).await.is_err(),
+        "build_request should fail when repair rewrite fails"
+    );
+    assert_eq!(
+        chat_req.items().await.unwrap(),
+        before_req,
+        "failed repair in repair_and_build must not mutate in-memory items"
+    );
+}
+
+#[test]
+fn background_task_notice_truncation_caps_oversized_entries_and_zero_tail_budget_drops_keepables() {
+    let huge = "x".repeat(2_000);
+    let item = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+        notice_seq: 1,
+        delivery_id: "d-1".into(),
+        entries: vec![
+            BackgroundTaskNoticeEntry {
+                task_id: "t-1".into(),
+                status: BackgroundTaskNoticeStatus::Completed,
+                exit_code: Some(0),
+                signal: None,
+                duration_ms: Some(10),
+                label: huge.clone(),
+                output_note: Some(huge.clone()),
+                cleanup_unconfirmed: false,
+            },
+            BackgroundTaskNoticeEntry {
+                task_id: "t-2".into(),
+                status: BackgroundTaskNoticeStatus::Failed,
+                exit_code: Some(1),
+                signal: None,
+                duration_ms: Some(20),
+                label: huge.clone(),
+                output_note: Some(huge),
+                cleanup_unconfirmed: false,
+            },
+        ],
+        remaining_pending: 0,
+        summary: "two tasks completed".into(),
+    });
+    let fitted = crate::fit_conversation_to_budget(vec![item], 80);
+    assert_eq!(fitted.len(), 1);
+    let ConversationItem::BackgroundTaskNotice(notice) = &fitted[0] else {
+        panic!("expected BackgroundTaskNotice");
+    };
+    let frag = protocol::background_task_notice_fragment(notice);
+    assert!(
+        frag.len() <= 80 * 4,
+        "truncated fragment exceeded byte budget ({} > {}): {frag}",
+        frag.len(),
+        80 * 4
+    );
+
+    let big_user = ConversationItem::user("user anchor");
+    let big_assistant = ConversationItem::assistant("A".repeat(2_000), Vec::new());
+    let skeleton = vec![
+        ConversationItem::system("sys"),
+        big_user,
+        big_assistant,
+        ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary")),
+    ];
+    let compacted = fit_skeleton_working_tail(skeleton, 5);
+    assert!(
+        !compacted.iter().any(|i| matches!(i, ConversationItem::Assistant(_))),
+        "oversized keepable assistant must be omitted when max_tokens <= protected: {compacted:?}"
+    );
+}
+
+#[test]
+fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
+    let sys = ConversationItem::system("root sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("mixed session".into()),
+        manual: false,
+    });
+    let mut u1 = ConversationItem::user("user turn 1");
+    if let ConversationItem::User(u) = &mut u1 {
+        u.prompt_index = Some(1);
+    }
+    let a1 = ConversationItem::assistant("a1", vec![call("c1")]);
+    let t1 = ConversationItem::tool_result("c1", "r1");
+
+    let m1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "msg-1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m1".into()),
+        status: None,
+        body: "agent wakeup 1".into(),
+        truncated: false,
+    });
+    let a2 = ConversationItem::assistant("a2", vec![call("c2")]);
+    let t2 = ConversationItem::tool_result("c2", "r2");
+
+    let m2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "msg-2".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m2".into()),
+        status: None,
+        body: "agent wakeup 2".into(),
+        truncated: false,
+    });
+    let a3 = ConversationItem::assistant("a3", Vec::new());
+
+    // Compact 1 after User(1):
+    let pre_1 = vec![sys.clone(), env.clone(), meta.clone(), u1.clone(), a1.clone(), t1.clone()];
+    let archive_1 = merge_rewind_history(&[], &pre_1);
+    let c1 = overlay_live_envelope(
+        assemble_compacted_history_with(
+            &pre_1,
+            "s1",
+            CompactAssembleOptions {
+                tail_token_budget: 0,
+                extra_reminders: Vec::new(),
+            },
+        )
+        .unwrap(),
+        &pre_1,
+    );
+    // Simulate compacted state where User(1) anchor was dropped (e.g. drop_working_tail / lossy)
+    // and only AgentMessage(m1) turn follows, then Compact 2, then m2, then Compact 3.
+    let mut pre_2 = crate::drop_working_tail(c1);
+    pre_2.extend([m1.clone(), a2.clone(), t2.clone()]);
+    let archive_2 = merge_rewind_history(&archive_1, &pre_2);
+    let c2 = overlay_live_envelope(
+        assemble_compacted_history_with(
+            &pre_2,
+            "s2",
+            CompactAssembleOptions {
+                tail_token_budget: 0,
+                extra_reminders: Vec::new(),
+            },
+        )
+        .unwrap(),
+        &pre_2,
+    );
+    let mut pre_3 = c2;
+    pre_3.extend([m2.clone(), a3.clone()]);
+    let archive_3 = merge_rewind_history(&archive_2, &pre_3);
+
+    for expected in [&u1, &a1, &t1, &m1, &a2, &t2, &m2, &a3] {
+        assert_eq!(
+            archive_3.iter().filter(|i| *i == expected).count(),
+            1,
+            "expected exactly one copy of {expected:?} in {archive_3:?}"
+        );
+    }
 }

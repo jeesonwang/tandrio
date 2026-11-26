@@ -344,13 +344,7 @@ fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> Conversat
             ConversationItem::AgentMessage(item)
         }
         ConversationItem::BackgroundTaskNotice(mut item) => {
-            let frag_len = protocol::background_task_notice_fragment(&item).len();
-            if frag_len.max(item.summary.len()) > max_bytes {
-                let mut empty = item.clone();
-                empty.summary.clear();
-                let overhead = protocol::background_task_notice_fragment(&empty).len();
-                truncate_notice_field(&mut item.summary, max_bytes.saturating_sub(overhead));
-            }
+            truncate_background_task_notice(&mut item, max_bytes);
             ConversationItem::BackgroundTaskNotice(item)
         }
         other => other,
@@ -378,6 +372,76 @@ fn truncate_notice_field(field: &mut String, budget: usize) -> bool {
     let cut = floor_char_boundary_idx(field, budget);
     field.truncate(cut);
     true
+}
+
+fn truncate_background_task_notice(
+    item: &mut protocol::BackgroundTaskNoticeItem,
+    max_bytes: usize,
+) {
+    let frag_len = protocol::background_task_notice_fragment(item).len();
+    if frag_len <= max_bytes && item.summary.len() <= max_bytes {
+        return;
+    }
+
+    let summary_overhead = {
+        let mut empty = item.clone();
+        empty.summary.clear();
+        protocol::background_task_notice_fragment(&empty).len()
+    };
+    truncate_notice_field(&mut item.summary, max_bytes.saturating_sub(summary_overhead));
+
+    if protocol::background_task_notice_fragment(item).len() <= max_bytes {
+        return;
+    }
+
+    for idx in (0..item.entries.len()).rev() {
+        let frag_len = protocol::background_task_notice_fragment(item).len();
+        if frag_len <= max_bytes {
+            break;
+        }
+        if item.entries[idx].output_note.is_some() {
+            let excess = frag_len.saturating_sub(max_bytes);
+            if let Some(note) = item.entries[idx].output_note.as_mut() {
+                if note.len() <= excess {
+                    note.clear();
+                } else {
+                    let keep = note.len().saturating_sub(excess);
+                    truncate_notice_field(note, keep);
+                }
+            }
+        }
+        let frag_len = protocol::background_task_notice_fragment(item).len();
+        if frag_len <= max_bytes {
+            break;
+        }
+        if !item.entries[idx].label.is_empty() {
+            let excess = frag_len.saturating_sub(max_bytes);
+            let label = &mut item.entries[idx].label;
+            if label.len() <= excess {
+                label.clear();
+            } else {
+                let keep = label.len().saturating_sub(excess);
+                truncate_notice_field(label, keep);
+            }
+        }
+    }
+
+    while protocol::background_task_notice_fragment(item).len() > max_bytes {
+        if item.entries.pop().is_some() {
+            item.remaining_pending = item.remaining_pending.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+
+    if protocol::background_task_notice_fragment(item).len() > max_bytes || item.summary.len() > max_bytes {
+        let summary_overhead = {
+            let mut empty = item.clone();
+            empty.summary.clear();
+            protocol::background_task_notice_fragment(&empty).len()
+        };
+        truncate_notice_field(&mut item.summary, max_bytes.saturating_sub(summary_overhead));
+    }
 }
 
 fn truncate_assistant_to_bytes(item: &mut protocol::AssistantItem, max_bytes: usize) {
@@ -521,7 +585,11 @@ pub fn fit_skeleton_working_tail(
             .filter(|item| !is_keepable_tail_item(item))
             .map(item_tokens)
             .sum::<u64>();
-    let fitted = fit_conversation_to_budget(keepable, max_tokens.saturating_sub(protected));
+    let fitted = if max_tokens <= protected {
+        Vec::new()
+    } else {
+        fit_conversation_to_budget(keepable, max_tokens - protected)
+    };
 
     let mut out = prefix;
     out.extend(
@@ -695,6 +763,13 @@ pub fn merge_rewind_history(
             .iter()
             .position(|item| rewind_user_index(item).is_some_and(|index| index > last))
         else {
+            let live_after_fork = live_after_fork_index(live);
+            if live[live_after_fork..]
+                .iter()
+                .any(|item| rewind_agent_message_id(item).is_some())
+            {
+                return merge_rewind_history_by_agent_message(archive, live);
+            }
             return archive.to_vec();
         };
         let mut out = archive[..=archive_user_pos].to_vec();
@@ -708,27 +783,46 @@ pub fn merge_rewind_history(
     out
 }
 
-fn merge_rewind_history_by_agent_message(
-    archive: &[ConversationItem],
-    live: &[ConversationItem],
-) -> Vec<ConversationItem> {
-    let Some(last_archive_msg_pos) = archive
-        .iter()
-        .rposition(|item| rewind_agent_message_id(item).is_some())
-    else {
-        return live.to_vec();
-    };
-    let archive_msg_ids: BTreeSet<&str> =
-        archive.iter().filter_map(rewind_agent_message_id).collect();
-    let live_after_fork = live
-        .iter()
+fn live_after_fork_index(live: &[ConversationItem]) -> usize {
+    live.iter()
         .rposition(is_fork_boundary_reminder)
         .map_or(0, |idx| idx + 1)
         .max(
             live.iter()
                 .rposition(is_fork_boundary_turn_aborted)
                 .map_or(0, |idx| idx + 1),
-        );
+        )
+}
+
+fn merge_rewind_history_by_agent_message(
+    archive: &[ConversationItem],
+    live: &[ConversationItem],
+) -> Vec<ConversationItem> {
+    let live_after_fork = live_after_fork_index(live);
+    let Some(last_archive_msg_pos) = archive
+        .iter()
+        .rposition(|item| rewind_agent_message_id(item).is_some())
+    else {
+        let Some(archive_user_pos) = archive
+            .iter()
+            .rposition(|item| rewind_user_index(item).is_some())
+        else {
+            return live.to_vec();
+        };
+        let Some(rel) = live[live_after_fork..]
+            .iter()
+            .position(|item| rewind_agent_message_id(item).is_some())
+        else {
+            return archive.to_vec();
+        };
+        let start = live_after_fork + rel;
+        let mut out = archive[..=archive_user_pos].to_vec();
+        out.extend(filtered_rewind_tail(&archive[archive_user_pos + 1..]));
+        out.extend(filtered_rewind_tail(&live[start..]));
+        return out;
+    };
+    let archive_msg_ids: BTreeSet<&str> =
+        archive.iter().filter_map(rewind_agent_message_id).collect();
 
     if let Some((live_shared_pos, shared_id)) = live[live_after_fork..]
         .iter()

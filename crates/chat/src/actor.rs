@@ -752,12 +752,18 @@ async fn push(
         return Err(ChatError::PersistenceFailed(msg.clone()));
     }
     if starts_prompt_user(&item) {
-        let repaired = persist::fill_missing_tool_results(items);
-        if repaired > 0 {
-            let rewrite = persistence.rewrite(items).await;
-            if let Err(err) = recover_committed_rewrite(persistence, rewrite, failed).await {
-                *failed = Some(err.to_string());
-                return Err(err);
+        let mut next = items.clone();
+        if persist::fill_missing_tool_results(&mut next) > 0 {
+            let rewrite = persistence.rewrite(&next).await;
+            match recover_committed_rewrite(persistence, rewrite, failed).await {
+                Ok(true) => {
+                    *items = next;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    *failed = Some(err.to_string());
+                    return Err(err);
+                }
             }
             if let Some(msg) = failed.as_ref() {
                 return Err(ChatError::PersistenceFailed(msg.clone()));
@@ -864,10 +870,12 @@ async fn repair_and_build(
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    let repaired = persist::fill_missing_tool_results(items);
-    if repaired > 0 {
-        let rewrite = persistence.rewrite(items).await;
-        recover_committed_rewrite(persistence, rewrite, failed).await?;
+    let mut next = items.clone();
+    if persist::fill_missing_tool_results(&mut next) > 0 {
+        let rewrite = persistence.rewrite(&next).await;
+        if recover_committed_rewrite(persistence, rewrite, failed).await? {
+            *items = next;
+        }
     }
     let mut request_items = items.clone();
     attach_extension_context(&mut request_items, &extension_context);
@@ -1481,10 +1489,12 @@ async fn snapshot_for_compact(
 ) -> ChatResult<CompactSnapshot> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    let repaired = persist::fill_missing_mid_conversation_tool_results(items);
-    if repaired > 0 {
-        let rewrite = persistence.rewrite(items).await;
-        recover_committed_rewrite(persistence, rewrite, failed).await?;
+    let mut next = items.clone();
+    if persist::fill_missing_mid_conversation_tool_results(&mut next) > 0 {
+        let rewrite = persistence.rewrite(&next).await;
+        if recover_committed_rewrite(persistence, rewrite, failed).await? {
+            *items = next;
+        }
     }
     *compact_revision = compact_revision.saturating_add(1);
     Ok(CompactSnapshot {
