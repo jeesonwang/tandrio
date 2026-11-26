@@ -94,13 +94,43 @@ pub fn resolve_child_route_and_effort(
     explicit_reasoning_effort: Option<&str>,
     default_thinking_level: ThinkingLevel,
 ) -> Result<(RouteSnapshot, Option<ThinkingLevel>), SubagentError> {
-    let selected_route = match explicit_model {
-        Some(token) => find_route_by_token(routes, parent_route, token)?,
+    let (route, effort, _) = resolve_child_route_and_effort_with_source(
+        parent_route,
+        parent_thinking,
+        routes,
+        role,
+        fork_turns,
+        explicit_model,
+        explicit_reasoning_effort,
+        default_thinking_level,
+    )?;
+    Ok((route, effort))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_child_route_and_effort_with_source(
+    parent_route: &RouteSnapshot,
+    parent_thinking: Option<ThinkingLevel>,
+    routes: &[RouteSnapshot],
+    role: &AgentRole,
+    fork_turns: ForkTurns,
+    explicit_model: Option<&str>,
+    explicit_reasoning_effort: Option<&str>,
+    default_thinking_level: ThinkingLevel,
+) -> Result<(RouteSnapshot, Option<ThinkingLevel>, bool), SubagentError> {
+    let (selected_route, from_catalog) = match explicit_model {
+        Some(token) => (
+            find_route_by_token(routes, parent_route, token)?,
+            !routes.is_empty(),
+        ),
         None => match fork_turns {
-            ForkTurns::All => parent_route.clone(),
+            ForkTurns::All => (parent_route.clone(), false),
             ForkTurns::None => match role.default_model.as_deref() {
-                Some(role_model) => find_route_by_token(routes, parent_route, role_model)?,
-                None => parent_route.clone(),
+                Some(role_model) => (
+                    find_route_by_token(routes, parent_route, role_model)?,
+                    !routes.is_empty(),
+                ),
+                None => (parent_route.clone(), false),
             },
         },
     };
@@ -123,11 +153,11 @@ pub fn resolve_child_route_and_effort(
                 selected_route.model_id
             )));
         }
-        return Ok((selected_route, Some(level)));
+        return Ok((selected_route, Some(level), from_catalog));
     }
 
     if !selected_route.reasoning {
-        return Ok((selected_route, None));
+        return Ok((selected_route, None, from_catalog));
     }
 
     let available: Vec<ThinkingLevel> = ThinkingLevel::ORDER
@@ -173,7 +203,7 @@ pub fn resolve_child_route_and_effort(
     };
 
     let resolved = protocol::clamp_thinking_level(preferred, &available);
-    Ok((selected_route, resolved))
+    Ok((selected_route, resolved, from_catalog))
 }
 
 fn find_route_by_token(
@@ -307,6 +337,8 @@ pub fn build_child_capabilities(
     }
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_child_config_for_spawn(
     parent_config: &ChildSessionConfig,
     parent_origins: &SubagentOrigins,
@@ -315,6 +347,29 @@ pub(crate) fn build_child_config_for_spawn(
     route: RouteSnapshot,
     thinking_level: Option<ThinkingLevel>,
     live_root_policy: Option<&Arc<std::sync::RwLock<SessionPolicy>>>,
+) -> ChildSessionConfig {
+    build_child_config_for_spawn_with_source(
+        parent_config,
+        parent_origins,
+        role,
+        fork_turns,
+        route,
+        thinking_level,
+        live_root_policy,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_child_config_for_spawn_with_source(
+    parent_config: &ChildSessionConfig,
+    parent_origins: &SubagentOrigins,
+    role: AgentRole,
+    fork_turns: ForkTurns,
+    route: RouteSnapshot,
+    thinking_level: Option<ThinkingLevel>,
+    live_root_policy: Option<&Arc<std::sync::RwLock<SessionPolicy>>>,
+    route_from_catalog: bool,
 ) -> ChildSessionConfig {
     let base_scope = resolve_child_tool_scope(&parent_config.effective_tool_scope, &role);
     let can_background_bash =
@@ -337,23 +392,24 @@ pub(crate) fn build_child_config_for_spawn(
     reload_spec.version = super::store::AGENT_RECORD_VERSION;
     reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
     reload_spec.route = PersistedRouteSettings::from_route(&route, thinking_level);
-    if route.route_name != parent_config.route.route_name {
-        if let Some(origin) = parent_origins.providers.get(&route.route_name) {
-            reload_spec.provider = origin.config_ref.clone();
-            reload_spec.credential_refs = origin.credential_refs.clone();
-        } else {
-            reload_spec.provider = ConfigRef {
-                source: ConfigSourceRef::Ephemeral,
-                selector: format!("provider:{}", route.route_name),
-                revision: definition_fingerprint(""),
+    if let Some(origin) = (route_from_catalog || route.route_name != parent_config.route.route_name)
+        .then(|| parent_origins.providers.get(&route.route_name))
+        .flatten()
+    {
+        reload_spec.provider = origin.config_ref.clone();
+        reload_spec.credential_refs = origin.credential_refs.clone();
+    } else if route.route_name != parent_config.route.route_name {
+        reload_spec.provider = ConfigRef {
+            source: ConfigSourceRef::Ephemeral,
+            selector: format!("provider:{}", route.route_name),
+            revision: definition_fingerprint(""),
+        };
+        reload_spec.credential_refs =
+            if route.endpoint.auth_scheme == protocol::AuthScheme::None {
+                Vec::new()
+            } else {
+                vec![CredentialRef::Unavailable]
             };
-            reload_spec.credential_refs =
-                if route.endpoint.auth_scheme == protocol::AuthScheme::None {
-                    Vec::new()
-                } else {
-                    vec![CredentialRef::Unavailable]
-                };
-        }
     }
     reload_spec.role_name = role.name.clone();
     reload_spec.role_instructions = role.instructions.clone();
@@ -1978,5 +2034,152 @@ mod tests {
             "expected SubagentError::Persistence, got {err:?}"
         );
         assert!(!child_img_dir.join("img.png").exists());
+    }
+
+    #[test]
+    fn build_child_config_uses_catalog_origin_when_explicit_model_shares_parent_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_route = test_route(
+            "openai",
+            "gpt-5",
+            ApiBackend::ChatCompletions,
+            true,
+            None,
+            &[ThinkingLevel::Low, ThinkingLevel::Medium],
+            64_000,
+            false,
+        );
+        let mut sibling_route = test_route(
+            "openai",
+            "gpt-5-mini",
+            ApiBackend::ChatCompletions,
+            true,
+            None,
+            &[ThinkingLevel::Low, ThinkingLevel::Medium],
+            64_000,
+            false,
+        );
+        sibling_route.endpoint.base_url = "https://v2.openai.example/v1".into();
+
+        let parent_cfg = crate::subagents::config::ChildSessionConfig {
+            cwd: dir.path().to_path_buf(),
+            definition: agent::AgentDefinition::builtin(),
+            route: parent_route.clone(),
+            routes: vec![sibling_route],
+            thinking_level: Some(ThinkingLevel::Medium),
+            policy: SessionPolicy::default(),
+            mcp_servers: BTreeMap::new(),
+            skills: skills::SkillsConfig::default(),
+            discovery_roots: skills::DiscoveryRoots::default(),
+            auto_compact_threshold_percent: 85,
+            max_turns: 100,
+            role: crate::subagents::config::default_child_role(),
+            effective_tool_scope: ToolScope::All,
+            can_background_bash: true,
+            initial_items: None,
+            reload_spec: crate::subagents::config::PersistedChildConfig {
+                version: crate::AGENT_RECORD_VERSION,
+                cwd: dir.path().to_path_buf(),
+                definition: crate::subagents::config::PersistedAgentDefinition::from_definition(
+                    &agent::AgentDefinition::builtin(),
+                ),
+                policy: crate::subagents::config::PersistedSessionPolicy::from_policy(
+                    &SessionPolicy::default(),
+                ),
+                skills: skills::SkillsConfig::default(),
+                discovery_roots: skills::DiscoveryRoots::default(),
+                auto_compact_threshold_percent: 85,
+                max_turns: 100,
+                route: crate::subagents::config::PersistedRouteSettings::from_route(
+                    &parent_route,
+                    Some(ThinkingLevel::Medium),
+                ),
+                provider: ConfigRef {
+                    source: ConfigSourceRef::File {
+                        path: dir.path().join("config.toml"),
+                    },
+                    selector: "provider:openai".into(),
+                    revision: "rev-v1".into(),
+                },
+                mcp: BTreeMap::new(),
+                credential_refs: Vec::new(),
+                role_name: "default".into(),
+                role_instructions: String::new(),
+                effective_tool_scope: ToolScope::All,
+                can_delegate: true,
+                can_background_bash: true,
+                fork_turns: ForkTurns::All,
+                wait_bounds: tools::WaitBounds::default(),
+                max_resident_subagents: crate::subagents::config::DEFAULT_MAX_RESIDENT_SUBAGENTS,
+            },
+        };
+
+        let mut origins = SubagentOrigins::default();
+        origins.providers.insert(
+            "openai".into(),
+            crate::ProviderOrigin {
+                config_ref: ConfigRef {
+                    source: ConfigSourceRef::File {
+                        path: dir.path().join("config.toml"),
+                    },
+                    selector: "provider:openai".into(),
+                    revision: "rev-v2".into(),
+                },
+                credential_refs: vec![CredentialRef::Env {
+                    name: "OPENAI_API_KEY".into(),
+                }],
+            },
+        );
+
+        let role = RoleCatalog::builtin().get("worker").unwrap().clone();
+        let (picked_route, picked_effort, from_catalog) =
+            resolve_child_route_and_effort_with_source(
+                &parent_cfg.route,
+                parent_cfg.thinking_level,
+                &parent_cfg.routes,
+                &role,
+                ForkTurns::None,
+                Some("openai/gpt-5-mini"),
+                None,
+                ThinkingLevel::Medium,
+            )
+            .unwrap();
+        assert!(from_catalog);
+        let child_cfg = build_child_config_for_spawn_with_source(
+            &parent_cfg,
+            &origins,
+            role.clone(),
+            ForkTurns::None,
+            picked_route,
+            picked_effort,
+            None,
+            from_catalog,
+        );
+        assert_eq!(child_cfg.reload_spec.provider.revision, "rev-v2");
+
+        let (inherited_route, inherited_effort, inherited_from_catalog) =
+            resolve_child_route_and_effort_with_source(
+                &parent_cfg.route,
+                parent_cfg.thinking_level,
+                &parent_cfg.routes,
+                &role,
+                ForkTurns::All,
+                None,
+                None,
+                ThinkingLevel::Medium,
+            )
+            .unwrap();
+        assert!(!inherited_from_catalog);
+        let inherited_cfg = build_child_config_for_spawn_with_source(
+            &parent_cfg,
+            &origins,
+            role,
+            ForkTurns::All,
+            inherited_route,
+            inherited_effort,
+            None,
+            inherited_from_catalog,
+        );
+        assert_eq!(inherited_cfg.reload_spec.provider.revision, "rev-v1");
     }
 }

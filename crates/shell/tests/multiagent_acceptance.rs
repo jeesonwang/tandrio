@@ -4886,3 +4886,121 @@ async fn s9_10_transcript_usage_and_rewind_refusal() {
     restored_ledger.restore_against_items(&reconnected_items);
     assert_eq!(restored_ledger.authoritative_total, restored_meta.usage.authoritative_total);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_background_wake_can_spawn_subagent_and_taints_anchored_rewind_point() {
+    // 1. BackgroundWake on /root spawns /root/bgchild -> succeeds and taints anchored rewind point 1.
+    let f = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call(
+                "c-bg-sleep",
+                "bash",
+                json!({"command": "sleep 0.05", "block_until_ms": 0}),
+            )]),
+            completed("started-bg-task"),
+            // Triggered on BackgroundWake after background bash exits:
+            calls_response(vec![tool_call(
+                "c-wake-spawn",
+                "spawn_agent",
+                json!({"task_name": "bgchild", "message": "check wake", "agent_type": "worker", "fork_turns": "none"}),
+            )]),
+            completed("wake-spawned"),
+        ],
+        vec![("worker", vec![vec![completed("bgchild-ok")]])],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+
+    let mut events = f.root_handle.subscribe().unwrap();
+    let o1 = prompt_outcome(&f.root_handle, "p1", "start background sleep").await;
+    assert!(matches!(o1, TurnOutcome::Completed { .. }));
+
+    // Wait for the BackgroundWake turn to start and finish cleanly.
+    timeout(Duration::from_secs(10), async {
+        let mut wake_turn_id = None;
+        loop {
+            match events.recv().await.expect("event channel") {
+                SessionEvent::BackgroundWakeStarted { turn_id, .. } => {
+                    wake_turn_id = Some(turn_id);
+                }
+                SessionEvent::TurnEnded { prompt_id, outcome }
+                    if wake_turn_id.as_deref() == Some(prompt_id.as_str()) =>
+                {
+                    assert!(
+                        matches!(outcome, TurnOutcome::Completed { .. }),
+                        "BackgroundWake must complete cleanly after spawning subagent, got {outcome:?}"
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for BackgroundWake turn");
+
+    let ctrl = f.control();
+    let snap = wait_for_status(ctrl.as_ref(), "/root/bgchild", AgentStatus::Completed).await;
+    assert_eq!(snap.message.as_deref(), Some("bgchild-ok"));
+
+    let refused = rewind_outcome(&f.root_handle, Some(1)).await;
+    assert!(
+        refused.message.contains("Rewind refused"),
+        "anchored checkpoint 1 must refuse rewind after BackgroundWake spawn_agent: {refused:?}"
+    );
+    let points = load_points(&rewind_points_path(&f.root_path)).await.unwrap();
+    assert!(
+        points
+            .iter()
+            .any(|p| p.prompt_index == 1 && p.taints.iter().any(|t| matches!(t, CheckpointTaint::Subagent { .. }))),
+        "persisted rewind points must record CheckpointTaint::Subagent on anchored prompt 1: {points:?}"
+    );
+    f.root_handle.shutdown().await.unwrap();
+
+    // 2. BackgroundWake WITHOUT subagent calls must NOT append an extra spurious RewindPoint.
+    let f_clean = HostFixture::new(
+        vec![
+            calls_response(vec![tool_call(
+                "c-bg-clean",
+                "bash",
+                json!({"command": "sleep 0.05", "block_until_ms": 0}),
+            )]),
+            completed("started-clean-bg"),
+            completed("wake-no-subagent"),
+        ],
+        vec![],
+        Arc::new(AtomicPermission::allow_all()),
+        |w, _| w,
+    )
+    .await;
+    let mut events_clean = f_clean.root_handle.subscribe().unwrap();
+    let oc = prompt_outcome(&f_clean.root_handle, "p1", "start clean background sleep").await;
+    assert!(matches!(oc, TurnOutcome::Completed { .. }));
+    timeout(Duration::from_secs(10), async {
+        let mut wake_turn_id = None;
+        loop {
+            match events_clean.recv().await.expect("event channel") {
+                SessionEvent::BackgroundWakeStarted { turn_id, .. } => {
+                    wake_turn_id = Some(turn_id);
+                }
+                SessionEvent::TurnEnded { prompt_id, .. }
+                    if wake_turn_id.as_deref() == Some(prompt_id.as_str()) =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for clean BackgroundWake");
+
+    let clean_points = load_points(&rewind_points_path(&f_clean.root_path)).await.unwrap();
+    assert_eq!(
+        clean_points.len(),
+        1,
+        "BackgroundWake without subagent calls must not append extra RewindPoint: {clean_points:?}"
+    );
+    f_clean.root_handle.shutdown().await.unwrap();
+}

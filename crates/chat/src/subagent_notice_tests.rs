@@ -2238,3 +2238,58 @@ async fn spawn_forked_derives_next_prompt_index_from_items() {
     let reserved = chat.reserve_prompt_index().await.unwrap();
     assert_eq!(reserved, 4);
 }
+
+#[tokio::test]
+async fn repair_and_build_and_snapshot_for_compact_reject_poisoned_session_after_committed_rewrite() {
+    use crate::persist_fault::fail_reopen_after_rewrite_for;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    let path_req = dir.path().join("poisoned-build-req.jsonl");
+    let chat_req = ChatStateHandle::spawn(path_req.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_req.push_user_message("ask".into()).await.unwrap();
+    chat_req
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-poison-req")],
+        ))
+        .await
+        .unwrap();
+
+    fail_reopen_after_rewrite_for(path_req.clone());
+    fail_reopen_after_rewrite_for(path_req);
+    let req_err = chat_req
+        .build_request(Vec::new(), scope())
+        .await
+        .expect_err("committed rewrite that fails reopen must poison and fail repair_and_build");
+    assert!(matches!(req_err, ChatError::PersistenceFailed(_)));
+
+    let path_compact = dir.path().join("poisoned-compact.jsonl");
+    let chat_compact = ChatStateHandle::spawn(path_compact.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat_compact.push_user_message("ask".into()).await.unwrap();
+    chat_compact
+        .push_item(ConversationItem::assistant(
+            "running",
+            vec![call("unpaired-poison-compact")],
+        ))
+        .await
+        .unwrap();
+    chat_compact
+        .push_item(ConversationItem::TurnAborted(TurnAbortedItem {
+            reason: "fork_boundary".into(),
+        }))
+        .await
+        .unwrap();
+
+    fail_reopen_after_rewrite_for(path_compact.clone());
+    fail_reopen_after_rewrite_for(path_compact);
+    let compact_err = chat_compact
+        .snapshot_for_compact()
+        .await
+        .expect_err("committed rewrite that fails reopen must poison and fail snapshot_for_compact");
+    assert!(matches!(compact_err, ChatError::PersistenceFailed(_)));
+}

@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use super::RewindRecheckHold;
 
 use chat::rewind::{
-    append_point, load_points, rewind_points_path, snapshot_file, snapshot_root_for,
-    snapshot_target_path, CheckpointTaint, RewindPersistError, RewindPoint, SnapshotOutcome,
+    append_point, load_points, merge_or_append_point, rewind_points_path, snapshot_file,
+    snapshot_root_for, snapshot_target_path, CheckpointTaint, RewindPersistError, RewindPoint,
+    SnapshotOutcome,
 };
 use tools::{normalize_path, resolve_path, CaptureStatus, SnapshotObserver};
 
@@ -45,6 +46,8 @@ pub struct RewindState {
     extra_roots: Vec<PathBuf>,
     snapshot_cwd: Mutex<Option<PathBuf>>,
     current: Mutex<Option<RewindPoint>>,
+    background_wake_anchor: Mutex<Option<u64>>,
+    opened_for_background_wake: Mutex<bool>,
     subagent_meta: Mutex<SubagentTaintMeta>,
     open_agents: Mutex<Arc<dyn Fn() -> bool + Send + Sync>>,
     admission: Mutex<Option<RewindAdmission>>,
@@ -58,6 +61,8 @@ impl RewindState {
             extra_roots: Vec::new(),
             snapshot_cwd: Mutex::new(None),
             current: Mutex::new(None),
+            background_wake_anchor: Mutex::new(None),
+            opened_for_background_wake: Mutex::new(false),
             subagent_meta: Mutex::new(SubagentTaintMeta::default()),
             open_agents: Mutex::new(Arc::new(|| false)),
             admission: Mutex::new(None),
@@ -118,12 +123,25 @@ impl RewindState {
         meta.last_marked_epoch = 0;
     }
 
+    pub fn set_background_wake_anchor(&self, anchor: Option<u64>) {
+        *self
+            .background_wake_anchor
+            .lock()
+            .expect("background wake anchor") = anchor;
+        *self
+            .opened_for_background_wake
+            .lock()
+            .expect("opened for background wake") = false;
+    }
+
     pub fn begin_prompt(&self, index: u64) {
+        self.set_background_wake_anchor(None);
         let mut current = self.current.lock().expect("rewind point");
         self.open_prompt_locked(&mut current, index);
     }
 
     pub fn ensure_prompt_open(&self, index: u64) {
+        self.set_background_wake_anchor(None);
         let mut current = self.current.lock().expect("rewind point");
         if current
             .as_ref()
@@ -235,6 +253,19 @@ impl RewindState {
     /// Marks the open parent checkpoint and returns `(checkpoint_id, taint_epoch)`.
     pub fn mark_open_subagent_with_epoch(&self, reason: &str) -> Result<(u64, u64), String> {
         let mut current = self.current.lock().expect("rewind point");
+        if current.is_none() {
+            if let Some(anchor) = *self
+                .background_wake_anchor
+                .lock()
+                .expect("background wake anchor")
+            {
+                self.open_prompt_locked(&mut current, anchor);
+                *self
+                    .opened_for_background_wake
+                    .lock()
+                    .expect("opened for background wake") = true;
+            }
+        }
         let Some(point) = current.as_mut() else {
             return Err("no open parent checkpoint".into());
         };
@@ -295,6 +326,18 @@ impl RewindState {
         point
             .taints
             .retain(|taint| !matches!(taint, CheckpointTaint::Subagent { .. }));
+        let mut opened_wake = self
+            .opened_for_background_wake
+            .lock()
+            .expect("opened for background wake");
+        if *opened_wake
+            && point.before.is_empty()
+            && point.after.is_empty()
+            && point.taints.is_empty()
+        {
+            *current = None;
+            *opened_wake = false;
+        }
     }
 
     pub fn open_taints(&self) -> Option<Vec<CheckpointTaint>> {
@@ -344,6 +387,13 @@ impl RewindState {
     }
 
     pub async fn finalize(&self) -> Result<(), RewindPersistError> {
+        let merge_existing = std::mem::take(
+            &mut *self
+                .opened_for_background_wake
+                .lock()
+                .expect("opened for background wake"),
+        );
+        self.set_background_wake_anchor(None);
         let point = self.current.lock().expect("rewind point").take();
         let Some(mut point) = point else {
             return Ok(());
@@ -371,7 +421,11 @@ impl RewindState {
                 }
             }
         }
-        append_point(&self.points_path(), &point).await?;
+        if merge_existing {
+            merge_or_append_point(&self.points_path(), &point).await?;
+        } else {
+            append_point(&self.points_path(), &point).await?;
+        }
         Ok(())
     }
 }

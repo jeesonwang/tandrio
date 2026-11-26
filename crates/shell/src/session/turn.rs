@@ -1346,7 +1346,10 @@ pub(crate) fn spawn_turn_supervisor(
         };
         let (active_turn_id, is_user_turn) = match &request {
             TurnRequest::AgentWake { turn_id, .. } => (turn_id.clone(), false),
-            TurnRequest::BackgroundWake => (worker_prompt_id.clone(), false),
+            TurnRequest::BackgroundWake => (
+                worker_prompt_id.clone(),
+                ctx.caller_taint.as_ref().is_some_and(|t| t.is_root()),
+            ),
             TurnRequest::Prompt { .. } | TurnRequest::Skill { .. } => {
                 (worker_prompt_id.clone(), true)
             }

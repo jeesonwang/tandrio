@@ -9,9 +9,9 @@ use tokio::sync::Notify;
 use tools::{AgentControl, FileOpLock, ForkTurns, PermissionHandle, SessionPolicy, SubagentError};
 
 use super::fork::{
-    build_child_config_for_spawn, build_child_initial_items,
+    build_child_config_for_spawn_with_source, build_child_initial_items,
     copy_inherited_images_nofollow_with_roots, items_have_path_images, preflight_child_request,
-    preview_child_agent_surface, resolve_child_route_and_effort, resolve_role,
+    preview_child_agent_surface, resolve_child_route_and_effort_with_source, resolve_role,
     tighten_session_policy, PreflightBudgetReport,
 };
 use super::permission::ChildPermissionHandle;
@@ -333,7 +333,7 @@ impl ChildSessionFactory {
         }
 
         let role = resolve_role(&req.role_catalog, req.agent_type.as_deref())?;
-        let (route, thinking_level) = resolve_child_route_and_effort(
+        let (route, thinking_level, route_from_catalog) = resolve_child_route_and_effort_with_source(
             &req.parent_config.route,
             req.parent_config.thinking_level,
             &req.parent_config.routes,
@@ -362,7 +362,7 @@ impl ChildSessionFactory {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(artifacts.clone());
         }
 
-        let mut config = build_child_config_for_spawn(
+        let mut config = build_child_config_for_spawn_with_source(
             &req.parent_config,
             &req.parent_origins,
             role.clone(),
@@ -370,6 +370,7 @@ impl ChildSessionFactory {
             route.clone(),
             thinking_level,
             req.live_root_policy.as_ref(),
+            route_from_catalog,
         );
         let (child_system_prompt, child_env_context, tool_defs) = preview_child_agent_surface(
             &config,

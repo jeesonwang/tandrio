@@ -10056,3 +10056,269 @@ async fn idle_note_cancel_when_concurrent_drain_already_flushed_commits_taint() 
     assert_eq!(h2.manager.in_flight_delivery_count(&b2_sid), 0);
     h2.manager.shutdown_descendants().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_note_cancel_after_purge_and_reload_still_serializes_with_new_gen_drain() {
+    let cancel = CancellationToken::new();
+    let h = TreeHarness::new_with_actor_batches(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            ("default", vec![vec![completed_text_response("gen1-done")]]),
+            ("default", vec![vec![completed_text_response("gen2-done")]]),
+        ],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "w",
+            "init".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-spawn-c3",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w", AgentStatus::Completed).await;
+    let w_sid = h.manager.resolve_target(&h.root_id, "/root/w").unwrap();
+    let gen1 = {
+        let state = h.manager.shared.tree.lock().unwrap();
+        state.runtimes_by_session.get(&w_sid).unwrap().runtime_gen
+    };
+
+    // Pause idle Note at BeforeInitialSubmit (pinning gen1 and queuing inbox_seq in node.inbox).
+    h.begin_root_checkpoint(2);
+    let submit_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_test_gate(Some(submit_gate.clone()));
+    let note_cancel = CancellationToken::new();
+    let mgr_note = h.manager.clone();
+    let root_note = h.root_id.clone();
+    let nc = note_cancel.clone();
+    let note_task = tokio::spawn(async move {
+        mgr_note
+            .send_agent_message(
+                &root_note,
+                "/root/w",
+                AgentMessageMode::Note,
+                "note-across-purge-reload".into(),
+                Some("u2"),
+                "c-note-c3",
+                &nc,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), submit_gate.entered.notified())
+        .await
+        .unwrap();
+
+    // Purge gen1 as crashed while Note holds gen1's BeforeInitialSubmit gate, then reload gen2
+    // via a Queue message whose DrainAgentInbox parks while holding node-level drain_lock.
+    super::purge_dead_child_runtime(&h.manager.shared, &w_sid, gen1);
+    let drain_gate = SpawnTestGate::new(SpawnPause::BeforeInitialSubmit);
+    h.manager.set_drain_gate_for(&w_sid, Some(drain_gate.clone()));
+    h.manager.set_test_gate(None);
+    let mgr_reload = h.manager.clone();
+    let root_reload = h.root_id.clone();
+    let cancel_reload = CancellationToken::new();
+    let reload_task = tokio::spawn(async move {
+        mgr_reload
+            .send_agent_message(
+                &root_reload,
+                "/root/w",
+                AgentMessageMode::Queue,
+                "reload-gen2".into(),
+                Some("u2"),
+                "c-reload-c3",
+                &cancel_reload,
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), drain_gate.entered.notified())
+        .await
+        .unwrap();
+
+    // Cancel gen1 Note and release BeforeInitialSubmit: cancel must block on node-level drain_lock
+    // held by gen2 rather than racing into node.inbox unlocked!
+    note_cancel.cancel();
+    submit_gate.release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !note_task.is_finished(),
+        "try_cancel_uncommitted_idle_note must wait on node-level drain_lock held by reloaded gen2"
+    );
+
+    h.manager.set_drain_gate(None);
+    drain_gate.release.notify_waiters();
+    reload_task.await.unwrap().unwrap();
+    let _ = note_task.await.unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w", AgentStatus::Completed).await;
+    assert_eq!(h.manager.pending_inbox_len(&w_sid), 0);
+    assert!(
+        h.root_handle
+            .rewind_state()
+            .unwrap()
+            .range_has_subagent(&[], 2),
+        "delivered Note drained by gen2 must preserve prompt 2 Subagent taint"
+    );
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_agent_and_list_agents_reject_uncommitted_and_shutdown_callers() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        let mut pending = super::TreeNode::new_child(
+            h.root_id.clone(),
+            "pending-caller".into(),
+            h.root_id.clone(),
+            "/root/pending".into(),
+            "pending".into(),
+            "worker".into(),
+            ForkTurns::None,
+            tools::ToolScope::All,
+        );
+        pending.status = AgentStatus::PendingInit;
+        state.nodes_by_session.insert("pending-caller".into(), pending);
+
+        let mut shut = super::TreeNode::new_child(
+            h.root_id.clone(),
+            "shutdown-caller".into(),
+            h.root_id.clone(),
+            "/root/shut".into(),
+            "shut".into(),
+            "worker".into(),
+            ForkTurns::None,
+            tools::ToolScope::All,
+        );
+        shut.status = AgentStatus::Shutdown;
+        state.nodes_by_session.insert("shutdown-caller".into(), shut);
+    }
+
+    let cancel = CancellationToken::new();
+    let pending_list = h.manager.list_agents("pending-caller", None).await;
+    assert!(matches!(pending_list, Err(SubagentError::Runtime(_))));
+    let shut_list = h.manager.list_agents("shutdown-caller", None).await;
+    assert_eq!(shut_list, Err(SubagentError::ShuttingDown));
+
+    let pending_wait = h.manager.wait_agent("pending-caller", None, &cancel).await;
+    assert!(matches!(pending_wait, Err(SubagentError::Runtime(_))));
+    let shut_wait = h.manager.wait_agent("shutdown-caller", None, &cancel).await;
+    assert_eq!(shut_wait, Err(SubagentError::ShuttingDown));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_ready_abort_mid_batch_keeps_first_envelope_committed() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::AsyncWrite;
+
+    struct BlockOnSecondWrite {
+        remaining_ok: Arc<std::sync::atomic::AtomicUsize>,
+        blocked: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncWrite for BlockOnSecondWrite {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let prev = self
+                .remaining_ok
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
+            if prev.is_ok() {
+                Poll::Ready(Ok(buf.len()))
+            } else {
+                self.blocked.notify_one();
+                Poll::Pending
+            }
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let chat_path = dir.path().join("abort-mid-batch.jsonl");
+    let remaining_ok = Arc::new(std::sync::atomic::AtomicUsize::new(100));
+    let blocked = Arc::new(tokio::sync::Notify::new());
+    let chat = chat::ChatStateHandle::spawn_with_writer(
+        chat_path,
+        BlockOnSecondWrite {
+            remaining_ok: Arc::clone(&remaining_ok),
+            blocked: Arc::clone(&blocked),
+        },
+        "sys".into(),
+    )
+    .await
+    .unwrap();
+    // Allow exactly 1 envelope write after header/system initialization, then block on 2nd.
+    remaining_ok.store(1, Ordering::SeqCst);
+
+    let root_gen = {
+        let mut handles = h.manager.shared.live_handles.lock().unwrap();
+        let root_live = handles.get_mut(&h.root_id).unwrap();
+        root_live.session_ref.set_chat_for_test(Some(chat));
+        root_live.runtime_gen
+    };
+
+    let (seq1, seq2) = {
+        let mut state = h.manager.shared.tree.lock().unwrap();
+        let node = state.nodes_by_session.get_mut(&h.root_id).unwrap();
+        let mk_draft = |id: &str| protocol::AgentMessageDraft {
+            message_id: id.into(),
+            sender_session_id: "child-1".into(),
+            sender_path: "/root/child-1".into(),
+            recipient_session_id: h.root_id.clone(),
+            recipient_path: "/root".into(),
+            kind: protocol::AgentMessageKind::Message,
+            turn_id: None,
+            status: None,
+            body: format!("body-{id}"),
+            truncated: false,
+        };
+        let s1 = node.inbox.enqueue(mk_draft("msg-1"), super::DeliveryTiming::Note);
+        let s2 = node.inbox.enqueue(mk_draft("msg-2"), super::DeliveryTiming::Note);
+        (s1, s2)
+    };
+
+    let drainer = super::NodeInboxDrainer::for_session(&h.manager.shared, h.root_id.clone(), root_gen);
+    let drain_task = tokio::spawn(async move {
+        drainer.drain_ready(false, false, "").await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), blocked.notified())
+        .await
+        .expect("second envelope write must block");
+    drain_task.abort();
+    let _ = drain_task.await;
+
+    let state = h.manager.shared.tree.lock().unwrap();
+    let node = state.nodes_by_session.get(&h.root_id).unwrap();
+    let pending: Vec<u64> = node
+        .inbox
+        .pending_envelopes()
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert!(
+        !pending.contains(&seq1),
+        "first committed envelope must not remain in node.inbox after mid-batch abort: {pending:?}"
+    );
+    assert!(
+        pending.contains(&seq2),
+        "second aborted envelope must remain pending in node.inbox: {pending:?}"
+    );
+}

@@ -149,13 +149,15 @@ fn format_task_status(status: &BackgroundTaskNoticeStatus) -> &'static str {
     }
 }
 
-fn is_prefix_token(item: &ConversationItem) -> bool {
+fn is_group_start_prefix(item: &ConversationItem) -> bool {
     matches!(
         item,
-        ConversationItem::Reasoning(_)
-            | ConversationItem::BackendToolCall(_)
-            | ConversationItem::BackgroundTaskNotice(_)
+        ConversationItem::Reasoning(_) | ConversationItem::BackendToolCall(_)
     )
+}
+
+fn is_prefix_token(item: &ConversationItem) -> bool {
+    is_group_start_prefix(item) || matches!(item, ConversationItem::BackgroundTaskNotice(_))
 }
 
 fn is_tool_assistant(item: &ConversationItem) -> bool {
@@ -216,7 +218,7 @@ fn group_assistant_at(items: &[ConversationItem], index: usize) -> Option<usize>
     if is_tool_assistant(&items[index]) {
         return Some(index);
     }
-    if !is_prefix_token(&items[index]) {
+    if !is_group_start_prefix(&items[index]) {
         return None;
     }
     let mut cursor = index;

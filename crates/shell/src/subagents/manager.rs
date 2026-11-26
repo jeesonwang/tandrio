@@ -301,7 +301,6 @@ struct LiveHandle {
     runtime_gen: u64,
     session_ref: SessionRef,
     handle: Option<SessionHandle>,
-    drain_lock: Arc<tokio::sync::Mutex<()>>,
     caller_taint: Option<Arc<CallerTaintSession>>,
     partial_text: Arc<Mutex<EventTurnState>>,
     event_stop: CancellationToken,
@@ -1614,7 +1613,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         let Some(session_id) = self.resolve_session_id() else {
             return Err("staged child session id unavailable".into());
         };
-        let (session_ref, drain_lock) = {
+        let session_ref = {
             let handles = shared
                 .live_handles
                 .lock()
@@ -1625,7 +1624,14 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             if live.runtime_gen != self.runtime_gen && session_id != shared.root_session_id {
                 return Err("stale session runtime".into());
             }
-            (live.session_ref.clone(), Arc::clone(&live.drain_lock))
+            live.session_ref.clone()
+        };
+        let drain_lock = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(node) = state.nodes_by_session.get(&session_id) else {
+                return Err("agent node not found".into());
+            };
+            Arc::clone(&node.drain_lock)
         };
         let _drain_guard = drain_lock.lock().await;
         park_scoped_gate(&shared.drain_gate, &session_id).await;
@@ -1661,28 +1667,14 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             pending
         };
 
-        let mut committed_seqs = Vec::with_capacity(envelopes.len());
+        let mut count = 0usize;
         for env in envelopes {
-            match session_ref.append_agent_message(env.draft).await {
-                Ok(_) => committed_seqs.push(env.seq),
-                Err(err) => {
-                    if !committed_seqs.is_empty() {
-                        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                        if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
-                            node.inbox.commit_delivered(&committed_seqs);
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        let count = committed_seqs.len();
-        {
+            session_ref.append_agent_message(env.draft).await?;
             let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(node) = state.nodes_by_session.get_mut(&session_id) {
-                node.inbox.commit_delivered(&committed_seqs);
+                node.inbox.commit_delivered(&[env.seq]);
             }
+            count += 1;
         }
         Ok(count)
     }
@@ -1894,7 +1886,7 @@ impl AgentTreeManager {
 
         let root_taint = root_ref
             .caller_taint()
-            .unwrap_or_else(|| Arc::new(CallerTaintSession::new(root_session_id.clone())));
+            .unwrap_or_else(|| Arc::new(CallerTaintSession::new_root(root_session_id.clone())));
         let mut live_handles = HashMap::new();
         live_handles.insert(
             root_session_id.clone(),
@@ -1902,7 +1894,6 @@ impl AgentTreeManager {
                 runtime_gen: 1,
                 session_ref: root_ref.clone(),
                 handle: None,
-                drain_lock: Arc::new(tokio::sync::Mutex::new(())),
                 caller_taint: Some(root_taint),
                 partial_text: Arc::new(Mutex::new(EventTurnState::default())),
                 event_stop: CancellationToken::new(),
@@ -3102,7 +3093,6 @@ impl AgentTreeManager {
                     runtime_gen,
                     session_ref: child_ref,
                     handle: Some(child_handle),
-                    drain_lock: Arc::new(tokio::sync::Mutex::new(())),
                     caller_taint: child_taint,
                     partial_text,
                     event_stop,
@@ -4441,7 +4431,6 @@ impl AgentTreeManager {
                         runtime_gen,
                         session_ref: child_ref,
                         handle,
-                        drain_lock: Arc::new(tokio::sync::Mutex::new(())),
                         caller_taint: Some(caller_taint),
                         partial_text,
                         event_stop,
@@ -4528,9 +4517,11 @@ impl AgentTreeManager {
 
         let (activity_notify, is_root) = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(node) = state.nodes_by_session.get(caller_session_id) else {
-                return Err(SubagentError::NotFound);
-            };
+            let _ = validate_committed_open_caller(&state, caller_session_id)?;
+            let node = state
+                .nodes_by_session
+                .get(caller_session_id)
+                .ok_or(SubagentError::NotFound)?;
             (node.activity_log.notify(), node.is_root())
         };
         let parent_input = self.shared.root_ref.parent_input();
@@ -7515,7 +7506,7 @@ fn record_accepted_send_activity(
 async fn try_cancel_uncommitted_idle_note(
     shared: &Arc<SharedTree>,
     target_sid: &str,
-    expected_gen: Option<u64>,
+    _expected_gen: Option<u64>,
     inbox_seq: u64,
     message_id: &str,
 ) -> bool {
@@ -7523,14 +7514,11 @@ async fn try_cancel_uncommitted_idle_note(
     park_optional_gate(&shared.pending_check_gate).await;
 
     let drain_lock = {
-        let handles = shared
-            .live_handles
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        handles
+        let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .nodes_by_session
             .get(target_sid)
-            .filter(|live| expected_gen.is_none_or(|g| live.runtime_gen == g))
-            .map(|live| Arc::clone(&live.drain_lock))
+            .map(|node| Arc::clone(&node.drain_lock))
     };
     let _guard = match drain_lock.as_ref() {
         Some(lock) => Some(lock.lock().await),

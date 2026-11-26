@@ -715,6 +715,11 @@ impl SessionRef {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_chat_for_test(&mut self, chat: Option<ChatStateHandle>) {
+        self.chat = chat;
+    }
+
     pub(crate) fn parent_input(&self) -> Arc<ParentInputWatch> {
         Arc::clone(&self.hub.parent_input)
     }

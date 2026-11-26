@@ -703,4 +703,25 @@ fn foreground_only_bash_prompt_and_schema_agree() {
     assert!(bg_agent.system_prompt.contains("block_until_ms"));
     assert!(bg_agent.system_prompt.contains("get_task_output"));
     assert!(bg_agent.system_prompt.contains("kill_task"));
+
+    // Custom role with can_background_bash = true whose allowed_tools omits get_task_output and kill_task.
+    let bash_only_bridge = Arc::new(ToolBridge::mvp());
+    let bash_only_caps = agent::AgentCapabilities {
+        self_path: "/root/bash-only".to_string(),
+        role_name: "bash_only".to_string(),
+        role_instructions: String::new(),
+        registered_tools: BTreeSet::from(["bash".to_string()]),
+        can_background_bash: true,
+        max_resident_subagents: 0,
+        wait_bounds: tools::WaitBounds::DEFAULT,
+        available_roles: Vec::new(),
+        available_models: Vec::new(),
+    };
+    let bash_only_agent = AgentBuilder::new(tmp.path().to_path_buf(), AgentDefinition::builtin())
+        .tools(bash_only_bridge)
+        .with_capabilities(bash_only_caps)
+        .build();
+    assert!(bash_only_agent.system_prompt.contains("block_until_ms"));
+    assert!(!bash_only_agent.system_prompt.contains("get_task_output"));
+    assert!(!bash_only_agent.system_prompt.contains("kill_task"));
 }

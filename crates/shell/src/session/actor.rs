@@ -915,6 +915,12 @@ impl SessionActor {
             request,
             TurnRequest::BackgroundWake | TurnRequest::AgentWake { .. }
         );
+        let is_root_bg_wake = matches!(request, TurnRequest::BackgroundWake)
+            && self
+                .turn_ctx
+                .caller_taint
+                .as_ref()
+                .is_some_and(|t| t.is_root());
         let execution_permit = match request {
             TurnRequest::AgentWake {
                 execution_permit, ..
@@ -953,7 +959,12 @@ impl SessionActor {
         }
         self.active_turn_for_drop = Some(prompt_id.clone());
         if let Some(taint) = &self.turn_ctx.caller_taint {
-            taint.note_turn_started(&prompt_id, !is_synthetic_wake);
+            taint.note_turn_started(&prompt_id, !is_synthetic_wake || is_root_bg_wake);
+        }
+        if is_root_bg_wake {
+            self.turn_ctx
+                .rewind
+                .set_background_wake_anchor(start_input.persisted_prompt_index.or(Some(0)));
         }
         if !is_synthetic_wake {
             if let Some(index) = start_input.persisted_prompt_index {
@@ -1033,7 +1044,7 @@ impl SessionActor {
         self.max_turns_exhausted
     }
 
-    async fn flush_idle_agent_inbox(&self) {
+    async fn flush_idle_agent_inbox(&self) -> Result<(), String> {
         if self.running.is_some()
             || self
                 .queued
@@ -1043,11 +1054,12 @@ impl SessionActor {
             || self.exit_after_transition
             || self.local_teardown_done
         {
-            return;
+            return Ok(());
         }
         if let Some(drainer) = &self.turn_ctx.inbox_drainer {
-            let _ = drainer.drain_ready(false, false, "").await;
+            drainer.drain_ready(false, false, "").await?;
         }
+        Ok(())
     }
 
     async fn flush_pending_task_notices_before_user_turn(&mut self) {
@@ -1093,7 +1105,22 @@ impl SessionActor {
         let delivery_id = draft.delivery_id.clone();
         match self.turn_ctx.chat.append_background_task_notice(draft).await {
             Ok(receipt) => {
-                let anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
+                let mut anchor = self.coordinator.lock().unwrap().last_committed_prompt_index();
+                if anchor.is_none() {
+                    anchor = self
+                        .turn_ctx
+                        .chat
+                        .items()
+                        .await
+                        .ok()
+                        .and_then(|items| chat::rewind::indexed_prompt_indices(&items).last().copied());
+                    if let Some(idx) = anchor {
+                        self.coordinator
+                            .lock()
+                            .unwrap()
+                            .set_last_committed_prompt_index(Some(idx));
+                    }
+                }
                 self.coordinator.lock().unwrap().commit_batch_delivered(
                     &task_ids,
                     &delivery_id,
@@ -1766,7 +1793,9 @@ impl SessionActor {
             Ok(items) => {
                 let mut providers = self.catalog_provider_origins.clone();
                 if let Some(active) = self.origins.providers.get(&self.turn_ctx.route_name) {
-                    providers.insert(self.turn_ctx.route_name.clone(), active.clone());
+                    providers
+                        .entry(self.turn_ctx.route_name.clone())
+                        .or_insert_with(|| active.clone());
                 }
                 let origins = SubagentOrigins {
                     providers,
@@ -2033,7 +2062,11 @@ impl SessionActor {
         // Only idle input can be appended without changing queue/steer ordering.
         // New and reloaded children enter through this path before MCP preparation.
         let registered = if self.running.is_none() && start_if_idle {
-            self.flush_idle_agent_inbox().await;
+            if let Err(message) = self.flush_idle_agent_inbox().await {
+                let _ = accept.send(Err(message.clone()));
+                let _ = respond_to.send(TurnOutcome::Error { message });
+                return;
+            }
             self.flush_pending_task_notices_before_user_turn().await;
             let registration = async {
                 let previous_items = self.turn_ctx.chat.items().await?;
@@ -3518,7 +3551,7 @@ impl SessionActor {
             return (clean || mailbox_closed, report);
         }
         self.drain_task_events();
-        self.flush_idle_agent_inbox().await;
+        let _ = self.flush_idle_agent_inbox().await;
         self.maybe_start_next().await;
         self.publish_queue_state();
         (false, report)
@@ -3866,7 +3899,7 @@ impl SessionActor {
             Err(error) => Err(error.to_string()),
         };
         if !shutting_down {
-            self.flush_idle_agent_inbox().await;
+            let _ = self.flush_idle_agent_inbox().await;
         }
         let _ = respond_to.send(command_result);
         let batch = quiet_cancel_batch.unwrap_or_default();
@@ -5597,6 +5630,79 @@ mod tests {
         assert!(
             note_pos < user_pos,
             "idle inbox note ({note_pos}) must persist before new UserItem ({user_pos}): {items:?}"
+        );
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admit_subagent_prompt_idle_propagates_flush_idle_agent_inbox_error() {
+        struct FailingDrainer;
+
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for FailingDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                Err("transient inbox flush failure".into())
+            }
+
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+
+            fn on_turn_finished_and_claim_next(
+                &self,
+                _finished_turn_id: &str,
+                _outcome: &super::TurnOutcome,
+                _allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("idle-flush-err.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        actor.turn_ctx.inbox_drainer = Some(Arc::new(FailingDrainer));
+        let (acc_tx, acc_rx) = oneshot::channel();
+        let (res_tx, res_rx) = oneshot::channel();
+        actor
+            .admit_subagent_prompt(
+                "u-idle-err".into(),
+                super::TurnRequest::Prompt {
+                    text: "must not persist".into(),
+                    image_spans: Vec::new(),
+                },
+                super::FollowUpRoute::Queue,
+                acc_tx,
+                res_tx,
+                true,
+            )
+            .await;
+        assert_eq!(
+            acc_rx.await.unwrap().unwrap_err(),
+            "transient inbox flush failure"
+        );
+        assert_eq!(
+            res_rx.await.unwrap(),
+            super::TurnOutcome::Error {
+                message: "transient inbox flush failure".into()
+            }
+        );
+        let items = actor.turn_ctx.chat.items().await.unwrap();
+        assert!(
+            !items.iter().any(|i| matches!(i, protocol::ConversationItem::User(u) if u.content == "must not persist")),
+            "failed idle inbox flush must fail before persisting UserItem"
         );
         actor.shutdown_session().await;
     }

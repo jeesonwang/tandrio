@@ -192,14 +192,24 @@ impl UserCheckpointTaint for SessionCheckpointTaint {
 /// the root prompt ends.
 pub struct CallerTaintSession {
     session_id: String,
+    is_root: bool,
     turn_is_user: Mutex<HashMap<String, bool>>,
     call_origins: Mutex<HashMap<(String, String), CallerTurnOrigin>>,
 }
 
 impl CallerTaintSession {
     pub fn new(session_id: String) -> Self {
+        Self::with_root(session_id, false)
+    }
+
+    pub fn new_root(session_id: String) -> Self {
+        Self::with_root(session_id, true)
+    }
+
+    fn with_root(session_id: String, is_root: bool) -> Self {
         Self {
             session_id,
+            is_root,
             turn_is_user: Mutex::new(HashMap::new()),
             call_origins: Mutex::new(HashMap::new()),
         }
@@ -207,6 +217,10 @@ impl CallerTaintSession {
 
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.is_root
     }
 
     pub fn note_turn_started(&self, turn_id: &str, is_user_turn: bool) {
@@ -316,10 +330,17 @@ impl UserCheckpointLedger {
 
     fn bind_pending(&mut self, id: u64, epoch: u64) {
         self.inflight_unassigned = self.inflight_unassigned.saturating_sub(1);
+        let deferred_max = self
+            .deferred_clears
+            .iter()
+            .filter(|&&(c, _)| c == id)
+            .map(|&(_, e)| e)
+            .max()
+            .unwrap_or(0);
         self.deferred_clears.retain(|&(c, _)| c > id);
         let entry = self.checkpoints.entry(id).or_default();
         entry.pending += 1;
-        entry.max_epoch = entry.max_epoch.max(epoch);
+        entry.max_epoch = entry.max_epoch.max(epoch).max(deferred_max);
     }
 
     fn discard_unassigned(&mut self) -> CheckpointRollback {
@@ -1340,6 +1361,25 @@ mod tests {
             rewind.range_has_subagent(&[], 11),
             "cross-prompt monotonic epoch=2 must resist stale max_epoch=1 clear"
         );
+    }
+
+    #[test]
+    fn bind_pending_folds_deferred_clear_epoch_for_same_checkpoint() {
+        let mut ledger = UserCheckpointLedger::default();
+        ledger.begin_unassigned();
+        ledger.begin_unassigned();
+        ledger.bind_pending(10, 2);
+        assert!(matches!(ledger.discard_pending(10, 2), CheckpointRollback::No));
+
+        ledger.bind_pending(10, 1);
+        match ledger.discard_pending(10, 1) {
+            CheckpointRollback::Clear {
+                target: Some(10),
+                max_epoch: Some(max_e),
+                ..
+            } => assert_eq!(max_e, 2),
+            _ => panic!("expected Clear for checkpoint 10 with folded max_epoch=2"),
+        }
     }
 
     struct RewindCheckpointAdapter(Arc<crate::session::RewindState>);

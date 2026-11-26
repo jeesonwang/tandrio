@@ -96,6 +96,11 @@ impl ChatPersistence {
     async fn reopen_file_writer(&mut self) -> ChatResult<()> {
         match self {
             Self::File { path, writer, .. } => {
+                if persist::fault::take_fail_reopen_after_rewrite(path) {
+                    return Err(ChatError::PersistenceFailed(
+                        "injected reopen failure".into(),
+                    ));
+                }
                 *writer = persist::open_private_append(path).await?;
                 Ok(())
             }
@@ -869,6 +874,9 @@ async fn repair_and_build(
         if recover_committed_rewrite(persistence, rewrite, failed).await? {
             *items = next;
         }
+        if let Some(message) = failed.as_ref() {
+            return Err(ChatError::PersistenceFailed(message.clone()));
+        }
     }
     let mut request_items = items.clone();
     attach_extension_context(&mut request_items, &extension_context);
@@ -1487,6 +1495,9 @@ async fn snapshot_for_compact(
         let rewrite = persistence.rewrite(&next).await;
         if recover_committed_rewrite(persistence, rewrite, failed).await? {
             *items = next;
+        }
+        if let Some(message) = failed.as_ref() {
+            return Err(ChatError::PersistenceFailed(message.clone()));
         }
     }
     *compact_revision = compact_revision.saturating_add(1);

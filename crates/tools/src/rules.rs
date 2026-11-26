@@ -401,89 +401,28 @@ impl PermissionPolicy {
     }
 
     pub fn evaluate_all(&self, accesses: &[ToolAccess], cwd: &Path) -> PolicyEvaluation {
-        let mut verdict = None;
-        let mut ask_matches = Vec::new();
-        for access in accesses {
-            let ev = match access {
-                ToolAccess::Bash(command) => PolicyEvaluation {
-                    verdict: self.evaluate_bash(command),
-                    ask_matches: Vec::new(),
-                },
-                ToolAccess::Edit(path) => self.evaluate_path_inner(path, cwd, RuleTool::Edit),
-                ToolAccess::Read(Some(path)) => self.evaluate_path_inner(path, cwd, RuleTool::Read),
-                ToolAccess::Read(None) => self.evaluate_pathless(RuleTool::Read),
-                ToolAccess::Mcp { server, tool } => self.evaluate_mcp(server, tool),
-            };
-            verdict = combine_verdicts(verdict, ev.verdict);
-            ask_matches.extend(ev.ask_matches);
-        }
-        if matches!(verdict, Some(PolicyVerdict::Deny(_))) {
-            ask_matches.clear();
-        }
-        PolicyEvaluation {
-            verdict,
-            ask_matches,
-        }
+        combine_evaluations(accesses.iter().map(|access| match access {
+            ToolAccess::Bash(command) => PolicyEvaluation {
+                verdict: self.evaluate_bash(command),
+                ask_matches: Vec::new(),
+            },
+            ToolAccess::Edit(path) => self.evaluate_path_inner(path, cwd, RuleTool::Edit),
+            ToolAccess::Read(Some(path)) => self.evaluate_path_inner(path, cwd, RuleTool::Read),
+            ToolAccess::Read(None) => self.evaluate_pathless(RuleTool::Read),
+            ToolAccess::Mcp { server, tool } => self.evaluate_mcp(server, tool),
+        }))
     }
 
     fn evaluate_layers<F>(&self, mut eval_layer: F) -> PolicyEvaluation
     where
         F: FnMut(&[CompiledRule], usize) -> PolicyEvaluation,
     {
-        if self.layers.is_empty() {
-            return PolicyEvaluation {
-                verdict: None,
-                ask_matches: Vec::new(),
-            };
-        }
-        let mut deny: Option<String> = None;
-        let mut ask_reason: Option<String> = None;
-        let mut ask_matches = Vec::new();
-        let mut allow_count = 0usize;
         let mut offset = 0usize;
-        for layer in self.layers.iter() {
+        combine_evaluations(self.layers.iter().map(|layer| {
             let ev = eval_layer(layer, offset);
             offset += layer.len();
-            match ev.verdict {
-                Some(PolicyVerdict::Deny(reason)) => {
-                    if deny.is_none() {
-                        deny = Some(reason);
-                    }
-                }
-                Some(PolicyVerdict::Ask(reason)) => {
-                    if ask_reason.is_none() {
-                        ask_reason = Some(reason);
-                    }
-                    ask_matches.extend(ev.ask_matches);
-                }
-                Some(PolicyVerdict::Allow) => {
-                    allow_count += 1;
-                }
-                None => {}
-            }
-        }
-        if let Some(reason) = deny {
-            return PolicyEvaluation {
-                verdict: Some(PolicyVerdict::Deny(reason)),
-                ask_matches: Vec::new(),
-            };
-        }
-        if let Some(reason) = ask_reason {
-            return PolicyEvaluation {
-                verdict: Some(PolicyVerdict::Ask(reason)),
-                ask_matches,
-            };
-        }
-        if allow_count == self.layers.len() {
-            return PolicyEvaluation {
-                verdict: Some(PolicyVerdict::Allow),
-                ask_matches: Vec::new(),
-            };
-        }
-        PolicyEvaluation {
-            verdict: None,
-            ask_matches: Vec::new(),
-        }
+            ev
+        }))
     }
 
     fn evaluate_path_inner(&self, path: &Path, cwd: &Path, tool: RuleTool) -> PolicyEvaluation {
@@ -672,14 +611,11 @@ impl PermissionPolicy {
                     None
                 }
             }
-            Some(segments) => {
-                let mut verdict = None;
-                for segment in segments {
-                    verdict =
-                        combine_verdicts(verdict, Self::evaluate_bash_segment_layer(rules, offset, &segment));
-                }
-                verdict
-            }
+            Some(segments) => combine_evaluations(segments.into_iter().map(|segment| PolicyEvaluation {
+                verdict: Self::evaluate_bash_segment_layer(rules, offset, &segment),
+                ask_matches: Vec::new(),
+            }))
+            .verdict,
         }
     }
 
@@ -936,20 +872,62 @@ fn rule_reason(rule: &CompiledRule, index: usize, kind: &str) -> String {
     }
 }
 
-fn combine_verdicts(a: Option<PolicyVerdict>, b: Option<PolicyVerdict>) -> Option<PolicyVerdict> {
-    if verdict_rank(&b) > verdict_rank(&a) {
-        b
-    } else {
-        a
+fn combine_evaluations<I>(evals: I) -> PolicyEvaluation
+where
+    I: IntoIterator<Item = PolicyEvaluation>,
+{
+    let mut total = 0usize;
+    let mut deny: Option<String> = None;
+    let mut ask_reason: Option<String> = None;
+    let mut ask_matches = Vec::new();
+    let mut allow_count = 0usize;
+    for ev in evals {
+        total += 1;
+        match ev.verdict {
+            Some(PolicyVerdict::Deny(reason)) => {
+                if deny.is_none() {
+                    deny = Some(reason);
+                }
+            }
+            Some(PolicyVerdict::Ask(reason)) => {
+                if ask_reason.is_none() {
+                    ask_reason = Some(reason);
+                }
+                ask_matches.extend(ev.ask_matches);
+            }
+            Some(PolicyVerdict::Allow) => {
+                allow_count += 1;
+            }
+            None => {}
+        }
     }
-}
-
-fn verdict_rank(verdict: &Option<PolicyVerdict>) -> u8 {
-    match verdict {
-        None => 0,
-        Some(PolicyVerdict::Allow) => 1,
-        Some(PolicyVerdict::Ask(_)) => 2,
-        Some(PolicyVerdict::Deny(_)) => 3,
+    if total == 0 {
+        return PolicyEvaluation {
+            verdict: None,
+            ask_matches: Vec::new(),
+        };
+    }
+    if let Some(reason) = deny {
+        return PolicyEvaluation {
+            verdict: Some(PolicyVerdict::Deny(reason)),
+            ask_matches: Vec::new(),
+        };
+    }
+    if let Some(reason) = ask_reason {
+        return PolicyEvaluation {
+            verdict: Some(PolicyVerdict::Ask(reason)),
+            ask_matches,
+        };
+    }
+    if allow_count == total {
+        return PolicyEvaluation {
+            verdict: Some(PolicyVerdict::Allow),
+            ask_matches: Vec::new(),
+        };
+    }
+    PolicyEvaluation {
+        verdict: None,
+        ask_matches: Vec::new(),
     }
 }
 
@@ -1548,6 +1526,56 @@ mod tests {
             ev.ask_matches[0].rule_index,
             ev.ask_matches[1].rule_index,
             "layered ask_matches must preserve disjoint global rule indices"
+        );
+    }
+
+    #[test]
+    fn compound_bash_and_multi_access_and_tighten_enforce_strict_meet() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let bash_echo_only = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Bash,
+            pattern: Some("echo *".into()),
+        }])
+        .unwrap();
+        assert_eq!(
+            bash_echo_only.evaluate(&ToolAccess::Bash("echo ok".into()), cwd),
+            Some(PolicyVerdict::Allow)
+        );
+        assert_eq!(
+            bash_echo_only.evaluate(&ToolAccess::Bash("echo ok && rm -rf /tmp/target".into()), cwd),
+            None,
+            "compound bash command with uncovered segment must not be auto-allowed"
+        );
+
+        let read_all_only = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Read,
+            pattern: Some("**".into()),
+        }])
+        .unwrap();
+        let path = cwd.join("src/lib.rs");
+        assert_eq!(
+            read_all_only
+                .evaluate_all(&[ToolAccess::Read(Some(path.clone())), ToolAccess::Edit(path)], cwd)
+                .verdict,
+            None,
+            "Allow(Read) must not auto-allow multi-access tool containing Edit"
+        );
+
+        let bash_ls_only = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Bash,
+            pattern: Some("ls *".into()),
+        }])
+        .unwrap();
+        let tightened = bash_echo_only.tighten_with(&bash_ls_only);
+        assert_eq!(
+            tightened.evaluate(&ToolAccess::Bash("echo ok && ls -la".into()), cwd),
+            None,
+            "tighten_with of disjoint bash allow rules must not allow compound join"
         );
     }
 }

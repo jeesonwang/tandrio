@@ -280,6 +280,47 @@ pub async fn append_point(path: &Path, point: &RewindPoint) -> std::io::Result<(
     file.sync_data().await
 }
 
+/// Merges a checkpoint's taints/snapshots into an existing point with the same `prompt_index`
+/// (e.g. a synthetic `BackgroundWake` anchored to an already-finalized user prompt), or appends
+/// cleanly if not yet present.
+pub async fn merge_or_append_point(path: &Path, point: &RewindPoint) -> std::io::Result<()> {
+    let mut points = match scan_points(path).await {
+        Ok(loaded) => loaded.points,
+        Err(RewindLoadError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Vec::new()
+        }
+        Err(error) => return Err(std::io::Error::other(error.to_string())),
+    };
+    if let Some(existing) = points
+        .iter_mut()
+        .find(|p| p.prompt_index == point.prompt_index)
+    {
+        for (p, snap) in &point.before {
+            existing
+                .before
+                .entry(p.clone())
+                .or_insert_with(|| snap.clone());
+        }
+        for (p, snap) in &point.after {
+            existing.after.insert(p.clone(), snap.clone());
+        }
+        for taint in &point.taints {
+            existing.mark_taint(taint.clone());
+        }
+        return rewrite_points_atomic(path, &points).await;
+    }
+    if points
+        .last()
+        .is_some_and(|last| last.prompt_index > point.prompt_index)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "rewind prompt index is not strictly increasing",
+        ));
+    }
+    append_point(path, point).await
+}
+
 pub async fn write_points_file(path: &Path, points: &[RewindPoint]) -> std::io::Result<()> {
     validate_strictly_increasing(points)?;
     let mut file = crate::persist::open_private_create(path).await?;

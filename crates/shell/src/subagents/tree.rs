@@ -77,6 +77,7 @@ pub struct TreeNode {
     pub in_flight_message_ids: HashSet<String>,
     pub sampled_before_push: HashSet<String>,
     pub reload_lock: Arc<tokio::sync::Mutex<()>>,
+    pub drain_lock: Arc<tokio::sync::Mutex<()>>,
     pub undelivered_result_reason: Option<String>,
     pub task_line: Option<String>,
     pub activity_name: Option<String>,
@@ -115,6 +116,7 @@ impl TreeNode {
             in_flight_message_ids: HashSet::new(),
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
             task_line: None,
             activity_name: None,
@@ -162,6 +164,7 @@ impl TreeNode {
             in_flight_message_ids: HashSet::new(),
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: None,
             task_line: None,
             activity_name: None,
@@ -199,6 +202,7 @@ impl TreeNode {
             in_flight_message_ids: HashSet::new(),
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            drain_lock: Arc::new(tokio::sync::Mutex::new(())),
             undelivered_result_reason: record.undelivered_result_reason.clone(),
             task_line: record.snapshot.task_line.clone(),
             activity_name: None,
@@ -1285,12 +1289,26 @@ impl TreeState {
         caller_session_id: &str,
         path_prefix: Option<&str>,
     ) -> Result<Vec<AgentListRow>, SubagentError> {
+        let caller_node = self
+            .nodes_by_session
+            .get(caller_session_id)
+            .ok_or(SubagentError::NotFound)?;
+        if caller_node.status == AgentStatus::Shutdown {
+            return Err(SubagentError::ShuttingDown);
+        }
+        if caller_node.status == AgentStatus::PendingInit
+            || (!caller_node.is_root()
+                && !matches!(
+                    self.path_to_session.get(&caller_node.canonical_path),
+                    Some(PathEntry::Committed(sid)) if sid == caller_session_id
+                ))
+        {
+            return Err(SubagentError::Runtime(
+                "caller agent is not committed yet".into(),
+            ));
+        }
         let filter_prefix = match path_prefix {
             Some(raw) => {
-                let caller_node = self
-                    .nodes_by_session
-                    .get(caller_session_id)
-                    .ok_or(SubagentError::NotFound)?;
                 let caller_path = AgentPath::parse_absolute(&caller_node.canonical_path)
                     .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
                 Some(caller_path.resolve(raw).map_err(|err| match err {
@@ -1795,7 +1813,9 @@ impl TreeState {
 
     pub fn unload_runtime(&mut self, session_id: &str) -> Option<ResidentRuntime> {
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-            node.sampled_before_push.clear();
+            if node.in_flight_delivery_count == 0 {
+                node.sampled_before_push.clear();
+            }
         }
         self.runtimes_by_session.remove(session_id)
     }

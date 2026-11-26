@@ -764,4 +764,32 @@ fn agent_message_preserves_reasoning_and_background_notice_pairing_and_aborted_b
             ));
         }
     }
+
+    // Wake-style BackgroundTaskNotice before Assistant(tool_calls) must remain before the tool group.
+    let wake_items = vec![
+        ConversationItem::assistant("started", Vec::new()),
+        bg_notice(10, "bg-wake-done"),
+        assistant_calls("call-after-wake", &["call-wake"]),
+        ConversationItem::tool_result("call-wake", "bg-wake-result"),
+    ];
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+    ] {
+        let bodies = encode_all(backend, &wake_items)
+            .into_iter()
+            .map(|res| blob(&res.expect("wake encode")))
+            .collect::<Vec<_>>();
+        for body in bodies {
+            let p_started = body.find("started").expect(&body);
+            let p_wake = body.find("bg-wake-done").expect(&body);
+            let p_call = body.find("call-after-wake").expect(&body);
+            let p_res = body.find("bg-wake-result").expect(&body);
+            assert!(
+                p_started < p_wake && p_wake < p_call && p_call < p_res,
+                "{body}"
+            );
+        }
+    }
 }

@@ -257,13 +257,21 @@ fn render_tools_section(registered_tools: &BTreeSet<String>, can_background_bash
                 "- Use `bash` only when a real shell is required. Explicit positive `timeout` (ms) governs total runtime across foreground, background, and pipe drain. Never use bash (`echo`, `printf`) to talk to the user; write replies directly."
                     .to_string(),
             );
+            let has_get_task_output = registered_tools.contains("get_task_output");
+            let has_kill_task = registered_tools.contains("kill_task");
+            let task_controls = match (has_get_task_output, has_kill_task) {
+                (true, true) => ", then `get_task_output`; stop with `kill_task`",
+                (true, false) => ", then `get_task_output`",
+                (false, true) => "; stop with `kill_task`",
+                (false, false) => "",
+            };
             let immediate_note = if has_read && has_write {
                 "`read_file`/`write_file` run immediately without waiting for background jobs, so query or wait for completion when outputs depend on the job."
             } else {
                 "File tools run immediately without waiting for background jobs, so query or wait for completion when outputs depend on the job."
             };
             bullets.push(format!(
-                "- Long jobs: set `block_until_ms` on bash (`0` to start in background immediately, or a positive ms wait before backgrounding), then `get_task_output`; stop with `kill_task`. Commands started via `block_until_ms` manage process lifetime without trailing `&` and have a default 10 hour total runtime limit instead of the foreground 120s timeout. {immediate_note} Do not poll a live job in a tight loop."
+                "- Long jobs: set `block_until_ms` on bash (`0` to start in background immediately, or a positive ms wait before backgrounding){task_controls}. Commands started via `block_until_ms` manage process lifetime without trailing `&` and have a default 10 hour total runtime limit instead of the foreground 120s timeout. {immediate_note} Do not poll a live job in a tight loop."
             ));
         } else {
             bullets.push(

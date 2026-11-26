@@ -489,7 +489,9 @@ fn finish_session(
     built.bridge.bind_owner_session_id(executor_session_id.clone());
 
     let live_root_policy = Some(Arc::new(std::sync::RwLock::new(wiring.policy.clone())));
-    let caller_taint = Some(Arc::new(CallerTaintSession::new(executor_session_id.clone())));
+    let caller_taint = Some(Arc::new(CallerTaintSession::new_root(
+        executor_session_id.clone(),
+    )));
     let root_wait_bounds = wiring.wait_bounds;
     let root_max_resident = wiring.max_resident_subagents;
 
