@@ -109,14 +109,29 @@ impl RewindState {
         self
     }
 
-    pub fn begin_prompt(&self, index: u64) {
-        let mut current = self.current.lock().expect("rewind point");
+    fn open_prompt_locked(&self, current: &mut Option<RewindPoint>, index: u64) {
         *current = Some(RewindPoint::new(index));
         *self.subagent_meta.lock().expect("subagent meta") = SubagentTaintMeta {
             prompt_index: index,
             permanent: false,
             epoch: 0,
         };
+    }
+
+    pub fn begin_prompt(&self, index: u64) {
+        let mut current = self.current.lock().expect("rewind point");
+        self.open_prompt_locked(&mut current, index);
+    }
+
+    pub fn ensure_prompt_open(&self, index: u64) {
+        let mut current = self.current.lock().expect("rewind point");
+        if current
+            .as_ref()
+            .is_some_and(|point| point.prompt_index == index)
+        {
+            return;
+        }
+        self.open_prompt_locked(&mut current, index);
     }
 
     pub fn capture_before(&self, cwd: &Path, raw_path: &str) -> CaptureStatus {

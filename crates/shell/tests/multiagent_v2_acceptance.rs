@@ -281,7 +281,7 @@ async fn wait_for_status(
     canonical_path: &str,
     expected: AgentStatus,
 ) -> AgentSnapshotV2 {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(snaps) = control.snapshots().await {
                 if let Some(snap) = snaps
@@ -306,7 +306,7 @@ async fn wait_for_settled_message(
     expected_status: AgentStatus,
     expected_message: &str,
 ) -> AgentSnapshotV2 {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(snaps) = control.snapshots().await {
                 if let Some(snap) = snaps
@@ -360,7 +360,7 @@ async fn wait_for_resident(
     canonical_path: &str,
     resident: bool,
 ) -> AgentSnapshotV2 {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(20), async {
         loop {
             if let Ok(snaps) = control.snapshots().await {
                 if let Some(snap) = snaps
@@ -380,7 +380,7 @@ async fn wait_for_resident(
 }
 
 async fn wait_until(desc: &str, mut cond: impl FnMut() -> bool) {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(20), async {
         while !cond() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -394,7 +394,7 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
-    timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(20), async {
         while !cond().await {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

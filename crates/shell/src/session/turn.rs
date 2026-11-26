@@ -643,7 +643,7 @@ pub(crate) async fn process_conversation_turn(
                 .lock()
                 .unwrap()
                 .set_last_committed_prompt_index(Some(index));
-            ctx.rewind.begin_prompt(index);
+            ctx.rewind.ensure_prompt_open(index);
         }
     } else {
         if let Ok(mut turn) = ctx.change_turn.lock() {

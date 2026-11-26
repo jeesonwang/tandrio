@@ -955,6 +955,11 @@ impl SessionActor {
         if let Some(taint) = &self.turn_ctx.caller_taint {
             taint.note_turn_started(&prompt_id, !is_synthetic_wake);
         }
+        if !is_synthetic_wake {
+            if let Some(index) = start_input.persisted_prompt_index {
+                self.turn_ctx.rewind.begin_prompt(index);
+            }
+        }
         let generation = self.next_turn_generation;
         self.next_turn_generation = self.next_turn_generation.saturating_add(1);
         let key = TurnKey {
