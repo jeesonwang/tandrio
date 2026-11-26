@@ -9716,6 +9716,90 @@ async fn actor_exit_delete_error_records_exit_warning_and_exits_with_code_1() {
     );
 }
 
+#[tokio::test]
+async fn non_actor_exit_delete_error_with_closed_inputs_records_delete_msg_in_exit_warnings() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let delete_started = Arc::new(Notify::new());
+    let delete_release = Arc::new(Notify::new());
+    let started_tx = delete_started.clone();
+    let release_rx = delete_release.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Delete { respond_to } => {
+                    started_tx.notify_one();
+                    release_rx.notified().await;
+                    let _ = respond_to.send(Err("disk permission denied".into()));
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
+                    break;
+                }
+                SessionCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "non-actor-delete-err".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/non-actor-delete-err.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let exit_warnings = view.exit_warnings.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    timeout(Duration::from_secs(2), delete_started.notified())
+        .await
+        .expect("delete cmd should reach actor");
+    drop(input_tx);
+    sleep(Duration::from_millis(20)).await;
+    delete_release.notify_one();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish on non-actor delete fail with closed inputs")
+        .expect("ui join");
+    assert_eq!(code, 1);
+    let warnings = exit_warnings.lock().expect("exit_warnings");
+    assert!(
+        warnings.iter().any(|w| w.contains("disk permission denied")),
+        "expected delete failure msg in exit_warnings, got {warnings:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() {
     let dir = tempfile::tempdir().unwrap();

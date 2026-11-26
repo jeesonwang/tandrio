@@ -1738,6 +1738,25 @@ impl TranscriptModel {
         self.entries.get_mut(index)
     }
 
+    pub(crate) fn is_subagent_tool_name(name: &str) -> bool {
+        subagent_tool(name).is_some()
+    }
+
+    pub(crate) fn remove_placeholder_failed_tool(&mut self, call_id: &str) {
+        if let Some(idx) = self.tool_index_by_call_id(call_id) {
+            if matches!(
+                self.entries.get(idx),
+                Some(TranscriptEntry::Tool {
+                    status: ToolStatus::Failed,
+                    ..
+                })
+            ) {
+                self.entries.remove(idx);
+                self.bump_revision();
+            }
+        }
+    }
+
     pub(crate) fn resume_inflight_tool(&mut self, call_id: &str) {
         if let Some(TranscriptEntry::Tool { status, .. }) = self.tool_mut(call_id, "") {
             if *status == ToolStatus::Failed {

@@ -4020,3 +4020,208 @@ async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
         "shutdown warnings must survive TuiView replacement:\n{rendered}"
     );
 }
+
+#[test]
+fn early_dispatch_permission_block_and_out_of_order_finish_replay_without_stuck_failed() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("CONCURRENT-STEP"),
+            ConversationItem::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "c-early".into(),
+                        name: "bash".into(),
+                        arguments: r#"{"command":"echo early"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c-perm".into(),
+                        name: "bash".into(),
+                        arguments: r#"{"command":"echo perm"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c-fast-finish".into(),
+                        name: "bash".into(),
+                        arguments: r#"{"command":"echo fast"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c-slot1-done".into(),
+                        name: "bash".into(),
+                        arguments: r#"{"command":"echo slot1"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c-nested-sub".into(),
+                        name: "spawn_agent".into(),
+                        arguments: r#"{"task_name":"nested","message":"hi"}"#.into(),
+                    },
+                ],
+            ),
+            ConversationItem::tool_result("c-slot1-done", "SLOT1-DISK-OUT"),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-conc".into(),
+        text: "CONCURRENT-STEP".into(),
+        skill_name: None,
+    }));
+    // Early-dispatched c-early started BEFORE later calls were prepared.
+    v.apply_event(&child_stream_event(prepared("c-early", "bash", "echo early")));
+    v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
+        call_id: "c-early".into(),
+        name: "bash".into(),
+        summary: "echo early".into(),
+        display: None,
+    }));
+    v.apply_event(&child_stream_event(prepared("c-perm", "bash", "echo perm")));
+    v.apply_event(&child_stream_event(prepared("c-fast-finish", "bash", "echo fast")));
+    v.apply_event(&child_stream_event(prepared("c-nested-sub", "spawn_agent", "spawn_agent")));
+    v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
+        call_id: "c-nested-sub".into(),
+        name: "spawn_agent".into(),
+        summary: "spawn_agent".into(),
+        display: None,
+    }));
+    // Out-of-order finish: c-fast-finish finished BEFORE c-slot1-done, though disk only wrote c-slot1-done first.
+    v.apply_event(&child_stream_event(finished("c-fast-finish", "bash", true, "FAST-OK-OUT")));
+    v.apply_event(&child_stream_event(prepared("c-slot1-done", "bash", "echo slot1")));
+    v.apply_event(&child_stream_event(finished("c-slot1-done", "bash", true, "SLOT1-DISK-OUT")));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let open_view = v.subagent_view_stack.last().expect("open child view");
+
+    let status_of = |id: &str| {
+        open_view.transcript.entries().iter().find_map(|e| match e {
+            TranscriptEntry::Tool {
+                call_id: Some(cid),
+                status,
+                ..
+            } if cid == id => Some(*status),
+            _ => None,
+        })
+    };
+    assert_eq!(status_of("c-early"), Some(ToolStatus::Running));
+    assert_eq!(status_of("c-perm"), Some(ToolStatus::Running));
+    assert_eq!(status_of("c-fast-finish"), Some(ToolStatus::Ok));
+    assert_eq!(status_of("c-slot1-done"), Some(ToolStatus::Ok));
+
+    let nested_slot_count = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::SubagentSlot { call_id, .. } if call_id == "c-nested-sub"))
+        .count();
+    let nested_failed_count = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::Tool { call_id: Some(cid), .. } if cid == "c-nested-sub"))
+        .count();
+    assert_eq!(nested_slot_count, 1, "inflight nested subagent tool must replay to SubagentSlot");
+    assert_eq!(nested_failed_count, 0, "placeholder Failed entry for inflight subagent tool must be removed");
+}
+
+#[test]
+fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("continue"),
+            ConversationItem::assistant("Done.", vec![]),
+            // Latest turn started on disk with step 1 completed (tool_result only), later cancelled unpersisted:
+            ConversationItem::user("CANCEL-TURN"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c-step1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo step1"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c-step1", "STEP1-DONE"),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 48);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    // 1. Old persisted turn matching "continue" -> "Done."
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-old".into(),
+        text: "continue".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "Done.".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p-old".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "Done.".into(),
+        },
+    }));
+
+    // 2. Unpersisted turn reusing same prompt "continue" with DIFFERENT reply!
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-dup-prompt".into(),
+        text: "continue".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "SECOND-CONTINUE-REPLY".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p-dup-prompt".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "SECOND-CONTINUE-REPLY".into(),
+        },
+    }));
+
+    // 3. Unpersisted turn with new prompt reusing same short final_text "Done."
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-dup-final".into(),
+        text: "UNIQUE-SHORT-FINAL-PROMPT".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "Done.".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p-dup-final".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "Done.".into(),
+        },
+    }));
+
+    // 4. Multi-step turn with step 1 persisted on disk, step 2 + Cancelled unpersisted.
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-cancel".into(),
+        text: "CANCEL-TURN".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(prepared("c-step1", "bash", "echo step1")));
+    v.apply_event(&child_stream_event(finished("c-step1", "bash", true, "STEP1-DONE")));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "STEP2-UNPERSISTED-TEXT".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p-cancel".into(),
+        outcome: TurnOutcome::Cancelled,
+    }));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let rendered = buffer_text(&v);
+    assert!(rendered.contains("SECOND-CONTINUE-REPLY"), "{rendered}");
+    assert!(rendered.contains("UNIQUE-SHORT-FINAL-PROMPT"), "{rendered}");
+    assert!(rendered.contains("STEP2-UNPERSISTED-TEXT"), "{rendered}");
+}

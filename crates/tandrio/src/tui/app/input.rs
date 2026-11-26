@@ -424,6 +424,7 @@ impl TuiView {
         self.overlays.effort = None;
         self.overlays.rename = None;
         self.overlays.settings = None;
+        self.overlays.tasks = None;
         self.overlays.suspend_queue();
     }
 

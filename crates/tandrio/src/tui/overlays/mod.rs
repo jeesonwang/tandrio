@@ -444,14 +444,6 @@ impl OverlayHost {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, ctx: OverlayCtx<'_>) -> Option<InputEvent> {
-        if self.tasks.is_some() {
-            let was_list = self.tasks.as_ref().is_some_and(|s| s.is_list_view());
-            let event = tasks::handle_key(self.tasks.as_mut().unwrap(), key, ctx);
-            if matches!(key.code, KeyCode::Esc) && was_list {
-                self.close(OverlayKind::Tasks);
-            }
-            return event;
-        }
         if self.delete.is_some() {
             let event = delete::handle_key(self.delete.as_mut().unwrap(), key, ctx);
             if matches!(
@@ -470,6 +462,14 @@ impl OverlayHost {
             ) {
                 self.rewind = None;
                 self.rewind_background_warning = None;
+            }
+            return event;
+        }
+        if self.tasks.is_some() {
+            let was_list = self.tasks.as_ref().is_some_and(|s| s.is_list_view());
+            let event = tasks::handle_key(self.tasks.as_mut().unwrap(), key, ctx);
+            if matches!(key.code, KeyCode::Esc) && was_list {
+                self.close(OverlayKind::Tasks);
             }
             return event;
         }

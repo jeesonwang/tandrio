@@ -660,11 +660,14 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                         rt.delete_rx = None;
                         if input_rx.is_none() && term_rx.is_none() {
-                            let warnings = handle_exit_with_warnings(
-                                &rt.handle,
-                                cancellable_busy(&rt.queue, &rt.compact_rx),
-                            )
-                            .await;
+                            let mut warnings = vec![msg];
+                            warnings.extend(
+                                handle_exit_with_warnings(
+                                    &rt.handle,
+                                    cancellable_busy(&rt.queue, &rt.compact_rx),
+                                )
+                                .await,
+                            );
                             view.add_exit_warnings(warnings);
                             return finish_session_loop(view, rt.replace_phase, 1);
                         }
@@ -738,12 +741,18 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             drop(prepared);
                             continue;
                         }
-                        if abandon_path
+                        let abandon_warning = if abandon_path
                             .as_ref()
                             .is_some_and(|path| path == &rt.handle.session_path())
                         {
-                            let _ = rt.handle.delete().await;
-                        }
+                            rt.handle
+                                .delete()
+                                .await
+                                .err()
+                                .map(|err| format!("failed to delete abandoned empty session: {err}"))
+                        } else {
+                            None
+                        };
                         rt.queued_asks.clear();
                         install_prepared_session(
                             &mut rt.handle,
@@ -768,6 +777,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                             branch.as_deref(),
                         )
                         .await;
+                        if let Some(warning) = abandon_warning {
+                            view.system(&warning, SystemKind::Error);
+                        }
                         rt.echoed.clear();
                         rt.reported_completed_tasks.clear();
                         if let Ok(items) = rt.handle.items().await {

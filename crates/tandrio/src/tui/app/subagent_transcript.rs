@@ -1235,23 +1235,31 @@ fn replay_post_persisted_mirror_events(
             _ => None,
         })
         .collect();
-    let prepared_only_call_ids: HashSet<&str> = items
+    let prepared_only_calls: HashMap<&str, &str> = items
         .iter()
         .flat_map(|item| match item {
             ConversationItem::Assistant(a) => a
                 .tool_calls
                 .iter()
-                .map(|c| c.id.as_str())
-                .filter(|id| !completed_call_ids.contains(id))
+                .filter(|c| !completed_call_ids.contains(c.id.as_str()))
+                .map(|c| (c.id.as_str(), c.name.as_str()))
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         })
         .collect();
 
+    for (&call_id, &tool_name) in &prepared_only_calls {
+        if TranscriptModel::is_subagent_tool_name(tool_name) {
+            transcript.remove_placeholder_failed_tool(call_id);
+        } else {
+            transcript.resume_inflight_tool(call_id);
+        }
+    }
+
     let last_persisted_prepared_idx = replay_slice.iter().rposition(|ev| match ev {
         SessionEvent::ToolCallPrepared { call_id, .. } => {
             completed_call_ids.contains(call_id.as_str())
-                || prepared_only_call_ids.contains(call_id.as_str())
+                || prepared_only_calls.contains_key(call_id.as_str())
         }
         _ => false,
     });
@@ -1261,20 +1269,31 @@ fn replay_post_persisted_mirror_events(
         }
         _ => false,
     });
-    let step_start = if let Some(idx) = last_persisted_prepared_idx.max(last_persisted_done_idx) {
-        idx + 1
-    } else if let Some(SessionEvent::PromptStarted { text, .. }) = replay_slice.first() {
-        let matched = match items.last() {
-            Some(ConversationItem::User(u)) => u.content == *text,
-            Some(ConversationItem::AgentMessage(m)) => m.body == *text,
+    let persisted_step_cutoff = last_persisted_prepared_idx.max(last_persisted_done_idx);
+    let skip_first_prompt = persisted_step_cutoff.is_some()
+        || match (replay_slice.first(), items.last()) {
+            (Some(SessionEvent::PromptStarted { text, .. }), Some(ConversationItem::User(u))) => {
+                u.content == *text
+            }
+            (
+                Some(SessionEvent::PromptStarted { text, .. }),
+                Some(ConversationItem::AgentMessage(m)),
+            ) => m.body == *text,
             _ => false,
         };
-        usize::from(matched)
-    } else {
-        0
-    };
 
-    for event in &replay_slice[step_start..] {
+    for (idx, event) in replay_slice.iter().enumerate() {
+        if idx == 0 && skip_first_prompt && matches!(event, SessionEvent::PromptStarted { .. }) {
+            continue;
+        }
+        if persisted_step_cutoff.is_some_and(|cut| idx < cut)
+            && matches!(
+                event,
+                SessionEvent::TextDelta { .. } | SessionEvent::ReasoningDelta { .. }
+            )
+        {
+            continue;
+        }
         match event {
             SessionEvent::ToolCallPrepared { call_id, .. }
             | SessionEvent::ToolStarted { call_id, .. }
@@ -1284,16 +1303,11 @@ fn replay_post_persisted_mirror_events(
             {
                 continue;
             }
-            SessionEvent::ToolCallPrepared { call_id, .. }
-                if prepared_only_call_ids.contains(call_id.as_str()) =>
+            SessionEvent::ToolCallPrepared { call_id, name, .. }
+                if !TranscriptModel::is_subagent_tool_name(name)
+                    && prepared_only_calls.contains_key(call_id.as_str()) =>
             {
                 continue;
-            }
-            SessionEvent::ToolStarted { call_id, .. }
-            | SessionEvent::ToolOutputDelta { call_id, .. }
-                if prepared_only_call_ids.contains(call_id.as_str()) =>
-            {
-                transcript.resume_inflight_tool(call_id);
             }
             _ => {}
         }
@@ -1301,38 +1315,122 @@ fn replay_post_persisted_mirror_events(
     }
 }
 
+fn turn_window_end(items: &[ConversationItem], start: usize) -> usize {
+    items[start..]
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                ConversationItem::User(_) | ConversationItem::AgentMessage(_)
+            )
+        })
+        .map_or(items.len(), |rel| start + rel)
+}
+
+fn window_matches_turn(
+    window: &[ConversationItem],
+    _prompt_id: &str,
+    outcome: &shell::TurnOutcome,
+    turn_call_ids: &[&str],
+    has_trailing_text: bool,
+) -> bool {
+    if !turn_call_ids.iter().all(|id| {
+        window
+            .iter()
+            .any(|item| matches!(item, ConversationItem::ToolResult(tr) if tr.tool_call_id == *id))
+    }) {
+        return false;
+    }
+
+    match outcome {
+        shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
+            window.iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Assistant(a)
+                        if a.tool_calls.is_empty() && a.content == *final_text
+                )
+            })
+        }
+        shell::TurnOutcome::Cancelled => window
+            .iter()
+            .any(|item| matches!(item, ConversationItem::TurnAborted(_))),
+        shell::TurnOutcome::Completed { .. }
+        | shell::TurnOutcome::Empty
+        | shell::TurnOutcome::Error { .. }
+        | shell::TurnOutcome::StationarityEnded
+        | shell::TurnOutcome::MaxTurnsReached { .. }
+        | shell::TurnOutcome::Steered { .. } => {
+            if has_trailing_text {
+                return window.iter().any(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::Assistant(a)
+                            if a.tool_calls.is_empty() && !a.content.trim().is_empty()
+                    )
+                });
+            }
+            !turn_call_ids.is_empty()
+                || window.iter().any(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
+                    )
+                })
+        }
+    }
+}
+
 fn turn_slice_already_persisted(items: &[ConversationItem], turn_slice: &[SessionEvent]) -> bool {
     let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
         return false;
     };
-    let expects_final_text = matches!(
-        outcome,
-        shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty()
-    );
-    let has_completion_after = |tail: &[ConversationItem]| -> bool {
-        tail.iter().any(|item| {
-            matches!(item, ConversationItem::Assistant(a) if a.tool_calls.is_empty())
-                || (!expects_final_text
-                    && matches!(
-                        item,
-                        ConversationItem::ToolResult(_) | ConversationItem::TurnAborted(_)
-                    ))
-        })
-    };
+
+    let mut turn_call_ids: Vec<&str> = Vec::new();
+    let mut last_tool_idx: Option<usize> = None;
+    for (idx, ev) in turn_slice.iter().enumerate() {
+        match ev {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. } => {
+                last_tool_idx = Some(idx);
+                if !turn_call_ids.contains(&call_id.as_str()) {
+                    turn_call_ids.push(call_id.as_str());
+                }
+            }
+            SessionEvent::ToolOutputDelta { .. } => {
+                last_tool_idx = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    let text_scan_start = last_tool_idx.map_or(0, |idx| idx + 1);
+    let has_trailing_text = turn_slice[text_scan_start..]
+        .iter()
+        .any(|ev| matches!(ev, SessionEvent::TextDelta { text } if !text.trim().is_empty()));
 
     if let Some(prompt_text) = turn_slice.iter().rev().find_map(|ev| match ev {
         SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
         _ => None,
     }) {
-        if let Some(pos) = items.iter().rposition(|item| match item {
-            ConversationItem::User(u) => u.content == prompt_text,
-            ConversationItem::AgentMessage(m) => m.body == prompt_text,
-            _ => false,
-        }) {
-            if has_completion_after(&items[pos + 1..]) {
-                return true;
+        return items.iter().enumerate().rev().any(|(pos, item)| {
+            let matches_starter = match item {
+                ConversationItem::User(u) => u.content == prompt_text,
+                ConversationItem::AgentMessage(m) => m.body == prompt_text,
+                _ => false,
+            };
+            if !matches_starter {
+                return false;
             }
-        }
+            let end = turn_window_end(items, pos + 1);
+            window_matches_turn(
+                &items[pos + 1..end],
+                prompt_id,
+                outcome,
+                &turn_call_ids,
+                has_trailing_text,
+            )
+        });
     }
 
     if let Some(pos) = items.iter().rposition(|item| {
@@ -1341,51 +1439,60 @@ fn turn_slice_already_persisted(items: &[ConversationItem], turn_slice: &[Sessio
             ConversationItem::AgentMessage(m) if m.turn_id.as_deref() == Some(prompt_id.as_str())
         )
     }) {
-        if has_completion_after(&items[pos + 1..]) {
-            return true;
-        }
+        let end = turn_window_end(items, pos + 1);
+        return window_matches_turn(
+            &items[pos + 1..end],
+            prompt_id,
+            outcome,
+            &turn_call_ids,
+            has_trailing_text,
+        );
     }
 
-    match outcome {
-        shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
-            if items.iter().any(|item| {
-                matches!(item, ConversationItem::Assistant(a) if a.content == *final_text)
-            }) {
-                return true;
-            }
-        }
-        _ => {}
-    }
-
-    let turn_call_ids: Vec<&str> = turn_slice
-        .iter()
-        .filter_map(|ev| match ev {
-            SessionEvent::ToolCallPrepared { call_id, .. }
-            | SessionEvent::ToolStarted { call_id, .. }
-            | SessionEvent::ToolFinished { call_id, .. } => Some(call_id.as_str()),
-            _ => None,
-        })
-        .collect();
-    if !turn_call_ids.is_empty() {
-        let last_call_pos = items.iter().rposition(|item| match item {
-            ConversationItem::Assistant(a) => a
-                .tool_calls
-                .iter()
-                .any(|c| turn_call_ids.contains(&c.id.as_str())),
-            ConversationItem::ToolResult(tr) => turn_call_ids.contains(&tr.tool_call_id.as_str()),
+    if let Some(first_call_id) = turn_call_ids.first().copied() {
+        if let Some(call_pos) = items.iter().rposition(|item| match item {
+            ConversationItem::Assistant(a) => a.tool_calls.iter().any(|c| c.id == first_call_id),
+            ConversationItem::ToolResult(tr) => tr.tool_call_id == first_call_id,
             _ => false,
-        });
-        if let Some(pos) = last_call_pos {
-            if (!expects_final_text
-                && matches!(items.get(pos), Some(ConversationItem::ToolResult(_))))
-                || has_completion_after(&items[pos + 1..])
-            {
-                return true;
-            }
+        }) {
+            let win_start = items[..=call_pos]
+                .iter()
+                .rposition(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::User(_) | ConversationItem::AgentMessage(_)
+                    )
+                })
+                .map_or(0, |p| p + 1);
+            let win_end = turn_window_end(items, call_pos + 1);
+            return window_matches_turn(
+                &items[win_start..win_end],
+                prompt_id,
+                outcome,
+                &turn_call_ids,
+                has_trailing_text,
+            );
         }
+        return false;
     }
 
-    false
+    // Promptless wake with no tool calls: check only the trailing window in persisted history.
+    let last_start = items
+        .iter()
+        .rposition(|item| {
+            matches!(
+                item,
+                ConversationItem::User(_) | ConversationItem::AgentMessage(_)
+            )
+        })
+        .map_or(0, |p| p + 1);
+    window_matches_turn(
+        &items[last_start..],
+        prompt_id,
+        outcome,
+        &turn_call_ids,
+        has_trailing_text,
+    )
 }
 
 fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {

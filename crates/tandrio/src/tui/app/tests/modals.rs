@@ -5105,3 +5105,25 @@ fn tasks_log_page_scrolls_wrapped_single_long_line_via_synced_wrap_width() {
         other => panic!("expected LogPage, got {other:?}"),
     }
 }
+
+#[test]
+fn opening_delete_or_rewind_dismisses_tasks_and_prioritizes_key_handling() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    assert!(v.overlay_open(OverlayKind::Tasks));
+
+    v.overlay(OverlayCommand::Open(OverlayOpen::Delete));
+    assert!(v.overlay_open(OverlayKind::Delete));
+    assert!(
+        !v.overlay_open(OverlayKind::Tasks),
+        "opening Delete confirmation must dismiss Tasks overlay"
+    );
+
+    // Even if Tasks and Delete are simultaneously present, Enter/Esc must route to Delete first.
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: Vec::new() }));
+    assert!(v.overlay_open(OverlayKind::Tasks));
+    assert!(v.overlay_open(OverlayKind::Delete));
+    let ev = v.handle_crossterm(key_code(KeyCode::Esc));
+    assert_eq!(ev, Some(InputEvent::DeleteCancel));
+    assert!(!v.overlay_open(OverlayKind::Delete));
+}
