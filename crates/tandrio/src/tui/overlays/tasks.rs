@@ -169,6 +169,43 @@ pub(crate) fn handle_key(
     }
 }
 
+pub(crate) fn move_selection(state: &mut TasksState, delta: i32, ctx: OverlayCtx<'_>) {
+    match &mut state.mode {
+        TasksViewMode::List => {
+            if state.tasks.is_empty() {
+                state.selected = 0;
+                return;
+            }
+            let max_idx = state.tasks.len().saturating_sub(1);
+            state.selected = state
+                .selected
+                .saturating_add_signed(delta as isize)
+                .min(max_idx);
+        }
+        TasksViewMode::LogPage { page, scroll, .. } => {
+            let wrap_width = state.log_wrap_width.get();
+            let max_scroll = page
+                .as_ref()
+                .map(|p| {
+                    crate::tui::wrap::wrap_display(
+                        &p.content,
+                        if wrap_width == 0 {
+                            ctx.width.max(1) as usize
+                        } else {
+                            wrap_width
+                        },
+                    )
+                    .len()
+                })
+                .unwrap_or(0)
+                .saturating_sub(1);
+            *scroll = scroll
+                .saturating_add_signed(delta as isize)
+                .min(max_scroll);
+        }
+    }
+}
+
 fn handle_list_key(
     state: &mut TasksState,
     key: KeyEvent,

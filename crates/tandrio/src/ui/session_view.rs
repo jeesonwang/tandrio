@@ -150,4 +150,9 @@ pub trait SessionView: Send {
     fn hosts_overlays(&self) -> bool {
         false
     }
+    fn add_exit_warnings(&mut self, warnings: Vec<String>) {
+        for warning in warnings {
+            eprintln!("{warning}");
+        }
+    }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::overlays::tasks::TasksViewMode;
 use crate::tui::SCROLLBAR_THUMB;
 
 #[test]
@@ -4927,4 +4928,117 @@ fn tui_tasks_overlay_labels_owner_agent_path_and_routes_by_composite_key() {
         .expect("selected task");
     assert_eq!(selected.owner_session_id.as_deref(), Some("sess-build"));
     assert_eq!(selected.id, "shared-id");
+}
+
+#[test]
+fn tasks_overlay_handles_wheel_scroll_and_blocks_paste_and_selection() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    for i in 0..40 {
+        v.echo_user(&format!("parent-line-{i}"));
+    }
+    v.draw().unwrap();
+    let parent_follow_before = v.follow;
+    let parent_scroll_before = v.scroll;
+
+    let mk_task = |id: &str, started_at_ms: u64| tools::TaskRecordSnapshot {
+        id: id.into(),
+        tool_call_id: None,
+        owner_session_id: Some("sess-root".into()),
+        owner_agent_path: Some("/root".into()),
+        command: format!("echo {id}"),
+        description: Some(format!("task {id}")),
+        cwd: None,
+        started_at_ms,
+        finished_at_ms: None,
+        phase: tools::TaskPhase::Running,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: tools::LogAvailability::Available,
+        output_bytes: 0,
+        tail_preview: String::new(),
+        needs_model_delivery: false,
+        origin_branch_active: false,
+    };
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks {
+        tasks: vec![
+            mk_task("t1", 10),
+            mk_task("t2", 20),
+            mk_task("t3", 30),
+            mk_task("t4", 40),
+        ],
+    }));
+    v.draw().unwrap();
+
+    // 1. Mouse wheel scrolls /tasks list selection instead of hidden parent transcript.
+    let _ = v.handle_crossterm(crossterm::event::Event::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+    ));
+    assert!(v.overlays.tasks.as_ref().unwrap().selected > 0);
+    assert_eq!(v.follow, parent_follow_before);
+    assert_eq!(v.scroll, parent_scroll_before);
+
+    // 2. Event::Paste is blocked while /tasks is open.
+    v.set_input("keep");
+    let _ = v.handle_crossterm(crossterm::event::Event::Paste("leaked".into()));
+    assert_eq!(v.input_text(), "keep");
+
+    // 3. Left click drag does not begin background text selection while /tasks is open.
+    let _ = v.handle_crossterm(crossterm::event::Event::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 5,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        },
+    ));
+    assert!(v.text_selection.is_none());
+
+    // 4. In LogPage mode, wheel scroll adjusts log scroll instead of background transcript.
+    let selected_task_id = v
+        .overlays
+        .tasks
+        .as_ref()
+        .unwrap()
+        .selected_task()
+        .unwrap()
+        .id
+        .clone();
+    let _ = v.handle_crossterm(key_code(KeyCode::Enter));
+    let long_log = (0..30).map(|i| format!("log line {i}")).collect::<Vec<_>>().join("\n");
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+        owner_session_id: Some("sess-root".into()),
+        page: tools::TaskLogPage {
+            task_id: selected_task_id,
+            offset: 0,
+            next_offset: long_log.len() as u64,
+            total_log_bytes: long_log.len() as u64,
+            total_stream_bytes: long_log.len() as u64,
+            content: long_log,
+            eof: true,
+            completed: false,
+            log_availability: tools::LogAvailability::Available,
+            integrity_note: None,
+        },
+    }));
+    v.draw().unwrap();
+    let _ = v.handle_crossterm(crossterm::event::Event::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+    ));
+    match &v.overlays.tasks.as_ref().unwrap().mode {
+        TasksViewMode::LogPage { scroll, .. } => assert!(*scroll > 0),
+        other => panic!("expected LogPage, got {other:?}"),
+    }
+    assert_eq!(v.follow, parent_follow_before);
+    assert_eq!(v.scroll, parent_scroll_before);
 }

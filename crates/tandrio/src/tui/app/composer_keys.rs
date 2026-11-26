@@ -210,44 +210,45 @@ impl TuiView {
     }
 
     pub(super) fn handle_scrollback_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
+        let in_subagent_view = !self.subagent_view_stack.is_empty();
         match key.code {
             KeyCode::Tab => {
                 self.focus = Focus::Input;
                 None
             }
-            KeyCode::Down => {
+            KeyCode::Down if !in_subagent_view => {
                 self.move_selection(1);
                 None
             }
-            KeyCode::Up => {
+            KeyCode::Up if !in_subagent_view => {
                 self.move_selection(-1);
                 None
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if !in_subagent_view => {
                 self.toggle_selected_collapsed();
                 None
             }
-            KeyCode::Right => {
+            KeyCode::Right if !in_subagent_view => {
                 self.handle_selected_right();
                 None
             }
-            KeyCode::Left => {
+            KeyCode::Left if !in_subagent_view => {
                 self.handle_selected_left();
                 None
             }
-            KeyCode::Home => {
+            KeyCode::Home if !in_subagent_view => {
                 self.scroll_to_top();
                 None
             }
-            KeyCode::End => {
+            KeyCode::End if !in_subagent_view => {
                 self.return_to_bottom();
                 None
             }
-            KeyCode::Char('[') => {
+            KeyCode::Char('[') if !in_subagent_view => {
                 self.jump_user(-1);
                 None
             }
-            KeyCode::Char(']') => {
+            KeyCode::Char(']') if !in_subagent_view => {
                 self.jump_user(1);
                 None
             }

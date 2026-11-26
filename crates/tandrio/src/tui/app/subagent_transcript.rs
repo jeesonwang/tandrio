@@ -25,6 +25,11 @@ pub(crate) struct SubagentTranscriptView {
 const ID_SUFFIX_CHARS: usize = 8;
 
 impl SubagentTranscriptView {
+    #[cfg(test)]
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+
     fn mirror_key(&self) -> &str {
         if !self.session_id.is_empty() {
             &self.session_id
@@ -279,6 +284,7 @@ impl TuiView {
         let open_keys: HashSet<String> = self
             .subagent_view_stack
             .iter()
+            .filter(|view| view.live)
             .map(|view| view.mirror_key().to_string())
             .collect();
         self.subagent_mirrors.retain(|key, _| {
@@ -1221,33 +1227,129 @@ fn replay_post_persisted_mirror_events(
             _ => false,
         };
     }
+    let persisted_call_ids: HashSet<&str> = items
+        .iter()
+        .flat_map(|item| match item {
+            ConversationItem::Assistant(a) => a
+                .tool_calls
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ConversationItem::ToolResult(tr) => vec![tr.tool_call_id.as_str()],
+            _ => Vec::new(),
+        })
+        .collect();
     let start = usize::from(skip_first_prompt);
     for event in &replay_slice[start..] {
+        let already_persisted_call = match event {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. } => {
+                persisted_call_ids.contains(call_id.as_str())
+            }
+            _ => false,
+        };
+        if already_persisted_call {
+            continue;
+        }
         apply_child_event(transcript, event);
     }
 }
 
 fn prefix_turn_already_persisted(items: &[ConversationItem], prefix: &[SessionEvent]) -> bool {
-    let last_prompt = prefix.iter().rev().find_map(|ev| match ev {
+    if let Some(prompt_text) = prefix.iter().rev().find_map(|ev| match ev {
         SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
         _ => None,
-    });
-    let Some(prompt_text) = last_prompt else {
+    }) {
+        if let Some(pos) = items.iter().rposition(|item| match item {
+            ConversationItem::User(u) => u.content == prompt_text,
+            ConversationItem::AgentMessage(m) => m.body == prompt_text,
+            _ => false,
+        }) {
+            if items[pos + 1..].iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
+                )
+            }) {
+                return true;
+            }
+        }
+    }
+
+    let Some(last_end_idx) = prefix
+        .iter()
+        .rposition(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
+    else {
         return false;
     };
-    let Some(pos) = items.iter().rposition(|item| match item {
-        ConversationItem::User(u) => u.content == prompt_text,
-        ConversationItem::AgentMessage(m) => m.body == prompt_text,
-        _ => false,
-    }) else {
-        return false;
+    let SessionEvent::TurnEnded { prompt_id, outcome } = &prefix[last_end_idx] else {
+        unreachable!()
     };
-    items[pos + 1..].iter().any(|item| {
+    if let Some(pos) = items.iter().rposition(|item| {
         matches!(
             item,
-            ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
+            ConversationItem::AgentMessage(m) if m.turn_id.as_deref() == Some(prompt_id.as_str())
         )
-    })
+    }) {
+        if items[pos + 1..].iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
+            )
+        }) {
+            return true;
+        }
+    }
+
+    let turn_start = prefix[..last_end_idx]
+        .iter()
+        .rposition(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
+        .map_or(0, |idx| idx + 1);
+    let turn_slice = &prefix[turn_start..=last_end_idx];
+
+    match outcome {
+        shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
+            if items.iter().any(|item| {
+                matches!(item, ConversationItem::Assistant(a) if a.content == *final_text)
+            }) {
+                return true;
+            }
+        }
+        _ => {}
+    }
+
+    let turn_call_ids: Vec<&str> = turn_slice
+        .iter()
+        .filter_map(|ev| match ev {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !turn_call_ids.is_empty() {
+        let last_call_pos = items.iter().rposition(|item| match item {
+            ConversationItem::Assistant(a) => a
+                .tool_calls
+                .iter()
+                .any(|c| turn_call_ids.contains(&c.id.as_str())),
+            ConversationItem::ToolResult(tr) => turn_call_ids.contains(&tr.tool_call_id.as_str()),
+            _ => false,
+        });
+        if let Some(pos) = last_call_pos {
+            if items[pos..].iter().any(|item| {
+                matches!(
+                    item,
+                    ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
+                )
+            }) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {

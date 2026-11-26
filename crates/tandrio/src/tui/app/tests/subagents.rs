@@ -3481,3 +3481,199 @@ fn reloaded_subagent_view_keeps_disk_history_and_decouples_frozen_view() {
         "persisted completed turn must not be duplicated:\n{reopened}"
     );
 }
+
+#[test]
+fn reloaded_subagent_view_dedups_real_agent_wake_and_in_progress_tool_calls() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 1,
+                message_id: "m-wake-1".into(),
+                sender_session_id: "root-1".into(),
+                sender_path: "/root".into(),
+                recipient_session_id: "child-1".into(),
+                recipient_path: OPEN_AGENT.into(),
+                kind: AgentMessageKind::Followup,
+                turn_id: Some("wake-1".into()),
+                status: None,
+                body: "WAKE-PROMPT-1".into(),
+                truncated: false,
+            }),
+            ConversationItem::assistant(
+                "WAKE-DONE-REPLY",
+                vec![protocol::ToolCall {
+                    id: "c-wake-1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c-wake-1", "wake1-tool-res"),
+            ConversationItem::AgentMessage(AgentMessageItem {
+                notice_seq: 2,
+                message_id: "m-wake-2".into(),
+                sender_session_id: "root-1".into(),
+                sender_path: "/root".into(),
+                recipient_session_id: "child-2".into(),
+                recipient_path: OPEN_AGENT.into(),
+                kind: AgentMessageKind::Followup,
+                turn_id: Some("wake-2".into()),
+                status: None,
+                body: "WAKE-PROMPT-2".into(),
+                truncated: false,
+            }),
+            ConversationItem::assistant(
+                "step1-done",
+                vec![protocol::ToolCall {
+                    id: "c-live-1".into(),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                }],
+            ),
+            ConversationItem::tool_result("c-live-1", "step1-out"),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 28);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    // Real AgentWake turns emit NO PromptStarted events.
+    v.apply_event(&child_stream_event(prepared("c-wake-1", "read_file", "read_a")));
+    v.apply_event(&child_stream_event(finished("c-wake-1", "read_file", true, "wake1-tool-res")));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "WAKE-DONE-REPLY".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "wake-1".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "WAKE-DONE-REPLY".into(),
+        },
+    }));
+    // Active in-progress wake-2 has step-1 tool c-live-1 already persisted + step-2 tool c-live-2 live.
+    v.apply_event(&child_stream_event(prepared("c-live-1", "bash", "step1-cmd")));
+    v.apply_event(&child_stream_event(finished("c-live-1", "bash", true, "step1-out")));
+    v.apply_event(&child_stream_event(prepared("c-live-2", "read_file", "step2-cmd")));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "LIVE-STEP-2".into(),
+    }));
+
+    open_selected_row(&mut v, OPEN_AGENT);
+    let view = v.subagent_view_stack.last().expect("open child view");
+    let tool_calls: Vec<&str> = view
+        .transcript
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            TranscriptEntry::Tool { call_id: Some(id), .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_calls.iter().filter(|&&id| id == "c-wake-1").count(),
+        1,
+        "completed AgentWake tool call must not duplicate: {tool_calls:?}"
+    );
+    assert_eq!(
+        tool_calls.iter().filter(|&&id| id == "c-live-1").count(),
+        1,
+        "already-persisted active-turn tool call must not duplicate: {tool_calls:?}"
+    );
+    assert_eq!(
+        tool_calls.iter().filter(|&&id| id == "c-live-2").count(),
+        1,
+        "new post-persisted tool call must still appear: {tool_calls:?}"
+    );
+    let painted = buffer_text(&v);
+    assert_eq!(painted.matches("WAKE-DONE-REPLY").count(), 1, "{painted}");
+    assert!(painted.contains("LIVE-STEP-2"), "{painted}");
+}
+
+#[test]
+fn frozen_subagent_view_does_not_pin_dead_mirror_and_blocks_parent_scrollback_or_drag() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    for i in 0..40 {
+        v.echo_user(&format!("parent-line-{i}"));
+    }
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "child-body".into(),
+    }));
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+
+    // Minor #6: Focus::Scrollback nav keys must not mutate hidden parent scroll/follow.
+    v.follow = true;
+    let parent_scroll_before = v.scroll;
+    v.focus = Focus::Scrollback;
+    assert!(v.handle_crossterm(key_code(KeyCode::Home)).is_none());
+    assert!(v.handle_crossterm(key_code(KeyCode::Up)).is_none());
+    assert_eq!(v.scroll, parent_scroll_before);
+    assert!(v.follow);
+
+    // Minor #8: edit_preview permission card in subagent view must not start parent scrollback drag above card.
+    v.set_permission_preview(
+        "search_replace",
+        &PermissionPreview {
+            call_id: "c-edit".into(),
+            summary: "src/main.rs".into(),
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: "src/main.rs".into(),
+                kind: tools::EditKind::Update,
+                additions: 1,
+                deletions: 1,
+                line_count: None,
+                preview: None,
+                hunks: vec![tools::DiffHunk {
+                    header: "@@ -1 +1 @@".into(),
+                    lines: vec![
+                        tools::DiffLine {
+                            old_line: Some(1),
+                            new_line: None,
+                            kind: tools::DiffLineKind::Delete,
+                            text: "old".into(),
+                        },
+                        tools::DiffLine {
+                            old_line: None,
+                            new_line: Some(1),
+                            kind: tools::DiffLineKind::Insert,
+                            text: "new".into(),
+                        },
+                    ],
+                }],
+            })),
+            source_agent_id: None,
+            source_agent_path: None,
+            source_session_id: None,
+        },
+    );
+    v.draw().expect("draw with edit preview");
+    let _ = v.handle_crossterm(crossterm::event::Event::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 2,
+            row: 1,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        },
+    ));
+    assert!(
+        v.text_selection.is_none(),
+        "click above edit_preview in subagent view must not select hidden parent scrollback"
+    );
+    v.permission_resolved(false);
+
+    // Minor #7: Freezing view on unload & removing dead snapshot drops dead mirror entry.
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    assert!(!v.subagent_view_stack.last().unwrap().is_live());
+    v.set_subagents(&[]);
+    assert!(
+        v.subagent_mirrors.is_empty(),
+        "frozen !live view must not pin dead mirror after row leaves snapshots"
+    );
+}

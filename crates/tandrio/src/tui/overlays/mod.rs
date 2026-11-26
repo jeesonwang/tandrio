@@ -698,6 +698,8 @@ impl OverlayHost {
             model::move_selection(state, delta);
         } else if let Some(state) = self.effort.as_mut() {
             effort::move_selection(state, delta);
+        } else if let Some(state) = self.tasks.as_mut() {
+            tasks::move_selection(state, delta, ctx);
         } else if let Some(state) = self.queue.as_mut() {
             queue::move_selection(state, delta, ctx.queued.len());
         }

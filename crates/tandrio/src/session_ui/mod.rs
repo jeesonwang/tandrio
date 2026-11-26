@@ -79,7 +79,7 @@ pub(crate) use session_ops::drop_agent_permission_asks;
 pub(crate) use session_ops::{
     advance_cancelling_to_creating, apply_replaced_session_to_view, apply_restore_rows,
     bind_view_session_images, confirm_delete, current_agent_should_drop_permissions,
-    drop_agent_permission_asks_for_session, host_session_factory,
+    drop_agent_permission_asks_for_session, handle_exit_with_warnings, host_session_factory,
     install_prepared_session, permission_should_drop, queue_permission_ask,
     reject_compact_message, session_busy, settle_idle_permissions,
     show_queued_permission, start_session_replace, PreparedSession, ReplaceBusy,

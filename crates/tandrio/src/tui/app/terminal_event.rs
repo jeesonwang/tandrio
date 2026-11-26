@@ -131,6 +131,7 @@ impl TuiView {
                     || self.overlays.agents.is_some()
                     || self.overlays.model.is_some()
                     || self.overlays.effort.is_some()
+                    || self.overlays.tasks.is_some()
                     || self.overlays.queue_focused() =>
             {
                 None

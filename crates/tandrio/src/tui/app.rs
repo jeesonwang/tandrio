@@ -353,6 +353,7 @@ pub struct TuiView {
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
     modal_pointer_capture: bool,
     pub(crate) active_spawned_foreground_bashes: BTreeSet<String>,
+    exit_warnings: Vec<String>,
     #[cfg(test)]
     draw_count: usize,
 }
@@ -496,6 +497,7 @@ impl TuiView {
             subagent_reader: None,
             modal_pointer_capture: false,
             active_spawned_foreground_bashes: BTreeSet::new(),
+            exit_warnings: Vec::new(),
             #[cfg(test)]
             draw_count: 0,
         }
@@ -643,6 +645,7 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
+            || self.overlays.tasks.is_some()
             || self.overlays.queue_painted()
         {
             return false;
@@ -699,11 +702,13 @@ fn newest_queued_index(previous: &[String], queued: &[QueuedPromptView]) -> usiz
 
 impl Drop for TuiView {
     fn drop(&mut self) {
-        if !self.entered {
-            return;
+        if self.entered {
+            self.entered = false;
+            restore_terminal();
         }
-        self.entered = false;
-        restore_terminal();
+        for warning in self.exit_warnings.drain(..) {
+            eprintln!("{warning}");
+        }
     }
 }
 

@@ -32,7 +32,7 @@ use super::overlay_build::{
 };
 use super::runtime::{publish_model_footer, SessionRuntime};
 use super::session_ops::{
-    cancellable_busy, dismiss_delete_overlay, handle_exit, reject_compact_message,
+    cancellable_busy, dismiss_delete_overlay, handle_exit_with_warnings, reject_compact_message,
     reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
     session_busy, session_is_empty, start_rewind, SessionReplaceRequest,
 };
@@ -541,7 +541,8 @@ impl SessionRuntime {
                     }
                     remember_exit_after_cancel(&mut self.after_cancel, 0);
                 } else {
-                    handle_exit(&self.handle, false).await;
+                    let warnings = handle_exit_with_warnings(&self.handle, false).await;
+                    view.add_exit_warnings(warnings);
                     return Some(0);
                 }
             }

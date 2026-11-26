@@ -746,4 +746,8 @@ impl SessionView for TuiView {
         self.input.set_skill_slash_entries(entries);
         self.dirty = true;
     }
+
+    fn add_exit_warnings(&mut self, warnings: Vec<String>) {
+        self.exit_warnings.extend(warnings);
+    }
 }

@@ -19,7 +19,8 @@ use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
     cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
-    delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c, handle_exit,
+    delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c,
+    handle_exit_with_warnings,
     reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
     session_busy, session_is_empty, settle_idle_permissions, start_rewind, SessionReplacePhase,
     SessionReplaceRequest,
@@ -578,11 +579,12 @@ impl SessionRuntime {
                 if delete_pending(&self.delete_rx, &self.after_cancel) {
                     return None;
                 }
-                handle_exit(
+                let warnings = handle_exit_with_warnings(
                     &self.handle,
                     cancellable_busy(&self.queue, &self.compact_rx),
                 )
                 .await;
+                view.add_exit_warnings(warnings);
                 Some(0)
             }
             InputEvent::Error(message) => {
@@ -594,11 +596,12 @@ impl SessionRuntime {
                 if delete_pending(&self.delete_rx, &self.after_cancel) {
                     return None;
                 }
-                handle_exit(
+                let warnings = handle_exit_with_warnings(
                     &self.handle,
                     cancellable_busy(&self.queue, &self.compact_rx),
                 )
                 .await;
+                view.add_exit_warnings(warnings);
                 Some(1)
             }
         }

@@ -582,32 +582,43 @@ where
 }
 
 pub async fn handle_exit(handle: &SessionHandle, turn_running: bool) {
+    for warning in handle_exit_with_warnings(handle, turn_running).await {
+        eprintln!("{warning}");
+    }
+}
+
+pub(crate) async fn handle_exit_with_warnings(
+    handle: &SessionHandle,
+    turn_running: bool,
+) -> Vec<String> {
     if turn_running {
         wait_cancel_ack(handle).await;
     }
     if session_is_empty(handle).await {
-        let _ = handle.delete().await;
-        match handle.shutdown_tree_with_report().await {
-            Ok(report) => {
-                for warning in format_tree_cleanup_warnings(&report) {
-                    eprintln!("{warning}");
-                }
-            }
+        match handle.delete_detailed().await {
+            Ok(()) => return Vec::new(),
             Err(err) => {
-                eprintln!("session shutdown failed: {err}");
+                let delete_warning = if err.message.starts_with("session delete failed:") {
+                    err.message
+                } else {
+                    format!("session delete failed: {}", err.message)
+                };
+                let mut warnings = vec![delete_warning];
+                if !err.actor_exited {
+                    match handle.shutdown_tree_with_report().await {
+                        Ok(report) => warnings.extend(format_tree_cleanup_warnings(&report)),
+                        Err(shut_err) => {
+                            warnings.push(format!("session shutdown failed: {shut_err}"));
+                        }
+                    }
+                }
+                return warnings;
             }
         }
-        return;
     }
     match handle.shutdown_tree_with_report().await {
-        Ok(report) => {
-            for warning in format_tree_cleanup_warnings(&report) {
-                eprintln!("{warning}");
-            }
-        }
-        Err(err) => {
-            eprintln!("session shutdown failed: {err}");
-        }
+        Ok(report) => format_tree_cleanup_warnings(&report),
+        Err(err) => vec![format!("session shutdown failed: {err}")],
     }
 }
 
@@ -695,7 +706,8 @@ pub(crate) async fn apply_after_cancel(
     match std::mem::take(after_cancel) {
         AfterCancel::None => None,
         AfterCancel::Exit(code) => {
-            handle_exit(handle, false).await;
+            let warnings = handle_exit_with_warnings(handle, false).await;
+            view.add_exit_warnings(warnings);
             Some(code)
         }
         AfterCancel::Delete => {

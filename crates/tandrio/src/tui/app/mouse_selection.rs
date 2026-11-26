@@ -3,7 +3,17 @@ use super::*;
 
 impl TuiView {
     pub(super) fn begin_text_selection(&mut self, column: u16, row: u16) {
-        if !self.subagent_view_stack.is_empty() && self.permission.is_none() {
+        if !self.subagent_view_stack.is_empty() {
+            if self.permission.is_some()
+                && !(self.permission.as_ref().is_some_and(|s| s.edit_preview)
+                    && self
+                        .geometry
+                        .card_layout
+                        .as_ref()
+                        .is_some_and(|layout| row < layout.outer.y))
+            {
+                permission_overlay::begin_text_selection(self, column, row);
+            }
             return;
         }
         if self.permission.is_some()
@@ -29,6 +39,7 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
+            || self.overlays.tasks.is_some()
             || self.overlays.queue_focused()
             || self.slash_card_open()
             || (self.mention_card_open()

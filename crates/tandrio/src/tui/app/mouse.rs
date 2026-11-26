@@ -323,6 +323,7 @@ impl TuiView {
             || self.overlays.model.is_some()
             || self.overlays.effort.is_some()
             || self.overlays.rename.is_some()
+            || self.overlays.tasks.is_some()
             || self.overlays.queue_focused()
         {
             self.sync_agents_row_count();

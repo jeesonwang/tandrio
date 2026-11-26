@@ -128,6 +128,7 @@ struct RecordingView {
     tasks_overlays: Arc<Mutex<Vec<Vec<tools::TaskRecordSnapshot>>>>,
     task_log_pages: Arc<Mutex<Vec<tools::TaskLogPage>>>,
     tasks_open: Arc<AtomicBool>,
+    exit_warnings: Arc<Mutex<Vec<String>>>,
 }
 
 impl RecordingView {
@@ -156,6 +157,7 @@ impl RecordingView {
             tasks_overlays: Arc::new(Mutex::new(Vec::new())),
             task_log_pages: Arc::new(Mutex::new(Vec::new())),
             tasks_open: Arc::new(AtomicBool::new(false)),
+            exit_warnings: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -370,6 +372,12 @@ impl SessionView for RecordingView {
     }
     fn hosts_overlays(&self) -> bool {
         self.hosted
+    }
+    fn add_exit_warnings(&mut self, warnings: Vec<String>) {
+        self.exit_warnings
+            .lock()
+            .expect("exit_warnings")
+            .extend(warnings);
     }
 }
 
@@ -9524,7 +9532,8 @@ async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_fo
     assert!(parent_path.exists(), "parent artifact must remain on failed delete");
 
     // 2. Clear child's failure hold and retry /delete -> succeeds cleanly with exit code 0!
-    if let Some(clear) = clear_child_hold.lock().unwrap().as_ref() {
+    let clear = clear_child_hold.lock().unwrap().clone();
+    if let Some(clear) = clear {
         clear();
     }
     input_tx.send(InputEvent::Line("/delete".into())).unwrap();
@@ -9535,4 +9544,180 @@ async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_fo
         .expect("ui task");
     assert_eq!(code, 0);
     assert!(!parent_path.exists(), "parent artifact must be removed on retry delete");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_failure_exits_cleanly_when_input_channel_already_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent_path = dir.path().join("44444444-4444-4444-8444-444444444442.jsonl");
+    seed_session_file(&parent_path);
+    let started_child = Arc::new(tokio::sync::Notify::new());
+    let release_child = Arc::new(tokio::sync::Notify::new());
+    let started_for_task = Arc::clone(&started_child);
+    let release_for_task = Arc::clone(&release_child);
+    tokio::spawn(async move {
+        loop {
+            started_for_task.notified().await;
+            release_for_task.notify_waiters();
+        }
+    });
+    let clear_child_hold: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+        Arc::new(Mutex::new(None));
+    let clear_slot_for_hook = Arc::clone(&clear_child_hold);
+
+    let (root_sampler, _root_probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+    let wiring = test_wiring()
+        .with_active_route(test_active_route())
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_sampler_override(root_sampler)
+        .with_child_sampler_factory(|_| {
+            scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0
+        })
+        .with_child_observer(move |child| {
+            child.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                started: Arc::clone(&started_child),
+                release: Arc::clone(&release_child),
+                fail_with: Some("descendant cleanup failed".into()),
+            }));
+            *clear_slot_for_hook.lock().unwrap() = Some(child.shutdown_test_hold_clearer());
+        });
+
+    let handle = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(parent_path.clone()),
+        wiring,
+    )
+    .await
+    .expect("host session");
+
+    let turn = handle.submit_prompt("spawn child".into()).expect("prompt");
+    timeout(Duration::from_secs(2), turn.accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    handle
+        .agent_control()
+        .unwrap()
+        .spawn_agent(
+            "sticky",
+            "work".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "c-sticky-closed",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("spawn child");
+
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (ui, input_tx, systems, _toasts, _overlay) = spawn_recording_ui(handle, factory, None).await;
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    drop(input_tx);
+
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("failed /delete with closed input_rx must exit instead of hanging")
+        .expect("ui task");
+    assert_eq!(code, 1);
+    assert!(
+        systems
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.starts_with("delete failed: ")),
+        "expected delete failed system message"
+    );
+    let clear = clear_child_hold.lock().unwrap().clone();
+    if let Some(clear) = clear {
+        clear();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_path = dir.path().join("empty-exit.jsonl");
+    seed_session_file(&empty_path);
+    let handle = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(empty_path.clone()),
+        test_wiring(),
+    )
+    .await
+    .expect("empty host session");
+
+    let warnings = crate::session_ui::handle_exit_with_warnings(&handle, false).await;
+    assert!(warnings.is_empty(), "expected clean direct delete warnings={warnings:?}");
+    assert!(!empty_path.exists(), "empty session file must be deleted");
+
+    // Empty session with failing shutdown emits delete failure warning via SessionView::add_exit_warnings.
+    let warn_path = dir.path().join("warn-exit.jsonl");
+    seed_session_file(&warn_path);
+    let warn_handle = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(warn_path),
+        test_wiring(),
+    )
+    .await
+    .expect("warn host session");
+    let clearer = warn_handle.shutdown_test_hold_clearer();
+    let shut_release = Arc::new(Notify::new());
+    shut_release.notify_one();
+    warn_handle.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+        started: Arc::new(Notify::new()),
+        release: shut_release,
+        fail_with: Some("injected exit shutdown error".into()),
+    }));
+
+    let mut view = RecordingView::new();
+    let events = warn_handle.subscribe().unwrap();
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    input_tx.send(InputEvent::Line("/exit".into())).unwrap();
+    let code = timeout(
+        Duration::from_secs(5),
+        run_session_loop_with_factory(
+            warn_handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            factory,
+            &mut view,
+        ),
+    )
+    .await
+    .expect("slash /exit should finish");
+    clearer();
+    assert_eq!(code, 0);
+    let captured = view.exit_warnings.lock().unwrap().clone();
+    assert!(
+        captured.iter().any(|w| {
+            w.starts_with("session delete failed:")
+                && !w.starts_with("session delete failed: session delete failed:")
+                && w.contains("injected exit shutdown error")
+        }),
+        "expected delete failure warning via add_exit_warnings: {captured:?}"
+    );
 }

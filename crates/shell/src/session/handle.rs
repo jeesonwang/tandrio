@@ -1543,6 +1543,10 @@ impl SessionHandle {
         self.cleanup_coordinator.delete().await
     }
 
+    pub async fn delete_detailed(&self) -> Result<(), DeleteError> {
+        self.cleanup_coordinator.delete_detailed().await
+    }
+
     pub fn spawn_delete(&self) -> oneshot::Receiver<Result<(), DeleteError>> {
         let (tx, rx) = oneshot::channel();
         let coord = Arc::clone(&self.cleanup_coordinator);
