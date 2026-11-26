@@ -1765,7 +1765,8 @@ async fn pending_send_guard_recovers_dropped_send_futures_before_and_after_accep
 
     // 1. Pre-accept drop of WakeIdle (Steer) mid-DrainAgentInbox while actor is blocked on drain_gate.
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    h.manager
+        .set_drain_gate_for(&build_sid, Some(drain_gate.clone()));
 
     let m_blk = h.manager.clone();
     let r_blk = h.root_id.clone();
@@ -2145,7 +2146,8 @@ async fn send_note_inner_drop_mid_pending_check_commits_flushed_and_preserves_li
     // `cancel.cancel()` when `drain_ready` has already flushed the Note to `.jsonl`.
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
     let check_gate_a = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    h.manager
+        .set_drain_gate_for(&build_sid, Some(drain_gate.clone()));
     h.manager.set_pending_check_gate(Some(check_gate_a.clone()));
 
     let cancel_a = CancellationToken::new();
@@ -2690,7 +2692,8 @@ async fn pre_accept_wake_idle_rollback_hands_off_concurrent_running_followup() {
     // Part B: Future drop (`PendingSendGuard::drop`) at `BeforeAcceptObserve` while actor is
     // parked inside `drain_gate` and concurrent `SendPlan::Running` followup committed.
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    h.manager
+        .set_drain_gate_for(&build_sid, Some(drain_gate.clone()));
     let m_blk = h.manager.clone();
     let r_blk = h.root_id.clone();
     let c_blk = cancel.clone();
@@ -7533,8 +7536,10 @@ async fn idle_non_wake_drain_never_consumes_uncommitted_wake_followup() {
     wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
 
     // 1. Pause DrainAgentInbox { wake_if_idle: false } inside drain_gate for an idle Note.
+    let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    h.manager
+        .set_drain_gate_for(&worker_sid, Some(drain_gate.clone()));
     let mgr_note = h.manager.clone();
     let root_note = h.root_id.clone();
     let note_task = tokio::spawn(async move {
@@ -7793,7 +7798,8 @@ async fn cancelled_turn_ended_routes_streamed_partial_text_before_notifying_fall
     // Pause /root's idle inbox drain so route_turn_terminal_shared pauses mid-execution.
     // event_done.notify_waiters() MUST NOT fire until AFTER route_turn_terminal_shared completes!
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-    h.manager.set_drain_gate(Some(drain_gate.clone()));
+    h.manager
+        .set_drain_gate_for(&h.root_id, Some(drain_gate.clone()));
 
     let mgr_int = h.manager.clone();
     let root_int = h.root_id.clone();
@@ -8479,7 +8485,8 @@ async fn dispatch_handoff_wake_aborts_promptly_on_barrier_cancel_without_5s_stal
     // in command_rx and leaves accept_rx unanswered!
     // First enqueue a Note so drain_ready actually reaches drain_gate (drain_gate is before inbox read!).
     let drain_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
-    f.manager.set_drain_gate(Some(drain_gate.clone()));
+    f.manager
+        .set_drain_gate_for(&worker_sid, Some(drain_gate.clone()));
     let child_ref = f.child_refs.lock().unwrap().get(&worker_sid).unwrap().clone();
     let (noop_tx, _noop_rx) = tokio::sync::oneshot::channel();
     child_ref

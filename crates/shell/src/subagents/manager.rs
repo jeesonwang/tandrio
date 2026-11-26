@@ -330,7 +330,7 @@ struct SharedTree {
     live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
     child_control_factory: Mutex<Option<ChildControlFactory>>,
     test_gate: Mutex<Option<SpawnTestGate>>,
-    drain_gate: Mutex<Option<SpawnTestGate>>,
+    drain_gate: Mutex<Option<(Option<String>, SpawnTestGate)>>,
     terminal_route_gate: Mutex<Option<SpawnTestGate>>,
     #[cfg(test)]
     pending_check_gate: Mutex<Option<SpawnTestGate>>,
@@ -1599,7 +1599,7 @@ impl AgentInboxDrainer for NodeInboxDrainer {
             (live.session_ref.clone(), Arc::clone(&live.drain_lock))
         };
         let _drain_guard = drain_lock.lock().await;
-        park_optional_gate(&shared.drain_gate).await;
+        park_scoped_gate(&shared.drain_gate, &session_id).await;
 
         #[cfg(test)]
         if !for_running_turn {
@@ -2071,7 +2071,15 @@ impl AgentTreeManager {
             .shared
             .drain_gate
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = gate;
+            .unwrap_or_else(|p| p.into_inner()) = gate.map(|g| (None, g));
+    }
+
+    pub fn set_drain_gate_for(&self, session_id: &str, gate: Option<SpawnTestGate>) {
+        *self
+            .shared
+            .drain_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = gate.map(|g| (Some(session_id.to_string()), g));
     }
 
     pub fn set_terminal_route_gate(&self, gate: Option<SpawnTestGate>) {
@@ -5998,6 +6006,29 @@ impl AgentTreeManager {
 
 async fn park_optional_gate(slot: &Mutex<Option<SpawnTestGate>>) {
     let gate = slot.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let Some(gate) = gate else {
+        return;
+    };
+    let release = gate.release.notified();
+    tokio::pin!(release);
+    release.as_mut().enable();
+    gate.entered_count.fetch_add(1, Ordering::SeqCst);
+    gate.entered.notify_waiters();
+    release.await;
+}
+
+async fn park_scoped_gate(
+    slot: &Mutex<Option<(Option<String>, SpawnTestGate)>>,
+    session_id: &str,
+) {
+    let gate = {
+        let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            Some((None, gate)) => Some(gate.clone()),
+            Some((Some(target), gate)) if target == session_id => Some(gate.clone()),
+            _ => None,
+        }
+    };
     let Some(gate) = gate else {
         return;
     };
