@@ -492,6 +492,19 @@ pub(crate) fn apply_current_system(
 }
 
 pub fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
+    fill_missing_tool_results_inner(items, true)
+}
+
+pub(crate) fn fill_missing_mid_conversation_tool_results(
+    items: &mut Vec<ConversationItem>,
+) -> usize {
+    fill_missing_tool_results_inner(items, false)
+}
+
+fn fill_missing_tool_results_inner(
+    items: &mut Vec<ConversationItem>,
+    include_trailing: bool,
+) -> usize {
     let mut repairs = Vec::new();
     let mut index = 0;
 
@@ -511,35 +524,49 @@ pub fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
             .map(|call| call.id.clone())
             .collect();
         let mut answered = std::collections::HashSet::new();
-        let mut insert_at = index + 1;
+        let mut scan = index + 1;
+        let mut last_result_end = index + 1;
+        let mut saw_following_content = false;
         loop {
-            match items.get(insert_at) {
+            match items.get(scan) {
                 Some(
                     ConversationItem::Reasoning(_)
                     | ConversationItem::BackendToolCall(_)
                     | ConversationItem::SessionMeta(_)
-                    | ConversationItem::Route(_)
-                    | ConversationItem::BackgroundTaskNotice(_)
+                    | ConversationItem::Route(_),
+                ) => {
+                    scan += 1;
+                }
+                Some(
+                    ConversationItem::BackgroundTaskNotice(_)
                     | ConversationItem::AgentMessage(_),
                 ) => {
-                    insert_at += 1;
+                    saw_following_content = true;
+                    scan += 1;
                 }
                 Some(ConversationItem::ToolResult(result)) => {
                     answered.insert(result.tool_call_id.clone());
-                    insert_at += 1;
+                    last_result_end = scan + 1;
+                    scan += 1;
                 }
-                _ => break,
+                Some(_) => {
+                    saw_following_content = true;
+                    break;
+                }
+                None => break,
             }
         }
-        let synthesized: Vec<ConversationItem> = call_ids
-            .into_iter()
-            .filter(|id| !answered.contains(id))
-            .map(|id| ConversationItem::tool_result(id, "interrupted"))
-            .collect();
-        if !synthesized.is_empty() {
-            repairs.push((insert_at, synthesized));
+        if include_trailing || saw_following_content {
+            let synthesized: Vec<ConversationItem> = call_ids
+                .into_iter()
+                .filter(|id| !answered.contains(id))
+                .map(|id| ConversationItem::tool_result(id, "interrupted"))
+                .collect();
+            if !synthesized.is_empty() {
+                repairs.push((last_result_end, synthesized));
+            }
         }
-        index = insert_at;
+        index = scan;
     }
 
     let repaired = repairs.iter().map(|(_, items)| items.len()).sum();
@@ -1737,6 +1764,57 @@ mod tests {
         );
         drop(chat);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn fill_missing_tool_results_inserts_before_following_agent_message() {
+        let mut items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::indexed_user("u1", 1),
+            ConversationItem::assistant(
+                "calling",
+                vec![
+                    protocol::ToolCall {
+                        id: "c1".into(),
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c2".into(),
+                        name: "bash".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            ),
+            ConversationItem::tool_result("c1", "ok"),
+            ConversationItem::AgentMessage(protocol::AgentMessageItem {
+                notice_seq: 1,
+                message_id: "m1".into(),
+                sender_session_id: "s-parent".into(),
+                sender_path: "/root".into(),
+                recipient_session_id: "s-child".into(),
+                recipient_path: "/root/worker".into(),
+                kind: protocol::AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "follow up".into(),
+                truncated: false,
+            }),
+        ];
+        let repaired = fill_missing_tool_results(&mut items);
+        assert_eq!(repaired, 1);
+        let c2_idx = items
+            .iter()
+            .position(|i| matches!(i, ConversationItem::ToolResult(tr) if tr.tool_call_id == "c2"))
+            .expect("synthesized c2 tool result");
+        let agent_idx = items
+            .iter()
+            .position(|i| matches!(i, ConversationItem::AgentMessage(_)))
+            .expect("agent message kept");
+        assert!(
+            c2_idx < agent_idx,
+            "synthesized ToolResult for c2 must be inserted before following AgentMessage, got c2={c2_idx}, agent={agent_idx}"
+        );
     }
 
     #[tokio::test]

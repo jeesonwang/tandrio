@@ -439,14 +439,18 @@ pub(crate) async fn run(
                 );
             }
             ChatCommand::SnapshotForCompact { reply } => {
-                let _ = reply.send(snapshot_for_compact(
-                    &items,
-                    &failed,
-                    &rewind_pause,
-                    history_epoch,
-                    notices.high_water,
-                    &mut compact_revision,
-                ));
+                let _ = reply.send(
+                    snapshot_for_compact(
+                        &mut persistence,
+                        &mut items,
+                        &mut failed,
+                        &rewind_pause,
+                        history_epoch,
+                        notices.high_water,
+                        &mut compact_revision,
+                    )
+                    .await,
+                );
             }
             ChatCommand::CommitCompact {
                 snapshot,
@@ -1466,9 +1470,10 @@ fn merge_compact_candidate(
     candidate
 }
 
-fn snapshot_for_compact(
-    items: &[ConversationItem],
-    failed: &Option<String>,
+async fn snapshot_for_compact(
+    persistence: &mut ChatPersistence,
+    items: &mut Vec<ConversationItem>,
+    failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     history_epoch: u64,
     notice_seq: u64,
@@ -1476,6 +1481,11 @@ fn snapshot_for_compact(
 ) -> ChatResult<CompactSnapshot> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    let repaired = persist::fill_missing_mid_conversation_tool_results(items);
+    if repaired > 0 {
+        let rewrite = persistence.rewrite(items).await;
+        recover_committed_rewrite(persistence, rewrite, failed).await?;
+    }
     *compact_revision = compact_revision.saturating_add(1);
     Ok(CompactSnapshot {
         revision: *compact_revision,

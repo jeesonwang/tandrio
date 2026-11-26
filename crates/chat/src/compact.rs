@@ -321,8 +321,63 @@ fn truncate_item_to_tokens(item: ConversationItem, max_tokens: u64) -> Conversat
             }
             ConversationItem::BackendToolCall(item)
         }
+        ConversationItem::AgentMessage(mut item) => {
+            if protocol::agent_message_fragment(&item).len() > max_bytes {
+                let mut empty = item.clone();
+                empty.body.clear();
+                empty.truncated = true;
+                let overhead = protocol::agent_message_fragment(&empty).len();
+                truncate_notice_field(&mut item.body, max_bytes.saturating_sub(overhead));
+                item.truncated = true;
+                while protocol::agent_message_fragment(&item).len() > max_bytes
+                    && !item.body.is_empty()
+                {
+                    let excess = protocol::agent_message_fragment(&item)
+                        .len()
+                        .saturating_sub(max_bytes)
+                        .max(1);
+                    let target = item.body.len().saturating_sub(excess);
+                    let cut = floor_char_boundary_idx(&item.body, target);
+                    item.body.truncate(cut);
+                }
+            }
+            ConversationItem::AgentMessage(item)
+        }
+        ConversationItem::BackgroundTaskNotice(mut item) => {
+            let frag_len = protocol::background_task_notice_fragment(&item).len();
+            if frag_len.max(item.summary.len()) > max_bytes {
+                let mut empty = item.clone();
+                empty.summary.clear();
+                let overhead = protocol::background_task_notice_fragment(&empty).len();
+                truncate_notice_field(&mut item.summary, max_bytes.saturating_sub(overhead));
+            }
+            ConversationItem::BackgroundTaskNotice(item)
+        }
         other => other,
     }
+}
+
+fn floor_char_boundary_idx(s: &str, max: usize) -> usize {
+    let mut cut = max.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+fn truncate_notice_field(field: &mut String, budget: usize) -> bool {
+    if field.len() <= budget {
+        return false;
+    }
+    if let Some(truncated) = truncate_text_to_bytes(field, budget) {
+        if truncated.len() <= budget {
+            *field = truncated;
+            return true;
+        }
+    }
+    let cut = floor_char_boundary_idx(field, budget);
+    field.truncate(cut);
+    true
 }
 
 fn truncate_assistant_to_bytes(item: &mut protocol::AssistantItem, max_bytes: usize) {
@@ -380,7 +435,9 @@ pub fn prepare_compact_history(items: Vec<ConversationItem>) -> Vec<Conversation
                 )
         })
         .collect();
-    truncate_trailing_incomplete_tool_call(items)
+    let mut items = truncate_trailing_incomplete_tool_call(items);
+    crate::persist::fill_missing_tool_results(&mut items);
+    items
 }
 
 fn truncate_trailing_incomplete_tool_call(
@@ -2063,5 +2120,102 @@ mod tests {
         let merged = merge_rewind_history(&archive, &live);
         assert!(merged.contains(&bg_item));
         assert!(merged.contains(&subagent_item));
+    }
+
+    #[test]
+    fn fit_conversation_and_tail_truncate_oversized_agent_message() {
+        let big_body = "agent-line-".repeat(6_000); // ~66 KiB
+        let big_msg = ConversationItem::AgentMessage(protocol::AgentMessageItem {
+            notice_seq: 1,
+            message_id: "msg-big".into(),
+            sender_session_id: "sess-child".into(),
+            sender_path: "/root/worker".into(),
+            recipient_session_id: "sess-root".into(),
+            recipient_path: "/root".into(),
+            kind: AgentMessageKind::TurnResult,
+            turn_id: Some("turn-1".into()),
+            status: Some(protocol::AgentTurnStatus::Completed),
+            body: big_body,
+            truncated: false,
+        });
+        let bg_notice = ConversationItem::BackgroundTaskNotice(protocol::BackgroundTaskNoticeItem {
+            notice_seq: 2,
+            delivery_id: "del-big".into(),
+            entries: vec![],
+            remaining_pending: 0,
+            summary: "bg-summary-".repeat(2_000),
+        });
+
+        let small_budget = 600;
+        let fitted = fit_conversation_to_budget(
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::indexed_user("u1", 1),
+                big_msg.clone(),
+            ],
+            small_budget,
+        );
+        let fitted_agent = fitted
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::AgentMessage(m) => Some(m),
+                _ => None,
+            })
+            .expect("agent message retained within tail");
+        assert!(
+            fitted_agent.truncated,
+            "oversized AgentMessage must mark truncated = true"
+        );
+        assert!(
+            estimate_items_tokens(std::slice::from_ref(&ConversationItem::AgentMessage(
+                fitted_agent.clone()
+            ))) <= small_budget,
+            "truncated AgentMessage must fit within token budget"
+        );
+        assert!(
+            estimate_items_tokens(&fitted) <= small_budget,
+            "total fitted history {} exceeds budget {}",
+            estimate_items_tokens(&fitted),
+            small_budget
+        );
+
+        let fitted_bg = fit_conversation_to_budget(
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::indexed_user("u1", 1),
+                bg_notice,
+            ],
+            small_budget,
+        );
+        assert!(
+            estimate_items_tokens(&fitted_bg) <= small_budget,
+            "fitted BackgroundTaskNotice {} exceeds budget {}",
+            estimate_items_tokens(&fitted_bg),
+            small_budget
+        );
+
+        let skeleton_out = fit_skeleton_working_tail(
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::indexed_user("u1", 1),
+                big_msg,
+                ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary")),
+            ],
+            small_budget,
+        );
+        let skel_agent = skeleton_out
+            .iter()
+            .find_map(|item| match item {
+                ConversationItem::AgentMessage(m) => Some(m),
+                _ => None,
+            })
+            .expect("agent message present in skeleton working tail");
+        assert!(skel_agent.truncated);
+        assert!(
+            estimate_items_tokens(&skeleton_out) <= small_budget,
+            "skeleton working tail {} exceeds budget {}",
+            estimate_items_tokens(&skeleton_out),
+            small_budget
+        );
     }
 }

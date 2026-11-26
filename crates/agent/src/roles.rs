@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use protocol::ThinkingLevel;
 use serde::{Deserialize, Serialize};
-use tools::{ToolScope, WaitBounds, V2_AGENT_COORDINATION_TOOLS};
+use tools::{ToolScope, WaitBounds};
+#[cfg(test)]
+use tools::V2_AGENT_COORDINATION_TOOLS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRole {
@@ -29,18 +31,14 @@ impl AgentRole {
     pub fn tool_scope(&self) -> ToolScope {
         let base = match &self.allowed_tools {
             None => ToolScope::All,
-            Some(tools) => {
-                let mut set: BTreeSet<String> = tools.iter().cloned().collect();
-                if self.can_delegate {
-                    set.extend(V2_AGENT_COORDINATION_TOOLS.iter().map(|s| (*s).to_string()));
-                }
-                ToolScope::AllowSet(set)
-            }
+            Some(tools) => ToolScope::AllowSet(tools.iter().cloned().collect()),
         };
         let scoped = if self.can_delegate {
             base
-        } else {
+        } else if self.allowed_tools.is_none() {
             base.without_coordination()
+        } else {
+            base.intersect(&ToolScope::Exclude(BTreeSet::from(["spawn_agent".to_string()])))
         };
         if self.can_background_bash {
             scoped
@@ -110,6 +108,11 @@ impl RoleCatalog {
                     "kill_task".to_string(),
                     "todo_write".to_string(),
                     "load_skill".to_string(),
+                    "spawn_agent".to_string(),
+                    "send_agent_message".to_string(),
+                    "interrupt_agent".to_string(),
+                    "list_agents".to_string(),
+                    "wait_agent".to_string(),
                 ]),
                 default_model: None,
                 default_reasoning_effort: None,
@@ -278,5 +281,55 @@ mod tests {
             .unwrap();
         assert_eq!(catalog.roles().len(), 4);
         assert_eq!(catalog.get("reviewer").unwrap().name, "reviewer");
+    }
+
+    #[test]
+    fn tool_scope_preserves_explicit_allowlist_and_worker_coordination_tools() {
+        let custom_coord = AgentRole {
+            name: "coordinator".into(),
+            description: "coord".into(),
+            instructions: String::new(),
+            allowed_tools: Some(vec![
+                "read_file".into(),
+                "send_agent_message".into(),
+                "wait_agent".into(),
+                "list_agents".into(),
+            ]),
+            default_model: None,
+            default_reasoning_effort: None,
+            can_delegate: true,
+            can_background_bash: false,
+        };
+        let scope = custom_coord.tool_scope();
+        assert!(scope.allows("read_file"));
+        assert!(scope.allows("send_agent_message"));
+        assert!(scope.allows("wait_agent"));
+        assert!(scope.allows("list_agents"));
+        assert!(
+            !scope.allows("spawn_agent"),
+            "explicit allowlist must not implicitly gain spawn_agent"
+        );
+        assert!(
+            !scope.allows("interrupt_agent"),
+            "explicit allowlist must not implicitly gain interrupt_agent"
+        );
+
+        let mut non_delegating_coord = custom_coord;
+        non_delegating_coord.can_delegate = false;
+        let restricted = non_delegating_coord.tool_scope();
+        assert!(restricted.allows("send_agent_message"));
+        assert!(restricted.allows("wait_agent"));
+        assert!(restricted.allows("list_agents"));
+        assert!(!restricted.allows("spawn_agent"));
+
+        let catalog = RoleCatalog::builtin();
+        let worker = catalog.get("worker").unwrap();
+        let worker_scope = worker.tool_scope();
+        for tool in V2_AGENT_COORDINATION_TOOLS {
+            assert!(
+                worker_scope.allows(tool),
+                "builtin worker must retain {tool}"
+            );
+        }
     }
 }

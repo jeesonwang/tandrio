@@ -137,21 +137,35 @@ pub struct PersistedSessionPolicy {
     /// Permission rules the child was created with. No secrets; patterns only.
     #[serde(default)]
     pub rules: Vec<PermissionRule>,
+    /// Layered permission rules when policy was tightened across layers (meet boundary).
+    #[serde(default)]
+    pub rule_layers: Vec<Vec<PermissionRule>>,
 }
 
 impl PersistedSessionPolicy {
     pub fn from_policy(policy: &SessionPolicy) -> Self {
+        let layers = policy.policy.source_rule_layers();
         Self {
             writable_roots: policy.writable_roots.clone(),
             enforce_workspace_boundary: policy.enforce_workspace_boundary,
             bash_enforcement: bash_enforcement_name(policy.bash_enforcement).to_string(),
             sandbox_available: policy.sandbox_available,
             rules: policy.policy.source_rules(),
+            rule_layers: if layers.len() > 1 {
+                layers
+            } else {
+                Vec::new()
+            },
         }
     }
 
     pub fn to_policy(&self) -> Result<SessionPolicy, String> {
-        let policy = PermissionPolicy::compile(&self.rules).map_err(|err| err.to_string())?;
+        let policy = if self.rule_layers.is_empty() {
+            PermissionPolicy::compile(&self.rules)
+        } else {
+            PermissionPolicy::compile_layers(&self.rule_layers)
+        }
+        .map_err(|err| err.to_string())?;
         Ok(SessionPolicy {
             policy,
             writable_roots: self.writable_roots.clone(),
@@ -362,5 +376,62 @@ fn parse_bash_enforcement(name: &str) -> Result<BashEnforcement, String> {
         "unrestricted" => Ok(BashEnforcement::Unrestricted),
         "require_sandbox" => Ok(BashEnforcement::RequireSandbox),
         other => Err(format!("unknown bash enforcement: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tools::{RuleAction, RuleTool, ToolAccess};
+
+    #[test]
+    fn persisted_session_policy_preserves_layered_tighten_meet() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let saved = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/**".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![cwd.to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+        let live = SessionPolicy {
+            policy: PermissionPolicy::compile(&[PermissionRule {
+                action: RuleAction::Allow,
+                tool: RuleTool::Edit,
+                pattern: Some("src/safe/**".into()),
+            }])
+            .unwrap(),
+            writable_roots: vec![cwd.to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+
+        let tightened = saved.tighten_with(&live);
+        let persisted = PersistedSessionPolicy::from_policy(&tightened);
+        let json = serde_json::to_string(&persisted).unwrap();
+        let reloaded_persisted: PersistedSessionPolicy = serde_json::from_str(&json).unwrap();
+        let reloaded = reloaded_persisted.to_policy().unwrap();
+
+        assert!(matches!(
+            reloaded
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd),
+            Some(tools::PolicyVerdict::Allow)
+        ));
+        assert!(
+            reloaded
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd)
+                .is_none(),
+            "reloaded layered policy must preserve strict meet revocation on src/other.rs"
+        );
     }
 }

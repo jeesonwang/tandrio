@@ -1843,3 +1843,59 @@ fn merge_rewind_history_with_folded_mid_turn_agent_message_avoids_duplication_an
         ConversationItem::SystemReminder(r) if r.content.starts_with(CONTINUATION_PREFIX)
     )));
 }
+
+#[tokio::test]
+async fn forked_aborted_unpaired_tool_call_compacts_without_concurrent_mutation() {
+    let chat = open_chat().await;
+    chat.push_user_message("parent task".into()).await.unwrap();
+    chat.push_item(ConversationItem::assistant(
+        "running tool",
+        vec![ToolCall {
+            id: "fork-unpaired-1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    chat.push_item(ConversationItem::TurnAborted(TurnAbortedItem {
+        reason: "fork_boundary".into(),
+    }))
+    .await
+    .unwrap();
+    chat.append_agent_message(AgentMessageDraft {
+        message_id: "fork-followup-1".into(),
+        sender_session_id: "sess-parent".into(),
+        sender_path: "/root".into(),
+        recipient_session_id: "sess-child".into(),
+        recipient_path: "/root/worker".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: None,
+        status: None,
+        body: "continue work".into(),
+        truncated: false,
+    })
+    .await
+    .unwrap();
+
+    // Simulate compact_chat sequence: snapshot_for_compact -> prepare_compact_history -> build_request (for estimated_context_tokens) -> commit_compact.
+    let snapshot = chat.snapshot_for_compact().await.unwrap();
+    let prepared = prepare_compact_history(snapshot.items.clone());
+    let repair_check_idx = prepared
+        .iter()
+        .position(|i| matches!(i, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id == "fork-unpaired-1")))
+        .expect("mid-conversation unpaired assistant preserved");
+    assert!(
+        matches!(
+            prepared.get(repair_check_idx + 1),
+            Some(ConversationItem::ToolResult(tr)) if tr.tool_call_id == "fork-unpaired-1"
+        ),
+        "prepare_compact_history must pair mid-conversation unpaired tool_call before encoding: {prepared:?}"
+    );
+
+    let _req = chat.build_request(Vec::new(), scope()).await.unwrap();
+    let assembled = assemble_compacted_history(&snapshot.items, "summary").unwrap();
+    chat.commit_compact(snapshot, assembled, budget(10_000, 10))
+        .await
+        .expect("build_request between snapshot_for_compact and commit_compact must not fail with ConcurrentMutation");
+}

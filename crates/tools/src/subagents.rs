@@ -9,7 +9,6 @@ use tokio_util::sync::CancellationToken;
 use protocol::{ConversationItem, InvocationOutcome};
 
 use crate::agent_path::{AgentPath, PathError};
-use crate::paths::floor_char_boundary;
 use crate::presentation::MAX_DISPLAY_BYTES;
 use crate::schema::IntegerSchema;
 use crate::task_logs::TaskLogPage;
@@ -119,12 +118,62 @@ fn tool_error(err: SubagentError) -> ToolRunResult {
     ToolRunResult::from_outcome(outcome, text, category)
 }
 
+fn cap_message_to_json_budget<F>(message: &mut String, max_bytes: usize, mut render: F)
+where
+    F: FnMut(&str) -> Result<String, serde_json::Error>,
+{
+    if render(message).is_ok_and(|s| s.len() <= max_bytes) {
+        return;
+    }
+    let suffix = "...";
+    let mut bounds = vec![0usize];
+    bounds.extend(message.char_indices().skip(1).map(|(i, _)| i));
+    bounds.push(message.len());
+    let mut lo = 0usize;
+    let mut hi = bounds.len() - 1;
+    let mut best_end = 0usize;
+    let mut candidate = String::new();
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let end = bounds[mid];
+        candidate.clear();
+        candidate.push_str(&message[..end]);
+        candidate.push_str(suffix);
+        if render(&candidate).is_ok_and(|s| s.len() <= max_bytes) {
+            best_end = end;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if best_end > 0 || render(suffix).is_ok_and(|s| s.len() <= max_bytes) {
+        message.truncate(best_end);
+        message.push_str(suffix);
+    } else {
+        message.clear();
+    }
+}
+
 fn error_json(category: &str, message: &str) -> String {
-    let body = serde_json::json!({
-        "error": category,
-        "message": message,
+    let mut bounded = message.to_string();
+    cap_message_to_json_budget(&mut bounded, MAX_DISPLAY_BYTES, |msg| {
+        serde_json::to_string(&serde_json::json!({
+            "error": category,
+            "message": msg,
+        }))
     });
-    serde_json::to_string(&body).unwrap_or_else(|_| format!("{{\"error\":\"{category}\"}}"))
+    match serde_json::to_string(&serde_json::json!({
+        "error": category,
+        "message": bounded,
+    })) {
+        Ok(text) if text.len() <= MAX_DISPLAY_BYTES => text,
+        _ => serde_json::to_string(&serde_json::json!({
+            "error": category,
+        }))
+        .unwrap_or_else(|_| "{\"error\":\"internal\"}".to_string()),
+    }
 }
 
 fn success_json(value: &impl Serialize, summary: &str) -> ToolRunResult {
@@ -821,27 +870,13 @@ fn success_bounded_wait(mut result: AgentWaitResult) -> ToolRunResult {
             ToolRunResult::new(true, text, "wait_agent")
         }
         Ok(_) => {
-            let empty = AgentWaitResult {
-                message: String::new(),
-                timed_out: result.timed_out,
-            };
-            let overhead = serde_json::to_string(&empty)
-                .map(|s| s.len())
-                .unwrap_or(64);
-            let max_msg_bytes = MAX_DISPLAY_BYTES.saturating_sub(overhead + 16);
-            let end = floor_char_boundary(&result.message, max_msg_bytes);
-            result.message.truncate(end);
-            result.message.push_str("...");
-            while serde_json::to_string(&result)
-                .map(|s| s.len())
-                .unwrap_or(usize::MAX)
-                > MAX_DISPLAY_BYTES
-                && result.message.len() > 3
-            {
-                let cut = floor_char_boundary(&result.message, result.message.len().saturating_sub(4));
-                result.message.truncate(cut);
-                result.message.push_str("...");
-            }
+            let timed_out = result.timed_out;
+            cap_message_to_json_budget(&mut result.message, MAX_DISPLAY_BYTES, |msg| {
+                serde_json::to_string(&AgentWaitResult {
+                    message: msg.to_string(),
+                    timed_out,
+                })
+            });
             success_json(&result, "wait_agent")
         }
         Err(_) => tool_error(SubagentError::Runtime(

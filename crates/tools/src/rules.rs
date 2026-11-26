@@ -131,6 +131,7 @@ pub enum PolicyCompileError {
     },
 }
 
+#[derive(Clone)]
 struct CompiledRule {
     action: RuleAction,
     tool: RuleTool,
@@ -142,13 +143,15 @@ struct CompiledRule {
 
 #[derive(Clone, Default)]
 pub struct PermissionPolicy {
-    rules: Arc<Vec<CompiledRule>>,
+    layers: Arc<Vec<Vec<CompiledRule>>>,
 }
 
 impl std::fmt::Debug for PermissionPolicy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let rule_count: usize = self.layers.iter().map(Vec::len).sum();
         f.debug_struct("PermissionPolicy")
-            .field("rule_count", &self.rules.len())
+            .field("rule_count", &rule_count)
+            .field("layer_count", &self.layers.len())
             .finish()
     }
 }
@@ -263,36 +266,107 @@ impl WritePathGuard {
 
 impl PermissionPolicy {
     pub fn compile(rules: &[PermissionRule]) -> Result<Self, PolicyCompileError> {
-        let mut compiled = Vec::with_capacity(rules.len());
-        for (index, rule) in rules.iter().enumerate() {
-            compiled.push(compile_rule(index, rule)?);
-        }
+        let compiled = Self::compile_layer(0, rules)?;
         Ok(Self {
-            rules: Arc::new(compiled),
+            layers: Arc::new(vec![compiled]),
         })
     }
 
-    /// Rules this policy was compiled from, in order. Glob matchers stay private.
+    pub fn compile_layers(layers: &[Vec<PermissionRule>]) -> Result<Self, PolicyCompileError> {
+        let mut compiled_layers = Vec::with_capacity(layers.len());
+        let mut offset = 0usize;
+        for layer in layers {
+            compiled_layers.push(Self::compile_layer(offset, layer)?);
+            offset += layer.len();
+        }
+        Ok(Self {
+            layers: Arc::new(compiled_layers),
+        })
+    }
+
+    fn compile_layer(
+        offset: usize,
+        rules: &[PermissionRule],
+    ) -> Result<Vec<CompiledRule>, PolicyCompileError> {
+        let mut compiled = Vec::with_capacity(rules.len());
+        for (index, rule) in rules.iter().enumerate() {
+            compiled.push(compile_rule(offset + index, rule)?);
+        }
+        Ok(compiled)
+    }
+
+    /// Rules this policy was compiled from, in order across all layers. Glob matchers stay private.
     pub fn source_rules(&self) -> Vec<PermissionRule> {
-        self.rules
+        self.layers
             .iter()
-            .map(|rule| PermissionRule {
-                action: rule.action,
-                tool: rule.tool,
-                pattern: rule.raw_pattern.clone(),
-            })
+            .flatten()
+            .map(Self::to_source_rule)
             .collect()
     }
 
-    pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {
-        self.rules
+    /// Rule layers this policy was compiled from, preserving meet boundaries.
+    pub fn source_rule_layers(&self) -> Vec<Vec<PermissionRule>> {
+        self.layers
             .iter()
-            .enumerate()
-            .filter_map(|(index, rule)| {
+            .map(|layer| layer.iter().map(Self::to_source_rule).collect())
+            .collect()
+    }
+
+    fn to_source_rule(rule: &CompiledRule) -> PermissionRule {
+        PermissionRule {
+            action: rule.action,
+            tool: rule.tool,
+            pattern: rule.raw_pattern.clone(),
+        }
+    }
+
+    fn layers_equal(a: &[CompiledRule], b: &[CompiledRule]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b.iter()).all(|(x, y)| {
+                x.action == y.action && x.tool == y.tool && x.raw_pattern == y.raw_pattern
+            })
+    }
+
+    /// Combine two policies using strict lattice meet (`Deny > Ask > None > Allow`).
+    pub fn tighten_with(&self, live: &PermissionPolicy) -> PermissionPolicy {
+        let empty = Vec::new();
+        let left = if self.layers.is_empty() {
+            std::slice::from_ref(&empty)
+        } else {
+            self.layers.as_slice()
+        };
+        let right = if live.layers.is_empty() {
+            std::slice::from_ref(&empty)
+        } else {
+            live.layers.as_slice()
+        };
+        let mut combined = Vec::with_capacity(left.len() + right.len());
+        combined.extend(left.iter().cloned());
+        for layer in right {
+            if !combined
+                .iter()
+                .any(|existing| Self::layers_equal(existing, layer))
+            {
+                combined.push(layer.clone());
+            }
+        }
+        PermissionPolicy {
+            layers: Arc::new(combined),
+        }
+    }
+
+    pub fn blocked_read_globs(&self, phase: &ReadGuardPhase) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for layer in self.layers.iter() {
+            for (local_idx, rule) in layer.iter().enumerate() {
+                let index = offset + local_idx;
                 if !matches!(rule.tool, RuleTool::Read | RuleTool::Any) {
-                    return None;
+                    continue;
                 }
-                let pattern = rule.raw_pattern.clone()?;
+                let Some(pattern) = rule.raw_pattern.clone() else {
+                    continue;
+                };
                 let exclude = match rule.action {
                     RuleAction::Deny => true,
                     RuleAction::Ask => match phase {
@@ -301,19 +375,23 @@ impl PermissionPolicy {
                     },
                     RuleAction::Allow => false,
                 };
-                exclude.then_some(pattern)
-            })
-            .collect()
+                if exclude {
+                    out.push(pattern);
+                }
+            }
+            offset += layer.len();
+        }
+        out
     }
 
     pub fn has_bash_deny_rules(&self) -> bool {
-        self.rules.iter().any(|r| {
+        self.layers.iter().flatten().any(|r| {
             matches!(r.action, RuleAction::Deny) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
         })
     }
 
     pub fn has_bash_ask_rules(&self) -> bool {
-        self.rules.iter().any(|r| {
+        self.layers.iter().flatten().any(|r| {
             matches!(r.action, RuleAction::Ask) && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
         })
     }
@@ -348,18 +426,93 @@ impl PermissionPolicy {
         }
     }
 
+    fn evaluate_layers<F>(&self, mut eval_layer: F) -> PolicyEvaluation
+    where
+        F: FnMut(&[CompiledRule], usize) -> PolicyEvaluation,
+    {
+        if self.layers.is_empty() {
+            return PolicyEvaluation {
+                verdict: None,
+                ask_matches: Vec::new(),
+            };
+        }
+        let mut deny: Option<String> = None;
+        let mut ask_reason: Option<String> = None;
+        let mut ask_matches = Vec::new();
+        let mut allow_count = 0usize;
+        let mut offset = 0usize;
+        for layer in self.layers.iter() {
+            let ev = eval_layer(layer, offset);
+            offset += layer.len();
+            match ev.verdict {
+                Some(PolicyVerdict::Deny(reason)) => {
+                    if deny.is_none() {
+                        deny = Some(reason);
+                    }
+                }
+                Some(PolicyVerdict::Ask(reason)) => {
+                    if ask_reason.is_none() {
+                        ask_reason = Some(reason);
+                    }
+                    ask_matches.extend(ev.ask_matches);
+                }
+                Some(PolicyVerdict::Allow) => {
+                    allow_count += 1;
+                }
+                None => {}
+            }
+        }
+        if let Some(reason) = deny {
+            return PolicyEvaluation {
+                verdict: Some(PolicyVerdict::Deny(reason)),
+                ask_matches: Vec::new(),
+            };
+        }
+        if let Some(reason) = ask_reason {
+            return PolicyEvaluation {
+                verdict: Some(PolicyVerdict::Ask(reason)),
+                ask_matches,
+            };
+        }
+        if allow_count == self.layers.len() {
+            return PolicyEvaluation {
+                verdict: Some(PolicyVerdict::Allow),
+                ask_matches: Vec::new(),
+            };
+        }
+        PolicyEvaluation {
+            verdict: None,
+            ask_matches: Vec::new(),
+        }
+    }
+
     fn evaluate_path_inner(&self, path: &Path, cwd: &Path, tool: RuleTool) -> PolicyEvaluation {
         let canonical = canonicalize_nearest_existing(path).ok();
         let exact = canonical
             .clone()
             .unwrap_or_else(|| normalize_lexically(path));
+        self.evaluate_layers(|layer, offset| {
+            Self::evaluate_path_layer(layer, offset, path, cwd, canonical.as_deref(), &exact, tool)
+        })
+    }
+
+    fn evaluate_path_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        path: &Path,
+        cwd: &Path,
+        canonical: Option<&Path>,
+        exact: &Path,
+        tool: RuleTool,
+    ) -> PolicyEvaluation {
         let mut verdict = None;
         let mut ask_matches = Vec::new();
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !tool_applies(rule.tool, tool) {
                 continue;
             }
-            if !path_rule_matches(rule, path, cwd, canonical.as_deref()) {
+            if !path_rule_matches(rule, path, cwd, canonical) {
                 continue;
             }
             match rule.action {
@@ -370,7 +523,7 @@ impl PermissionPolicy {
                     let scope = if rule.raw_pattern.is_none() {
                         ApprovalScope::CallWide
                     } else {
-                        ApprovalScope::Exact(exact.clone())
+                        ApprovalScope::Exact(exact.to_path_buf())
                     };
                     ask_matches.push(AskMatch {
                         rule_index: index,
@@ -397,9 +550,18 @@ impl PermissionPolicy {
     }
 
     fn evaluate_pathless(&self, tool: RuleTool) -> PolicyEvaluation {
+        self.evaluate_layers(|layer, offset| Self::evaluate_pathless_layer(layer, offset, tool))
+    }
+
+    fn evaluate_pathless_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        tool: RuleTool,
+    ) -> PolicyEvaluation {
         let mut verdict = None;
         let mut ask_matches = Vec::new();
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !tool_applies(rule.tool, tool) {
                 continue;
             }
@@ -436,9 +598,19 @@ impl PermissionPolicy {
     }
 
     fn evaluate_mcp(&self, server: &str, tool: &str) -> PolicyEvaluation {
+        self.evaluate_layers(|layer, offset| Self::evaluate_mcp_layer(layer, offset, server, tool))
+    }
+
+    fn evaluate_mcp_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        server: &str,
+        tool: &str,
+    ) -> PolicyEvaluation {
         let qualified = format!("{server}__{tool}");
         let mut verdict = None;
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !tool_applies(rule.tool, RuleTool::Mcp) {
                 continue;
             }
@@ -468,13 +640,31 @@ impl PermissionPolicy {
     }
 
     fn evaluate_bash(&self, command: &str) -> Option<PolicyVerdict> {
+        self.evaluate_layers(|layer, offset| PolicyEvaluation {
+            verdict: Self::evaluate_bash_layer(layer, offset, command),
+            ask_matches: Vec::new(),
+        })
+        .verdict
+    }
+
+    fn evaluate_bash_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        command: &str,
+    ) -> Option<PolicyVerdict> {
         match split_shell_commands(command) {
             None => {
-                if self.has_bash_deny_rules() {
+                if rules.iter().any(|r| {
+                    matches!(r.action, RuleAction::Deny)
+                        && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
+                }) {
                     Some(PolicyVerdict::Deny(
                         "command could not be parsed, fail closed".to_string(),
                     ))
-                } else if self.has_bash_ask_rules() {
+                } else if rules.iter().any(|r| {
+                    matches!(r.action, RuleAction::Ask)
+                        && matches!(r.tool, RuleTool::Bash | RuleTool::Any)
+                }) {
                     Some(PolicyVerdict::Ask(
                         "command could not be parsed".to_string(),
                     ))
@@ -485,17 +675,23 @@ impl PermissionPolicy {
             Some(segments) => {
                 let mut verdict = None;
                 for segment in segments {
-                    verdict = combine_verdicts(verdict, self.evaluate_bash_segment(&segment));
+                    verdict =
+                        combine_verdicts(verdict, Self::evaluate_bash_segment_layer(rules, offset, &segment));
                 }
                 verdict
             }
         }
     }
 
-    fn evaluate_bash_segment(&self, segment: &str) -> Option<PolicyVerdict> {
+    fn evaluate_bash_segment_layer(
+        rules: &[CompiledRule],
+        offset: usize,
+        segment: &str,
+    ) -> Option<PolicyVerdict> {
         let command = segment.trim_start();
         let mut verdict = None;
-        for (index, rule) in self.rules.iter().enumerate() {
+        for (local_idx, rule) in rules.iter().enumerate() {
+            let index = offset + local_idx;
             if !matches!(rule.tool, RuleTool::Bash | RuleTool::Any) {
                 continue;
             }
@@ -586,16 +782,7 @@ impl SessionPolicy {
             .map(|(_, c)| c.clone())
             .collect();
 
-        let mut merged_rules = self.policy.source_rules();
-        for rule in live.policy.source_rules() {
-            if matches!(rule.action, RuleAction::Deny | RuleAction::Ask)
-                && !merged_rules.contains(&rule)
-            {
-                merged_rules.push(rule);
-            }
-        }
-        let policy = PermissionPolicy::compile(&merged_rules)
-            .unwrap_or_else(|_| self.policy.clone());
+        let policy = self.policy.tighten_with(&live.policy);
 
         SessionPolicy {
             policy,
@@ -1269,11 +1456,98 @@ mod tests {
                 .evaluate(&ToolAccess::Edit(cwd.join("src/main.rs")), cwd),
             Some(PolicyVerdict::Ask(_))
         ));
+        // Live did not carry saved's `Allow(Edit, "src/**")`, so strict meet revokes
+        // the auto-allow and falls back to default approval (`None`).
+        assert!(tightened
+            .policy
+            .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd)
+            .is_none());
+    }
+
+    #[test]
+    fn tighten_with_enforces_strict_lattice_meet_for_allow_and_ask_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+
+        let make_policy = |rules: Vec<PermissionRule>| SessionPolicy {
+            policy: PermissionPolicy::compile(&rules).unwrap(),
+            writable_roots: vec![cwd.to_path_buf()],
+            enforce_workspace_boundary: true,
+            bash_enforcement: BashEnforcement::Unrestricted,
+            sandbox_available: true,
+        };
+
+        let saved_broad = make_policy(vec![PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Edit,
+            pattern: Some("src/**".into()),
+        }]);
+        let live_narrow = make_policy(vec![PermissionRule {
+            action: RuleAction::Allow,
+            tool: RuleTool::Edit,
+            pattern: Some("src/safe/**".into()),
+        }]);
+        let live_revoked = make_policy(vec![]);
+
+        let narrowed = saved_broad.tighten_with(&live_narrow);
         assert!(matches!(
-            tightened
+            narrowed
                 .policy
-                .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd),
+                .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd),
             Some(PolicyVerdict::Allow)
         ));
+        assert!(
+            narrowed
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd)
+                .is_none(),
+            "narrowed live policy must revoke Allow outside intersection"
+        );
+
+        let revoked = saved_broad.tighten_with(&live_revoked);
+        assert!(
+            revoked
+                .policy
+                .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd)
+                .is_none(),
+            "empty live policy must revoke saved Allow"
+        );
+
+        let default_tightened = SessionPolicy {
+            policy: PermissionPolicy::default(),
+            ..live_narrow.clone()
+        }
+        .tighten_with(&live_narrow);
+        assert!(default_tightened
+            .policy
+            .evaluate(&ToolAccess::Edit(cwd.join("src/safe/ok.rs")), cwd)
+            .is_none());
+
+        // Independent Ask rules across two layers must emit distinct global rule_index values
+        // so ReadGuardPhase / ApprovedAccessSet cannot conflate them.
+        let layer0 = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("secrets/**".into()),
+        }])
+        .unwrap();
+        let layer1 = PermissionPolicy::compile(&[PermissionRule {
+            action: RuleAction::Ask,
+            tool: RuleTool::Read,
+            pattern: Some("secrets/prod/**".into()),
+        }])
+        .unwrap();
+        let multi = layer0.tighten_with(&layer1);
+        let ev = multi.evaluate_all(
+            &[ToolAccess::Read(Some(cwd.join("secrets/prod/key.txt")))],
+            cwd,
+        );
+        assert!(matches!(ev.verdict, Some(PolicyVerdict::Ask(_))));
+        assert_eq!(ev.ask_matches.len(), 2);
+        assert_ne!(
+            ev.ask_matches[0].rule_index,
+            ev.ask_matches[1].rule_index,
+            "layered ask_matches must preserve disjoint global rule indices"
+        );
     }
 }

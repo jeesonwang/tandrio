@@ -703,6 +703,36 @@ async fn v2_tools_validate_args_and_wait_bounds() {
         .await;
     assert!(!conflict.ok);
     assert_eq!(conflict.summary, "name_conflict");
+
+    // Oversized invalid arguments must produce valid capped JSON <= MAX_DISPLAY_BYTES.
+    let huge = "x".repeat(MAX_DISPLAY_BYTES + 4_096);
+    let bad = bridge
+        .call(
+            ctx(),
+            "send_agent_message",
+            json!({"target": format!("BAD_{huge}"), "message": "hi", "mode": "note"}),
+            "c-huge-invalid",
+        )
+        .await;
+    assert!(!bad.ok);
+    assert!(
+        bad.prompt_text.len() <= MAX_DISPLAY_BYTES,
+        "error output len {} exceeds MAX_DISPLAY_BYTES {}",
+        bad.prompt_text.len(),
+        MAX_DISPLAY_BYTES
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_str(&bad.prompt_text).expect("capped error_json must stay valid JSON");
+    assert_eq!(parsed["error"], "invalid_arguments");
+    assert!(parsed["message"].as_str().is_some());
+
+    // 32-hex lowercase task_name without hyphens resolves relative to /root.
+    let resolved = tools::AgentPath::resolve(
+        &tools::AgentPath::root(),
+        "0123456789abcdef0123456789abcdef",
+    )
+    .expect("32-hex bare task_name without hyphens must resolve relative to /root");
+    assert_eq!(resolved.as_str(), "/root/0123456789abcdef0123456789abcdef");
 }
 
 #[tokio::test]

@@ -140,7 +140,14 @@ pub fn read_regular_bounded_nofollow(
         } else {
             normalize_lexically(&root.join(path))
         };
-        let root_norm = normalize_lexically(root);
+        let root_norm = {
+            let norm = normalize_lexically(root);
+            if norm.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                norm
+            }
+        };
         if root_norm.parent().is_some_and(|p| p != Path::new("/")) {
             match std::fs::symlink_metadata(&root_norm) {
                 Ok(meta) if meta.file_type().is_symlink() => {
@@ -943,6 +950,19 @@ mod tests {
         assert_eq!(
             read_regular_bounded_nofollow(dir.path(), &fifo_path, 10).unwrap(),
             BoundedRegularRead::NotRegularFile
+        );
+    }
+
+    #[test]
+    fn read_regular_bounded_nofollow_handles_dot_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dot_check.txt");
+        fs::write(&file, b"ok").unwrap();
+        let res = read_regular_bounded_nofollow(Path::new("."), &file, 10);
+        // Should return NotUnderRoot cleanly instead of failing with EINVAL on empty root_norm.
+        assert!(
+            matches!(res, Ok(BoundedRegularRead::NotUnderRoot)),
+            "expected NotUnderRoot for dot root with unrelated abs path, got {res:?}"
         );
     }
 }

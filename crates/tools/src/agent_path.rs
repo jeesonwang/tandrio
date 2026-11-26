@@ -173,7 +173,11 @@ fn is_bare_non_path_id(raw: &str) -> bool {
     if raw.is_empty() || raw.contains('/') {
         return false;
     }
-    if !raw.starts_with('{') && !raw.starts_with("urn:") && uuid::Uuid::try_parse(raw).is_ok() {
+    if !raw.starts_with('{')
+        && !raw.starts_with("urn:")
+        && raw.contains('-')
+        && uuid::Uuid::try_parse(raw).is_ok()
+    {
         return true;
     }
     if let Some(rest) = raw.strip_prefix("agent-") {
