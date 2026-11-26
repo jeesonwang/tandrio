@@ -24,6 +24,8 @@ use super::events::SessionSendError;
 use super::turn::{fail_content_budget, persistence_outcome};
 use super::{SessionEvent, TurnCtx, TurnOutcome};
 
+const RELIABLE_OUTPUT_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct ReliableToolOutput {
     events: super::events::SessionEventSender,
     cancel: CancellationToken,
@@ -31,11 +33,66 @@ struct ReliableToolOutput {
     name: String,
     _hold: Option<protocol::ContentReservation>,
     stop_on_unfit: bool,
+    wake_slots: std::sync::atomic::AtomicUsize,
+    sent_text_bytes: std::sync::atomic::AtomicUsize,
+    stall_timeout: std::time::Duration,
 }
 
-#[async_trait::async_trait]
-impl tools::ToolOutputObserver for ReliableToolOutput {
-    async fn send(&self, delta: ToolOutputDelta) -> bool {
+fn delta_text_bytes(event: &SessionEvent) -> usize {
+    match event {
+        SessionEvent::ToolOutputDelta { text, .. } | SessionEvent::ToolOutputBytes { text, .. } => {
+            text.len()
+        }
+        _ => 0,
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum OutputSendAttempt {
+    Sent,
+    Retry(SessionEvent),
+    Failed,
+}
+
+struct WakeFutureSlot<'a>(&'a std::sync::atomic::AtomicUsize);
+impl Drop for WakeFutureSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+struct FundedWakeFuture<'a, F> {
+    inner: std::pin::Pin<Box<F>>,
+    _slot: WakeFutureSlot<'a>,
+}
+
+impl<F: std::future::Future> std::future::Future for FundedWakeFuture<'_, F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.get_mut().inner.as_mut().poll(cx)
+    }
+}
+
+fn wake_future_bytes<F: std::future::Future>(future: &F) -> usize {
+    std::mem::size_of_val(future)
+        .saturating_add(std::mem::size_of::<FundedWakeFuture<'_, F>>())
+        .saturating_add(4 * std::mem::size_of::<usize>())
+}
+
+impl ReliableToolOutput {
+    fn reservation_bytes(call_id: &str, name: &str) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(2 * (8 * tools::RELIABLE_OUTPUT_BLOCK_BYTES + 4096))
+            .saturating_add(call_id.len())
+            .saturating_add(name.len())
+    }
+
+    fn output_event(&self, delta: ToolOutputDelta) -> Option<SessionEvent> {
         if delta
             .bytes
             .as_ref()
@@ -44,9 +101,9 @@ impl tools::ToolOutputObserver for ReliableToolOutput {
         {
             self.events.note_budget_failure();
             self.cancel.cancel();
-            return false;
+            return None;
         }
-        let mut event = match delta.bytes {
+        Some(match delta.bytes {
             Some(bytes) => SessionEvent::ToolOutputBytes {
                 call_id: self.call_id.clone(),
                 name: self.name.clone(),
@@ -58,29 +115,144 @@ impl tools::ToolOutputObserver for ReliableToolOutput {
                 name: self.name.clone(),
                 text: delta.text,
             },
-        };
-        loop {
-            let pinned = self.stop_on_unfit.then_some(self._hold.as_ref()).flatten();
-            let (result, cannot_fit) = self.events.send_reliable_output(event, pinned);
-            match result {
-                Ok(()) => return true,
-                Err(SessionSendError::Budget(returned)) => {
-                    if cannot_fit {
-                        self.events.note_budget_failure();
-                        self.cancel.cancel();
-                        return false;
-                    }
-                    // Keep this exact, prepaid block while the consumer frees
-                    // capacity. The backend can cancel this future separately.
-                    event = returned;
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-                Err(SessionSendError::Closed(_)) => {
+        })
+    }
+
+    fn try_send_output(
+        &self,
+        event: SessionEvent,
+        text_len: usize,
+        wait_deadline: tokio::time::Instant,
+    ) -> OutputSendAttempt {
+        use std::sync::atomic::Ordering;
+        let pinned = self.stop_on_unfit.then_some(self._hold.as_ref()).flatten();
+        let (result, cannot_fit) = self.events.send_reliable_output(
+            event,
+            pinned,
+            self.sent_text_bytes.load(Ordering::Acquire),
+        );
+        match result {
+            Ok(()) => {
+                self.sent_text_bytes.fetch_add(text_len, Ordering::AcqRel);
+                OutputSendAttempt::Sent
+            }
+            Err(SessionSendError::Budget(returned)) => {
+                if cannot_fit || tokio::time::Instant::now() >= wait_deadline {
+                    self.events.note_budget_failure();
                     self.cancel.cancel();
-                    return false;
+                    OutputSendAttempt::Failed
+                } else {
+                    OutputSendAttempt::Retry(returned)
+                }
+            }
+            Err(SessionSendError::Closed(_)) => {
+                self.cancel.cancel();
+                OutputSendAttempt::Failed
+            }
+        }
+    }
+
+    async fn send_timer(&self, delta: ToolOutputDelta) -> bool {
+        let Some(mut event) = self.output_event(delta) else {
+            return false;
+        };
+        let wait_deadline = tokio::time::Instant::now() + self.stall_timeout;
+        let text_len = delta_text_bytes(&event);
+        loop {
+            match self.try_send_output(event, text_len, wait_deadline) {
+                OutputSendAttempt::Sent => return true,
+                OutputSendAttempt::Failed => return false,
+                OutputSendAttempt::Retry(returned) => {
+                    event = returned;
+                    let until = (tokio::time::Instant::now() + std::time::Duration::from_millis(5))
+                        .min(wait_deadline);
+                    tokio::time::sleep_until(until).await;
                 }
             }
         }
+    }
+
+    async fn send_notified(
+        &self,
+        delta: ToolOutputDelta,
+        admission: Arc<super::EventProcessingAdmission>,
+    ) -> bool {
+        let Some(mut event) = self.output_event(delta) else {
+            return false;
+        };
+        let wait_deadline = tokio::time::Instant::now() + self.stall_timeout;
+        let text_len = delta_text_bytes(&event);
+        loop {
+            let notified = admission.output_capacity().notified();
+            tokio::pin!(notified);
+            // Register before checking budget so a receipt between the
+            // failed attempt and awaiting the notification cannot be lost.
+            notified.as_mut().enable();
+            match self.try_send_output(event, text_len, wait_deadline) {
+                OutputSendAttempt::Sent => return true,
+                OutputSendAttempt::Failed => return false,
+                OutputSendAttempt::Retry(returned) => {
+                    // Keep this exact, prepaid block while the consumer frees
+                    // capacity. The backend can cancel this future separately.
+                    event = returned;
+                    let until = (tokio::time::Instant::now() + std::time::Duration::from_millis(5))
+                        .min(wait_deadline);
+                    tokio::select! {
+                        _ = &mut notified => {},
+                        _ = tokio::time::sleep_until(until) => {},
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl tools::ToolOutputObserver for ReliableToolOutput {
+    fn send<'life0, 'async_trait>(
+        &'life0 self,
+        delta: ToolOutputDelta,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        use std::sync::atomic::Ordering;
+        let admission = self.events.processing_admission();
+        if self
+            ._hold
+            .as_ref()
+            .is_some_and(|hold| hold.bytes() >= Self::reservation_bytes(&self.call_id, &self.name))
+            && admission.is_some()
+            && self
+                .wake_slots
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n < 2).then_some(n + 1)
+                })
+                .is_ok()
+        {
+            let slot = WakeFutureSlot(&self.wake_slots);
+            let admission = admission.expect("checked above");
+            // Future layout is fixed by its concrete async fn type. Measure
+            // it before allocating to stay inside each existing prepaid 4KiB
+            // future slot, including the Box allocator bookkeeping allowance.
+            let probe = self.send_notified(
+                ToolOutputDelta {
+                    text: String::new(),
+                    bytes: None,
+                },
+                admission.clone(),
+            );
+            let bytes = wake_future_bytes(&probe);
+            drop(probe);
+            if bytes <= 4096 {
+                return Box::pin(FundedWakeFuture {
+                    inner: Box::pin(self.send_notified(delta, admission)),
+                    _slot: slot,
+                });
+            }
+            drop(slot);
+        }
+        Box::pin(self.send_timer(delta))
     }
 }
 
@@ -97,18 +269,18 @@ impl tools::TerminalObserver for TerminalEventObserver {
     ) -> Result<tools::TerminalPresentation, Box<tools::BackendError>> {
         // The receipt and watch state outlive both the tool future and a
         // temporarily blocked consumer, so reserve their metadata up front.
-        let bytes = tools::diagnostic_raw_watch_metadata_bytes::<
-            Option<tools::TerminalPresentationStatus>,
-        >()
-        .saturating_add(std::mem::size_of::<protocol::ContentReservation>())
-        .saturating_add(2 * std::mem::size_of::<usize>());
+        let bytes = tools::terminal_presentation_metadata_bytes();
         let hold = self
             .events
             .budget()
             .map(|budget| budget.try_reserve(0, bytes))
             .transpose()
             .map_err(|_| tools::BackendError::io("terminal receipt budget exhausted"))?;
-        let (written, receipt) = tools::TerminalPresentation::channel(hold);
+        let (written, receipt) = match hold {
+            Some(hold) => tools::TerminalPresentation::gated_channel(hold)
+                .map_err(|_| tools::BackendError::io("terminal receipt budget exhausted"))?,
+            None => tools::TerminalPresentation::channel(None),
+        };
         self.events
             .send(SessionEvent::ToolTerminalAvailable {
                 call_id: self.call_id.clone(),
@@ -273,6 +445,7 @@ enum Preflight {
 struct Slot {
     id: String,
     display_id: String,
+    binding: Option<chat::ToolResultBinding>,
     name: String,
     origin: Option<ToolOrigin>,
     args: serde_json::Value,
@@ -284,9 +457,19 @@ struct Slot {
 
 impl Slot {
     fn pending(call: &ToolCall, tools: &tools::ToolSnapshot, display_id: String) -> Self {
+        Self::pending_with_binding(call, tools, display_id, None)
+    }
+
+    fn pending_with_binding(
+        call: &ToolCall,
+        tools: &tools::ToolSnapshot,
+        display_id: String,
+        binding: Option<chat::ToolResultBinding>,
+    ) -> Self {
         Self {
             id: call.id.clone(),
             display_id,
+            binding,
             name: call.name.clone(),
             origin: tools
                 .get(&call.name)
@@ -404,11 +587,68 @@ pub async fn fail_truncated_tool_calls(
     tools: &tools::ToolSnapshot,
     cancel: &CancellationToken,
 ) -> ToolBatch {
-    for call in &calls {
-        let display_id = ctx
-            .events
-            .alloc_tool_display_id(&call.id)
-            .unwrap_or_else(|_| call.id.clone());
+    fail_truncated_tool_calls_with_batch(calls, None, ctx, tools, cancel).await
+}
+
+pub async fn fail_truncated_tool_calls_with_batch(
+    calls: Vec<ToolCall>,
+    batch: Option<&chat::ToolBatchRecord>,
+    ctx: &TurnCtx,
+    tools: &tools::ToolSnapshot,
+    cancel: &CancellationToken,
+) -> ToolBatch {
+    if let Some(batch) = batch {
+        if batch.entries.len() != calls.len()
+            || batch.entries.iter().zip(calls.iter()).any(|(entry, call)| {
+                !entry.selected || entry.provider_call_id != call.id || entry.display_id.is_none()
+            })
+        {
+            return ToolBatch::Stop(TurnOutcome::Error {
+                message: "tool batch metadata mismatch".into(),
+            });
+        }
+    }
+    for (idx, call) in calls.iter().enumerate() {
+        let (display_id, binding) = match batch {
+            Some(batch) => {
+                let entry = &batch.entries[idx];
+                let reserved = entry
+                    .display_id
+                    .as_deref()
+                    .expect("validated entry display_id");
+                let finalized = match ctx.events.finalize_reserved_tool_display_id(
+                    reserved,
+                    &call.id,
+                    &batch.batch_id,
+                    entry.raw_index,
+                ) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        return ToolBatch::Stop(TurnOutcome::Error {
+                            message: "tool display identity allocation failed".into(),
+                        });
+                    }
+                };
+                let binding = chat::ToolResultBinding {
+                    version: chat::TOOL_RESULT_BINDING_VERSION,
+                    batch_id: batch.batch_id.clone(),
+                    assistant_offset: entry.assistant_offset,
+                    raw_index: entry.raw_index,
+                    display_id: finalized.clone(),
+                    provider_call_id: call.id.clone(),
+                    source: chat::ToolResultSource::Observed,
+                };
+                (finalized, Some(binding))
+            }
+            None => match ctx.events.alloc_tool_display_id(&call.id) {
+                Ok(id) => (id, None),
+                Err(_) => {
+                    return ToolBatch::Stop(TurnOutcome::Error {
+                        message: "tool display identity allocation failed".into(),
+                    });
+                }
+            },
+        };
         if !emit_prepared(ctx, call, tools, &display_id) {
             fail_content_budget(ctx, cancel);
             return ToolBatch::Stop(TurnOutcome::Error {
@@ -448,6 +688,7 @@ pub async fn fail_truncated_tool_calls(
                 outcome: InvocationOutcome::Failed,
             },
             None,
+            binding,
         )
         .await
         {
@@ -463,24 +704,99 @@ pub async fn execute_tool_calls(
     cancel: &CancellationToken,
     tools: &tools::ToolSnapshot,
 ) -> ToolBatch {
-    let mut seen_ids = HashSet::new();
-    let calls: Vec<ToolCall> = calls
-        .into_iter()
-        .filter(|call| call.id.is_empty() || seen_ids.insert(call.id.clone()))
-        .collect();
-    restore_agents_md_history(ctx).await;
-    let (done_tx, done_rx) = mpsc::unbounded_channel();
-    let mut coord = Coordinator {
-        slots: calls
+    execute_tool_calls_with_batch(calls, None, ctx, cancel, tools).await
+}
+
+pub async fn execute_tool_calls_with_batch(
+    calls: Vec<ToolCall>,
+    batch: Option<&chat::ToolBatchRecord>,
+    ctx: &TurnCtx,
+    cancel: &CancellationToken,
+    tools: &tools::ToolSnapshot,
+) -> ToolBatch {
+    let (calls, slots) = if let Some(batch) = batch {
+        if batch.entries.len() != calls.len()
+            || batch
+                .entries
+                .iter()
+                .zip(calls.iter())
+                .any(|(entry, call)| entry.provider_call_id != call.id)
+        {
+            return ToolBatch::Stop(TurnOutcome::Error {
+                message: "tool batch metadata mismatch".into(),
+            });
+        }
+        let mut selected_calls = Vec::new();
+        let mut slots = Vec::new();
+        for (call, entry) in calls.into_iter().zip(batch.entries.iter()) {
+            if !entry.selected {
+                continue;
+            }
+            let Some(reserved) = entry.display_id.as_deref() else {
+                return ToolBatch::Stop(TurnOutcome::Error {
+                    message: "tool display identity allocation failed".into(),
+                });
+            };
+            let display_id = match ctx.events.finalize_reserved_tool_display_id(
+                reserved,
+                &call.id,
+                &batch.batch_id,
+                entry.raw_index,
+            ) {
+                Ok(id) => id,
+                Err(_) => {
+                    return ToolBatch::Stop(TurnOutcome::Error {
+                        message: "tool display identity allocation failed".into(),
+                    });
+                }
+            };
+            let binding = chat::ToolResultBinding {
+                version: chat::TOOL_RESULT_BINDING_VERSION,
+                batch_id: batch.batch_id.clone(),
+                assistant_offset: entry.assistant_offset,
+                raw_index: entry.raw_index,
+                display_id: display_id.clone(),
+                provider_call_id: call.id.clone(),
+                source: chat::ToolResultSource::Observed,
+            };
+            slots.push(Slot::pending_with_binding(
+                &call,
+                tools,
+                display_id,
+                Some(binding),
+            ));
+            selected_calls.push(call);
+        }
+        restore_agents_md_history(ctx).await;
+        (selected_calls, slots)
+    } else {
+        let mut seen_ids = HashSet::new();
+        let calls: Vec<ToolCall> = calls
+            .into_iter()
+            .filter(|call| call.id.is_empty() || seen_ids.insert(call.id.clone()))
+            .collect();
+        restore_agents_md_history(ctx).await;
+        let slots = calls
             .iter()
             .map(|call| {
-                let display_id = ctx
-                    .events
+                ctx.events
                     .alloc_tool_display_id(&call.id)
-                    .unwrap_or_else(|_| call.id.clone());
-                Slot::pending(call, tools, display_id)
+                    .map(|display_id| Slot::pending(call, tools, display_id))
             })
-            .collect(),
+            .collect::<Result<Vec<_>, _>>();
+        let slots = match slots {
+            Ok(slots) => slots,
+            Err(_) => {
+                return ToolBatch::Stop(TurnOutcome::Error {
+                    message: "tool display identity allocation failed".into(),
+                });
+            }
+        };
+        (calls, slots)
+    };
+    let (done_tx, done_rx) = mpsc::unbounded_channel();
+    let mut coord = Coordinator {
+        slots,
         ctx,
         cancel,
         done_rx,
@@ -499,7 +815,7 @@ pub async fn execute_tool_calls(
     for (index, call) in calls.iter().enumerate() {
         if cancel.is_cancelled() {
             force_cancel = true;
-            finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled");
+            finish_unstarted(&mut coord, index, InvocationOutcome::Cancelled, "cancelled").await;
             break;
         }
 
@@ -511,38 +827,39 @@ pub async fn execute_tool_calls(
                 biased;
                 result = &mut preflight => break result,
                 Some(completion) = coord.done_rx.recv() => {
-                    coord.apply_completion(completion);
+                    coord.apply_completion(completion).await;
                 }
             }
         };
 
         match outcome {
-            Preflight::Ready(executed) => coord.finish_once(index, executed),
+            Preflight::Ready(executed) => coord.finish_once(index, executed).await,
             Preflight::Cancelled => {
                 force_cancel = true;
                 let executed =
                     coord.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                coord.finish_once(index, executed);
+                coord.finish_once(index, executed).await;
                 finish_unstarted(
                     &mut coord,
                     index + 1,
                     InvocationOutcome::Cancelled,
                     "cancelled",
-                );
+                )
+                .await;
                 break;
             }
             Preflight::Rejected { tool_name } => {
                 stop = true;
                 let denied = coord.slots[index]
                     .mcp_terminal(InvocationOutcome::Denied, user_rejected_message(&tool_name));
-                coord.finish_once(index, denied);
+                coord.finish_once(index, denied).await;
                 #[allow(clippy::needless_range_loop)]
                 for rest in index + 1..calls.len() {
                     let skipped = coord.slots[rest].mcp_terminal(
                         InvocationOutcome::Skipped,
                         skipped_after_rejection_message(&calls[rest].name),
                     );
-                    coord.finish_once(rest, skipped);
+                    coord.finish_once(rest, skipped).await;
                 }
                 break;
             }
@@ -584,7 +901,8 @@ pub async fn execute_tool_calls(
                         index + 1,
                         InvocationOutcome::Skipped,
                         "skipped until the user answers",
-                    );
+                    )
+                    .await;
                     break;
                 }
             }
@@ -631,7 +949,7 @@ fn emit_prepared(
     )
 }
 
-fn finish_unstarted(
+async fn finish_unstarted(
     coord: &mut Coordinator<'_>,
     from: usize,
     outcome: InvocationOutcome,
@@ -640,7 +958,7 @@ fn finish_unstarted(
     for index in from..coord.slots.len() {
         if coord.slots[index].handle.is_none() && !coord.slots[index].finished {
             let executed = coord.slots[index].mcp_terminal(outcome, content);
-            coord.finish_once(index, executed);
+            coord.finish_once(index, executed).await;
         }
     }
 }
@@ -660,58 +978,90 @@ impl Coordinator<'_> {
                 .recv()
                 .await
                 .expect("tool completion channel is held by the coordinator");
-            self.apply_completion(completion);
+            self.apply_completion(completion).await;
         }
     }
 
-    fn finish_once(&mut self, index: usize, executed: ExecutedCall) {
-        let slot = &mut self.slots[index];
-        if slot.finished {
-            return;
-        }
-        slot.finished = true;
-        debug_assert_eq!(
-            executed.ok,
-            executed.outcome == InvocationOutcome::Succeeded
-        );
-        if slot.name == "todo_write" && executed.ok {
-            if let Some(snapshot) = &executed.todo_list {
-                if matches!(
-                    self.ctx.events.send(SessionEvent::TodosUpdated {
-                        items: snapshot.items.clone(),
-                        prompt_text: executed.content.clone(),
-                        generation: snapshot.generation,
-                    }),
-                    Err(SessionSendError::Budget(_))
-                ) {
-                    fail_content_budget(self.ctx, self.cancel);
+    async fn send_finish_event(&self, mut event: SessionEvent) {
+        if !self.cancel.is_cancelled() {
+            if let Some(admission) = self.ctx.events.processing_admission() {
+                let wait_deadline = tokio::time::Instant::now() + RELIABLE_OUTPUT_STALL_TIMEOUT;
+                loop {
+                    let notified = admission.output_capacity().notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let (result, cannot_fit) = self.ctx.events.send_reliable_tool_finished(event);
+                    match result {
+                        Ok(()) | Err(SessionSendError::Closed(_)) => return,
+                        Err(SessionSendError::Budget(returned)) => {
+                            if cannot_fit || tokio::time::Instant::now() >= wait_deadline {
+                                fail_content_budget(self.ctx, self.cancel);
+                                return;
+                            }
+                            event = returned;
+                            let until = (tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(5))
+                            .min(wait_deadline);
+                            tokio::select! {
+                                _ = self.cancel.cancelled() => break,
+                                _ = &mut notified => {},
+                                _ = tokio::time::sleep_until(until) => {},
+                            }
+                        }
+                    }
                 }
             }
         }
         if matches!(
-            self.ctx.events.send(SessionEvent::tool_finished(
-                slot.display_id.clone(),
-                slot.name.clone(),
-                executed.outcome,
-                executed.summary.clone(),
-                executed.preview.clone(),
-                executed.preview_truncated,
-                executed.display.clone(),
-            )),
+            self.ctx.events.send(event),
             Err(SessionSendError::Budget(_))
-        ) {
+        ) && !self.cancel.is_cancelled()
+        {
             fail_content_budget(self.ctx, self.cancel);
         }
-        slot.outcome = Some(executed);
     }
 
-    fn apply_completion(&mut self, completion: Completion) {
+    async fn finish_once(&mut self, index: usize, executed: ExecutedCall) {
+        if self.slots[index].finished {
+            return;
+        }
+        self.slots[index].finished = true;
+        debug_assert_eq!(
+            executed.ok,
+            executed.outcome == InvocationOutcome::Succeeded
+        );
+        let display_id = self.slots[index].display_id.clone();
+        let name = self.slots[index].name.clone();
+        if name == "todo_write" && executed.ok {
+            if let Some(snapshot) = &executed.todo_list {
+                self.send_finish_event(SessionEvent::TodosUpdated {
+                    items: snapshot.items.clone(),
+                    prompt_text: executed.content.clone(),
+                    generation: snapshot.generation,
+                })
+                .await;
+            }
+        }
+        self.send_finish_event(SessionEvent::tool_finished(
+            display_id,
+            name,
+            executed.outcome,
+            executed.summary.clone(),
+            executed.preview.clone(),
+            executed.preview_truncated,
+            executed.display.clone(),
+        ))
+        .await;
+        self.slots[index].outcome = Some(executed);
+    }
+
+    async fn apply_completion(&mut self, completion: Completion) {
         match completion.result {
-            TaskOutcome::Finished(executed) => self.finish_once(completion.index, *executed),
+            TaskOutcome::Finished(executed) => self.finish_once(completion.index, *executed).await,
             TaskOutcome::Panic => {
                 let executed = self.slots[completion.index]
                     .mcp_terminal(InvocationOutcome::Failed, "tool task panicked");
-                self.finish_once(completion.index, executed);
+                self.finish_once(completion.index, executed).await;
             }
         }
     }
@@ -719,7 +1069,7 @@ impl Coordinator<'_> {
     async fn wait_remaining(&mut self, cancel: &CancellationToken, force_cancel: bool) {
         if force_cancel || cancel.is_cancelled() {
             self.harvest_all().await;
-            self.finish_leftovers_cancelled();
+            self.finish_leftovers_cancelled().await;
             self.join_leftover_handles().await;
             return;
         }
@@ -727,19 +1077,19 @@ impl Coordinator<'_> {
             tokio::select! {
                 _ = cancel.cancelled() => {
                     self.harvest_all().await;
-                    self.finish_leftovers_cancelled();
+                    self.finish_leftovers_cancelled().await;
                     break;
                 }
                 completion = self.done_rx.recv() => {
                     match completion {
-                        Some(completion) => self.apply_completion(completion),
+                        Some(completion) => self.apply_completion(completion).await,
                         None => break,
                     }
                 }
             }
         }
         self.join_leftover_handles().await;
-        self.finish_leftovers_cancelled();
+        self.finish_leftovers_cancelled().await;
     }
 
     async fn harvest_all(&mut self) {
@@ -748,12 +1098,12 @@ impl Coordinator<'_> {
         }
     }
 
-    fn finish_leftovers_cancelled(&mut self) {
+    async fn finish_leftovers_cancelled(&mut self) {
         for index in 0..self.slots.len() {
             if !self.slots[index].finished {
                 let executed =
                     self.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                self.finish_once(index, executed);
+                self.finish_once(index, executed).await;
             }
         }
     }
@@ -763,7 +1113,7 @@ impl Coordinator<'_> {
             if let Some(handle) = self.slots[index].handle.take() {
                 let joined = handle.await;
                 if !self.slots[index].finished {
-                    self.ingest_join(index, joined);
+                    self.ingest_join(index, joined).await;
                 }
             }
         }
@@ -779,26 +1129,26 @@ impl Coordinator<'_> {
         }
         if self.slots[index].mutating {
             let joined = handle.await;
-            self.ingest_join(index, joined);
+            self.ingest_join(index, joined).await;
             return;
         }
         handle.abort();
         tokio::select! {
             biased;
-            joined = &mut handle => self.ingest_join(index, joined),
+            joined = &mut handle => self.ingest_join(index, joined).await,
             _ = std::future::ready(()) => {
                 if !self.slots[index].finished {
                     let executed = self.slots[index]
                         .mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                    self.finish_once(index, executed);
+                    self.finish_once(index, executed).await;
                 }
             }
         }
     }
 
-    fn ingest_join(&mut self, index: usize, joined: Result<(), tokio::task::JoinError>) {
+    async fn ingest_join(&mut self, index: usize, joined: Result<(), tokio::task::JoinError>) {
         while let Ok(completion) = self.done_rx.try_recv() {
-            self.apply_completion(completion);
+            self.apply_completion(completion).await;
         }
         if self.slots[index].finished {
             return;
@@ -807,18 +1157,19 @@ impl Coordinator<'_> {
             Ok(()) => {
                 let executed =
                     self.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                self.finish_once(index, executed);
+                self.finish_once(index, executed).await;
             }
             Err(error) => {
                 if error.is_panic() {
                     self.apply_completion(Completion {
                         index,
                         result: TaskOutcome::Panic,
-                    });
+                    })
+                    .await;
                 } else if !self.slots[index].finished {
                     let executed =
                         self.slots[index].mcp_terminal(InvocationOutcome::Cancelled, "cancelled");
-                    self.finish_once(index, executed);
+                    self.finish_once(index, executed).await;
                 }
             }
         }
@@ -1123,14 +1474,9 @@ async fn execute_prepared(
     let tool_ctx = if ctx.events.is_reliable() && name == "bash" {
         // The command backend retains two stream callbacks until its actual
         // readers finish, including after a command enters the background.
-        let output_bytes = std::mem::size_of::<ReliableToolOutput>()
-            .saturating_add(2 * std::mem::size_of::<usize>())
-            // Each physical reader can own one blocked raw block, its decoded
-            // text and the future that retries admission. The helper bounds a
-            // raw block at 64 KiB; reserve the simultaneous scratch owners.
-            .saturating_add(2 * (8 * tools::RELIABLE_OUTPUT_BLOCK_BYTES + 4096))
-            .saturating_add(call_id.len())
-            .saturating_add(name.len());
+        // Each physical reader can own one blocked raw block, decoded text,
+        // and its retry future; account for both readers before allocation.
+        let output_bytes = ReliableToolOutput::reservation_bytes(&call_id, &name);
         let output_hold = match ctx
             .events
             .budget()
@@ -1144,6 +1490,9 @@ async fn execute_prepared(
             }
         };
         let output = ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: RELIABLE_OUTPUT_STALL_TIMEOUT,
             events: ctx.events.clone(),
             cancel: cancel.clone(),
             call_id: call_id.clone(),
@@ -1263,6 +1612,7 @@ async fn persist_slots(
             display,
             ToolResultStatus { ok, outcome },
             control,
+            slot.binding.clone(),
         )
         .await
         {
@@ -1485,6 +1835,7 @@ struct ToolResultStatus {
     outcome: InvocationOutcome,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn push_tool_result(
     ctx: &TurnCtx,
     tool_call_id: &str,
@@ -1493,25 +1844,467 @@ async fn push_tool_result(
     display: Option<&ToolDisplayData>,
     status: ToolResultStatus,
     control: Option<WaitingUserControl>,
+    binding: Option<chat::ToolResultBinding>,
 ) -> chat::ChatResult<()> {
     let ToolResultStatus { ok, outcome } = status;
     debug_assert_eq!(ok, outcome == InvocationOutcome::Succeeded);
     let display = display.map(serde_json::to_value).transpose()?;
-    ctx.chat
-        .push_tool_result(ToolResultItem {
-            ok: Some(ok),
-            tool_call_id: tool_call_id.to_string(),
-            content,
-            images,
-            display,
-            outcome: Some(outcome),
-            control,
-        })
-        .await
+    let item = ToolResultItem {
+        ok: Some(ok),
+        tool_call_id: tool_call_id.to_string(),
+        content,
+        images,
+        display,
+        outcome: Some(outcome),
+        control,
+    };
+    if let Some(binding) = binding {
+        ctx.chat
+            .push_tool_result_with_binding(item, Some(binding))
+            .await
+    } else {
+        ctx.chat.push_tool_result(item).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn completed_future_keeps_paid_slot_until_box_is_dropped() {
+        use std::sync::atomic::Ordering;
+        use std::task::Poll;
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 4 * 1024 * 1024);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            events: sender.clone(),
+            cancel: CancellationToken::new(),
+            call_id: "call".into(),
+            name: "bash".into(),
+            _hold: Some(
+                budget
+                    .try_reserve(
+                        0,
+                        super::ReliableToolOutput::reservation_bytes("call", "bash"),
+                    )
+                    .unwrap(),
+            ),
+            stop_on_unfit: false,
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+        };
+        let delta = || tools::ToolOutputDelta {
+            text: "part".into(),
+            bytes: Some(b"part".to_vec()),
+        };
+        let mut first = observer.send(delta());
+        std::future::poll_fn(|cx| {
+            assert!(matches!(first.as_mut().poll(cx), Poll::Ready(true)));
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            observer.wake_slots.load(Ordering::Acquire),
+            1,
+            "a completed but live Box still owns its prepaid slot"
+        );
+        let second = observer.send(delta());
+        let third = observer.send(delta());
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 2);
+        let timer = observer.send_timer(delta());
+        assert_eq!(
+            std::mem::size_of_val(third.as_ref().get_ref()),
+            std::mem::size_of_val(&timer)
+        );
+        drop((timer, first));
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 1);
+        drop((second, third));
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 0);
+        drop(receiver.recv().await.unwrap());
+        receiver.finish_write_token(receiver.last_write_token().unwrap());
+        drop((receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notified_future_slots_are_bounded_and_released_on_drop() {
+        use std::sync::atomic::Ordering;
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 4 * 1024 * 1024);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let weak = Arc::downgrade(&admission);
+        let (sender, receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            events: sender.clone(),
+            cancel: CancellationToken::new(),
+            call_id: "call".into(),
+            name: "bash".into(),
+            _hold: Some(
+                budget
+                    .try_reserve(
+                        0,
+                        super::ReliableToolOutput::reservation_bytes("retry-call", "bash"),
+                    )
+                    .unwrap(),
+            ),
+            stop_on_unfit: false,
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+        };
+        let delta = || tools::ToolOutputDelta {
+            text: "part".into(),
+            bytes: Some(b"part".to_vec()),
+        };
+        let first = observer.send(delta());
+        let second = observer.send(delta());
+        let third = observer.send(delta());
+        let probe = observer.send_notified(delta(), admission.clone());
+        assert!(
+            super::wake_future_bytes(&probe) <= 4096,
+            "both boxes and their allocator allowance must fit the prepaid slot"
+        );
+        drop(probe);
+        let original_timer = observer.send_timer(delta());
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 2);
+        assert_eq!(
+            std::mem::size_of_val(third.as_ref().get_ref()),
+            std::mem::size_of_val(&original_timer),
+            "unprepaid third call uses the original-sized future"
+        );
+        drop(original_timer);
+        assert!(
+            std::mem::size_of_val(first.as_ref().get_ref()) + 2 * std::mem::size_of::<usize>()
+                <= 4096
+        );
+        assert!(
+            std::mem::size_of_val(second.as_ref().get_ref()) + 2 * std::mem::size_of::<usize>()
+                <= 4096
+        );
+        drop(first);
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 1);
+        let fourth = observer.send(delta());
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 2);
+        drop(admission);
+        drop(receiver);
+        assert!(
+            weak.upgrade().is_some(),
+            "waiting future owns the paid admission"
+        );
+        drop((second, third, fourth));
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 0);
+        assert!(
+            weak.upgrade().is_none(),
+            "last waiter releases the paid admission"
+        );
+        drop((sender, observer));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_or_unprepared_delivery_uses_the_original_timer_path() {
+        use std::sync::atomic::Ordering;
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 4 * 1024 * 1024);
+        let (sender, receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::Reliable(budget.clone()));
+        let observer = super::ReliableToolOutput {
+            events: sender.clone(),
+            cancel: CancellationToken::new(),
+            call_id: "call".into(),
+            name: "bash".into(),
+            _hold: Some(
+                budget
+                    .try_reserve(
+                        0,
+                        super::ReliableToolOutput::reservation_bytes("retry-call", "bash"),
+                    )
+                    .unwrap(),
+            ),
+            stop_on_unfit: false,
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+        };
+        let future = observer.send(tools::ToolOutputDelta {
+            text: "part".into(),
+            bytes: None,
+        });
+        assert_eq!(observer.wake_slots.load(Ordering::Acquire), 0);
+        drop(future);
+        drop((receiver, sender, observer));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn written_token_wakes_each_blocked_producer_without_cross_channel_wake() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake, Waker};
+        use tools::ToolOutputObserver;
+
+        struct Wakes(AtomicUsize);
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let budget = protocol::ContentBudget::new(100, 4 * 1024 * 1024);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+            events: sender.clone(),
+            cancel: CancellationToken::new(),
+            call_id: "call".into(),
+            name: "bash".into(),
+            _hold: Some(
+                budget
+                    .try_reserve(
+                        0,
+                        super::ReliableToolOutput::reservation_bytes("retry-call", "bash"),
+                    )
+                    .unwrap(),
+            ),
+            stop_on_unfit: false,
+        };
+        let delta = || tools::ToolOutputDelta {
+            text: "some bytes".into(),
+            bytes: Some(b"some bytes".to_vec()),
+        };
+        assert!(observer.send(delta()).await);
+        drop(receiver.recv().await.unwrap());
+        let token = receiver.last_write_token().unwrap();
+
+        let (other, mut other_receiver) = crate::session_event_channel();
+        let other = other.with_policy(crate::EventDeliveryPolicy::Reliable(budget.clone()));
+        assert!(other
+            .send(crate::SessionEvent::ToolOutputDelta {
+                call_id: "foreign".into(),
+                name: "bash".into(),
+                text: "out".into()
+            })
+            .is_ok());
+        drop(other_receiver.recv().await.unwrap());
+        let foreign = other_receiver.last_write_token().unwrap();
+        let held = budget.snapshot();
+        let pressure = budget.try_reserve(0, held.max_bytes - held.bytes).unwrap();
+        let mut first = observer.send(delta());
+        let mut second = observer.send(delta());
+        let first_wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let second_wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let first_waker = Waker::from(first_wakes.clone());
+        let second_waker = Waker::from(second_wakes.clone());
+        assert!(first
+            .as_mut()
+            .poll(&mut Context::from_waker(&first_waker))
+            .is_pending());
+        assert!(second
+            .as_mut()
+            .poll(&mut Context::from_waker(&second_waker))
+            .is_pending());
+        other_receiver.finish_write_token(foreign);
+        receiver.finish_write_token(foreign);
+        assert_eq!(first_wakes.0.load(Ordering::SeqCst), 0);
+        assert_eq!(second_wakes.0.load(Ordering::SeqCst), 0);
+        receiver.finish_write_token(token);
+        assert!(first_wakes.0.load(Ordering::SeqCst) > 0);
+        assert!(second_wakes.0.load(Ordering::SeqCst) > 0);
+        drop((first, second));
+        drop((
+            pressure,
+            receiver,
+            sender,
+            observer,
+            admission,
+            other,
+            other_receiver,
+        ));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exact_receipt_broadcasts_to_all_local_waiters_only_once() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let budget = protocol::ContentBudget::new(100, 32768);
+        let estimate = |_: &crate::SessionEvent, _: usize| crate::EventProcessingEstimate {
+            workspace_items: 0,
+            workspace_bytes: 256,
+            retained_growth: 0,
+        };
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), estimate).unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget,
+            admission.clone(),
+        ));
+        let (foreign_sender, mut foreign_receiver) = crate::session_event_channel();
+        let foreign_budget = protocol::ContentBudget::new(100, 32768);
+        let foreign_admission =
+            crate::EventProcessingAdmission::new(foreign_budget.clone(), estimate).unwrap();
+        let foreign_sender = foreign_sender.with_policy(
+            crate::EventDeliveryPolicy::ReliablePrepared(foreign_budget, foreign_admission),
+        );
+        let event = || crate::SessionEvent::ToolOutputDelta {
+            call_id: "call".into(),
+            name: "bash".into(),
+            text: "output".into(),
+        };
+        assert!(sender.send(event()).is_ok());
+        assert!(foreign_sender.send(event()).is_ok());
+        drop(receiver.recv().await.unwrap());
+        let token = receiver.last_write_token().unwrap();
+        drop(foreign_receiver.recv().await.unwrap());
+        let foreign = foreign_receiver.last_write_token().unwrap();
+
+        let first = admission.output_capacity().notified();
+        let second = admission.output_capacity().notified();
+        tokio::pin!(first, second);
+        first.as_mut().enable();
+        second.as_mut().enable();
+        foreign_receiver.finish_write_token(foreign);
+        receiver.finish_write_token(foreign);
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_pending());
+            assert!(second.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        receiver.finish_write_token(token);
+        std::future::poll_fn(|cx| {
+            assert!(first.as_mut().poll(cx).is_ready());
+            assert!(second.as_mut().poll(cx).is_ready());
+            Poll::Ready(())
+        })
+        .await;
+
+        let again = admission.output_capacity().notified();
+        tokio::pin!(again);
+        again.as_mut().enable();
+        receiver.finish_write_token(token);
+        std::future::poll_fn(|cx| {
+            assert!(again.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_wakes_when_exact_written_token_releases_credit() {
+        use std::task::Poll;
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 4 * 1024 * 1024);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+            events: sender.clone(),
+            call_id: "retry-call".into(),
+            name: "bash".into(),
+            cancel: CancellationToken::new(),
+            _hold: Some(
+                budget
+                    .try_reserve(
+                        0,
+                        super::ReliableToolOutput::reservation_bytes("retry-call", "bash"),
+                    )
+                    .unwrap(),
+            ),
+            stop_on_unfit: false,
+        };
+        let delta = || tools::ToolOutputDelta {
+            text: "some bytes".into(),
+            bytes: Some(b"some bytes".to_vec()),
+        };
+        assert!(observer.send(delta()).await);
+        let first = receiver.recv().await.unwrap();
+        drop(first);
+        let token = receiver.last_write_token().unwrap();
+        let snapshot = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, snapshot.max_bytes - snapshot.bytes)
+            .unwrap();
+        let mut next = observer.send(delta());
+        std::future::poll_fn(|cx| {
+            assert!(next.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        receiver.finish_write_token(token);
+        std::future::poll_fn(|cx| {
+            assert!(
+                matches!(next.as_mut().poll(cx), Poll::Ready(true)),
+                "physical receipt should immediately wake budget retry"
+            );
+            Poll::Ready(())
+        })
+        .await;
+        drop(next);
+        drop(pressure);
+        drop(receiver.recv().await.unwrap());
+        receiver.finish_write_token(receiver.last_write_token().unwrap());
+        drop((receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reliable_output_retries_the_exact_block_and_holds_credit_until_written() {
         use std::task::Poll;
@@ -1532,6 +2325,9 @@ mod tests {
             admission.clone(),
         ));
         let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
             events: sender.clone(),
             call_id: "retry-call".into(),
             name: "bash".into(),
@@ -1638,6 +2434,9 @@ mod tests {
         ));
         let cancel = CancellationToken::new();
         let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
             events: sender.clone(),
             call_id: "retry-cancel".into(),
             name: "bash".into(),
@@ -1694,6 +2493,9 @@ mod tests {
             admission.clone(),
         ));
         let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
             events: sender.clone(),
             call_id: "unfit".into(),
             name: "bash".into(),
@@ -1716,6 +2518,541 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         drop((receiver, sender, observer, admission));
         assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_cannot_fit_stops_on_item_limit_without_waiting_for_other_writers() {
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(2, 1024 * 1024);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 3,
+                workspace_bytes: 256,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let other_writer = budget.try_reserve(1, 0).unwrap();
+        let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+            events: sender.clone(),
+            call_id: "item-unfit".into(),
+            name: "bash".into(),
+            cancel: CancellationToken::new(),
+            _hold: Some(budget.try_reserve(0, 128).unwrap()),
+            stop_on_unfit: true,
+        };
+        let started = tokio::time::Instant::now();
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            observer.send(tools::ToolOutputDelta {
+                text: "item-unfit".into(),
+                bytes: None,
+            }),
+        )
+        .await
+        .expect("item-unfit send must not wait for other writers");
+        assert!(!sent);
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(observer.cancel.is_cancelled());
+        assert!(sender.budget_failed());
+        assert!(receiver.try_recv().is_err());
+        drop((other_writer, receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(budget.snapshot().items, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_cannot_fit_stops_on_own_retained_bytes_without_waiting() {
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 4096);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, retained| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: retained + 1000,
+                retained_growth: 128,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+            events: sender.clone(),
+            call_id: "own-retained".into(),
+            name: "bash".into(),
+            cancel: CancellationToken::new(),
+            _hold: Some(budget.try_reserve(0, 128).unwrap()),
+            stop_on_unfit: true,
+        };
+        let first_text = "a".repeat(1800);
+        assert!(
+            observer
+                .send(tools::ToolOutputDelta {
+                    text: first_text,
+                    bytes: None,
+                })
+                .await
+        );
+        drop(receiver.recv().await.unwrap());
+        let token = receiver.last_write_token().unwrap();
+        receiver.finish_write_token(token);
+        let retained_hold = budget.try_reserve(0, 1800).unwrap();
+        admission.replace_retained(0, 1800);
+
+        let started = tokio::time::Instant::now();
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            observer.send(tools::ToolOutputDelta {
+                text: "b".repeat(100),
+                bytes: None,
+            }),
+        )
+        .await
+        .expect("own-retained unfit send must stop without waiting");
+        assert!(!sent);
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(observer.cancel.is_cancelled());
+        assert!(sender.budget_failed());
+        assert!(receiver.try_recv().is_err());
+        admission.replace_retained(1800, 0);
+        drop((retained_hold, receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_stall_timeout_terminates_even_while_other_owners_remain_busy() {
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 32768);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 256,
+                retained_growth: 32,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        // Keep another owner busy so pending_claims > 0 throughout the stall window.
+        sender
+            .send(crate::SessionEvent::TextDelta {
+                text: "busy".into(),
+            })
+            .unwrap();
+        let hold = budget.try_reserve(0, 128).unwrap();
+        let snapshot = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, snapshot.max_bytes - snapshot.bytes)
+            .unwrap();
+        let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: std::time::Duration::from_millis(100),
+            events: sender.clone(),
+            call_id: "stall-call".into(),
+            name: "bash".into(),
+            cancel: CancellationToken::new(),
+            _hold: Some(hold),
+            stop_on_unfit: true,
+        };
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(31),
+            observer.send(tools::ToolOutputDelta {
+                text: "stalled".into(),
+                bytes: None,
+            }),
+        )
+        .await
+        .expect("stall timeout must terminate even while other owners remain busy");
+        assert!(!sent);
+        assert!(observer.cancel.is_cancelled());
+        assert!(sender.budget_failed());
+        drop(pressure);
+        drop(receiver.recv().await.unwrap());
+        receiver.finish_write_token(receiver.last_write_token().unwrap());
+        drop((receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_does_not_falsely_cancel_when_parallel_owner_holds_temporary_budget() {
+        use std::task::Poll;
+        use tools::ToolOutputObserver;
+
+        let budget = protocol::ContentBudget::new(100, 4096);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 512,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = crate::session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        let observer = super::ReliableToolOutput {
+            wake_slots: std::sync::atomic::AtomicUsize::new(0),
+            sent_text_bytes: std::sync::atomic::AtomicUsize::new(0),
+            stall_timeout: super::RELIABLE_OUTPUT_STALL_TIMEOUT,
+            events: sender.clone(),
+            call_id: "parallel-owner".into(),
+            name: "bash".into(),
+            cancel: CancellationToken::new(),
+            _hold: Some(budget.try_reserve(0, 128).unwrap()),
+            stop_on_unfit: true,
+        };
+        let snapshot = budget.snapshot();
+        let parallel_hold = budget
+            .try_reserve(0, snapshot.max_bytes - snapshot.bytes)
+            .unwrap();
+        let mut send = observer.send(tools::ToolOutputDelta {
+            text: "parallel".into(),
+            bytes: None,
+        });
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_millis(20)).await;
+        std::future::poll_fn(|cx| {
+            assert!(send.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(!observer.cancel.is_cancelled());
+        assert!(!sender.budget_failed());
+        drop(parallel_hold);
+        assert!(send.await);
+        assert!(!observer.cancel.is_cancelled());
+        assert!(!sender.budget_failed());
+        drop(receiver.recv().await.unwrap());
+        receiver.finish_write_token(receiver.last_write_token().unwrap());
+        drop((receiver, sender, observer, admission));
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_tool_finished_waits_for_pending_output_drain_and_stops_on_unfit() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, chat) = turn_ctx(
+            dir.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+
+        // Scenario 1: pending output holds budget + pending_claims > 0; ToolFinished waits for drain.
+        let budget = protocol::ContentBudget::new(100, 4096);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |event, _| {
+            let workspace_bytes = match event {
+                crate::SessionEvent::ToolOutputDelta { .. } => 512,
+                crate::SessionEvent::ToolFinished { .. } => 1024,
+                _ => 256,
+            };
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        ctx.events = sender.clone();
+
+        sender
+            .send(crate::SessionEvent::ToolOutputDelta {
+                call_id: "c1".into(),
+                name: "bash".into(),
+                text: "pending".into(),
+            })
+            .unwrap();
+        let snapshot = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, snapshot.max_bytes - snapshot.bytes)
+            .unwrap();
+
+        let tools = ctx.bridge.snapshot();
+        let call = ToolCall {
+            id: "c1".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"echo ok"}"#.into(),
+        };
+        let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+        done_tx
+            .send(super::Completion {
+                index: 0,
+                result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
+                    "bash",
+                    protocol::InvocationOutcome::Succeeded,
+                    "done",
+                ))),
+            })
+            .unwrap();
+        drop(done_tx);
+
+        let mut coord = super::Coordinator {
+            slots: vec![super::Slot::pending(&call, &tools, "c1".into())],
+            ctx: &ctx,
+            cancel: &cancel,
+            done_rx,
+        };
+        {
+            let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
+            std::future::poll_fn(|cx| {
+                assert!(
+                    wait.as_mut().poll(cx).is_pending(),
+                    "ToolFinished must wait while pending output holds budget"
+                );
+                Poll::Ready(())
+            })
+            .await;
+            assert!(!ctx.events.budget_failed());
+            assert!(!cancel.is_cancelled());
+
+            drop(pressure);
+            drop(receiver.recv().await.unwrap());
+            receiver.finish_write_token(receiver.last_write_token().unwrap());
+
+            wait.await;
+        }
+        assert!(!ctx.events.budget_failed());
+        assert!(!cancel.is_cancelled());
+        assert!(matches!(
+            receiver.recv().await,
+            Some(crate::SessionEvent::ToolFinished { .. })
+        ));
+        receiver.finish_write_token(receiver.last_write_token().unwrap());
+        drop(coord);
+
+        // Scenario 2: no pending claims and ToolFinished itself exceeds budget -> fail without waiting.
+        let unfit_budget = protocol::ContentBudget::new(100, 4096);
+        let unfit_admission = crate::EventProcessingAdmission::new(unfit_budget.clone(), |_, _| {
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes: 8192,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (unfit_sender, mut unfit_receiver) = session_event_channel();
+        let unfit_sender = unfit_sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            unfit_budget.clone(),
+            unfit_admission.clone(),
+        ));
+        ctx.events = unfit_sender.clone();
+        let unfit_cancel = CancellationToken::new();
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+        done_tx
+            .send(super::Completion {
+                index: 0,
+                result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
+                    "bash",
+                    protocol::InvocationOutcome::Succeeded,
+                    "done",
+                ))),
+            })
+            .unwrap();
+        drop(done_tx);
+        let mut unfit_coord = super::Coordinator {
+            slots: vec![super::Slot::pending(&call, &tools, "c2".into())],
+            ctx: &ctx,
+            cancel: &unfit_cancel,
+            done_rx,
+        };
+        let started = tokio::time::Instant::now();
+        unfit_coord.wait_remaining(&unfit_cancel, false).await;
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(ctx.events.budget_failed());
+        assert!(unfit_cancel.is_cancelled());
+        assert!(unfit_receiver.try_recv().is_err());
+        drop(unfit_coord);
+
+        drop((
+            ctx,
+            receiver,
+            sender,
+            admission,
+            unfit_receiver,
+            unfit_sender,
+            unfit_admission,
+        ));
+        chat.shutdown_history().await.unwrap();
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(unfit_budget.snapshot().bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reliable_output_tool_finished_cancel_during_wait_does_not_mark_budget_failure() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ctx, chat) = turn_ctx(
+            dir.path().to_path_buf(),
+            Arc::new(AtomicPermission::allow_all()),
+            empty_policy(),
+        )
+        .await;
+
+        let budget = protocol::ContentBudget::new(100, 4096);
+        let admission = crate::EventProcessingAdmission::new(budget.clone(), |event, _| {
+            let workspace_bytes = match event {
+                crate::SessionEvent::ToolOutputDelta { .. } => 512,
+                crate::SessionEvent::ToolFinished { .. } => 1024,
+                _ => 256,
+            };
+            crate::EventProcessingEstimate {
+                workspace_items: 0,
+                workspace_bytes,
+                retained_growth: 0,
+            }
+        })
+        .unwrap();
+        let (sender, mut receiver) = session_event_channel();
+        let sender = sender.with_policy(crate::EventDeliveryPolicy::ReliablePrepared(
+            budget.clone(),
+            admission.clone(),
+        ));
+        ctx.events = sender.clone();
+
+        sender
+            .send(crate::SessionEvent::ToolOutputDelta {
+                call_id: "c-cancel".into(),
+                name: "bash".into(),
+                text: "pending".into(),
+            })
+            .unwrap();
+        let snapshot = budget.snapshot();
+        let pressure = budget
+            .try_reserve(0, snapshot.max_bytes - snapshot.bytes)
+            .unwrap();
+
+        let tools = ctx.bridge.snapshot();
+        let call = ToolCall {
+            id: "c-cancel".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"echo ok"}"#.into(),
+        };
+        let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+        done_tx
+            .send(super::Completion {
+                index: 0,
+                result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
+                    "bash",
+                    protocol::InvocationOutcome::Succeeded,
+                    "done",
+                ))),
+            })
+            .unwrap();
+        drop(done_tx);
+
+        let mut coord = super::Coordinator {
+            slots: vec![super::Slot::pending(&call, &tools, "c-cancel".into())],
+            ctx: &ctx,
+            cancel: &cancel,
+            done_rx,
+        };
+        {
+            let mut wait = std::pin::pin!(coord.wait_remaining(&cancel, false));
+            std::future::poll_fn(|cx| {
+                assert!(
+                    wait.as_mut().poll(cx).is_pending(),
+                    "ToolFinished must wait while pending output holds budget"
+                );
+                Poll::Ready(())
+            })
+            .await;
+            assert!(!ctx.events.budget_failed());
+
+            let cancel_started = tokio::time::Instant::now();
+            cancel.cancel();
+            wait.await;
+            assert_eq!(tokio::time::Instant::now(), cancel_started);
+        }
+        assert!(cancel.is_cancelled());
+        assert!(!ctx.events.budget_failed());
+        drop(coord);
+
+        drop(pressure);
+        drop(receiver.recv().await.unwrap());
+        receiver.finish_write_token(receiver.last_write_token().unwrap());
+
+        // Fallback sync path without processing_admission still marks budget failure when uncancelled.
+        let sync_budget = protocol::ContentBudget::new(100, 128);
+        let sync_hold = sync_budget.try_reserve(0, 128).unwrap();
+        let (sync_sender, mut sync_receiver) = session_event_channel();
+        let sync_sender =
+            sync_sender.with_policy(crate::EventDeliveryPolicy::Reliable(sync_budget.clone()));
+        ctx.events = sync_sender.clone();
+        let sync_cancel = CancellationToken::new();
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel();
+        done_tx
+            .send(super::Completion {
+                index: 0,
+                result: super::TaskOutcome::Finished(Box::new(super::ExecutedCall::terminal(
+                    "bash",
+                    protocol::InvocationOutcome::Succeeded,
+                    "done",
+                ))),
+            })
+            .unwrap();
+        drop(done_tx);
+        let mut sync_coord = super::Coordinator {
+            slots: vec![super::Slot::pending(&call, &tools, "c-sync".into())],
+            ctx: &ctx,
+            cancel: &sync_cancel,
+            done_rx,
+        };
+        sync_coord.wait_remaining(&sync_cancel, false).await;
+        assert!(ctx.events.budget_failed());
+        assert!(sync_cancel.is_cancelled());
+        assert!(sync_receiver.try_recv().is_err());
+        drop(sync_coord);
+
+        drop((
+            sync_hold,
+            ctx,
+            receiver,
+            sender,
+            admission,
+            sync_receiver,
+            sync_sender,
+        ));
+        chat.shutdown_history().await.unwrap();
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert_eq!(sync_budget.snapshot().bytes, 0);
     }
 
     use std::collections::VecDeque;
@@ -1992,6 +3329,94 @@ mod tests {
             change_turn: crate::session::TurnCtx::idle_change_turn(),
         };
         (ctx, chat)
+    }
+
+    #[tokio::test]
+    async fn identity_allocation_failure_stops_normal_calls_before_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let permission = Arc::new(ScriptedPermission::new([PermissionDecision::Allow]));
+        let (mut ctx, chat) =
+            turn_ctx(dir.path().to_path_buf(), permission.clone(), empty_policy()).await;
+        let (events, mut receiver) = session_event_channel();
+        let events = events.with_policy(crate::session::events::EventDeliveryPolicy::Reliable(
+            protocol::ContentBudget::new(64, 65536),
+        ));
+        let session = dir.path().join("identity-source.jsonl");
+        events.bind_identity("session", "executor", &session, 0);
+        assert!(events.set_turn_generation("turn", 1));
+        std::fs::create_dir(crate::session::event_identity::identity_path(&session)).unwrap();
+        ctx.events = events.scoped_turn("turn", 1);
+        let batch = run_tool_calls(
+            vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"should-not-exist","content":"x"}"#,
+            )],
+            &ctx,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(batch, ToolBatch::Stop(TurnOutcome::Error { .. })),
+            "{batch:?}"
+        );
+        assert!(!dir.path().join("should-not-exist").exists());
+        assert!(permission.seen.lock().unwrap().is_empty());
+        assert!(tool_results(&chat.items().await.unwrap()).is_empty());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn identity_allocation_failure_stops_truncated_calls_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (mut ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let (events, mut receiver) = session_event_channel();
+        let events = events.with_policy(crate::session::events::EventDeliveryPolicy::Reliable(
+            protocol::ContentBudget::new(64, 65536),
+        ));
+        let session = dir.path().join("identity-source.jsonl");
+        events.bind_identity("session", "executor", &session, 0);
+        assert!(events.set_turn_generation("turn", 1));
+        std::fs::create_dir(crate::session::event_identity::identity_path(&session)).unwrap();
+        ctx.events = events.scoped_turn("turn", 1);
+        let batch = super::fail_truncated_tool_calls(
+            vec![tool_call("c1", "write_file", "{")],
+            &ctx,
+            &ctx.bridge.snapshot(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            matches!(batch, ToolBatch::Stop(TurnOutcome::Error { .. })),
+            "{batch:?}"
+        );
+        assert!(tool_results(&chat.items().await.unwrap()).is_empty());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn native_calls_keep_provider_identity_without_projection_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let permission = Arc::new(ScriptedPermission::new([]));
+        let (mut ctx, chat) = turn_ctx(dir.path().to_path_buf(), permission, empty_policy()).await;
+        let (events, mut receiver) = session_event_channel();
+        ctx.events = events;
+        let session = dir.path().join("identity-source.jsonl");
+        ctx.events.bind_identity("session", "executor", &session, 0);
+        std::fs::create_dir(crate::session::event_identity::identity_path(&session)).unwrap();
+        let batch = super::fail_truncated_tool_calls(
+            vec![tool_call("provider-id", "write_file", "{")],
+            &ctx,
+            &ctx.bridge.snapshot(),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(batch, ToolBatch::Continue), "{batch:?}");
+        assert_eq!(tool_results(&chat.items().await.unwrap()).len(), 1);
+        assert!(
+            matches!(receiver.try_recv(), Ok(crate::session::SessionEvent::ToolCallPrepared { call_id, .. }) if call_id == "provider-id")
+        );
     }
 
     #[tokio::test]

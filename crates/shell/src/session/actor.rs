@@ -1704,8 +1704,11 @@ impl SessionActor {
             .expect("steer resolve hold")
             .take();
         if let Some((started, release)) = hold {
+            let released = release.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
             started.notify_one();
-            release.notified().await;
+            released.await;
         }
         let target = &lease.target;
         let persisted: std::collections::HashSet<String> =
@@ -3403,8 +3406,11 @@ impl SessionActor {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
                 if let Some(hold) = hold {
+                    let released = hold.release.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
                     hold.persisted.notify_waiters();
-                    hold.release.notified().await;
+                    released.await;
                 }
                 // Persist, then aggregate status, then queue the notice, then wake.
                 // Status and the queue share one lock so a poller cannot see a
@@ -3424,8 +3430,11 @@ impl SessionActor {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
                 if let Some(announced) = announced {
+                    let released = announced.release.notified();
+                    tokio::pin!(released);
+                    released.as_mut().enable();
                     announced.announced.notify_waiters();
-                    announced.release.notified().await;
+                    released.await;
                 }
                 let _ = respond_to.send(Ok(receipt));
             }

@@ -9,6 +9,8 @@ use serde_json::Value;
 #[path = "method_cases/auth.rs"]
 mod auth_cases;
 mod common;
+#[path = "method_cases/extensions.rs"]
+mod extension_cases;
 #[path = "method_cases/lifecycle.rs"]
 mod lifecycle_cases;
 #[path = "common/method_executor.rs"]
@@ -365,9 +367,12 @@ async fn actual_initialize_and_lifecycle_cases_record_partial_evidence() {
             coverage.has_dimension(&key, Dimension::InvalidParams),
             "each login/logout row requires its own actual InvalidParams proof: {key:?}"
         );
+        assert_eq!(
+            coverage.has_dimension(&key, Dimension::UnknownResource),
+            method == "logout"
+        );
         for dimension in [
             Dimension::IllegalState,
-            Dimension::UnknownResource,
             Dimension::Cancel,
             Dimension::Capability,
             Dimension::Security,
@@ -385,9 +390,12 @@ async fn actual_initialize_and_lifecycle_cases_record_partial_evidence() {
             coverage.has_dimension(&key, Dimension::InvalidParams),
             "each login/logout row requires its own actual InvalidParams proof: {key:?}"
         );
+        assert_eq!(
+            coverage.has_dimension(&key, Dimension::UnknownResource),
+            method == "auth/logout"
+        );
         for dimension in [
             Dimension::IllegalState,
-            Dimension::UnknownResource,
             Dimension::Cancel,
             Dimension::Capability,
             Dimension::Security,
@@ -429,6 +437,9 @@ async fn actual_initialize_and_lifecycle_cases_record_partial_evidence() {
         ),
         "remaining declared methods must stay strictly incomplete"
     );
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        extension_cases::record_extension_responses(&mut coverage, flavor).await;
+    }
     let report = coverage.report().unwrap();
     assert_eq!(report["complete"], false);
     assert_eq!(report["methods"].as_array().unwrap().len(), 60);
@@ -1354,16 +1365,9 @@ async fn assert_unadvertised_auth_invalid_params_is_recorded(version: u32, metho
             "version": version, "method": method, "proof": proof,
         })
     );
-    // A rejected login supplies no UnknownResource contract for logout.
-    let logout = if version == 1 {
-        "logout"
-    } else {
-        "auth/logout"
-    };
-    assert!(!coverage.has_dimension(
-        &MethodKey::new(version, "agent", logout, "request"),
-        Dimension::UnknownResource
-    ));
+    // A rejected login supplies no locked logout contract for the login method.
+    let key = MethodKey::new(version, "agent", method, "request");
+    assert!(!coverage.has_dimension(&key, Dimension::UnknownResource));
 }
 
 #[tokio::test]
@@ -1447,7 +1451,33 @@ async fn assert_logout_invalid_params_is_recorded(version: u32, method: &str) {
         &MethodKey::new(other_version, "agent", other_method, "request"),
         Dimension::InvalidParams
     ));
-    assert!(!coverage.has_dimension(&key, Dimension::UnknownResource));
+    let unknown = row["dimensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dimension| dimension["dimension"] == "UnknownResource")
+        .unwrap();
+    assert_eq!(unknown["status"], "RECORDED");
+    let exemptions = unknown["evidence"].as_array().unwrap();
+    assert_eq!(exemptions.len(), 1);
+    assert_eq!(exemptions[0]["status"], "N/A");
+    assert!(exemptions[0]["probe"].is_null());
+    let schema_type = if version == 1 {
+        "LogoutRequest"
+    } else {
+        "LogoutAuthRequest"
+    };
+    assert!(exemptions[0]["contract"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("src/v{version}/agent.rs::{schema_type}")));
+    println!(
+        "LOGOUT_UNKNOWN_RESOURCE_EVIDENCE={}",
+        serde_json::json!({
+            "version":version, "side":row["side"], "method":method, "message":row["message"],
+            "dimension":unknown["dimension"], "evidence":exemptions
+        })
+    );
 }
 
 #[tokio::test]

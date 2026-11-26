@@ -1,4 +1,5 @@
 """No-network SDK subprocess contract tests; fake listener, real process."""
+from contextlib import contextmanager
 import importlib.util
 import json
 from pathlib import Path
@@ -24,7 +25,7 @@ class SDKDriverContract(unittest.TestCase):
         self.agent.write_text("#!/bin/sh\nexit 0\n")
         self.agent.chmod(0o700)
 
-    def run_case(self, changes=None, exit_code=0, scenario="cancel"):
+    def run_case(self, changes=None, exit_code=0, scenario="cancel", missing=None):
         report = {"protocol": 2, "status": "stdio_external_completed", "completed_steps": 8,
                   "session_updates": 3, "agent_exit_code": None,
                   "cancelled_terminal_observed": True, "resumed_without_reexecution": True}
@@ -34,8 +35,34 @@ class SDKDriverContract(unittest.TestCase):
             + "pathlib.Path(sys.argv[sys.argv.index('--stdio-report')+1]).write_text("
             + repr(json.dumps(report)) + ")\nraise SystemExit(" + str(exit_code) + ")\n")
         self.client.chmod(0o700)
-        with patch.object(self.driver, "SDKFixture") as fixture:
-            fixture.return_value.__enter__.return_value.port = 12345
+        real_fixture = self.driver.SDKFixture
+
+        @contextmanager
+        def simulated_listener(arrival):
+            fixture = real_fixture(arrival)
+            fixture.port = 12345
+            fixture.stop.set()  # Direct calls need no blocking listener.
+            if missing != "requests":
+                response = fixture.response(b'{"messages":[{"role":"user","content":"SDK_FIXTURE_APPEND"}]}')
+                event = next(json.loads(line[6:]) for line in response.splitlines() if line.startswith("data: {"))
+                tool = event["choices"][0]["delta"]["tool_calls"][0]["function"]
+                command = json.loads(tool["arguments"])["command"]
+                self.assertEqual(command, "printf 'fixture\\n' >> sdk-effect.txt")
+                if missing != "effect":
+                    repeats = 2 if missing == "duplicate" else 1
+                    self.agent.write_text("#!/bin/sh\n" + (command + "\n") * repeats)
+                if scenario == "cancel" and missing != "slow":
+                    fixture.response(b'{"messages":[{"role":"user","content":"SDK_FIXTURE_SLOW"}]}')
+                    if missing == "marker":
+                        arrival.unlink()
+            if missing == "requests":
+                # Independent synthetic append with zero requests to the fixture.
+                self.agent.write_text("#!/bin/sh\nprintf 'fixture\\n' >> sdk-effect.txt\n")
+            if missing == "slow":
+                arrival.write_bytes(b"arrived")  # A file alone cannot prove slow request arrival.
+            yield fixture
+
+        with patch.object(self.driver, "SDKFixture", simulated_listener):
             result = self.driver.run_sdk_scenario(self.agent, self.client, 2, scenario, self.output)
         return result, json.loads(self.output.read_text())
 
@@ -46,6 +73,14 @@ class SDKDriverContract(unittest.TestCase):
         self.assertEqual(report["agent_exit_code"], 0)
         self.assertEqual(set(report), {"protocol", "scenario", "status", "completed_steps",
             "client_exit_code", "agent_exit_code", "cancelled_terminal_observed", "resumed_without_reexecution"})
+
+    def test_missing_observations_fail(self):
+        for missing in ("requests", "slow", "marker", "effect", "duplicate"):
+            with self.subTest(missing=missing):
+                self.agent.write_text("#!/bin/sh\nexit 0\n")
+                code, report = self.run_case(scenario="lifecycle" if missing == "requests" else "cancel", missing=missing)
+                self.assertEqual(code, 1)
+                self.assertEqual(report["status"], "FAIL")
 
     def test_invalid_inputs_spawn_nothing(self):
         with patch.object(self.driver.subprocess, "Popen") as spawn:
@@ -202,6 +237,7 @@ assert sys.stdin.readline() == 'ACK\n'
                 patch.object(self.driver, "_SCENARIO_TIMEOUT", 4, create=True), \
                 patch.object(self.driver, "_CLEANUP_TIMEOUT", 0.5, create=True):
             fixture.return_value.__enter__.return_value.port = 12345
+            fixture.return_value.__enter__.return_value.calls = 0
             code = self.driver.run_sdk_scenario(self.agent, client_path or self.client, 2, "cancel", self.output)
         return code, json.loads(self.output.read_text())
 
@@ -211,10 +247,10 @@ assert sys.stdin.readline() == 'ACK\n'
             self.assertTrue(self.observed[role], role + " must have an actual successful wait")
             self.assertEqual(report[role + "_exit_code"], self.observed[role][-1])
 
-    def test_normal_pair_waits_for_both_and_clean_eof(self):
+    def test_report_only_pair_fails_with_clean_eof(self):
         code, report = self.run_pair()
-        self.assertEqual(code, 0)
-        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
         self.assertEqual((report["client_exit_code"], report["agent_exit_code"]), (0, 0))
         self.assertEqual(self.handshake.read_text(), "ready")
         self.assertEqual(self.eof.read_text(), "eof")
@@ -261,12 +297,16 @@ assert sys.stdin.readline() == 'ACK\n'
 
     def test_stderr_cannot_fill_a_parent_pipe(self):
         code, report = self.run_pair("stderr")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual((report["agent_exit_code"], report["client_exit_code"]), (0, 0))
+        self.assertEqual(self.eof.read_text(), "eof")
         self.assert_waits_match(report)
 
     def test_agent_spawn_failure_keeps_both_exits_unknown(self):
         with patch.object(self.driver, "SDKFixture") as fixture:
             fixture.return_value.__enter__.return_value.port = 12345
+            fixture.return_value.__enter__.return_value.calls = 0
             code = self.driver.run_sdk_scenario(self.root / "missing-agent", self.client, 2, "cancel", self.output)
         report = json.loads(self.output.read_text())
         self.assertEqual(code, 1)

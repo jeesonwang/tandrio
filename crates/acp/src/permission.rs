@@ -248,7 +248,15 @@ impl PermissionHandle for AcpPermission {
                 &call_id,
                 proved,
             ),
-            ProtocolFlavor::V1 => v1_params(name, &session_id, &wording, preview, &call_id, proved),
+            ProtocolFlavor::V1 => v1_params(
+                &self.cwd,
+                name,
+                &session_id,
+                &wording,
+                preview,
+                &call_id,
+                proved,
+            ),
         };
         let params = match params {
             Some(params) => params,
@@ -424,6 +432,7 @@ impl PermissionHandle for AcpPermission {
 }
 
 fn v1_params(
+    cwd: &std::path::Path,
     name: &str,
     session_id: &str,
     wording: &str,
@@ -431,8 +440,12 @@ fn v1_params(
     call_id: &str,
     proved: bool,
 ) -> Option<Value> {
-    let (kind, locations, content) =
-        crate::events::v1_display_parts(name, preview.display.as_ref());
+    let (kind, locations, content) = crate::events::v1_display_parts(
+        cwd,
+        name,
+        preview.display.as_ref(),
+        crate::events::DisplayStage::Preview,
+    );
     let fields = v1::ToolCallUpdateFields::new()
         .title(subject_title(preview))
         .kind(kind)
@@ -469,8 +482,13 @@ fn v2_params(
 ) -> Option<Value> {
     let title = format!("Permission for {wording}");
     let description = format!("Choose for this scope only: {wording}");
-    let (kind, locations, content) =
-        crate::events::v2_display_parts(cwd, call_id, name, preview.display.as_ref());
+    let (kind, locations, content) = crate::events::v2_display_parts(
+        cwd,
+        call_id,
+        name,
+        preview.display.as_ref(),
+        crate::events::DisplayStage::Preview,
+    );
     let subject = v2::ToolCallUpdate::new(call_id)
         .title(subject_title(preview))
         .kind(kind)

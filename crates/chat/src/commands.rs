@@ -72,6 +72,11 @@ pub(crate) enum ChatCommand {
         item: ConversationItem,
         reply: oneshot::Sender<ChatResult<()>>,
     },
+    PushToolResultWithBinding {
+        item: protocol::ToolResultItem,
+        binding: Option<crate::ToolResultBinding>,
+        reply: oneshot::Sender<ChatResult<()>>,
+    },
     AppendRoute {
         item: RouteItem,
         reply: oneshot::Sender<ChatResult<()>>,
@@ -98,6 +103,9 @@ pub(crate) enum ChatCommand {
     },
     RewindHistory {
         reply: oneshot::Sender<ChatResult<crate::HistorySnapshot>>,
+    },
+    ReplayHistoryBundle {
+        reply: oneshot::Sender<ChatResult<crate::ReplayHistoryBundle>>,
     },
     CaptureRewindHistory {
         live: Vec<ConversationItem>,
@@ -180,7 +188,8 @@ pub(crate) enum ChatCommand {
         usage: TokenUsage,
         extension_context: String,
         display_content: Option<protocol::ContentReservation>,
-        reply: oneshot::Sender<ChatResult<u64>>,
+        tool_batch_request: Option<crate::ToolBatchRequest>,
+        reply: oneshot::Sender<ChatResult<crate::CommittedSample>>,
     },
     AppendClientUser {
         item: Box<UserItem>,

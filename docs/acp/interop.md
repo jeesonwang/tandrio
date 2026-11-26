@@ -116,6 +116,8 @@ v1 步骤是 new、authenticate、prompt、list、resume、load、close。v2 步
 
 ## 2026-11-06 Task 9A：离线阶段与最终验收边界
 
+MAIN 和 Task 9A 的证据索引只存在于生成它们的本地工作树中，不随 Git 提交。新的检出可能缺少这些历史索引。最终验收须在冻结版本上重新采集证据。
+
 上面的命令、计数、binary/HEAD 和“未通过/未跑”均保留为各自历史阶段记录，不代表当前冻结版本的状态；请勿直接运行这些旧命令。MAIN（`evidence/acp-acceptance-20261105/index.md`）另外保存后续历史 IDE/provider 阶段观察，仍不能替代最终验收。本次只运行 `test_acp_interop.py` 的离线驱动检查：`LocalChat` 和 agent turn 被替换，不绑定 socket，也不启动真实 Agent。它验证两个进程各自的明确整数协议版本、错误 resume 不能 PASS，以及 fixture 构造失败后 task-owned 临时目录被删除。
 
 当前 typed SDK 驱动是 `scripts/acp_sdk_interop.py`，调用 `crates/acp/examples/reference_client.rs`；它与上述 NDJSON 驱动是不同的证据入口。两者的当前源码身份见 [Task 9A 静态证据](../../evidence/acp-acceptance-20261105/task-9A/index.md)。此前固定的用户终端 SDK/HTTPS 路线和 pins 保持 **STALE / ON HOLD**，必须另行刷新、审核后才能推荐执行；本次未执行或刷新它们。

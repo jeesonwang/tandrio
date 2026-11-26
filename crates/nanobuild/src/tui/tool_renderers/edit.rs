@@ -306,6 +306,7 @@ mod tests {
         EditDisplay {
             path: "file.rs".into(),
             kind: EditKind::Update,
+            prior_existence_unknown: false,
             hunks: vec![DiffHunk {
                 header: "@@ -1,1 +1,1 @@".into(),
                 lines: vec![
@@ -444,6 +445,7 @@ mod tests {
         let display = EditDisplay {
             path: "new.rs".into(),
             kind: EditKind::Create,
+            prior_existence_unknown: false,
             hunks: Vec::new(),
             additions: 0,
             deletions: 0,

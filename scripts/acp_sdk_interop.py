@@ -40,6 +40,7 @@ class SDKFixture:
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.calls = 0
+        self.slow_arrived = threading.Event()
 
     def __enter__(self):
         try:
@@ -72,6 +73,7 @@ class SDKFixture:
             # Created only after the slow HTTP request arrived; never a timer.
             with self.arrival.open("xb") as marker:
                 marker.write(b"arrived")
+            self.slow_arrived.set()
             self.stop.wait(35)
             return LocalChat._text("done")
         if first:
@@ -218,7 +220,17 @@ def run_sdk_scenario(agent: Path, client: Path, protocol: int, scenario: str, ou
                 value = _client_report(raw, protocol)
                 for key in ("completed_steps", "cancelled_terminal_observed", "resumed_without_reexecution"):
                     setattr(report, key, value[key])
-                if (completed and value["agent_exit_code"] is None
+                # The fixed reference client shares this workspace with the agent.
+                # Check observable effects in addition to its step report.
+                def matches(path, expected):
+                    if not path.is_file():
+                        return False
+                    with path.open("rb") as observed:
+                        return observed.read(len(expected) + 1) == expected
+
+                if (completed and fixture.calls > 0 and matches(effect, b"fixture\n")
+                    and (scenario != "cancel" or (fixture.slow_arrived.is_set() and matches(arrival, b"arrived")))
+                    and value["agent_exit_code"] is None
                     and value["status"] == "stdio_external_completed" and value["completed_steps"] == len(steps)
                     and value["resumed_without_reexecution"]
                     and (scenario == "lifecycle" or value["cancelled_terminal_observed"])):

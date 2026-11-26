@@ -39,6 +39,7 @@ pub struct FsCaps {
     timeout: Duration,
     permit: Option<Arc<SessionPermit>>,
     session_slot: Option<Arc<Mutex<String>>>,
+    client_roots: Vec<(PathBuf, bool)>,
 }
 
 impl FsCaps {
@@ -52,6 +53,7 @@ impl FsCaps {
             timeout: Duration::from_secs(30),
             permit: None,
             session_slot: None,
+            client_roots: Vec::new(),
         }
     }
 
@@ -77,6 +79,11 @@ impl FsCaps {
         self
     }
 
+    pub(crate) fn with_client_roots(mut self, roots: Vec<(PathBuf, bool)>) -> Self {
+        self.client_roots = roots;
+        self
+    }
+
     fn has_session(&self) -> bool {
         self.permit.is_some() || bound_session(&self.session_id).is_some()
     }
@@ -85,16 +92,18 @@ impl FsCaps {
 #[derive(Clone)]
 enum ClientAdmissionIdentity {
     Path(PathBuf),
-    LocalFile { device: u64, inode: u64 },
+    LocalFile(tools::LocalFilePin),
 }
 
 impl ClientAdmissionIdentity {
     fn is_quarantined(&self, authority: &tools::BackendAuthorityId) -> bool {
         match self {
             Self::Path(path) => workspace_mutations().is_quarantined(authority, path),
-            Self::LocalFile { device, inode } => {
-                workspace_mutations().is_local_file_quarantined(authority, *device, *inode)
-            }
+            Self::LocalFile(pin) => workspace_mutations().is_local_file_quarantined(
+                authority,
+                pin.device(),
+                pin.inode(),
+            ),
         }
     }
 
@@ -108,8 +117,12 @@ impl ClientAdmissionIdentity {
             Self::Path(path) => {
                 workspace_mutations().try_begin_tracked_write(authority, path, operation_id, owner)
             }
-            Self::LocalFile { device, inode } => workspace_mutations()
-                .try_begin_tracked_local_file(authority, *device, *inode, operation_id, owner),
+            Self::LocalFile(pin) => workspace_mutations().try_begin_tracked_local_file_pinned(
+                authority,
+                pin,
+                operation_id,
+                owner,
+            ),
         }
     }
 
@@ -123,10 +136,9 @@ impl ClientAdmissionIdentity {
             Self::Path(path) => {
                 workspace_mutations().note_unconfirmed(authority, path, operation_id, owner)
             }
-            Self::LocalFile { device, inode } => workspace_mutations().note_unconfirmed_local_file(
+            Self::LocalFile(pin) => workspace_mutations().note_unconfirmed_local_file_pinned(
                 authority,
-                *device,
-                *inode,
+                pin,
                 operation_id,
                 owner,
             ),
@@ -151,21 +163,9 @@ impl From<ClientFileError> for BackendError {
     }
 }
 
-#[cfg(unix)]
-fn local_file_identity(path: &Path) -> Result<Option<(u64, u64)>, ClientFileError> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(ClientFileError::Denied(
-            "client file identity could not be verified",
-        )),
-    }
-}
-
-#[cfg(not(unix))]
-fn local_file_identity(_path: &Path) -> Result<Option<(u64, u64)>, ClientFileError> {
-    Ok(None)
+fn local_file_identity(path: &Path) -> Result<Option<tools::LocalFilePin>, ClientFileError> {
+    tools::LocalFilePin::capture(path)
+        .map_err(|_| ClientFileError::Denied("client file identity could not be verified"))
 }
 
 // The task result and its cleanup status share one gate. A caller can take its
@@ -371,6 +371,26 @@ impl ClientFileBackend {
         }
     }
 
+    // The only rewritten prefix is the system-owned macOS /var link. The
+    // remainder is byte-for-byte identical, including any symlinks below it.
+    // Root mapping is selected by the most specific declared workspace root.
+    fn client_path(&self, path: &Path) -> PathBuf {
+        let use_var = !self.remote()
+            && self
+                .caps
+                .client_roots
+                .iter()
+                .filter(|(root, _)| path.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count())
+                .is_some_and(|(_, use_var)| *use_var);
+        if use_var {
+            if let Ok(suffix) = path.strip_prefix("/private/var") {
+                return Path::new("/var").join(suffix);
+            }
+        }
+        path.to_path_buf()
+    }
+
     fn owner(&self, session_id: &str) -> ResourceOwner {
         let root = self
             .caps
@@ -459,7 +479,7 @@ impl FileBackend for ClientFileBackend {
         };
         let params = serde_json::to_value(v1::ReadTextFileRequest::new(
             session_id.clone(),
-            path.logical_path.clone(),
+            self.client_path(&path.logical_path),
         ))
         .map_err(|err| BackendError::io(err.to_string()))?;
         // A read is not a mutation. The short RPC deadline fails it and drops
@@ -507,6 +527,9 @@ impl FileBackend for ClientFileBackend {
     ) -> BackendResult<WriteReceipt> {
         if self.caps.v2 || !self.caps.write {
             return Err(BackendError::unsupported("client write method is omitted"));
+        }
+        if matches!(precondition, WritePrecondition::CheckRevision(_)) && !self.caps.read {
+            return Err(BackendError::unsupported("client read method is omitted"));
         }
         self.ensure_identity(path)?;
         // Only accept identities produced by resolve: alternate lexical
@@ -558,8 +581,8 @@ impl FileBackend for ClientFileBackend {
                 admission_keys.push(ClientAdmissionIdentity::Path(physical.clone()));
             }
         }
-        if let Some((device, inode)) = local_identity {
-            admission_keys.push(ClientAdmissionIdentity::LocalFile { device, inode });
+        if let Some(pin) = &local_identity {
+            admission_keys.push(ClientAdmissionIdentity::LocalFile(pin.clone()));
         }
         let authority = self.authority();
         if admission_keys
@@ -618,7 +641,13 @@ impl FileBackend for ClientFileBackend {
         if let Some(expected) = &physical_identity {
             let current = tools::canonicalize_nearest_existing(&path.logical_path)
                 .map_err(|_| BackendError::denied("client path identity could not be verified"))?;
-            if &current != expected || local_file_identity(&path.logical_path)? != local_identity {
+            let current_local = local_file_identity(&path.logical_path)?;
+            let local_matches = match (&local_identity, &current_local) {
+                (Some(expected), Some(current)) => expected.same_file(current),
+                (None, None) => true,
+                _ => false,
+            };
+            if &current != expected || !local_matches {
                 return Err(BackendError::conflict(
                     "client path identity changed before writing",
                 ));
@@ -629,7 +658,7 @@ impl FileBackend for ClientFileBackend {
         }
         let params = serde_json::to_value(v1::WriteTextFileRequest::new(
             session_id.clone(),
-            path.logical_path.clone(),
+            self.client_path(&path.logical_path),
             text,
         ))
         .map_err(|err| BackendError::io(err.to_string()))?;
@@ -695,7 +724,8 @@ impl FileBackend for ClientFileBackend {
                             .await;
                         Some(match response {
                             Ok(_) => Ok(receipt_for(&sent_id, &after_text)),
-                            Err(crate::gateway::PeerDispatchError::BeforeSend(error)) => {
+                            Err(crate::gateway::PeerDispatchError::BeforeSend(error))
+                            | Err(crate::gateway::PeerDispatchError::ReverseRpcCapacity(error)) => {
                                 Err(BackendError::io(protocol_detail(&error))
                                     .with_untrusted_detail())
                             }
@@ -840,7 +870,7 @@ pub fn select_file_backend(
     mcp: Option<McpWorkspaceBinding>,
 ) -> AcpResult<Arc<dyn FileBackend>> {
     if caps.v2 {
-        if let Some(backend) = matching_mcp(&caps, workspace, mcp) {
+        if let Some(backend) = matching_mcp(&caps, workspace, mcp, false) {
             return Ok(backend);
         }
         return Ok(fallback_backend(workspace, false));
@@ -853,7 +883,7 @@ pub fn select_file_backend(
             return Err(ProtocolError::invalid_params("no consistent file source"));
         }
         let remote = !matches!(workspace.namespace(), "native" | "local");
-        let verification = matching_mcp(&caps, workspace, mcp);
+        let verification = matching_mcp(&caps, workspace, mcp, false);
         let editor: Arc<dyn FileBackend> = Arc::new(
             ClientFileBackend::new(
                 peer,
@@ -872,7 +902,7 @@ pub fn select_file_backend(
     }
     if caps.read || caps.write {
         let remote = !matches!(workspace.namespace(), "native" | "local");
-        let verification = matching_mcp(&caps, workspace, mcp);
+        let verification = matching_mcp(&caps, workspace, mcp, true);
         let edit = verification
             .clone()
             .unwrap_or_else(|| fallback_backend(workspace, true));
@@ -887,7 +917,7 @@ pub fn select_file_backend(
         }
         return Ok(edit);
     }
-    if let Some(backend) = matching_mcp(&caps, workspace, mcp) {
+    if let Some(backend) = matching_mcp(&caps, workspace, mcp, false) {
         return Ok(backend);
     }
     Ok(fallback_backend(workspace, false))
@@ -1156,6 +1186,7 @@ fn matching_mcp(
     caps: &FsCaps,
     workspace: &tools::WorkspaceIdentity,
     mcp: Option<McpWorkspaceBinding>,
+    disk_edit: bool,
 ) -> Option<Arc<dyn FileBackend>> {
     let binding = mcp?;
     if binding.namespace != workspace.namespace() || !binding.serves_text() {
@@ -1174,6 +1205,9 @@ fn matching_mcp(
     let mut backend = McpWorkspaceBackend::new(binding, transport, source);
     if let Some(slot) = &caps.session_slot {
         backend = backend.with_session_slot(Arc::clone(slot));
+    }
+    if disk_edit {
+        backend = backend.with_disk_edit();
     }
     Some(Arc::new(backend))
 }

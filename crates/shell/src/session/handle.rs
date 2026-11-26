@@ -984,6 +984,22 @@ impl SessionHandle {
         self.items().await
     }
 
+    pub async fn replay_history_bundle(&self) -> Result<chat::ReplayHistoryBundle, String> {
+        if let Some(chat) = &self.chat {
+            return chat
+                .replay_history_bundle()
+                .await
+                .map_err(|err| err.to_string());
+        }
+        let items = self.items().await?;
+        Ok(chat::ReplayHistoryBundle {
+            items,
+            is_v4: false,
+            tool_batches: Vec::new(),
+            tool_result_bindings: Vec::new(),
+        })
+    }
+
     /// Resolve a persisted native execution ID in the requested history generation.
     pub async fn prompt_index_for_turn(
         &self,

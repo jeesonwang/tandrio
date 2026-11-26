@@ -36,20 +36,20 @@ fn text_journal_faults() -> &'static Mutex<HashMap<PathBuf, (String, usize)>> {
     static FAULTS: OnceLock<Mutex<HashMap<PathBuf, (String, usize)>>> = OnceLock::new();
     FAULTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-fn take_text_journal_fault(session: &Path, payload: &Value) -> bool {
-    fn contains(value: &Value, text: &str) -> bool {
-        match value {
-            Value::String(s) => s.contains(text),
-            Value::Array(values) => values.iter().any(|v| contains(v, text)),
-            Value::Object(values) => values.values().any(|v| contains(v, text)),
-            _ => false,
-        }
+fn payload_contains_text(value: &Value, text: &str) -> bool {
+    match value {
+        Value::String(s) => s.contains(text),
+        Value::Array(values) => values.iter().any(|v| payload_contains_text(v, text)),
+        Value::Object(values) => values.values().any(|v| payload_contains_text(v, text)),
+        _ => false,
     }
+}
+fn take_text_journal_fault(session: &Path, payload: &Value) -> bool {
     let mut faults = text_journal_faults().lock().expect("text journal faults");
     let Some((text, remaining)) = faults.get_mut(session) else {
         return false;
     };
-    if !contains(payload, text) {
+    if !payload_contains_text(payload, text) {
         return false;
     }
     *remaining -= 1;
@@ -57,6 +57,20 @@ fn take_text_journal_fault(session: &Path, payload: &Value) -> bool {
         faults.remove(session);
     }
     true
+}
+fn has_pending_text_journal_fault(session: &Path, payload: &Value) -> bool {
+    text_journal_faults()
+        .lock()
+        .expect("text journal faults")
+        .get(session)
+        .is_some_and(|(text, remaining)| *remaining > 0 && payload_contains_text(payload, text))
+}
+fn has_pending_journal_append_fault(session: &Path) -> bool {
+    journal_append_faults()
+        .lock()
+        .expect("journal append faults")
+        .get(session)
+        .is_some_and(|left| *left > 0)
 }
 
 fn neutral_journal_faults() -> &'static Mutex<HashMap<PathBuf, (usize, usize)>> {
@@ -358,6 +372,20 @@ impl JournalQueue {
         self.rows.lock().expect("journal queue").push_back(row);
     }
 
+    fn record_append_error(&self, error: &chat::ChatError) -> crate::ProtocolError {
+        let damaged = match error {
+            chat::ChatError::Json(error) => !error.is_io(),
+            chat::ChatError::UnsupportedSchema { .. } => true,
+            chat::ChatError::PersistenceFailed(message) => message == "projection journal damaged",
+            _ => false,
+        };
+        if damaged {
+            self.damaged
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        crate::ProtocolError::internal("history projection persistence failed")
+    }
+
     pub(crate) fn append_prepared(
         &self,
         session: &Path,
@@ -384,21 +412,7 @@ impl JournalQueue {
                     &row.workspace,
                 )
             })
-            .map_err(|error| {
-                let damaged = match &error {
-                    chat::ChatError::Json(error) => !error.is_io(),
-                    chat::ChatError::UnsupportedSchema { .. } => true,
-                    chat::ChatError::PersistenceFailed(message) => {
-                        message == "projection journal damaged"
-                    }
-                    _ => false,
-                };
-                if damaged {
-                    self.damaged
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-                crate::ProtocolError::internal("history projection persistence failed")
-            })
+            .map_err(|error| self.record_append_error(&error))
     }
 
     pub(crate) fn is_damaged(&self) -> bool {
@@ -407,9 +421,53 @@ impl JournalQueue {
 
     /// Never consume a failed row or refund its retained content.
     pub(crate) fn flush(&self, session: &Path) -> bool {
+        const MAX_FLUSH_BATCH: usize = 32;
         let mut rows = self.rows.lock().expect("journal queue");
-        while let Some(row) = rows.front() {
-            if self.append_prepared(session, row).is_err() {
+        while !rows.is_empty() {
+            if !has_pending_journal_append_fault(session) {
+                let max_batch = MAX_FLUSH_BATCH.min(rows.len());
+                let mut batch_len = 0;
+                while batch_len < max_batch
+                    && std::sync::Arc::ptr_eq(&rows[batch_len].workspace, &rows[0].workspace)
+                    && !has_pending_text_journal_fault(session, &rows[batch_len].payload)
+                {
+                    batch_len += 1;
+                }
+                if batch_len >= 2 {
+                    fn as_append(row: &PreparedRow) -> chat::PreparedPublicAppend<'_> {
+                        chat::PreparedPublicAppend {
+                            id: &row.id,
+                            kind: row.kind,
+                            source: &row.source,
+                            payload: &row.payload,
+                            packed: row.payload["acpPublic"] == 2,
+                        }
+                    }
+                    let mut batch = [as_append(&rows[0]); MAX_FLUSH_BATCH];
+                    for (slot, row) in batch[1..batch_len].iter_mut().zip(rows.iter().skip(1)) {
+                        *slot = as_append(row);
+                    }
+                    match chat::ProjectionJournal::open(session).and_then(|journal| {
+                        journal.try_append_public_batch_prepared(
+                            &batch[..batch_len],
+                            &rows[0].workspace,
+                        )
+                    }) {
+                        Ok(true) => {
+                            for _ in 0..batch_len {
+                                rows.pop_front();
+                            }
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            self.record_append_error(&error);
+                            return false;
+                        }
+                    }
+                }
+            }
+            if self.append_prepared(session, &rows[0]).is_err() {
                 return false;
             }
             rows.pop_front();
@@ -729,6 +787,13 @@ pub(crate) async fn snapshot_budgeted(
         if row.source.history_epoch != epoch {
             continue;
         }
+        if row
+            .payload
+            .get("nativeProjection")
+            .is_some_and(|binding| !binding.is_object())
+        {
+            return Err(crate::ProtocolError::internal("history projection damaged"));
+        }
         let packed = packing_enabled && row.payload["acpPublic"] == 2;
         if packed {
             if row.payload["flavor"] != ProtocolFlavor::V2.version()
@@ -745,6 +810,22 @@ pub(crate) async fn snapshot_budgeted(
             })?;
             let hold = packed_terminal::unpack(&mut row.payload["update"], budget)?;
             state.reservations.push(hold);
+        }
+        let independent = row.payload.get("neutralCompaction").is_some()
+            || row.payload.get("nativeProjection").is_some();
+        if row.payload["acpPublic"] != 1 && !packed && !independent {
+            continue;
+        }
+        if independent || previous_turn != row.source.owner.turn_id {
+            updates.extend(state.flush()?.into_iter().map(|update| ReplayRecord {
+                turn_id: previous_turn.clone(),
+                covered_items: None,
+                native: None,
+                before_assistant: None,
+                display_id: None,
+                update,
+            }));
+            previous_turn = row.source.owner.turn_id.clone();
         }
         if let Some(neutral) = row.payload.get("neutralCompaction") {
             for update in crate::observability::neutral_compaction(neutral) {
@@ -769,20 +850,6 @@ pub(crate) async fn snapshot_budgeted(
                 display_id: None,
             });
             continue;
-        }
-        if row.payload["acpPublic"] != 1 && !packed {
-            continue;
-        }
-        if previous_turn != row.source.owner.turn_id {
-            updates.extend(state.flush()?.into_iter().map(|update| ReplayRecord {
-                turn_id: previous_turn.clone(),
-                covered_items: None,
-                native: None,
-                before_assistant: None,
-                display_id: None,
-                update,
-            }));
-            previous_turn = row.source.owner.turn_id.clone();
         }
         let update = &row.payload["update"];
         if row.payload["acpTurnComplete"] == 1 {
@@ -1105,6 +1172,307 @@ fn opaque_history(update: &Value, id: &str) -> Value {
     json!({"type":"resource","resource":{"uri":format!("acp-history:update/{id}"),"mimeType":"application/json","blob":base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(update).unwrap_or_default())}})
 }
 
+const NO_FINAL_LF: &str = "\\ No newline at end of file\n";
+
+fn git_path(prefix: &str, path: &str) -> String {
+    let raw = format!("{prefix}/{path}");
+    if raw
+        .bytes()
+        .all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\'))
+    {
+        return raw;
+    }
+    let mut quoted = String::from("\"");
+    for byte in raw.bytes() {
+        match byte {
+            b'\n' => quoted.push_str("\\n"),
+            b'\t' => quoted.push_str("\\t"),
+            b'\r' => quoted.push_str("\\r"),
+            b'"' => quoted.push_str("\\\""),
+            b'\\' => quoted.push_str("\\\\"),
+            b' '..=b'~' => quoted.push(char::from(byte)),
+            _ => {
+                use std::fmt::Write;
+                write!(quoted, "\\{byte:03o}").expect("writing to a String");
+            }
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn whole_file_patch(path: &str, old: Option<&str>, new: &str) -> String {
+    let a = git_path("a", path);
+    let b = git_path("b", path);
+    if old.is_none() && new.is_empty() {
+        return format!("diff --git {a} {b}\nnew file mode 100644\n");
+    }
+    let old_path = if old.is_some() {
+        a.as_str()
+    } else {
+        "/dev/null"
+    };
+    let old = old.unwrap_or_default();
+    let old_lines = old.split_inclusive('\n').count();
+    let new_lines = new.split_inclusive('\n').count();
+    let mut patch = format!(
+        "diff --git {a} {b}\n--- {old_path}\n+++ {b}\n@@ -{},{old_lines} +{},{new_lines} @@\n",
+        usize::from(old_lines != 0),
+        usize::from(new_lines != 0)
+    );
+    for (prefix, contents) in [('-', old), ('+', new)] {
+        for line in contents.split_inclusive('\n') {
+            patch.push(prefix);
+            patch.push_str(line);
+            if !line.ends_with('\n') {
+                patch.push('\n');
+                patch.push_str(NO_FINAL_LF);
+            }
+        }
+    }
+    patch
+}
+
+// Consume precisely the expected bytes. Git's C quoting permits equivalent
+// spellings of a byte, and unquoted filenames may themselves contain spaces.
+fn consume_git_path<'a>(input: &'a str, expected: &str) -> Option<&'a str> {
+    let Some(quoted) = input.strip_prefix('"') else {
+        return input.strip_prefix(expected);
+    };
+    let mut bytes = quoted.as_bytes();
+    for wanted in expected.bytes() {
+        let (&first, tail) = bytes.split_first()?;
+        bytes = tail;
+        let actual = match first {
+            b'"' => return None,
+            b'\\' => {
+                let (&escaped, tail) = bytes.split_first()?;
+                bytes = tail;
+                match escaped {
+                    b'a' => 7,
+                    b'b' => 8,
+                    b't' => 9,
+                    b'n' => 10,
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'r' => 13,
+                    b'"' | b'\\' => escaped,
+                    b'0'..=b'3' => {
+                        let [second @ b'0'..=b'7', third @ b'0'..=b'7', rest @ ..] = bytes else {
+                            return None;
+                        };
+                        bytes = rest;
+                        (escaped - b'0') * 64 + (second - b'0') * 8 + (third - b'0')
+                    }
+                    _ => return None,
+                }
+            }
+            ordinary => ordinary,
+        };
+        if actual != wanted {
+            return None;
+        }
+    }
+    std::str::from_utf8(bytes.strip_prefix(b"\"")?).ok()
+}
+
+fn patch_path_pair(header: &str, path: &str, cwd: &Path) -> Option<(String, String)> {
+    let pair = header.strip_prefix("diff --git ")?;
+    let relative = Path::new(path)
+        .strip_prefix(cwd)
+        .ok()
+        .and_then(Path::to_str);
+    [Some(path), relative]
+        .into_iter()
+        .flatten()
+        .map(|name| (format!("a/{name}"), format!("b/{name}")))
+        .find(|(a, b)| {
+            consume_git_path(pair, a)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .and_then(|rest| consume_git_path(rest, b))
+                == Some("")
+        })
+}
+
+fn file_header_matches(line: &str, prefix: &str, path: &str) -> bool {
+    matches!(
+        line.strip_prefix(prefix)
+            .and_then(|name| consume_git_path(name, path)),
+        Some("" | "\t")
+    )
+}
+
+fn git_blob_matches(id: &str, content: &str, allow_prefix: bool) -> bool {
+    use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
+
+    let matches = |algorithm| {
+        let mut hash = Context::new(algorithm);
+        hash.update(format!("blob {}\0", content.len()).as_bytes());
+        hash.update(content.as_bytes());
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        hash.finish()
+            .as_ref()
+            .iter()
+            .flat_map(|&byte| [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]])
+            .take(id.len())
+            .eq(id.bytes())
+    };
+    // A prefix only corroborates bytes independently reconstructed from a full hunk.
+    match id.len() {
+        4..=40 if allow_prefix => matches(&SHA1_FOR_LEGACY_USE_ONLY) ^ matches(&SHA256),
+        40 => matches(&SHA1_FOR_LEGACY_USE_ONLY),
+        41..=63 if allow_prefix => matches(&SHA256),
+        64 => matches(&SHA256),
+        _ => false,
+    }
+}
+
+// A creation/deletion with /dev/null on one side contains the entire other
+// side. Verify both file headers, the hunk origin and count before using it.
+fn created_or_deleted_text(path: &str, cwd: &Path, patch: &str, added: bool) -> Option<String> {
+    if !patch.ends_with('\n') {
+        return None;
+    }
+    let mut lines = patch.split_terminator('\n').peekable();
+    let (a, b) = patch_path_pair(lines.next()?, path, cwd)?;
+    let mode_header = if added {
+        "new file mode "
+    } else {
+        "deleted file mode "
+    };
+    let mode = lines.next_if(|line| {
+        line.strip_prefix(mode_header)
+            .is_some_and(|m| matches!(m, "100644" | "100755"))
+    });
+    if mode.is_some() && lines.peek().is_none() {
+        return Some(String::new());
+    }
+    let mut object_id = None;
+    if let Some(index) = lines.next_if(|line| line.starts_with("index ")) {
+        let (before, after) = index.strip_prefix("index ")?.split_once("..")?;
+        let (absent, present) = if added {
+            (before, after)
+        } else {
+            (after, before)
+        };
+        if absent == present || absent.len() != present.len() || !absent.bytes().all(|b| b == b'0')
+        {
+            return None;
+        }
+        if mode.is_some() && lines.peek().is_none() {
+            return git_blob_matches(present, "", false).then(String::new);
+        }
+        object_id = Some(present);
+    }
+    let (old, new) = if added {
+        ("/dev/null", b.as_str())
+    } else {
+        (a.as_str(), "/dev/null")
+    };
+    if !file_header_matches(lines.next()?, "--- ", old)
+        || !file_header_matches(lines.next()?, "+++ ", new)
+    {
+        return None;
+    }
+    let (header, section) = lines.next()?.strip_prefix("@@ -")?.split_once(" @@")?;
+    if !section.is_empty() && !section.starts_with(' ') {
+        return None;
+    }
+    let (minus, plus) = header.split_once(" +")?;
+    let (empty, full) = if added { (minus, plus) } else { (plus, minus) };
+    if empty != "0,0" {
+        return None;
+    }
+    let count = if full == "1" {
+        1
+    } else {
+        let digits = full.strip_prefix("1,")?;
+        if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<usize>().ok()?
+    };
+    let mut contents = String::new();
+    let prefix = if added { '+' } else { '-' };
+    if count == 0 {
+        return None;
+    }
+    for index in 0..count {
+        contents.push_str(lines.next()?.strip_prefix(prefix)?);
+        if index + 1 != count || lines.next_if_eq(&NO_FINAL_LF.trim_end()).is_none() {
+            contents.push('\n');
+        }
+    }
+    if lines.next().is_some() || object_id.is_some_and(|id| !git_blob_matches(id, &contents, true))
+    {
+        return None;
+    }
+    Some(contents)
+}
+
+// Only a creation or an explicit EOF establishes that a hunk starting at line
+// one has no unseen suffix. Require the exact full-file header and line counts.
+fn complete_patch_diff(item: &Value, patch: &str, cwd: &Path) -> Option<Value> {
+    let [change] = item["changes"].as_array()?.as_slice() else {
+        return None;
+    };
+    let path = change["path"].as_str()?;
+    if item["patch"]["format"] != "git_patch"
+        || !Path::new(path).is_absolute()
+        || (!change["fileType"].is_null() && change["fileType"] != "text")
+    {
+        return None;
+    }
+    match change["operation"].as_str()? {
+        "add" => {
+            return Some(
+                json!({"type":"diff","path":path,"oldText":null,"newText":created_or_deleted_text(path, cwd, patch, true)?}),
+            )
+        }
+        "delete" => {
+            return Some(
+                json!({"type":"diff","path":path,"oldText":created_or_deleted_text(path, cwd, patch, false)?,"newText":""}),
+            )
+        }
+        "modify" => {}
+        _ => return None,
+    }
+    let mut headers = patch.splitn(4, '\n');
+    let (a, b) = patch_path_pair(headers.next()?, path, cwd)?;
+    if !file_header_matches(headers.next()?, "--- ", &a)
+        || !file_header_matches(headers.next()?, "+++ ", &b)
+    {
+        return None;
+    }
+    let hunk = headers.next()?;
+    let mut old = String::new();
+    let mut new = String::new();
+    let mut body = hunk.split_inclusive('\n').skip(1).peekable();
+    let mut reached_eof = false;
+    while let Some(line) = body.next() {
+        let (target, contents) = if let Some(contents) = line.strip_prefix('-') {
+            (&mut old, contents)
+        } else {
+            (&mut new, line.strip_prefix('+')?)
+        };
+        if body.next_if_eq(&NO_FINAL_LF).is_some() {
+            target.push_str(contents.strip_suffix('\n')?);
+            reached_eof = true;
+        } else {
+            target.push_str(contents);
+        }
+    }
+    if !reached_eof
+        || whole_file_patch(path, Some(&old), &new)
+            .splitn(4, '\n')
+            .nth(3)
+            != Some(hunk)
+    {
+        return None;
+    }
+    Some(json!({"type":"diff","path":path,"oldText":old,"newText":new}))
+}
+
 fn convert_tool_content(
     content: &[Value],
     target: ProtocolFlavor,
@@ -1129,64 +1497,36 @@ fn convert_tool_content(
             let path = absolute.to_string_lossy();
             let old = item["oldText"].as_str();
             let new = item["newText"].as_str().unwrap_or_default();
-            let mut patch = format!(
-                "diff --git a/{path} b/{path}\n--- {}\n+++ b/{path}\n@@ -1,{} +1,{} @@\n",
-                if old.is_some() {
-                    format!("a/{path}")
-                } else {
-                    "/dev/null".into()
-                },
-                old.unwrap_or_default().lines().count(),
-                new.lines().count()
-            );
-            for line in old.unwrap_or_default().lines() {
-                patch.push('-');
-                patch.push_str(line);
-                patch.push('\n');
+            let mut diff = json!({"type":"diff","changes":[{"operation":if old.is_some(){"modify"}else{"add"},"path":path,"fileType":"text"}]});
+            if old != Some("") || !new.is_empty() {
+                diff["patch"] =
+                    json!({"format":"git_patch","text":whole_file_patch(&path, old, new)});
             }
-            for line in new.lines() {
-                patch.push('+');
-                patch.push_str(line);
-                patch.push('\n');
+            result.push(diff);
+            if old == Some("") && new.is_empty() {
+                let original = json!({"type":"diff","path":path,"oldText":"","newText":""});
+                result.push(json!({"type":"content","content":text(&original.to_string())}));
             }
-            result.push(json!({"type":"diff","changes":[{"operation":if old.is_some(){"modify"}else{"add"},"path":path,"fileType":"text"}],"patch":{"format":"git_patch","text":patch}}));
         } else if target == ProtocolFlavor::V1 && item.get("changes").is_some() {
             let patch = item["patch"]["text"].as_str().unwrap_or_default();
-            let sections: Vec<_> = patch
-                .split("diff --git ")
-                .filter(|part| !part.is_empty())
-                .collect();
-            if let Some(changes) = item["changes"].as_array() {
-                for (index, change) in changes.iter().enumerate() {
-                    let path = change
-                        .get("path")
-                        .or_else(|| change.get("newPath"))
-                        .cloned()
-                        .unwrap_or(Value::String("unknown".into()));
-                    let mut old = String::new();
-                    let mut new = String::new();
-                    for line in sections.get(index).copied().unwrap_or_default().lines() {
-                        if line.starts_with("---") || line.starts_with("+++") {
-                            continue;
-                        }
-                        if let Some(text) = line.strip_prefix('-') {
-                            old.push_str(text);
-                            old.push('\n');
-                        } else if let Some(text) = line.strip_prefix('+') {
-                            new.push_str(text);
-                            new.push('\n');
-                        } else if let Some(text) = line.strip_prefix(' ') {
-                            old.push_str(text);
-                            old.push('\n');
-                            new.push_str(text);
-                            new.push('\n');
-                        }
-                    }
-                    result.push(json!({"type":"diff","path":path,"oldText":old,"newText":new}));
-                }
+            if let Some(diff) = complete_patch_diff(item, patch, cwd) {
+                result.push(diff);
             }
-            if !patch.is_empty() {
+            if patch.is_empty() {
+                result.push(json!({"type":"content","content":text(&item.to_string())}));
+            } else {
                 result.push(json!({"type":"content","content":text(patch)}));
+                #[derive(serde::Serialize)]
+                struct ChangeList<'a> {
+                    changes: &'a Value,
+                }
+                let mut block = json!({"type":"content","content":{"type":"text"}});
+                let encoded = serde_json::to_string(&ChangeList {
+                    changes: &item["changes"],
+                })
+                .expect("JSON values serialize to strings");
+                block["content"]["text"] = Value::String(encoded);
+                result.push(block);
             }
         } else {
             result.push(item.clone());
@@ -1214,6 +1554,60 @@ pub(crate) fn text(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_projection_envelope_requires_object_but_other_fields_remain_opaque() {
+        for invalid in [
+            json!(null),
+            json!(true),
+            json!(42),
+            json!("future"),
+            json!([]),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let session = home.path().join("history.jsonl");
+            chat::ProjectionJournal::open(&session)
+                .unwrap()
+                .append_public(
+                    protocol::DisplayKind::Tool,
+                    protocol::DisplaySource {
+                        owner: crate::factory::execution_owner("fixture"),
+                        history_epoch: 0,
+                    },
+                    json!({"acpPublic": 1, "nativeProjection": invalid}),
+                )
+                .unwrap();
+            assert!(snapshot(&session, 0, ProtocolFlavor::V1).await.is_err());
+        }
+        let home = tempfile::tempdir().unwrap();
+        let session = home.path().join("history.jsonl");
+        let journal = chat::ProjectionJournal::open(&session).unwrap();
+        let source = protocol::DisplaySource {
+            owner: crate::factory::execution_owner("fixture"),
+            history_epoch: 0,
+        };
+        journal
+            .append_public(
+                protocol::DisplayKind::Tool,
+                source.clone(),
+                json!({"acpPublic": 1, "flavor": ProtocolFlavor::V1.version(), "unknown": null, "update": {"sessionUpdate": "tool_call", "toolCallId": "fixture", "name": "tool", "status": "pending"}}),
+            )
+            .unwrap();
+        journal
+            .append_public(
+                protocol::DisplayKind::Tool,
+                source,
+                json!({"nativeProjection": {"kind": "tool", "ordinal": 0, "displayId": "fixture"}}),
+            )
+            .unwrap();
+        let rows = snapshot(&session, 0, ProtocolFlavor::V1).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].update["toolCallId"], "fixture");
+        assert!(rows[1]
+            .native
+            .as_ref()
+            .is_some_and(serde_json::Value::is_object));
+    }
 
     #[tokio::test]
     async fn journal_queue_keeps_failed_suffix_and_reservations_until_retry() {
@@ -1367,6 +1761,97 @@ mod tests {
         let after_owner = budget.snapshot();
         assert_eq!(after_owner.items, baseline.items);
         assert_eq!(after_owner.bytes, baseline.bytes);
+    }
+
+    #[tokio::test]
+    async fn journal_queue_flush_batches_cached_rows_and_retries_after_parent_sync_failure() {
+        let home = tempfile::tempdir().expect("temporary session");
+        let session = home.path().join("queue-batch.jsonl");
+        let budget = protocol::ContentBudget::new(64, 4 * 1024 * 1024);
+        let baseline = budget.snapshot();
+        let journal = chat::ProjectionJournal::open(&session).expect("journal");
+        let queue = JournalQueue::new(budget.clone());
+
+        let prepare = |marker: &str| {
+            let update = json!({"sessionUpdate": "agent_message_chunk", "content": text(marker)});
+            queue
+                .prepare_public(
+                    PublicRowContext {
+                        session: &session,
+                        epoch: 0,
+                        flavor: ProtocolFlavor::V1,
+                        turn_id: "queue-batch-turn",
+                        display_id: Some("queue-batch-display"),
+                        before_assistant: None,
+                        source: None,
+                    },
+                    &update,
+                )
+                .expect("prepare row")
+                .expect("public row")
+        };
+
+        // Warm the append validation cache with an initial flushed row while
+        // retaining the workspace owner across the empty-queue boundary.
+        let warmup = prepare("warmup");
+        let workspace_owner = std::sync::Arc::clone(&warmup.workspace);
+        queue.commit(warmup);
+        assert!(queue.flush(&session));
+
+        let batch_markers = ["batch-1", "batch-2", "batch-3"];
+        let mut batch_ids = Vec::new();
+        for marker in batch_markers {
+            let row = prepare(marker);
+            batch_ids.push(row.id.clone());
+            queue.commit(row);
+        }
+
+        // One parent-sync failure must fail the single batched atomic write after renaming all 3 rows.
+        chat::persist_fault::fail_parent_sync_for(chat::projection_path(&session));
+        assert!(
+            !queue.flush(&session),
+            "batched parent sync failure must be reported"
+        );
+        assert!(!queue.is_damaged());
+        assert_eq!(
+            queue.rows.lock().expect("journal queue").len(),
+            3,
+            "failed batch keeps all rows queued for retry"
+        );
+        let after_fault = journal.snapshot().await.expect("snapshot after fault");
+        assert_eq!(
+            after_fault
+                .iter()
+                .map(|row| row.payload["update"]["content"]["text"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["warmup", "batch-1", "batch-2", "batch-3"],
+            "all 3 batched rows must land in the single atomic rename"
+        );
+
+        // Retrying deduplicates the committed rows without duplicating records.
+        assert!(
+            queue.flush(&session),
+            "retry must confirm durability and drain"
+        );
+        assert!(queue.rows.lock().expect("journal queue").is_empty());
+
+        // Subsequent batch flushes cleanly on the re-warmed cache.
+        for marker in ["batch-4", "batch-5", "batch-6"] {
+            queue.commit(prepare(marker));
+        }
+        assert!(queue.flush(&session));
+        assert!(queue.rows.lock().expect("journal queue").is_empty());
+
+        let completed = journal.snapshot().await.expect("completed snapshot");
+        assert_eq!(
+            completed
+                .iter()
+                .map(|row| row.payload["update"]["content"]["text"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["warmup", "batch-1", "batch-2", "batch-3", "batch-4", "batch-5", "batch-6"]
+        );
+        drop((queue, workspace_owner));
+        assert_eq!(budget.snapshot(), baseline);
     }
     #[tokio::test]
     async fn interleaved_tool_chunks_flush_in_source_order_before_later_content() {
@@ -1630,6 +2115,47 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn pending_tool_content_precedes_neutral_and_native_records() {
+        for turn in [None, Some("turn")] {
+            for payload in [
+                json!({"neutralCompaction":{"id":"compact","op":"start"}}),
+                json!({"nativeProjection":{"kind":"assistant"}}),
+            ] {
+                let home = tempfile::tempdir().unwrap();
+                let session = home.path().join("session.jsonl");
+                for update in [
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"stable","title":"Tool"}),
+                    json!({"sessionUpdate":"tool_call_content_chunk","toolCallId":"stable","content":{"type":"content","content":text("first")}}),
+                ] {
+                    append(&session, 0, ProtocolFlavor::V2, "turn", None, &update).unwrap();
+                }
+                let mut owner = crate::factory::execution_owner("session");
+                owner.turn_id = turn.map(str::to_string);
+                chat::ProjectionJournal::open(&session)
+                    .unwrap()
+                    .append_public(
+                        protocol::DisplayKind::Compaction,
+                        protocol::DisplaySource {
+                            owner,
+                            history_epoch: 0,
+                        },
+                        payload.clone(),
+                    )
+                    .unwrap();
+                let updates = snapshot(&session, 0, ProtocolFlavor::V1).await.unwrap();
+                assert_eq!(updates.len(), 3);
+                assert_eq!(updates[1].update["content"][0]["content"]["text"], "first");
+                assert_eq!(updates[1].turn_id.as_deref(), Some("turn"));
+                assert_eq!(updates[2].turn_id.as_deref(), turn);
+                if let Some(native) = payload.get("nativeProjection") {
+                    assert_eq!(updates[2].native.as_ref(), Some(native));
+                } else {
+                    assert_eq!(updates[2].update["compactionId"], "compact");
+                }
+            }
+        }
+    }
+    #[tokio::test]
     async fn v2_tool_chunks_coalesce_once_for_v1_without_losing_final_content() {
         let home = tempfile::tempdir().unwrap();
         let session = home.path().join("session.jsonl");
@@ -1687,10 +2213,244 @@ mod tests {
             .unwrap();
         }
     }
+    fn convert_diff_for_test(item: Value, target: ProtocolFlavor) -> Vec<Value> {
+        let kind = if target == ProtocolFlavor::V1 {
+            "tool_call_update"
+        } else {
+            "tool_call"
+        };
+        let update = json!({"sessionUpdate":kind,"toolCallId":"t","title":"edit","content":[item]});
+        let rows = CrossProjection::with_cwd("/workspace".into())
+            .convert(&update, target, "display")
+            .unwrap();
+        rows[0]["content"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn cross_diff_standard_git_add_and_delete() {
+        for (operation, mode, names, hunk, before, after) in [
+            (
+                "add",
+                "new file mode",
+                "--- /dev/null\n+++ b/f",
+                "@@ -0,0 +1 @@\n+added\n",
+                Value::Null,
+                "added\n",
+            ),
+            (
+                "delete",
+                "deleted file mode",
+                "--- a/f\n+++ /dev/null",
+                "@@ -1 +0,0 @@\n-gone\n",
+                json!("gone\n"),
+                "",
+            ),
+        ] {
+            let index = if operation == "add" {
+                "0000000000000000000000000000000000000000..d5f7fc3f74f7dec08280f370a975b112e8f60818"
+            } else {
+                "286c5f5..0000000"
+            };
+            let patch =
+                format!("diff --git a/f b/f\n{mode} 100644\nindex {index}\n{names}\n{hunk}");
+            let item = json!({"type":"diff","changes":[{"operation":operation,"path":"/workspace/f"}],"patch":{"format":"git_patch","text":patch}});
+            let content = convert_diff_for_test(item, ProtocolFlavor::V1);
+            assert_eq!(content[0]["type"], "diff");
+            assert_eq!(content[0]["oldText"], before);
+            assert_eq!(content[0]["newText"], after);
+        }
+    }
+
+    #[test]
+    fn cross_diff_git_empty_blob_index_supports_creation_and_deletion() {
+        for (operation, mode, index) in [
+            ("add", "new", "0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+            ("delete", "deleted", "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813..0000000000000000000000000000000000000000000000000000000000000000"),
+        ] {
+            let patch = format!("diff --git a/f b/f\n{mode} file mode 100644\nindex {index}\n");
+            let item = json!({"type":"diff","changes":[{"operation":operation,"path":"/workspace/f"}],"patch":{"format":"git_patch","text":patch}});
+            let content = convert_diff_for_test(item, ProtocolFlavor::V1);
+            assert_eq!(content[0]["type"], "diff");
+            assert_eq!(content[0]["newText"], "");
+            assert_eq!(
+                content[0]["oldText"],
+                if operation == "add" {
+                    Value::Null
+                } else {
+                    json!("")
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn cross_diff_checks_git_blob_index_against_reconstructed_content() {
+        let oid = "78981922613b2afb6025042ff6bd878ac1994e85";
+        for (id, contents, exact) in [
+            (oid, "a", true),
+            (oid, "b", false),
+            (&oid[..7], "a", true),
+            ("7898193", "a", false),
+            (&oid[..4], "a", true),
+            (&oid[..3], "a", false),
+            ("f8625e4", "a", true),
+            ("f8625e43f9e04f24291f77cdbe4c71b3c2a3b000", "a", true),
+            ("bd34", "25071", false), // Both Git hash algorithms share this prefix.
+            (
+                "f8625e43f9e04f24291f77cdbe4c71b3c2a3b0003f60419b3ed06a058d766c8b",
+                "a",
+                true,
+            ),
+        ] {
+            let absent = "0".repeat(id.len());
+            let patch = format!(
+                "diff --git a/f b/f\nnew file mode 100644\nindex {absent}..{id}\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+{contents}\n"
+            );
+            let item = json!({"type":"diff","changes":[{"operation":"add","path":"/workspace/f"}],"patch":{"format":"git_patch","text":patch}});
+            let content = convert_diff_for_test(item, ProtocolFlavor::V1);
+            if exact {
+                assert_eq!(content[0]["newText"], format!("{contents}\n"), "{id}");
+            } else {
+                assert!(
+                    content.iter().all(|block| block["type"] == "content"),
+                    "{id}"
+                );
+            }
+            assert!(content.iter().any(|v| v["content"]["text"] == patch));
+        }
+    }
+    #[test]
+    fn cross_diff_mode_only_requires_final_lf_and_consistent_index() {
+        for suffix in [
+            "new file mode 100644",
+            "new file mode 100644\nindex 0000000000000000000000000000000000000000..473a0f4c3be8a93681a267e3b1e9a7dcda118543\n",
+            "new file mode 100644\nindex 0000000..e69de29\n",
+            "new file mode 100644\nindex 0000000..0000000\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+            "new file mode 100644\nindex 0000000..fffffff\n",
+            "new file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+        ] {
+            let patch = format!("diff --git a/f b/f\n{suffix}");
+            let item = json!({"type":"diff","changes":[{"operation":"add","path":"/workspace/f"}],"patch":{"format":"git_patch","text":patch}});
+            let content = convert_diff_for_test(item, ProtocolFlavor::V1);
+            assert!(content.iter().all(|v| v["type"] == "content"), "{suffix}");
+            assert!(content.iter().any(|v| v["content"]["text"] == patch));
+        }
+    }
+
+    #[test]
+    fn cross_diff_matches_equivalent_git_path_escapes() {
+        let patch = "diff --git \"a/a\\bb\" \"b/a\\010b\"\n--- /dev/null\n+++ \"b/a\\bb\"\n@@ -0,0 +1 @@\n+x\n";
+        for (input, exact) in [
+            (patch.to_owned(), true),
+            (patch.replace("\\010", "\\410"), false),
+            (patch.replace("\\010", "\\01"), false),
+            (patch.replace("\\010", "\\011"), false),
+        ] {
+            let item = json!({"type":"diff","changes":[{"operation":"add","path":"/workspace/a\u{8}b"}],"patch":{"format":"git_patch","text":input}});
+            let content = convert_diff_for_test(item, ProtocolFlavor::V1);
+            assert_eq!(content[0]["type"] == "diff", exact);
+            if exact {
+                assert_eq!(content[0]["newText"], "x\n");
+            }
+        }
+    }
+    #[test]
+    fn cross_diff_inconsistent_creations_keep_raw_evidence() {
+        for patch in [
+            "diff --git a/g b/g\n--- /dev/null\n+++ b/g\n@@ -0,0 +1 @@\n+x\n",
+            "diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +2 @@\n+x\n",
+            "diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1,2 @@\n+x\n",
+            "diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1,+1 @@\n+x\n",
+            "diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@bad\n+x\n",
+            "diff --git a/f b/f\nindex 1111111..ddddddd\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n",
+            "diff --git a/f b/f\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+x\n@@ -0,0 +3 @@\n+y\n",
+        ] {
+            let item = json!({"type":"diff","changes":[{"operation":"add","path":"/workspace/f"}],"patch":{"format":"git_patch","text":patch}});
+            let content = convert_diff_for_test(item, ProtocolFlavor::V1);
+            assert!(content.iter().all(|v| v["type"] == "content"));
+            assert!(content.iter().any(|v| v["content"]["text"] == patch));
+        }
+    }
+    #[test]
+    fn cross_diff_retains_all_changes_beside_partial_raw_patch() {
+        let patch = "diff --git a/f b/f\n--- a/f\n+++ b/f\npreview";
+        let changes = json!([{"operation":"modify","path":"/workspace/f"},{"operation":"move","oldPath":"/workspace/old","path":"/workspace/new"}]);
+        let item =
+            json!({"type":"diff","changes":changes,"patch":{"format":"git_patch","text":patch}});
+        let content = convert_diff_for_test(item, ProtocolFlavor::V1);
+        assert!(content.iter().any(|v| v["content"]["text"] == patch));
+        assert!(content.iter().any(|v| v["content"]["text"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            == Some(json!({"changes":changes}))));
+    }
+
+    #[test]
+    fn cross_diff_empty_modification_preserves_explicit_values() {
+        let item = json!({"type":"diff","path":"/workspace/f","oldText":"","newText":""});
+        let content = convert_diff_for_test(item.clone(), ProtocolFlavor::V2);
+        assert!(content.iter().any(|v| v["content"]["text"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            == Some(item.clone())));
+    }
+
+    #[test]
+    fn cross_diff_quotes_unusual_path_in_git_headers() {
+        let item = json!({"type":"diff","path":"a\nb\tc","oldText":"x","newText":"y"});
+        let content = convert_diff_for_test(item, ProtocolFlavor::V2);
+        let patch = content[0]["patch"]["text"].as_str().unwrap();
+        assert!(patch.starts_with("diff --git \"a//workspace/a\\nb\\tc\" \"b//workspace/a\\nb\\tc\"\n--- \"a//workspace/a\\nb\\tc\"\n+++ \"b//workspace/a\\nb\\tc\"\n"));
+    }
+    #[test]
+    fn cross_diff_empty_creation_is_a_git_mode_only_patch() {
+        let update = json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"edit","content":[{"type":"diff","path":"f","newText":""}]});
+        let projected = CrossProjection::with_cwd("/workspace".into())
+            .convert(&update, ProtocolFlavor::V2, "display")
+            .unwrap();
+        assert_eq!(
+            projected[0]["content"][0]["patch"]["text"],
+            "diff --git a//workspace/f b//workspace/f\nnew file mode 100644\n"
+        );
+        let restored = CrossProjection::default()
+            .convert(&projected[0], ProtocolFlavor::V1, "display")
+            .unwrap();
+        assert_eq!(restored[0]["content"][0]["newText"], "");
+        assert!(restored[0]["content"][0]["oldText"].is_null());
+    }
+    #[test]
+    fn cross_diff_keeps_crlf_and_missing_final_lf() {
+        let update = json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"edit","content":[{"type":"diff","path":"f","oldText":"line\r\nold","newText":"line\r\nnew"}]});
+        let projected = CrossProjection::with_cwd("/workspace".into())
+            .convert(&update, ProtocolFlavor::V2, "display")
+            .unwrap();
+        let patch = projected[0]["content"][0]["patch"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(patch.ends_with("-line\r\n-old\n\\ No newline at end of file\n+line\r\n+new\n\\ No newline at end of file\n"));
+    }
+    #[test]
+    fn cross_diff_keeps_ambiguous_and_partial_patches_as_text() {
+        for body in [
+            "@@ -1,1 +1,1 @@\n-old\n+new\n",
+            "@@ -3 +3 @@\n---counter;\n+++counter;\n",
+            "@@ -1 +1 @@\n-diff --git example\n+new\n@@ -5 +5 @@\n-a\n+b\n",
+        ] {
+            let patch = format!("diff --git a//f b//f\n--- a//f\n+++ b//f\n{body}");
+            let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"t","title":"edit","content":[{"type":"diff","changes":[{"operation":"modify","path":"/f","fileType":"text"}],"patch":{"format":"git_patch","text":patch}}]});
+            let projected = CrossProjection::default()
+                .convert(&update, ProtocolFlavor::V1, "display")
+                .unwrap();
+            assert_eq!(
+                projected[0]["content"],
+                json!([{"type":"content","content":text(&patch)}, {"type":"content","content":text(&json!({"changes":update["content"][0]["changes"]}).to_string())}])
+            );
+        }
+    }
     #[test]
     fn cross_protocol_diff_content_uses_each_wire_schema_and_absolute_paths() {
         let mut cross = CrossProjection::with_cwd("/workspace".into());
-        let input = json!({"sessionUpdate":"tool_call","toolCallId":"tool-stable","title":"edit","kind":"edit","status":"completed","content":[{"type":"diff","path":"src/main.rs","oldText":"old\n","newText":"new\n"}]});
+        let input = json!({"sessionUpdate":"tool_call","toolCallId":"tool-stable","title":"edit","kind":"edit","status":"completed","content":[{"type":"diff","path":"src/main.rs","oldText":"old\r\n++counter;","newText":"new\r\ndiff --git example"}]});
         let converted = cross
             .convert(&input, ProtocolFlavor::V2, "display")
             .unwrap()
@@ -1715,8 +2475,8 @@ mod tests {
             serde_json::from_value(reverse).unwrap();
         let wire = serde_json::to_value(typed).unwrap();
         assert_eq!(wire["content"][0]["path"], "/workspace/src/main.rs");
-        assert_eq!(wire["content"][0]["oldText"], "old\n");
-        assert_eq!(wire["content"][0]["newText"], "new\n");
+        assert_eq!(wire["content"][0]["oldText"], "old\r\n++counter;");
+        assert_eq!(wire["content"][0]["newText"], "new\r\ndiff --git example");
     }
     #[tokio::test]
     async fn projection_epochs_filter_notices_and_preserve_compaction_across_versions() {

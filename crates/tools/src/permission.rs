@@ -510,6 +510,7 @@ mod preview_compatibility_tests {
             display: Some(crate::ToolDisplayData::Edit(crate::EditDisplay {
                 path: "a.txt".into(),
                 kind: crate::EditKind::Update,
+                prior_existence_unknown: false,
                 additions: 1,
                 deletions: 1,
                 line_count: None,

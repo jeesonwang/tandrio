@@ -692,17 +692,21 @@ pub(crate) enum DirectSessionBinding {
     Unmanaged,
 }
 
-/// Only `BeforeSend` proves the peer command was never accepted into the
-/// outbound queue. Once accepted, any error may follow a remote side effect.
+/// Only `BeforeSend` and `ReverseRpcCapacity` prove the peer command was
+/// never accepted into the outbound queue. Once accepted, any error may follow
+/// a remote side effect.
 pub(crate) enum PeerDispatchError {
     BeforeSend(ProtocolError),
+    ReverseRpcCapacity(ProtocolError),
     PossiblySent(ProtocolError),
 }
 
 impl PeerDispatchError {
     fn into_protocol(self) -> ProtocolError {
         match self {
-            Self::BeforeSend(error) | Self::PossiblySent(error) => error,
+            Self::BeforeSend(error)
+            | Self::ReverseRpcCapacity(error)
+            | Self::PossiblySent(error) => error,
         }
     }
 }
@@ -788,6 +792,19 @@ impl ClientPeer {
             .await
     }
 
+    /// The caller owns the terminal lifecycle and will confirm settlement
+    /// directly without registering a separate cancel-only resource.
+    pub(crate) async fn request_for_owned_terminal(
+        &self,
+        method: ClientMethod,
+        params: Value,
+        owner: ResourceOwner,
+        cancel: CancellationToken,
+    ) -> Result<Value, PeerDispatchError> {
+        self.request_inner(method, params, owner, cancel, false)
+            .await
+    }
+
     pub(crate) fn register_write_task(
         &self,
         owner: ResourceOwner,
@@ -823,9 +840,9 @@ impl ClientPeer {
                 }
             }
             if self.pending.load(Ordering::SeqCst) >= self.limit {
-                return Err(PeerDispatchError::BeforeSend(ProtocolError::internal(
-                    "reverse rpc limit",
-                )));
+                return Err(PeerDispatchError::ReverseRpcCapacity(
+                    ProtocolError::internal("reverse rpc limit"),
+                ));
             }
             if session_limited {
                 *sessions.entry(session_id.clone()).or_insert(0) += 1;
@@ -1010,6 +1027,7 @@ impl GatewayInner {
         cwd: PathBuf,
         additional: Vec<PathBuf>,
     ) -> AcpResult<SessionBindings> {
+        let mut client_roots = Vec::new();
         let (cwd, additional) = if shares_local_filesystem(&self.workspace.namespace) {
             let canonical = |path: PathBuf| -> AcpResult<PathBuf> {
                 if !path.is_absolute() {
@@ -1027,11 +1045,26 @@ impl GatewayInner {
                 }
                 Ok(path)
             };
+            let mut bind_root = |declared: PathBuf| -> AcpResult<PathBuf> {
+                let physical = canonical(declared.clone())?;
+                let use_var = trusted_var_spelling(&declared, &physical);
+                if client_roots.iter().any(|(root, old): &(PathBuf, bool)| {
+                    *old != use_var && (root.starts_with(&physical) || physical.starts_with(root))
+                }) {
+                    return Err(ProtocolError::invalid_params(
+                        "overlapping workspace roots have conflicting client path spellings",
+                    ));
+                }
+                if !client_roots.iter().any(|(root, _)| root == &physical) {
+                    client_roots.push((physical.clone(), use_var));
+                }
+                Ok(physical)
+            };
             (
-                canonical(cwd)?,
+                bind_root(cwd)?,
                 additional
                     .into_iter()
-                    .map(canonical)
+                    .map(bind_root)
                     .collect::<AcpResult<Vec<_>>>()?,
             )
         } else {
@@ -1059,7 +1092,9 @@ impl GatewayInner {
             discovery_lock,
         ));
         let permit = Arc::new(SessionPermit::default());
-        let fs_caps = self.fs_caps(Arc::clone(&permit));
+        let fs_caps = self
+            .fs_caps(Arc::clone(&permit))
+            .with_client_roots(client_roots);
         let commands = crate::client_terminal::select_command_backend(
             self.terminal_caps(Arc::clone(&permit), &terminal_cwd),
             self.lifecycle.registry(),
@@ -1367,6 +1402,62 @@ impl crate::AcpMcpPeer for ClientPeer {
 
 pub(crate) fn peer_notify_storage_bytes() -> usize {
     std::mem::size_of::<PeerCmd>()
+}
+
+// Only macOS's conventional system link is eligible. Checking mode bits alone
+// is insufficient on macOS because an extended ACL can grant write access.
+// Trust assumes privileged system administrators do not replace these paths.
+#[cfg(target_os = "macos")]
+fn trusted_var_spelling(declared: &std::path::Path, physical: &std::path::Path) -> bool {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_free(acl: *mut c_void) -> c_int;
+    }
+    fn has_no_acl(path: &std::path::Path) -> bool {
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // ENOENT denotes absence of an extended ACL on a separately verified
+        // existing object. All other errors are treated as untrusted.
+        let acl = unsafe { acl_get_link_np(path.as_ptr(), 0x100) };
+        if acl.is_null() {
+            std::io::Error::last_os_error().raw_os_error() == Some(2)
+        } else {
+            unsafe { acl_free(acl) };
+            false
+        }
+    }
+    let suffix = match physical.strip_prefix("/private/var") {
+        Ok(suffix) => suffix,
+        Err(_) => return false,
+    };
+    if declared != std::path::Path::new("/var").join(suffix) {
+        return false;
+    }
+    for path in ["/", "/private", "/private/var", "/var"] {
+        let path = std::path::Path::new(path);
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if meta.uid() != 0
+            || meta.gid() != 0
+            || (path != std::path::Path::new("/var")
+                && (meta.mode() & 0o022 != 0 || !meta.is_dir()))
+            || !has_no_acl(path)
+        {
+            return false;
+        }
+    }
+    std::fs::read_link("/var").ok().as_deref() == Some(std::path::Path::new("private/var"))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn trusted_var_spelling(_declared: &std::path::Path, _physical: &std::path::Path) -> bool {
+    false
 }
 
 #[cfg(test)]

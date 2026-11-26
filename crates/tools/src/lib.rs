@@ -35,7 +35,9 @@ mod tasks;
 mod terminal_presentation;
 mod tool;
 pub use terminal_presentation::{
-    TerminalObserver, TerminalPresentation, TerminalPresentationAck, TerminalPresentationStatus,
+    terminal_presentation_metadata_bytes, terminal_reference_metadata_bytes, TerminalObserver,
+    TerminalPresentation, TerminalPresentationAck, TerminalPresentationStatus,
+    TerminalReferenceAck, TerminalReferenceError,
 };
 
 pub use agents_md::{
@@ -67,7 +69,7 @@ pub use changes::{
 };
 pub use dispatch::{ErasedTool, ToolAdapter};
 pub use file_op_lock::{
-    workspace_mutations, FileOpLock, FileOpLockGuard, TrackedWorkspaceWrite,
+    workspace_mutations, FileOpLock, FileOpLockGuard, LocalFilePin, TrackedWorkspaceWrite,
     WorkspaceMutationCoordinator,
 };
 pub use implementations::bash::truncate_head_tail;

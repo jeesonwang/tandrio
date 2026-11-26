@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -25,12 +25,22 @@ pub fn image_dir_for(session_path: &Path) -> PathBuf {
     session_path.with_file_name(format!("{file_name}.images"))
 }
 
+/// Pre-commit image ledger beside the session JSONL: `s.jsonl` becomes `s.jsonl.images.pending`.
+/// Kept outside `image_dir_for` so `read_dir(image_dir)` only observes image files.
+pub fn pending_images_path(session_path: &Path) -> PathBuf {
+    let mut name = session_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".images.pending");
+    session_path.with_file_name(name)
+}
+
 /// Newly created images that no durable user row references yet.
 /// The guard follows the content transaction; only a proven rejection removes them.
 pub struct StagedImages {
     store: std::sync::Arc<SessionImageStore>,
     #[cfg(unix)]
     images: Vec<StagedImage>,
+    #[cfg(unix)]
+    pending_names: Vec<String>,
     #[cfg(unix)]
     recovery: Option<recovery::ActiveImages>,
     // Keep the existing history lease until the guard has handed off or
@@ -46,6 +56,8 @@ impl StagedImages {
             store,
             #[cfg(unix)]
             images: Vec::new(),
+            #[cfg(unix)]
+            pending_names: Vec::new(),
             #[cfg(unix)]
             recovery: None,
             #[cfg(unix)]
@@ -77,14 +89,26 @@ impl StagedImages {
             }
             // On error this clone stays live until synchronous cleanup or
             // transfer of the failed record has finished.
-            return result;
+            return result.map(|(path, final_name)| {
+                self.pending_names.push(final_name);
+                path
+            });
         }
         let dir = self
             .store
             .dir
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (path, image) = store_locked(&dir, &self.store.path, fitted, |_| {})?;
+        let (path, image) = store_locked(
+            &dir,
+            &self.store.path,
+            Some(&self.store.pending_path),
+            fitted,
+            |_| {},
+        )?;
+        if let Ok(final_name) = image.name.to_str() {
+            self.pending_names.push(final_name.to_string());
+        }
         self.images.push(image);
         Ok(path)
     }
@@ -103,14 +127,26 @@ impl StagedImages {
     fn reclaim_images(&mut self) -> Result<(), &'static str> {
         #[cfg(unix)]
         {
-            let mut result = self
+            let (mut result, mut removed_names) = self
                 .recovery
                 .as_mut()
                 .map(recovery::ActiveImages::reclaim)
-                .unwrap_or(Ok(()));
+                .unwrap_or((Ok(()), Vec::new()));
             for image in self.images.drain(..) {
-                if self.store.remove_staged(&image).is_err() {
+                if self.store.remove_staged(&image).is_ok() {
+                    if let Ok(name) = image.name.to_str() {
+                        removed_names.push(name.to_string());
+                    }
+                } else {
                     result = Err(CLEANUP_UNCONFIRMED);
+                }
+            }
+            if !removed_names.is_empty() {
+                if remove_pending_names(&self.store.pending_path, &removed_names).is_err() {
+                    result = Err(CLEANUP_UNCONFIRMED);
+                } else {
+                    self.pending_names
+                        .retain(|name| !removed_names.iter().any(|removed| removed == name));
                 }
             }
             result
@@ -126,14 +162,41 @@ impl StagedImages {
     pub(crate) fn retain_for_possible_append(&mut self, append_may_have_started: bool) {
         #[cfg(unix)]
         {
-            self.images.clear();
-            if let Some(recovery) = self.recovery.as_mut().filter(|_| append_may_have_started) {
-                recovery.disarm();
+            if append_may_have_started {
+                self.images.clear();
+                self.pending_names.clear();
+                if let Some(recovery) = self.recovery.as_mut() {
+                    recovery.disarm();
+                }
             }
         }
         #[cfg(not(unix))]
         {
             let _ = append_may_have_started;
+            self.paths.clear();
+        }
+    }
+
+    pub(crate) fn confirm_committed(&mut self) {
+        #[cfg(unix)]
+        {
+            self.images.clear();
+            if let Some(recovery) = self.recovery.as_mut() {
+                recovery.disarm();
+            }
+            let names = std::mem::take(&mut self.pending_names);
+            if !names.is_empty() {
+                if let Err(error) = remove_pending_names(&self.store.pending_path, &names) {
+                    tracing::warn!(
+                        error = %error,
+                        path = %self.store.pending_path.display(),
+                        "failed to clear committed pending image entries"
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
             self.paths.clear();
         }
     }
@@ -152,6 +215,8 @@ impl Drop for StagedImages {
 #[derive(Debug)]
 pub struct SessionImageStore {
     path: PathBuf,
+    #[allow(dead_code)]
+    pending_path: PathBuf,
     dir: Mutex<OpenedDir>,
     #[cfg(unix)]
     identity: (u64, u64),
@@ -183,11 +248,13 @@ struct OpenedDir;
 impl SessionImageStore {
     pub fn open(session_path: &Path) -> Result<Self, &'static str> {
         let path = image_dir_for(session_path);
+        let pending_path = pending_images_path(session_path);
         let dir = open_image_dir(&path)?;
         #[cfg(unix)]
         let identity = directory_identity(&dir.0).map_err(|_| UNAVAILABLE)?;
         Ok(Self {
             path,
+            pending_path,
             dir: Mutex::new(dir),
             #[cfg(unix)]
             identity,
@@ -239,7 +306,7 @@ impl SessionImageStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(unix)]
         {
-            store_locked(&dir, &self.path, fitted, |_| {}).map(|(path, _)| path)
+            store_locked(&dir, &self.path, None, fitted, |_| {}).map(|(path, _)| path)
         }
         #[cfg(not(unix))]
         store_locked(&dir, &self.path, fitted)
@@ -345,9 +412,12 @@ fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
 fn store_locked(
     dir: &OpenedDir,
     dir_path: &Path,
+    pending_path: Option<&Path>,
     fitted: &FittedImage,
     retain_unconfirmed: impl FnOnce(StagedImage),
 ) -> Result<(PathBuf, StagedImage), &'static str> {
+    use std::os::unix::fs::MetadataExt;
+
     let ext = extension_for_mime(fitted.mime).ok_or(UNAVAILABLE)?;
     let used = sum_regular_file_lengths(&dir.0).map_err(|_| UNAVAILABLE)?;
     if !quota_allows(used, fitted.bytes.len() as u64) {
@@ -364,15 +434,43 @@ fn store_locked(
         Ok(file) => file,
         Err(_) => return Err(UNAVAILABLE),
     };
-    let written = set_file_mode(&file, FILE_MODE)
-        .and_then(|()| write_and_rename(&dir.0, &mut file, &tmp_c, &final_c, &fitted.bytes));
-    if written.is_err() {
+    let mut pending_entry: Option<PendingImageEntry> = None;
+    let prepared = set_file_mode(&file, FILE_MODE).and_then(|()| {
+        file.write_all(&fitted.bytes)?;
+        file.sync_all()?;
+        if let Some(pending_path) = pending_path {
+            let meta = file.metadata()?;
+            let entry = PendingImageEntry {
+                file_name: final_name,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                len: fitted.bytes.len() as u64,
+                sha256: sha256_hex(&fitted.bytes),
+            };
+            append_pending_entry(pending_path, &entry)?;
+            pending_entry = Some(entry);
+        }
+        Ok(())
+    });
+    if prepared.is_err() {
         if remove_staged_file(&dir.0, &file, &tmp_c).is_err() {
             retain_unconfirmed(StagedImage { file, name: tmp_c });
             return Err(CLEANUP_UNCONFIRMED);
         }
         return Err(UNAVAILABLE);
     }
+    if rename_at(&dir.0, &tmp_c, &final_c).is_err() {
+        let removed = remove_staged_file(&dir.0, &file, &tmp_c);
+        if let (Some(pending_path), Some(entry)) = (pending_path, pending_entry.as_ref()) {
+            let _ = remove_pending_entry(pending_path, entry);
+        }
+        if removed.is_err() {
+            retain_unconfirmed(StagedImage { file, name: tmp_c });
+            return Err(CLEANUP_UNCONFIRMED);
+        }
+        return Err(UNAVAILABLE);
+    }
+    let _ = dir.0.sync_all();
     Ok((
         path,
         StagedImage {
@@ -464,19 +562,6 @@ fn create_exclusive(dir: &File, name: &std::ffi::CStr) -> io::Result<File> {
     }
     #[cfg(not(target_os = "macos"))]
     open(libc::O_WRONLY)
-}
-
-#[cfg(unix)]
-fn write_and_rename(
-    dir: &File,
-    file: &mut File,
-    tmp_name: &std::ffi::CStr,
-    final_name: &std::ffi::CStr,
-    bytes: &[u8],
-) -> io::Result<()> {
-    file.write_all(bytes)?;
-    file.flush()?;
-    rename_at(dir, tmp_name, final_name)
 }
 
 #[cfg(unix)]
@@ -634,6 +719,615 @@ pub(crate) fn retry_rejected_images(session: &Path) -> io::Result<()> {
 #[cfg(unix)]
 pub(crate) fn settle_deleted_images(image_dir: Option<&Path>, child_tree: Option<&Path>) {
     recovery::settle_deleted_dirs(image_dir, child_tree);
+}
+
+#[cfg(unix)]
+const MAX_PENDING_BYTES: u64 = 1024 * 1024;
+
+#[cfg(unix)]
+static PENDING_LEDGER_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingImageEntry {
+    file_name: String,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    sha256: String,
+}
+
+#[cfg(unix)]
+impl PendingImageEntry {
+    fn parse(line: &str) -> io::Result<Self> {
+        let mut parts = line.split('\t');
+        let version = parts.next();
+        let file_name = parts.next();
+        let dev = parts.next();
+        let ino = parts.next();
+        let len = parts.next();
+        let sha256 = parts.next();
+        if parts.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed pending image record",
+            ));
+        }
+        let (Some("v1"), Some(file_name), Some(dev), Some(ino), Some(len), Some(sha256)) =
+            (version, file_name, dev, ino, len, sha256)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed pending image record",
+            ));
+        };
+        if !is_safe_single_level_name(file_name) || !is_lower_hex_sha256(sha256) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid pending image fields",
+            ));
+        }
+        Ok(Self {
+            file_name: file_name.to_string(),
+            dev: parse_u64_strict(dev)?,
+            ino: parse_u64_strict(ino)?,
+            len: parse_u64_strict(len)?,
+            sha256: sha256.to_string(),
+        })
+    }
+
+    fn write_line(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "v1\t{}\t{}\t{}\t{}\t{}",
+            self.file_name, self.dev, self.ino, self.len, self.sha256
+        );
+    }
+}
+
+#[cfg(unix)]
+fn parse_u64_strict(s: &str) -> io::Result<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid integer in pending image record",
+        ));
+    }
+    s.parse::<u64>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "integer overflow in pending record",
+        )
+    })
+}
+
+#[cfg(unix)]
+fn is_lower_hex_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(unix)]
+fn is_safe_single_level_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\0')
+        && !name.contains('\t')
+        && !name.contains('\n')
+        && !name.contains('\r')
+}
+
+#[cfg(unix)]
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2_digest_hex(sha2::Sha256::digest(bytes))
+}
+
+#[cfg(unix)]
+fn sha2_digest_hex(digest: impl AsRef<[u8]>) -> String {
+    use std::fmt::Write as _;
+    let bytes = digest.as_ref();
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(unix)]
+fn flock_exclusive(file: &File) -> io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ensure_pending_regular_path(pending_path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(pending_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "pending images ledger is not a regular file",
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn sync_pending_parent(pending_path: &Path) -> io::Result<()> {
+    match pending_path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => {
+            let dot_path = Path::new(".").join(pending_path);
+            crate::persist::sync_parent_dir(&dot_path)
+        }
+        _ => crate::persist::sync_parent_dir(pending_path),
+    }
+}
+
+#[cfg(unix)]
+fn lock_and_verify_pending_file(pending_path: &Path, file: &File) -> io::Result<std::fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+
+    let opened_meta = file.metadata()?;
+    if !opened_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending images ledger is not a regular file",
+        ));
+    }
+    flock_exclusive(file)?;
+    let current_meta = match std::fs::symlink_metadata(pending_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pending images ledger changed while locking",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    if current_meta.file_type().is_symlink()
+        || !current_meta.is_file()
+        || (current_meta.dev(), current_meta.ino()) != (opened_meta.dev(), opened_meta.ino())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending images ledger changed while locking",
+        ));
+    }
+    let locked_meta = file.metadata()?;
+    if !locked_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending images ledger is not a regular file",
+        ));
+    }
+    Ok(locked_meta)
+}
+
+#[cfg(unix)]
+fn append_pending_entry(pending_path: &Path, entry: &PendingImageEntry) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let _guard = PENDING_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure_pending_regular_path(pending_path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(pending_path)?;
+    let locked_meta = lock_and_verify_pending_file(pending_path, &file)?;
+    set_file_mode(&file, FILE_MODE)?;
+    let mut line = String::with_capacity(192);
+    entry.write_line(&mut line);
+    if locked_meta
+        .len()
+        .checked_add(line.len() as u64)
+        .is_none_or(|total| total > MAX_PENDING_BYTES)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending images ledger exceeds max size",
+        ));
+    }
+    file.write_all(line.as_bytes())?;
+    file.sync_all()?;
+    sync_pending_parent(pending_path)
+}
+
+#[cfg(unix)]
+fn read_pending_entries_locked(
+    pending_path: &Path,
+) -> io::Result<Option<(File, Vec<PendingImageEntry>)>> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if !ensure_pending_regular_path(pending_path)? {
+        return Ok(None);
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(pending_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let locked_meta = lock_and_verify_pending_file(pending_path, &file)?;
+    if locked_meta.len() > MAX_PENDING_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending images ledger exceeds max size",
+        ));
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_PENDING_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PENDING_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending images ledger exceeds max size",
+        ));
+    }
+    if bytes.is_empty() {
+        return Ok(Some((file, Vec::new())));
+    }
+    if !bytes.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated pending images ledger",
+        ));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid utf-8 in pending images ledger",
+        )
+    })?;
+    let body = text.strip_suffix('\n').expect("checked trailing newline");
+    let mut entries = Vec::new();
+    for line in body.split('\n') {
+        entries.push(PendingImageEntry::parse(line)?);
+    }
+    Ok(Some((file, entries)))
+}
+
+#[cfg(unix)]
+fn pending_temp_path(pending_path: &Path) -> PathBuf {
+    let mut name = pending_path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp.{}", uuid::Uuid::now_v7()));
+    pending_path.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn rewrite_pending_entries_locked(
+    pending_path: &Path,
+    _lock_file: File,
+    entries: &[PendingImageEntry],
+) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if entries.is_empty() {
+        match std::fs::remove_file(pending_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        return sync_pending_parent(pending_path);
+    }
+    let mut buf = String::with_capacity(entries.len() * 160);
+    for entry in entries {
+        entry.write_line(&mut buf);
+    }
+    let tmp_path = pending_temp_path(pending_path);
+    let mut tmp = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_path)?;
+    let write_res = set_file_mode(&tmp, FILE_MODE)
+        .and_then(|()| tmp.write_all(buf.as_bytes()))
+        .and_then(|()| tmp.sync_all());
+    drop(tmp);
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, pending_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    sync_pending_parent(pending_path)
+}
+
+#[cfg(unix)]
+fn remove_pending_names(pending_path: &Path, names: &[String]) -> io::Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let _guard = PENDING_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((_lock_file, mut entries)) = read_pending_entries_locked(pending_path)? else {
+        return Ok(());
+    };
+    let original_len = entries.len();
+    entries.retain(|entry| !names.iter().any(|name| name == &entry.file_name));
+    if entries.len() == original_len {
+        return Ok(());
+    }
+    rewrite_pending_entries_locked(pending_path, _lock_file, &entries)
+}
+
+#[cfg(unix)]
+fn remove_pending_entry(pending_path: &Path, target: &PendingImageEntry) -> io::Result<()> {
+    let _guard = PENDING_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((_lock_file, mut entries)) = read_pending_entries_locked(pending_path)? else {
+        return Ok(());
+    };
+    let original_len = entries.len();
+    entries.retain(|entry| entry != target);
+    if entries.len() == original_len {
+        return Ok(());
+    }
+    rewrite_pending_entries_locked(pending_path, _lock_file, &entries)
+}
+
+#[cfg(unix)]
+fn open_at_nofollow_ro(dir: &File, name: &std::ffi::CStr) -> io::Result<File> {
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+#[cfg(unix)]
+fn file_matches_pending_entry(file: &mut File, entry: &PendingImageEntry) -> io::Result<bool> {
+    use sha2::Digest;
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || (meta.dev(), meta.ino()) != (entry.dev, entry.ino)
+        || meta.len() != entry.len
+    {
+        return Ok(false);
+    }
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        total = total.saturating_add(n as u64);
+        if total > entry.len {
+            return Ok(false);
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(total == entry.len && sha2_digest_hex(hasher.finalize()) == entry.sha256)
+}
+
+#[cfg(unix)]
+fn extract_image_dir_child_name(
+    raw_path: &str,
+    image_dir: &Path,
+    image_dir_identity: Option<(u64, u64)>,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return None;
+    }
+    let p = Path::new(raw_path);
+    let parent = p.parent()?;
+    let name = p.file_name()?.to_str()?;
+    if !is_safe_single_level_name(name) {
+        return None;
+    }
+    if parent == image_dir {
+        return Some(name.to_string());
+    }
+    if let Some(expected_id) = image_dir_identity {
+        if let Ok(meta) = std::fs::symlink_metadata(parent) {
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && (meta.dev(), meta.ino()) == expected_id
+            {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn collect_referenced_image_names(
+    items: &[protocol::ConversationItem],
+    image_dir: &Path,
+    image_dir_identity: Option<(u64, u64)>,
+    out: &mut std::collections::HashSet<String>,
+) {
+    for item in items {
+        let images: &[protocol::ImageRef] = match item {
+            protocol::ConversationItem::User(u) => &u.images,
+            protocol::ConversationItem::ToolResult(t) => &t.images,
+            _ => continue,
+        };
+        for image in images {
+            if let protocol::ImageRef::Path { path } = image {
+                if let Some(name) =
+                    extract_image_dir_child_name(path, image_dir, image_dir_identity)
+                {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn recover_staged_images(
+    session: &Path,
+    items: &[protocol::ConversationItem],
+    skipped_or_malformed: bool,
+) -> crate::ChatResult<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let pending_path = pending_images_path(session);
+    let _guard = PENDING_LEDGER_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((_lock_file, entries)) = read_pending_entries_locked(&pending_path)? else {
+        return Ok(());
+    };
+    if entries.is_empty() {
+        rewrite_pending_entries_locked(&pending_path, _lock_file, &[])?;
+        return Ok(());
+    }
+    if skipped_or_malformed || crate::client_content::transcript_tail_is_torn(session)? {
+        return Ok(());
+    }
+    let rewind_path = crate::persist::rewind_history_path(session);
+    let rewind_items = match crate::persist::read_history_transcript(&rewind_path, true) {
+        Ok(transcript) => {
+            if transcript.skipped_terminated_line || transcript.malformed_tail.is_some() {
+                return Ok(());
+            }
+            if !matches!(
+                crate::client_content::transcript_tail_is_torn(&rewind_path),
+                Ok(false)
+            ) {
+                return Ok(());
+            }
+            transcript.items
+        }
+        Err(crate::ChatError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return Ok(()),
+    };
+
+    let image_dir = image_dir_for(session);
+    let dir_fd = match open_dir_nofollow(&image_dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            rewrite_pending_entries_locked(&pending_path, _lock_file, &[])?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let dir_meta = dir_fd.metadata()?;
+    let image_dir_identity = Some((dir_meta.dev(), dir_meta.ino()));
+
+    let mut referenced = std::collections::HashSet::new();
+    collect_referenced_image_names(items, &image_dir, image_dir_identity, &mut referenced);
+    collect_referenced_image_names(
+        &rewind_items,
+        &image_dir,
+        image_dir_identity,
+        &mut referenced,
+    );
+
+    let mut remaining = Vec::new();
+    let mut unlink_err: Option<io::Error> = None;
+
+    for entry in entries {
+        if referenced.contains(&entry.file_name) {
+            continue;
+        }
+        if !is_safe_single_level_name(&entry.file_name) {
+            continue;
+        }
+        let Ok(name_c) = std::ffi::CString::new(entry.file_name.as_str()) else {
+            continue;
+        };
+        let mut file = match open_at_nofollow_ro(&dir_fd, &name_c) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => continue,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => continue,
+            Err(error) => {
+                if unlink_err.is_none() {
+                    unlink_err = Some(error);
+                }
+                remaining.push(entry);
+                continue;
+            }
+        };
+        match file_matches_pending_entry(&mut file, &entry) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                if unlink_err.is_none() {
+                    unlink_err = Some(error);
+                }
+                remaining.push(entry);
+                continue;
+            }
+        }
+        drop(file);
+        // Note: On POSIX, checking the opened descriptor identity/hash and
+        // calling unlinkat(dir_fd, name_c, 0) are two separate syscalls, so they
+        // do not provide an atomic identity-conditioned unlink if an external
+        // writer mutates the 0700 image directory between openat and unlinkat.
+        match unlink_at(&dir_fd, &name_c) {
+            Ok(()) => {
+                if let Err(error) = dir_fd.sync_all() {
+                    if unlink_err.is_none() {
+                        unlink_err = Some(error);
+                    }
+                    remaining.push(entry);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                if unlink_err.is_none() {
+                    unlink_err = Some(error);
+                }
+                remaining.push(entry);
+            }
+        }
+    }
+
+    rewrite_pending_entries_locked(&pending_path, _lock_file, &remaining)?;
+    if let Some(error) = unlink_err {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1029,5 +1723,181 @@ mod tests {
         assert!(std::fs::symlink_metadata(&image_dir).is_err());
         assert_eq!(std::fs::read(&kept).unwrap(), b"png");
         remove_session_artifacts(&session).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_images_path_is_sibling_and_direct_store_does_not_create_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_file(&dir);
+        let pending = super::pending_images_path(&session);
+        assert_eq!(pending, dir.path().join("s.jsonl.images.pending"));
+        assert_ne!(pending.parent().unwrap(), image_dir_for(&session));
+
+        let store = SessionImageStore::open(&session).unwrap();
+        let fitted = fit_image(&tiny_png()).unwrap();
+        let stored = store.store(&fitted).unwrap();
+        assert!(stored.is_file());
+        assert!(!pending.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_store_refuses_symlink_or_non_regular_pending_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_file(&dir);
+        let store = std::sync::Arc::new(SessionImageStore::open(&session).unwrap());
+        let pending = super::pending_images_path(&session);
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, &pending).unwrap();
+
+        let fitted = fit_image(&tiny_png()).unwrap();
+        let mut staged = super::StagedImages::new(std::sync::Arc::clone(&store));
+        assert_eq!(staged.store(&fitted).unwrap_err(), super::UNAVAILABLE);
+        assert!(std::fs::read_dir(image_dir_for(&session))
+            .unwrap()
+            .next()
+            .is_none());
+        assert_eq!(std::fs::read(&outside).unwrap(), b"untouched");
+
+        std::fs::remove_file(&pending).unwrap();
+        std::fs::create_dir(&pending).unwrap();
+        let mut staged2 = super::StagedImages::new(store);
+        assert_eq!(staged2.store(&fitted).unwrap_err(), super::UNAVAILABLE);
+        assert!(std::fs::read_dir(image_dir_for(&session))
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recover_staged_images_fails_closed_on_malformed_pending_and_cleans_missing_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_file(&dir);
+        let store = std::sync::Arc::new(SessionImageStore::open(&session).unwrap());
+        let mut staged = super::StagedImages::new(store);
+        let fitted = fit_image(&tiny_png()).unwrap();
+        let img = staged.store(&fitted).unwrap();
+        std::mem::forget(staged);
+
+        let pending = super::pending_images_path(&session);
+        let original_pending = std::fs::read_to_string(&pending).unwrap();
+        std::fs::write(&pending, format!("{original_pending}corrupted-line\n")).unwrap();
+
+        assert!(super::recover_staged_images(&session, &[], false).is_err());
+        assert!(img.is_file(), "malformed pending must not delete images");
+
+        // Missing image_dir clears valid pending ledger cleanly.
+        std::fs::write(&pending, &original_pending).unwrap();
+        std::fs::remove_dir_all(image_dir_for(&session)).unwrap();
+        super::recover_staged_images(&session, &[], false).unwrap();
+        assert!(!pending.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_reclaim_keeps_failed_pending_entry_and_removes_unlinked_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_file(&dir);
+        let store = std::sync::Arc::new(SessionImageStore::open(&session).unwrap());
+        let budget = protocol::ContentBudget::new(2, 8192);
+        let mut staged = super::StagedImages::new(store).with_cleanup_budget(budget);
+        let fitted = fit_image(&tiny_png()).unwrap();
+        let first = staged.store(&fitted).unwrap();
+        let second = staged.store(&fitted).unwrap();
+        let alias = dir.path().join("alias");
+        std::fs::hard_link(&second, &alias).unwrap();
+
+        assert!(staged.reclaim().is_err());
+        let pending_text = std::fs::read_to_string(super::pending_images_path(&session)).unwrap();
+        assert!(!pending_text.contains(first.file_name().unwrap().to_str().unwrap()));
+        assert!(pending_text.contains(second.file_name().unwrap().to_str().unwrap()));
+
+        std::fs::remove_file(&alias).unwrap();
+        super::retry_rejected_images(&session).unwrap();
+        super::recover_staged_images(&session, &[], false).unwrap();
+        assert!(!super::pending_images_path(&session).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_pending_entry_rejects_exceeding_max_pending_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_file(&dir);
+        let pending = super::pending_images_path(&session);
+        let near_limit = vec![b'x'; (super::MAX_PENDING_BYTES - 8) as usize];
+        std::fs::write(&pending, &near_limit).unwrap();
+
+        let entry = super::PendingImageEntry {
+            file_name: "a.png".into(),
+            dev: 1,
+            ino: 2,
+            len: 3,
+            sha256: "0".repeat(64),
+        };
+        let err = super::append_pending_entry(&pending, &entry).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::metadata(&pending).unwrap().len(),
+            super::MAX_PENDING_BYTES - 8
+        );
+
+        let store = std::sync::Arc::new(SessionImageStore::open(&session).unwrap());
+        let budget = protocol::ContentBudget::new(1, 4096);
+        let mut staged = super::StagedImages::new(store).with_cleanup_budget(budget.clone());
+        let fitted = fit_image(&tiny_png()).unwrap();
+        assert_eq!(staged.store(&fitted).unwrap_err(), super::UNAVAILABLE);
+        assert_eq!(budget.snapshot().bytes, 0);
+        assert!(std::fs::read_dir(image_dir_for(&session))
+            .unwrap()
+            .next()
+            .is_none());
+        assert_eq!(std::fs::read(&pending).unwrap(), near_limit);
+
+        let mut line = String::new();
+        entry.write_line(&mut line);
+        let exact_room = vec![b'y'; super::MAX_PENDING_BYTES as usize - line.len()];
+        std::fs::write(&pending, &exact_room).unwrap();
+        super::append_pending_entry(&pending, &entry).unwrap();
+        assert_eq!(
+            std::fs::metadata(&pending).unwrap().len(),
+            super::MAX_PENDING_BYTES
+        );
+        let second_err = super::append_pending_entry(&pending, &entry).unwrap_err();
+        assert_eq!(second_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remove_session_artifacts_cleans_orphaned_pending_image_temps() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session_file(&dir);
+        let pending = super::pending_images_path(&session);
+        let temp_one = dir.path().join("s.jsonl.images.pending.tmp.111");
+        let temp_two = dir.path().join("s.jsonl.images.pending.tmp.222");
+        let other_session_temp = dir.path().join("other.jsonl.images.pending.tmp.333");
+        let non_temp = dir.path().join("s.jsonl.images.pending.keep");
+
+        std::fs::write(&pending, b"ledger").unwrap();
+        std::fs::write(&temp_one, b"tmp1").unwrap();
+        std::fs::write(&temp_two, b"tmp2").unwrap();
+        std::fs::write(&other_session_temp, b"other").unwrap();
+        std::fs::write(&non_temp, b"keep").unwrap();
+
+        remove_session_artifacts(&session).await.unwrap();
+
+        assert!(!pending.exists());
+        assert!(!temp_one.exists());
+        assert!(!temp_two.exists());
+        assert!(other_session_temp.is_file());
+        assert!(non_temp.is_file());
+
+        // Even when .images.pending itself is absent, orphaned .tmp.* files are cleaned.
+        std::fs::write(&temp_one, b"orphan-tmp").unwrap();
+        remove_session_artifacts(&session).await.unwrap();
+        assert!(!temp_one.exists());
+        assert!(other_session_temp.is_file());
     }
 }

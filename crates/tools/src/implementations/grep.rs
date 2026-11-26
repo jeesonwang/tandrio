@@ -23,6 +23,9 @@ const CONTENT_LINE_DEFAULT: usize = 200;
 const CONTENT_LINE_LIMIT: usize = 2_000;
 const MAX_CHARS_PER_LINE: usize = 1_000;
 const GREP_TIMEOUT: Duration = Duration::from_secs(20);
+const LOCAL_RG_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_UNREAPED_LOCAL_RG: usize = 16;
+const REAPER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STDERR_BYTE_LIMIT: usize = 64 * 1024;
 const MAX_BACKEND_SEARCH_ENTRIES: usize = 65_536;
 const MAX_BACKEND_SEARCH_DEPTH: usize = 128;
@@ -165,6 +168,226 @@ fn exited_on_signal(status: &std::process::ExitStatus, signal: i32) -> bool {
     }
 }
 
+trait ReapableChild: Send + 'static {
+    fn start_kill(&mut self) -> std::io::Result<()>;
+    fn try_wait(&mut self) -> std::io::Result<Option<()>>;
+    fn wait_reap(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>>;
+}
+
+impl ReapableChild for tokio::process::Child {
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        tokio::process::Child::start_kill(self)
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<()>> {
+        tokio::process::Child::try_wait(self).map(|status| status.map(|_| ()))
+    }
+
+    fn wait_reap(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>> {
+        Box::pin(async move { self.wait().await.map(|_| ()) })
+    }
+}
+
+struct ReaperState<C> {
+    max_slots: usize,
+    children: Vec<C>,
+    worker_running: bool,
+}
+
+struct WorkerRunGuard<C> {
+    state: std::sync::Arc<std::sync::Mutex<ReaperState<C>>>,
+    disarmed: bool,
+}
+
+impl<C> WorkerRunGuard<C> {
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl<C> Drop for WorkerRunGuard<C> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.worker_running = false;
+        }
+    }
+}
+
+struct BoundedGrepReaper<C = tokio::process::Child> {
+    state: std::sync::Arc<std::sync::Mutex<ReaperState<C>>>,
+}
+
+static LOCAL_GREP_REAPER: std::sync::LazyLock<BoundedGrepReaper<tokio::process::Child>> =
+    std::sync::LazyLock::new(|| BoundedGrepReaper::new(MAX_UNREAPED_LOCAL_RG));
+
+fn try_reap_child<C: ReapableChild>(child: &mut C) -> bool {
+    let _ = child.start_kill();
+    match child.try_wait() {
+        Ok(Some(())) => true,
+        Ok(None) => false,
+        Err(err) => {
+            err.kind() == ErrorKind::InvalidInput || err.raw_os_error() == Some(libc::ECHILD)
+        }
+    }
+}
+
+impl<C: ReapableChild> BoundedGrepReaper<C> {
+    fn new(max_slots: usize) -> Self {
+        Self {
+            state: std::sync::Arc::new(std::sync::Mutex::new(ReaperState {
+                max_slots,
+                children: Vec::new(),
+                worker_running: false,
+            })),
+        }
+    }
+
+    fn has_capacity(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if !state.worker_running && !state.children.is_empty() {
+            state.children.retain_mut(|child| !try_reap_child(child));
+            self.ensure_worker_locked(&mut state);
+        }
+        state.children.len() < state.max_slots
+    }
+
+    #[cfg(test)]
+    fn pending_count(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.children.len()
+    }
+
+    fn track(&self, mut child: C) {
+        if try_reap_child(&mut child) {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.children.push(child);
+        self.ensure_worker_locked(&mut state);
+    }
+
+    fn ensure_worker_locked(&self, state: &mut ReaperState<C>) {
+        if state.children.is_empty() || state.worker_running {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        state.worker_running = true;
+        let shared = std::sync::Arc::clone(&self.state);
+        handle.spawn(async move {
+            let mut worker_guard = WorkerRunGuard {
+                state: std::sync::Arc::clone(&shared),
+                disarmed: false,
+            };
+            loop {
+                tokio::time::sleep(REAPER_POLL_INTERVAL).await;
+                let mut state = shared.lock().unwrap_or_else(|err| err.into_inner());
+                state.children.retain_mut(|child| !try_reap_child(child));
+                if state.children.is_empty() {
+                    state.worker_running = false;
+                    worker_guard.disarm();
+                    break;
+                }
+            }
+        });
+    }
+}
+
+async fn stop_local_rg<C: ReapableChild>(
+    mut child: C,
+    timeout: Duration,
+    reaper: &BoundedGrepReaper<C>,
+) -> bool {
+    let _ = child.start_kill();
+    if matches!(
+        tokio::time::timeout(timeout, child.wait_reap()).await,
+        Ok(Ok(()))
+    ) {
+        return true;
+    }
+    reaper.track(child);
+    false
+}
+
+struct LocalGrepChildGuard<'a, C: ReapableChild = tokio::process::Child> {
+    child: Option<C>,
+    reaper: &'a BoundedGrepReaper<C>,
+}
+
+impl<'a, C: ReapableChild> LocalGrepChildGuard<'a, C> {
+    fn new(child: C, reaper: &'a BoundedGrepReaper<C>) -> Self {
+        Self {
+            child: Some(child),
+            reaper,
+        }
+    }
+
+    fn take(&mut self) -> Option<C> {
+        self.child.take()
+    }
+
+    fn child_mut(&mut self) -> Option<&mut C> {
+        self.child.as_mut()
+    }
+}
+
+impl<C: ReapableChild> Drop for LocalGrepChildGuard<'_, C> {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            self.reaper.track(child);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LocalGrepStopKind {
+    Cancelled,
+    TimedOut,
+}
+
+async fn stop_local_grep_and_readers(
+    kind: LocalGrepStopKind,
+    child_guard: &mut LocalGrepChildGuard<'_>,
+    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stderr_task: tokio::task::JoinHandle<Vec<u8>>,
+    reap_timeout: Duration,
+    reaper: &BoundedGrepReaper<tokio::process::Child>,
+) -> ToolRunResult {
+    stdout_task.abort();
+    stderr_task.abort();
+    let reaped = if let Some(child) = child_guard.take() {
+        stop_local_rg(child, reap_timeout, reaper).await
+    } else {
+        true
+    };
+    let _ = tokio::time::timeout(reap_timeout, async {
+        let _ = tokio::join!(stdout_task, stderr_task);
+    })
+    .await;
+    match (kind, reaped) {
+        (LocalGrepStopKind::Cancelled, true) => {
+            ToolRunResult::new(false, "grep cancelled", "grep cancelled")
+        }
+        (LocalGrepStopKind::Cancelled, false) => ToolRunResult::new(
+            false,
+            "grep cancelled; rg cleanup was not confirmed",
+            "grep failed",
+        ),
+        (LocalGrepStopKind::TimedOut, true) => grep_timeout_result(),
+        (LocalGrepStopKind::TimedOut, false) => ToolRunResult::new(
+            false,
+            "grep timed out; rg cleanup was not confirmed",
+            "grep failed",
+        ),
+    }
+}
+
 #[async_trait]
 impl Tool for GrepTool {
     type Args = GrepArgs;
@@ -199,8 +422,50 @@ impl Tool for GrepTool {
         if authority != "native" && authority != "local" {
             return grep_via_backend(ctx, &args, &root).await;
         }
-        let meta = match std::fs::symlink_metadata(&root) {
-            Ok(meta) => meta,
+        run_local_grep_with_program(
+            ctx,
+            &args,
+            &root,
+            &rg_path(),
+            tokio::time::sleep(GREP_TIMEOUT),
+            LOCAL_RG_REAP_TIMEOUT,
+            &LOCAL_GREP_REAPER,
+        )
+        .await
+    }
+}
+
+async fn run_local_grep_with_program(
+    ctx: &ToolContext,
+    args: &GrepArgs,
+    root: &Path,
+    program: &Path,
+    deadline: impl std::future::Future<Output = ()> + Send,
+    reap_timeout: Duration,
+    reaper: &BoundedGrepReaper<tokio::process::Child>,
+) -> ToolRunResult {
+    let meta = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return ToolRunResult::new(
+                false,
+                format!("path not found: {}", root.display()),
+                "grep failed",
+            );
+        }
+        Err(err) => {
+            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return no_matches();
+    }
+
+    let head_limit = effective_head_limit(args);
+    let stdin_file = if meta.is_file() {
+        match open_search_file(ctx, root) {
+            Ok(file) => Some(file),
+            Err(err) if is_nofollow_open_err(&err) => return no_matches(),
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 return ToolRunResult::new(
                     false,
@@ -215,250 +480,235 @@ impl Tool for GrepTool {
                     "grep failed",
                 );
             }
-        };
-        if meta.file_type().is_symlink() {
-            return no_matches();
         }
+    } else {
+        None
+    };
+    let stdin_label = stdin_file.as_ref().map(|_| {
+        args.path
+            .clone()
+            .unwrap_or_else(|| search_arg(&ctx.cwd, root, args.path.as_deref()))
+    });
 
-        let head_limit = effective_head_limit(&args);
-        let stdin_file = if meta.is_file() {
-            match open_search_file(ctx, &root) {
-                Ok(file) => Some(file),
-                Err(err) if is_nofollow_open_err(&err) => return no_matches(),
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return ToolRunResult::new(
-                        false,
-                        format!("path not found: {}", root.display()),
-                        "grep failed",
-                    );
-                }
-                Err(err) => {
-                    return ToolRunResult::new(
-                        false,
-                        format!("Error calling tool: {err}"),
-                        "grep failed",
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        let stdin_label = stdin_file.as_ref().map(|_| {
-            args.path
-                .clone()
-                .unwrap_or_else(|| search_arg(&ctx.cwd, &root, args.path.as_deref()))
-        });
-
-        let mut cmd = Command::new(rg_path());
-        cmd.current_dir(&ctx.cwd)
-            .arg("--heading")
-            .arg("--with-filename")
-            .arg("--line-number")
-            .arg("--color=never")
-            .arg("--max-columns")
-            .arg("1000")
-            .arg("--max-columns-preview")
-            .arg("--max-filesize")
-            .arg("5M")
-            .arg("-m")
-            .arg(head_limit.to_string());
-        if args.case_insensitive {
-            cmd.arg("--ignore-case");
-        }
-        if let Some(glob) = args.glob.as_deref().filter(|g| !g.is_empty()) {
-            cmd.arg("--glob").arg(glob);
-        }
-        if let Some(guard) = ctx.read_guard.as_ref() {
-            for deny in guard.blocked_read_globs(&ctx.read_phase) {
-                for deny in ripgrep_deny_globs(&deny, &ctx.cwd, &root) {
-                    cmd.arg("--glob").arg(format!("!{deny}"));
-                }
-            }
-        }
-        if let Some(kind) = args.r#type.as_deref().filter(|t| !t.is_empty()) {
-            cmd.arg("--type").arg(kind);
-        }
-        if args.multiline {
-            cmd.arg("-U").arg("--multiline-dotall");
-        }
-        if head_limit != 1 {
-            if let Some(c) = args.context.filter(|c| *c > 0) {
-                cmd.arg("-C").arg(c.to_string());
-            }
-            if let Some(b) = args.before_context.filter(|b| *b > 0) {
-                cmd.arg("-B").arg(b.to_string());
-            }
-            if let Some(a) = args.after_context.filter(|a| *a > 0) {
-                cmd.arg("-A").arg(a.to_string());
-            }
-        }
-        cmd.arg("-e").arg(&args.pattern);
-        cmd.arg("--");
-        if let Some(file) = stdin_file {
-            cmd.arg("-");
-            cmd.stdin(Stdio::from(file));
-        } else {
-            cmd.arg(search_arg(&ctx.cwd, &root, args.path.as_deref()));
-            cmd.stdin(Stdio::null());
-        }
-        cmd.stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return ToolRunResult::new(false, "rg not found; install ripgrep", "grep failed");
-            }
-            Err(err) => {
-                return ToolRunResult::new(
-                    false,
-                    format!("Error calling tool: {err}"),
-                    "grep failed",
-                );
-            }
-        };
-
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-        let max_stdout_bytes = head_limit.saturating_mul(2048).max(4096);
-        let (capped_tx, mut capped_rx) = tokio::sync::oneshot::channel::<()>();
-        let stdout_task = tokio::spawn(async move {
-            let (buf, capped) = if let Some(mut pipe) = stdout_pipe.take() {
-                read_capped(&mut pipe, max_stdout_bytes, output_line_limit(head_limit)).await
-            } else {
-                (Vec::new(), false)
-            };
-            if capped {
-                let _ = capped_tx.send(());
-            }
-            (buf, capped)
-        });
-        let stderr_task = tokio::spawn(async move {
-            if let Some(mut pipe) = stderr_pipe.take() {
-                read_capped(&mut pipe, STDERR_BYTE_LIMIT, usize::MAX)
-                    .await
-                    .0
-            } else {
-                Vec::new()
-            }
-        });
-        let stdout_abort = stdout_task.abort_handle();
-        let stderr_abort = stderr_task.abort_handle();
-        let _reader_guard = GrepReaderGuard(stdout_abort.clone(), stderr_abort.clone());
-
-        let deadline = tokio::time::sleep(GREP_TIMEOUT);
-        tokio::pin!(deadline);
-        let mut cap_signal_observed = false;
-        let mut killed_by_cap = false;
-        let status = loop {
-            tokio::select! {
-                biased;
-                _ = ctx.cancel.cancelled() => {
-                    let _ = child.start_kill();
-                    stdout_abort.abort();
-                    stderr_abort.abort();
-                    let _ = child.wait().await;
-                    let _ = tokio::join!(stdout_task, stderr_task);
-                    return ToolRunResult::new(false, "grep cancelled", "grep cancelled");
-                }
-                _ = &mut deadline => {
-                    let _ = child.start_kill();
-                    stdout_abort.abort();
-                    stderr_abort.abort();
-                    let _ = child.wait().await;
-                    let _ = tokio::join!(stdout_task, stderr_task);
-                    return grep_timeout_result();
-                }
-                signal = &mut capped_rx, if !cap_signal_observed => {
-                    cap_signal_observed = true;
-                    killed_by_cap = stop_for_capped_output(&mut child, signal);
-                }
-                status = child.wait() => break status,
-            }
-        };
-
-        let status = match status {
-            Ok(status) => status,
-            Err(err) => {
-                stdout_abort.abort();
-                stderr_abort.abort();
-                let _ = tokio::join!(stdout_task, stderr_task);
-                return ToolRunResult::new(
-                    false,
-                    format!("Error calling tool: {err}"),
-                    "grep failed",
-                );
-            }
-        };
-        let ((stdout, read_capped), stderr) =
-            match finish_grep_readers(stdout_task, stderr_task, &ctx.cancel, deadline.as_mut())
-                .await
-            {
-                Ok(output) => output,
-                Err(GrepReaderStop::Cancelled) => {
-                    return ToolRunResult::new(false, "grep cancelled", "grep cancelled")
-                }
-                Err(GrepReaderStop::TimedOut) => return grep_timeout_result(),
-            };
-        let mut stdout = String::from_utf8_lossy(&stdout).into_owned();
-        if let Some(label) = stdin_label.as_deref() {
-            stdout = relabel_stdin(&stdout, label);
-        }
-        let stderr = String::from_utf8_lossy(&stderr);
-        let code = status.code().unwrap_or(-1);
-        if (code == 1 && stdout.is_empty())
-            || (code == 2
-                && stdout.is_empty()
-                && !read_capped
-                && stderr.contains("No files were searched"))
-        {
-            return no_matches();
-        }
-        if code == 2 {
-            return ToolRunResult::new(
-                false,
-                format!("Error calling tool: {} (exit 2)", stderr.trim()),
-                "grep failed",
-            );
-        }
-        let stopped_for_limit = read_capped
-            && (exited_on_signal(&status, libc::SIGPIPE)
-                || (killed_by_cap && exited_on_signal(&status, libc::SIGKILL)));
-        if code != 0 && !stopped_for_limit {
-            return ToolRunResult::new(
-                false,
-                format!("Error calling tool: unknown error (exit {code})"),
-                "grep failed",
-            );
-        }
-
-        let (prompt_text, match_count, truncated) = format_content_output(
-            &stdout,
-            output_line_limit(head_limit),
-            read_capped || head_limit == 1,
+    if !reaper.has_capacity() {
+        return ToolRunResult::new(
+            false,
+            "grep unavailable: unconfirmed rg cleanup limit reached",
+            "grep failed",
         );
-        let summary = if truncated {
-            format!("{match_count} matches (truncated)")
-        } else {
-            format!("{match_count} matches")
-        };
-        let scope = args.path.as_deref().or(args.glob.as_deref()).unwrap_or(".");
-        ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::Search(
-            SearchDisplay {
-                pattern: clamp_display_text(&args.pattern, MAX_DISPLAY_BYTES),
-                scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
-                groups: parse_search_groups(
-                    &stdout,
-                    output_line_limit(head_limit),
-                    &args.pattern,
-                    args.case_insensitive,
-                    args.multiline,
-                ),
-                truncated,
-            },
-        ))
     }
+
+    let mut cmd = Command::new(program);
+    cmd.current_dir(&ctx.cwd)
+        .arg("--heading")
+        .arg("--with-filename")
+        .arg("--line-number")
+        .arg("--color=never")
+        .arg("--max-columns")
+        .arg("1000")
+        .arg("--max-columns-preview")
+        .arg("--max-filesize")
+        .arg("5M")
+        .arg("-m")
+        .arg(head_limit.to_string());
+    if args.case_insensitive {
+        cmd.arg("--ignore-case");
+    }
+    if let Some(glob) = args.glob.as_deref().filter(|g| !g.is_empty()) {
+        cmd.arg("--glob").arg(glob);
+    }
+    if let Some(guard) = ctx.read_guard.as_ref() {
+        for deny in guard.blocked_read_globs(&ctx.read_phase) {
+            for deny in ripgrep_deny_globs(&deny, &ctx.cwd, root) {
+                cmd.arg("--glob").arg(format!("!{deny}"));
+            }
+        }
+    }
+    if let Some(kind) = args.r#type.as_deref().filter(|t| !t.is_empty()) {
+        cmd.arg("--type").arg(kind);
+    }
+    if args.multiline {
+        cmd.arg("-U").arg("--multiline-dotall");
+    }
+    if head_limit != 1 {
+        if let Some(c) = args.context.filter(|c| *c > 0) {
+            cmd.arg("-C").arg(c.to_string());
+        }
+        if let Some(b) = args.before_context.filter(|b| *b > 0) {
+            cmd.arg("-B").arg(b.to_string());
+        }
+        if let Some(a) = args.after_context.filter(|a| *a > 0) {
+            cmd.arg("-A").arg(a.to_string());
+        }
+    }
+    cmd.arg("-e").arg(&args.pattern);
+    cmd.arg("--");
+    if let Some(file) = stdin_file {
+        cmd.arg("-");
+        cmd.stdin(Stdio::from(file));
+    } else {
+        cmd.arg(search_arg(&ctx.cwd, root, args.path.as_deref()));
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return ToolRunResult::new(false, "rg not found; install ripgrep", "grep failed");
+        }
+        Err(err) => {
+            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+        }
+    };
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut child_guard = LocalGrepChildGuard::new(child, reaper);
+    let max_stdout_bytes = head_limit.saturating_mul(2048).max(4096);
+    let (capped_tx, mut capped_rx) = tokio::sync::oneshot::channel::<()>();
+    let stdout_task = tokio::spawn(async move {
+        let (buf, capped) = if let Some(mut pipe) = stdout_pipe.take() {
+            read_capped(&mut pipe, max_stdout_bytes, output_line_limit(head_limit)).await
+        } else {
+            (Vec::new(), false)
+        };
+        if capped {
+            let _ = capped_tx.send(());
+        }
+        (buf, capped)
+    });
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut pipe) = stderr_pipe.take() {
+            read_capped(&mut pipe, STDERR_BYTE_LIMIT, usize::MAX)
+                .await
+                .0
+        } else {
+            Vec::new()
+        }
+    });
+    let stdout_abort = stdout_task.abort_handle();
+    let stderr_abort = stderr_task.abort_handle();
+    let _reader_guard = GrepReaderGuard(stdout_abort.clone(), stderr_abort.clone());
+
+    tokio::pin!(deadline);
+    let mut cap_signal_observed = false;
+    let mut killed_by_cap = false;
+    let status = loop {
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => {
+                return stop_local_grep_and_readers(
+                    LocalGrepStopKind::Cancelled,
+                    &mut child_guard,
+                    stdout_task,
+                    stderr_task,
+                    reap_timeout,
+                    reaper,
+                )
+                .await;
+            }
+            _ = &mut deadline => {
+                return stop_local_grep_and_readers(
+                    LocalGrepStopKind::TimedOut,
+                    &mut child_guard,
+                    stdout_task,
+                    stderr_task,
+                    reap_timeout,
+                    reaper,
+                )
+                .await;
+            }
+            signal = &mut capped_rx, if !cap_signal_observed => {
+                cap_signal_observed = true;
+                if let Some(child) = child_guard.child_mut() {
+                    killed_by_cap = stop_for_capped_output(child, signal);
+                }
+            }
+            status = child_guard.child_mut().expect("local grep child missing").wait() => break status,
+        }
+    };
+    let _ = child_guard.take();
+
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => {
+            stdout_abort.abort();
+            stderr_abort.abort();
+            let _ = tokio::time::timeout(reap_timeout, async {
+                let _ = tokio::join!(stdout_task, stderr_task);
+            })
+            .await;
+            return ToolRunResult::new(false, format!("Error calling tool: {err}"), "grep failed");
+        }
+    };
+    let ((stdout, read_capped), stderr) =
+        match finish_grep_readers(stdout_task, stderr_task, &ctx.cancel, deadline.as_mut()).await {
+            Ok(output) => output,
+            Err(GrepReaderStop::Cancelled) => {
+                return ToolRunResult::new(false, "grep cancelled", "grep cancelled")
+            }
+            Err(GrepReaderStop::TimedOut) => return grep_timeout_result(),
+        };
+    let mut stdout = String::from_utf8_lossy(&stdout).into_owned();
+    if let Some(label) = stdin_label.as_deref() {
+        stdout = relabel_stdin(&stdout, label);
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
+    let code = status.code().unwrap_or(-1);
+    if (code == 1 && stdout.is_empty())
+        || (code == 2
+            && stdout.is_empty()
+            && !read_capped
+            && stderr.contains("No files were searched"))
+    {
+        return no_matches();
+    }
+    if code == 2 {
+        return ToolRunResult::new(
+            false,
+            format!("Error calling tool: {} (exit 2)", stderr.trim()),
+            "grep failed",
+        );
+    }
+    let stopped_for_limit = read_capped
+        && (exited_on_signal(&status, libc::SIGPIPE)
+            || (killed_by_cap && exited_on_signal(&status, libc::SIGKILL)));
+    if code != 0 && !stopped_for_limit {
+        return ToolRunResult::new(
+            false,
+            format!("Error calling tool: unknown error (exit {code})"),
+            "grep failed",
+        );
+    }
+
+    let (prompt_text, match_count, truncated) = format_content_output(
+        &stdout,
+        output_line_limit(head_limit),
+        read_capped || head_limit == 1,
+    );
+    let summary = if truncated {
+        format!("{match_count} matches (truncated)")
+    } else {
+        format!("{match_count} matches")
+    };
+    let scope = args.path.as_deref().or(args.glob.as_deref()).unwrap_or(".");
+    ToolRunResult::new(true, prompt_text, summary).with_display(ToolDisplayData::Search(
+        SearchDisplay {
+            pattern: clamp_display_text(&args.pattern, MAX_DISPLAY_BYTES),
+            scope: clamp_display_text(scope, MAX_DISPLAY_BYTES),
+            groups: parse_search_groups(
+                &stdout,
+                output_line_limit(head_limit),
+                &args.pattern,
+                args.case_insensitive,
+                args.multiline,
+            ),
+            truncated,
+        },
+    ))
 }
 
 fn no_matches() -> ToolRunResult {
@@ -1498,11 +1748,11 @@ fn grep_timeout_result() -> ToolRunResult {
     )
 }
 
-async fn finish_grep_readers(
+async fn finish_grep_readers<D: std::future::Future<Output = ()> + Send>(
     stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
     stderr_task: tokio::task::JoinHandle<Vec<u8>>,
     cancel: &tokio_util::sync::CancellationToken,
-    mut deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+    mut deadline: std::pin::Pin<&mut D>,
 ) -> Result<((Vec<u8>, bool), Vec<u8>), GrepReaderStop> {
     let stdout_abort = stdout_task.abort_handle();
     let stderr_abort = stderr_task.abort_handle();
@@ -2331,5 +2581,291 @@ mod tests {
             "{}",
             explicit.prompt_text
         );
+    }
+
+    struct FakeReapableChild {
+        exited: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        kill_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        notify: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    impl FakeReapableChild {
+        fn new() -> (
+            Self,
+            std::sync::Arc<std::sync::atomic::AtomicBool>,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            std::sync::Arc<tokio::sync::Notify>,
+        ) {
+            let exited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let kill_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+            (
+                Self {
+                    exited: std::sync::Arc::clone(&exited),
+                    kill_count: std::sync::Arc::clone(&kill_count),
+                    notify: std::sync::Arc::clone(&notify),
+                },
+                exited,
+                kill_count,
+                notify,
+            )
+        }
+    }
+
+    impl ReapableChild for FakeReapableChild {
+        fn start_kill(&mut self) -> std::io::Result<()> {
+            self.kill_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<()>> {
+            if self.exited.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(Some(()))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn wait_reap(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + '_>>
+        {
+            Box::pin(async move {
+                while !self.exited.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.notify.notified().await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_controlled_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_grep_cancel_reaps_real_child_and_leaves_reaper_empty() {
+        let reaper = BoundedGrepReaper::new(MAX_UNREAPED_LOCAL_RG);
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("exec sleep 60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let reaped = stop_local_rg(child, LOCAL_RG_REAP_TIMEOUT, &reaper).await;
+        assert!(reaped, "real child must be reaped within bounded timeout");
+        assert_eq!(reaper.pending_count(), 0);
+        assert!(reaper.has_capacity());
+    }
+
+    #[tokio::test]
+    async fn local_grep_unconfirmed_reap_tracks_and_releases_only_on_physical_exit() {
+        let reaper = BoundedGrepReaper::new(2);
+        let (fake, exited, kill_count, notify) = FakeReapableChild::new();
+
+        let reaped = stop_local_rg(fake, Duration::from_millis(20), &reaper).await;
+        assert!(!reaped, "unexited child must report unconfirmed cleanup");
+        assert!(
+            kill_count.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "start_kill must be invoked"
+        );
+        assert_eq!(reaper.pending_count(), 1);
+        assert!(reaper.has_capacity());
+
+        // Even after several poll ticks, an unexited child remains tracked.
+        tokio::time::sleep(REAPER_POLL_INTERVAL * 3).await;
+        assert_eq!(reaper.pending_count(), 1);
+
+        // Allow physical exit and verify the single worker reaps it.
+        exited.store(true, std::sync::atomic::Ordering::SeqCst);
+        notify.notify_waiters();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while reaper.pending_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(reaper.pending_count(), 0);
+        assert!(reaper.has_capacity());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_grep_reaper_capacity_fails_closed_until_child_retires() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("target.txt"), "needle\n").unwrap();
+        let spawn_marker = dir.path().join(".spawned");
+        let script = write_controlled_script(dir.path(), "fake-rg.sh", ": > .spawned\nexit 1");
+
+        let reaper = BoundedGrepReaper::new(1);
+        let (fake, exited, _kills, _notify) = FakeReapableChild::new();
+        // Hold capacity outside Tokio runtime via sync Drop simulation or stop_local_rg.
+        let mut fake_opt = Some(fake);
+        reaper.track(fake_opt.take().unwrap());
+        assert_eq!(reaper.pending_count(), 1);
+        assert!(!reaper.has_capacity());
+
+        // Wait a little to ensure it stays occupied while child has not physically exited.
+        tokio::time::sleep(REAPER_POLL_INTERVAL * 2).await;
+        assert!(!reaper.has_capacity());
+
+        // Also test fail-closed against a real local grep invocation using a separate
+        // BoundedGrepReaper<tokio::process::Child> at capacity 0.
+        let zero_reaper: BoundedGrepReaper<tokio::process::Child> = BoundedGrepReaper::new(0);
+        assert!(!zero_reaper.has_capacity());
+        let ctx = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let blocked = run_local_grep_with_program(
+            &ctx,
+            &GrepArgs {
+                pattern: "needle".into(),
+                ..Default::default()
+            },
+            dir.path(),
+            &script,
+            tokio::time::sleep(GREP_TIMEOUT),
+            LOCAL_RG_REAP_TIMEOUT,
+            &zero_reaper,
+        )
+        .await;
+        assert!(!blocked.ok);
+        assert_eq!(
+            blocked.prompt_text,
+            "grep unavailable: unconfirmed rg cleanup limit reached"
+        );
+        assert_eq!(blocked.summary, "grep failed");
+        assert!(
+            !spawn_marker.exists(),
+            "fail-closed must prevent spawning child process"
+        );
+
+        // Release fake child in reaper and confirm slot reopens.
+        exited.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !reaper.has_capacity() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(reaper.has_capacity());
+        assert_eq!(reaper.pending_count(), 0);
+
+        // With capacity available, run_local_grep_with_program proceeds to spawn.
+        let ok_reaper: BoundedGrepReaper<tokio::process::Child> = BoundedGrepReaper::new(1);
+        let recovered = run_local_grep_with_program(
+            &ctx,
+            &GrepArgs {
+                pattern: "needle".into(),
+                ..Default::default()
+            },
+            dir.path(),
+            &script,
+            tokio::time::sleep(GREP_TIMEOUT),
+            LOCAL_RG_REAP_TIMEOUT,
+            &ok_reaper,
+        )
+        .await;
+        assert!(recovered.ok, "{}", recovered.prompt_text);
+        assert!(
+            spawn_marker.exists(),
+            "grep must spawn once capacity is free"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_grep_run_cancel_and_timeout_stop_real_controlled_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let started_marker = dir.path().join(".started");
+        let script =
+            write_controlled_script(dir.path(), "hang-rg.sh", ": > .started\nexec sleep 60");
+        let reaper: BoundedGrepReaper<tokio::process::Child> =
+            BoundedGrepReaper::new(MAX_UNREAPED_LOCAL_RG);
+        let args = GrepArgs {
+            pattern: "needle".into(),
+            ..Default::default()
+        };
+
+        // 1. Cancel branch stops the controlled script and reaps cleanly.
+        let cancel = CancellationToken::new();
+        let ctx_cancel = ToolContext::new(dir.path().to_path_buf(), cancel.clone());
+        let cancel_fut = run_local_grep_with_program(
+            &ctx_cancel,
+            &args,
+            dir.path(),
+            &script,
+            tokio::time::sleep(GREP_TIMEOUT),
+            LOCAL_RG_REAP_TIMEOUT,
+            &reaper,
+        );
+        tokio::pin!(cancel_fut);
+
+        let wait_started = async {
+            let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !started_marker.exists() {
+                assert!(
+                    tokio::time::Instant::now() < start_deadline,
+                    "controlled script did not start in time"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            res = &mut cancel_fut => panic!("grep ended before cancel: {res:?}"),
+            _ = wait_started => {}
+        }
+        cancel.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(10), cancel_fut)
+            .await
+            .expect("cancelled grep must finish boundedly");
+        assert!(!cancelled.ok);
+        assert_eq!(cancelled.prompt_text, "grep cancelled");
+        assert_eq!(cancelled.summary, "grep cancelled");
+        assert_eq!(reaper.pending_count(), 0);
+
+        // 2. Timeout branch stops the controlled script and reaps cleanly.
+        let _ = std::fs::remove_file(&started_marker);
+        let ctx_timeout = ToolContext::new(dir.path().to_path_buf(), CancellationToken::new());
+        let timed_out = tokio::time::timeout(
+            Duration::from_secs(15),
+            run_local_grep_with_program(
+                &ctx_timeout,
+                &args,
+                dir.path(),
+                &script,
+                async {
+                    let guard_limit = tokio::time::Instant::now() + Duration::from_secs(10);
+                    while !started_marker.exists() && tokio::time::Instant::now() < guard_limit {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                },
+                LOCAL_RG_REAP_TIMEOUT,
+                &reaper,
+            ),
+        )
+        .await
+        .expect("timed-out grep must finish boundedly");
+        assert!(
+            started_marker.exists(),
+            "script should have started before timeout"
+        );
+        assert!(!timed_out.ok);
+        assert_eq!(timed_out.summary, "grep failed");
+        assert!(
+            timed_out.prompt_text.contains("timed out"),
+            "unexpected timeout prompt: {}",
+            timed_out.prompt_text
+        );
+        assert_eq!(reaper.pending_count(), 0);
     }
 }

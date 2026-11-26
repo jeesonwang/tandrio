@@ -420,6 +420,33 @@ async fn v2_rejected_idle_does_not_start_the_queued_turn() {
     )
     .await;
     let session = gateway.open_session().await;
+    let cell = gateway
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("opened session");
+    let sender = cell
+        .handle()
+        .frozen_event_sender_for_test()
+        .expect("session event sender");
+    let (done, ack) = tokio::sync::oneshot::channel();
+    sender
+        .send(shell::SessionEvent::ForkBarrier {
+            done: Arc::new(std::sync::Mutex::new(Some(done))),
+        })
+        .expect("enqueue startup barrier");
+    timeout(Duration::from_secs(5), ack)
+        .await
+        .expect("startup events did not pass through v2 pump")
+        .expect("startup barrier ack");
+    timeout(Duration::from_secs(5), async {
+        while gateway.outbox_queued_bytes() != 0 || gateway.queued_bytes() != 0 {
+            let _ = gateway.collect().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup notifications did not flush before pausing writer");
     gateway.gate().pause();
     gateway
         .begin_call_id(

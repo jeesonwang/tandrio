@@ -3,6 +3,8 @@
 //! native results, actual next model inputs and disk effects prove consumption.
 //! No actual secure URL source is configured: positive URL/completion, MCP source
 //! integration and QuickJS worker execution remain OPEN, not N/A or fixture PASS.
+mod causal_reply;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,6 +36,80 @@ impl Terminal {
         }
     }
 }
+#[derive(Clone)]
+struct ObservedElicitation {
+    connection: acp::ConnectionId,
+    version: u32,
+    request: Value,
+    sent_before_reply: usize,
+}
+
+impl ObservedElicitation {
+    fn finished_reply(&self, rig: &AcpTestRig, expected_result: &Value) -> Option<usize> {
+        if !crate::method_executor::has_locked_schema(include_str!("../../../../Cargo.lock"))
+            || self.connection != rig.gateway().connection_id()
+            || self.version != rig.protocol_flavor().version()
+            || !rig.observed_clean_eof()
+            || !rig.observed_complete_frames()
+        {
+            return None;
+        }
+        self.match_frames(
+            &rig.captured_sent_frames()?,
+            &rig.trace().frames,
+            expected_result,
+        )
+    }
+
+    fn match_frames(&self, sent: &[Value], received: &[Value], result: &Value) -> Option<usize> {
+        // This proof handles single NDJSON messages only.
+        if sent.iter().chain(received).any(|frame| !frame.is_object()) {
+            return None;
+        }
+        let id = self.request.get("id")?;
+        if !(id.is_i64() || id.is_string()) || self.request["method"] != "elicitation/create" {
+            return None;
+        }
+        let mut requests = received
+            .iter()
+            .filter(|f| f.get("method").is_some() && f.get("id") == Some(id));
+        if requests.next()? != &self.request || requests.next().is_some() {
+            return None;
+        }
+        let mut replies = sent
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.get("method").is_none() && f.get("id") == Some(id));
+        let (position, reply) = replies.next()?;
+        if replies.next().is_some()
+            || position < self.sent_before_reply
+            || reply != &json!({"jsonrpc":"2.0","id":id,"result":result})
+        {
+            return None;
+        }
+        let mut initializes = sent.iter().filter(|f| f["method"] == "initialize");
+        let init = initializes.next()?;
+        let init_id = init.get("id")?;
+        let mut initialized = received
+            .iter()
+            .filter(|f| f.get("method").is_none() && f.get("id") == Some(init_id));
+        let caps = if self.version == 1 {
+            "clientCapabilities"
+        } else {
+            "capabilities"
+        };
+        if initializes.next().is_some()
+            || init["params"]["protocolVersion"] != self.version
+            || !init["params"][caps]["elicitation"]["form"].is_object()
+            || initialized.next()?["result"]["protocolVersion"] != self.version
+            || initialized.next().is_some()
+        {
+            return None;
+        }
+        Some(position + 1)
+    }
+}
+
 struct Scene {
     rig: AcpTestRig,
     flavor: ProtocolFlavor,
@@ -46,11 +122,14 @@ struct Scene {
     written: Vec<Value>,
     processed: BTreeSet<String>,
     elicitation: Vec<Value>,
+    observed_elicitation: Option<ObservedElicitation>,
+    duplicate_at_eof: bool,
     hold: bool,
     action: String,
     lease_observations: Vec<Value>,
 }
 struct Evidence {
+    client_form_accept_flush: Option<usize>,
     display_ids: BTreeMap<String, String>,
     after_close_completion: Option<Value>,
     results: BTreeMap<String, ToolResultItem>,
@@ -126,13 +205,16 @@ impl Scene {
             observed.lock().unwrap().push(probe);
             sampler
         });
-        let rig = AcpTestRig::start_with_factory(
+        let mut rig = AcpTestRig::start_with_factory(
             flavor,
             ServerLimits::default(),
             Arc::new(factory),
             home,
         )
         .await;
+        if !secret && !hold && action == "accept" && caps.pointer("/elicitation/form").is_some() {
+            rig.capture_sent_frames();
+        }
         rig.gateway().set_secure_entry_url(entry);
         let mut scene = Self {
             rig,
@@ -146,6 +228,8 @@ impl Scene {
             written: Vec::new(),
             processed: BTreeSet::new(),
             elicitation: Vec::new(),
+            observed_elicitation: None,
+            duplicate_at_eof: false,
             hold,
             action: action.into(),
             lease_observations: Vec::new(),
@@ -234,6 +318,19 @@ impl Scene {
             match method {
                 "elicitation/create" => {
                     self.elicitation.push(request.clone());
+                    if params["mode"] == "form"
+                        && self.action == "accept"
+                        && !self.hold
+                        && self.rig.captured_sent_frames().is_some()
+                    {
+                        assert!(self.observed_elicitation.is_none());
+                        self.observed_elicitation = Some(ObservedElicitation {
+                            connection: self.rig.gateway().connection_id(),
+                            version: self.flavor.version(),
+                            request: request.clone(),
+                            sent_before_reply: self.rig.sent_frame_count(),
+                        });
+                    }
                     if !self.hold {
                         let result = if params["mode"] == "url" {
                             // Diagnostic cleanup for a forbidden placeholder URL.
@@ -476,7 +573,18 @@ impl Scene {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => panic!("actual side effect inspect: {error}"),
             };
-        self.rig.close_client().await;
+        if self.duplicate_at_eof {
+            let request = self.observed_elicitation.as_ref().unwrap().request.clone();
+            self.reply(
+                &request,
+                json!({"action":"accept","content":{"answer":ACCEPTED}}),
+            )
+            .await;
+        }
+        self.rig
+            .try_close_client()
+            .await
+            .expect("client write half shutdown");
         tokio::time::timeout(WAIT, async {
             while !self.rig.trace().closed {
                 self.pump().await;
@@ -493,7 +601,121 @@ impl Scene {
             termination,
             agent_client_protocol::TransportTermination::Closed
         );
-        self.ledger.validate().unwrap();
+        if self.duplicate_at_eof {
+            assert!(matches!(
+                self.ledger.validate(),
+                Err(crate::method_executor::LedgerError::DuplicateResponse { .. })
+            ));
+            assert!(causal_reply::observe(&self.rig).is_none());
+            let observed = self.observed_elicitation.as_ref().unwrap();
+            assert!(self.rig.observed_clean_eof() && self.rig.observed_complete_frames());
+            let sent = self.rig.captured_sent_frames().unwrap();
+            assert_eq!(
+                sent.iter()
+                    .filter(
+                        |f| f.get("method").is_none() && f.get("id") == observed.request.get("id")
+                    )
+                    .count(),
+                2
+            );
+            assert!(observed
+                .finished_reply(
+                    &self.rig,
+                    &json!({"action":"accept","content":{"answer":ACCEPTED}})
+                )
+                .is_none());
+        } else {
+            self.ledger.validate().unwrap();
+        }
+        let mut client_form_accept_flush = None;
+        if let Some(observed) = self
+            .observed_elicitation
+            .as_ref()
+            .filter(|_| !self.duplicate_at_eof)
+        {
+            let result = json!({"action":"accept","content":{"answer":ACCEPTED}});
+            let position = observed
+                .finished_reply(&self.rig, &result)
+                .expect("exact client reply flushed");
+            let sent = self.rig.captured_sent_frames().unwrap();
+            let received = &self.rig.trace().frames;
+            let mut wrong = observed.clone();
+            wrong.version = if wrong.version == 1 { 2 } else { 1 };
+            assert!(wrong.finished_reply(&self.rig, &result).is_none());
+            let mut wrong = observed.clone();
+            wrong.connection = acp::ConnectionId::fresh();
+            assert!(wrong.finished_reply(&self.rig, &result).is_none());
+            let mut wrong = observed.clone();
+            let id = &observed.request["id"];
+            wrong.request["id"] = if id.is_string() {
+                json!(7)
+            } else {
+                json!(id.to_string())
+            };
+            assert!(wrong.finished_reply(&self.rig, &result).is_none());
+            let mut late_reply = sent.clone();
+            late_reply.push(sent[position - 1].clone());
+            assert!(observed
+                .match_frames(&late_reply, received, &result)
+                .is_none());
+            let mut duplicate_requests = received.clone();
+            duplicate_requests.push(observed.request.clone());
+            assert!(observed
+                .match_frames(&sent, &duplicate_requests, &result)
+                .is_none());
+            duplicate_requests.last_mut().unwrap()["method"] = json!("session/request_permission");
+            assert!(observed
+                .match_frames(&sent, &duplicate_requests, &result)
+                .is_none());
+            let mut forward = sent.clone();
+            forward[position - 1] = observed.request.clone();
+            let mut received_forward = received.clone();
+            received_forward.push(sent[position - 1].clone());
+            assert!(observed
+                .match_frames(&forward, &received_forward, &result)
+                .is_none());
+            let mut same_number_request = observed.clone();
+            same_number_request.request["id"] = json!(7);
+            let mut numbered_received = received.clone();
+            let target = numbered_received
+                .iter_mut()
+                .find(|f| **f == observed.request)
+                .unwrap();
+            target["id"] = json!(7);
+            let mut quoted_id_reply = sent.clone();
+            quoted_id_reply[position - 1]["id"] = json!("7");
+            assert!(same_number_request
+                .match_frames(&quoted_id_reply, &numbered_received, &result)
+                .is_none());
+            // A complete independent forward exchange using the same ID does not
+            // erase or substitute for the observed reverse request and reply.
+            let mut both_sent = sent.clone();
+            both_sent.push(json!({"jsonrpc":"2.0","id":id,"method":"session/list","params":{}}));
+            let mut both_received = received.clone();
+            both_received.push(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            assert_eq!(
+                observed.match_frames(&both_sent, &both_received, &result),
+                Some(position)
+            );
+            let mut wrong_order = observed.clone();
+            wrong_order.sent_before_reply = position;
+            assert!(wrong_order.finished_reply(&self.rig, &result).is_none());
+            assert!(observed
+                .finished_reply(&self.rig, &json!({"action":"decline"}))
+                .is_none());
+            let verified =
+                causal_reply::observe(&self.rig).expect("independent sealed peer observation");
+            causal_reply::check_rejections(&self.rig);
+            client_form_accept_flush = verified.ordinal_on(&self.rig);
+            assert_eq!(client_form_accept_flush, Some(position));
+            let foreign = AcpTestRig::start_with(self.flavor, ServerLimits::default()).await;
+            assert!(verified.ordinal_on(&foreign).is_none());
+            println!(
+                "CLIENT_REPLY_FLUSH version={} frame={} clean_eof=true",
+                self.flavor.version(),
+                position
+            );
+        }
         let submits = self
             .probe()
             .submits
@@ -509,6 +731,7 @@ impl Scene {
             })
         );
         Evidence {
+            client_form_accept_flush,
             display_ids,
             after_close_completion,
             results,
@@ -615,6 +838,17 @@ fn assert_form_request(evidence: &Evidence) {
 }
 
 pub async fn form_action(flavor: ProtocolFlavor, action: &str) {
+    run_form_action(flavor, action, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn client_flush_capture_rejects_real_duplicate_before_eof() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        run_form_action(flavor, "accept", true).await;
+    }
+}
+
+async fn run_form_action(flavor: ProtocolFlavor, action: &str, duplicate_at_eof: bool) {
     let mut scene = Scene::start(
         flavor,
         json!({"elicitation":{"form":{}}}),
@@ -624,6 +858,7 @@ pub async fn form_action(flavor: ProtocolFlavor, action: &str) {
     )
     .await;
     let session = scene.session.clone();
+    scene.duplicate_at_eof = duplicate_at_eof;
     let (id, start) = scene.prompt("ELICITATION_REAL_FORM_ACTION").await;
     let terminal = scene.terminal(&id, start).await;
     let followup = if action != "accept" {
@@ -637,6 +872,10 @@ pub async fn form_action(flavor: ProtocolFlavor, action: &str) {
         vec!["ELICITATION_REAL_FORM_ACTION", "ELICITATION_NEXT_REAL_TURN"]
     };
     let evidence = scene.finish(&bodies).await;
+    assert_eq!(
+        evidence.client_form_accept_flush.is_some(),
+        action == "accept" && !duplicate_at_eof
+    );
     assert_form_request(&evidence);
     assert!(
         frames(&evidence.client_frames)
@@ -1162,12 +1401,26 @@ pub async fn failed_waiting_rewrite_preserves_v2_accepted_message() {
     let mut lines = persisted.lines();
     let header: Value = serde_json::from_str(lines.next().expect("history header"))
         .expect("history header remains valid JSON");
+    let schema_version = header["schema_version"].as_u64();
     assert!(
-        matches!(header["schema_version"].as_u64(), Some(2 | 3)),
+        header.as_object().is_some_and(|map| map.len() == 1)
+            && matches!(schema_version, Some(2..=4)),
         "unexpected history header: {header}"
     );
     let history: Vec<ConversationItem> = lines
-        .map(|line| serde_json::from_str(line).expect("every persisted history row remains valid"))
+        .filter_map(|line| {
+            let row: Value =
+                serde_json::from_str(line).expect("every persisted history row remains valid JSON");
+            if schema_version == Some(4)
+                && matches!(
+                    row["type"].as_str(),
+                    Some("identity_watermark" | "tool_batch_identity")
+                )
+            {
+                return None;
+            }
+            Some(serde_json::from_value(row).expect("every persisted history row remains valid"))
+        })
         .collect();
     assert_eq!(
         history
@@ -1759,4 +2012,204 @@ pub async fn v1_cancel_during_waiting_answer_commit_keeps_question_retryable() {
             "ELICITATION_V1_CANCEL_RETRY",
         ])
         .await;
+}
+
+#[cfg(test)]
+mod client_flush_cases {
+    use crate::common::peer::Peer;
+    use futures::FutureExt;
+    use serde_json::json;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncReadExt, AsyncWrite};
+
+    #[tokio::test]
+    async fn client_flush_capture_rejects_abandoned_write_and_limits() {
+        let (client, _server) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client);
+        let mut peer = Peer::spawn(r, w);
+        peer.send_value(json!({"jsonrpc":"2.0","id":1,"result":{}}))
+            .await;
+        assert!(peer.strict_sent_frames().is_none());
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client);
+        let mut peer = Peer::spawn(r, w);
+        peer.capture_sent_frames();
+        let frame = json!({"jsonrpc":"2.0","id":77,"result":{}});
+        assert!(peer.send_value(frame.clone()).now_or_never().is_none());
+        let mut byte = [0; 1];
+        server.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte[0], b'{');
+        assert!(peer.strict_sent_frames().is_none());
+        peer.send_value(frame).await;
+        assert!(peer.strict_sent_frames().is_none());
+
+        let (client, _server) = tokio::io::duplex(2 * 1024 * 1024);
+        let (r, w) = tokio::io::split(client);
+        let mut peer = Peer::spawn(r, w);
+        peer.capture_sent_frames();
+        peer.write_raw(&vec![b'x'; 1_048_577]).await;
+        assert!(peer.strict_sent_frames().is_none());
+    }
+
+    #[tokio::test]
+    async fn client_flush_capture_requires_one_physical_ndjson_line() {
+        let cases: &[(&str, &[u8], bool)] = &[
+            ("split object", b"{\n}\n", false),
+            ("leading blank line", b"\n{}\n", false),
+            ("trailing blank line", b"{}\n\n", false),
+            ("two records", b"{}\n{}\n", false),
+            ("embedded CR", b"{\r}\n", false),
+            ("blank line", b" \t\r\n", false),
+            ("missing LF", b"{}", false),
+            ("LF", b"{}\n", true),
+            ("CRLF", b"{}\r\n", true),
+            ("escaped payload newline", b"{\"s\":\"\\n\"}\n", true),
+        ];
+        let mut mismatches = Vec::new();
+        for &(label, bytes, accepted) in cases {
+            let (client, _server) = tokio::io::duplex(256);
+            let (r, w) = tokio::io::split(client);
+            let mut peer = Peer::spawn(r, w);
+            peer.capture_sent_frames();
+            peer.write_raw(bytes).await;
+            let captured = peer.strict_sent_frames().is_some();
+            if captured != accepted {
+                mismatches.push((label, captured));
+            }
+            peer.send_value(json!({"id":2,"result":{}})).await;
+            if peer.strict_sent_frames().is_some() != accepted {
+                mismatches.push((label, !accepted));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[tokio::test]
+    async fn client_flush_capture_retains_observed_reply_order() {
+        use tokio::io::AsyncWriteExt;
+        async fn exchange(
+            preemptive: bool,
+        ) -> (
+            Vec<serde_json::Value>,
+            Vec<serde_json::Value>,
+            Option<usize>,
+        ) {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let (r, w) = tokio::io::split(client);
+            let mut peer = Peer::spawn(r, w);
+            peer.capture_sent_frames();
+            let reply = json!({"jsonrpc":"2.0","id":7,"result":{"action":"accept"}});
+            server.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"elicitation/create\",\"params\":{}}\n").await.unwrap();
+            if preemptive {
+                peer.send_value(reply.clone()).await;
+            }
+            peer.collect().await;
+            if !preemptive {
+                peer.send_value(reply).await;
+            }
+            peer.try_shutdown().await.unwrap();
+            assert!(peer.sealed_dispatch_counts().is_none());
+            server.shutdown().await.unwrap();
+            peer.collect().await;
+            assert!(peer.observed_clean_eof());
+            (
+                peer.strict_sent_frames().unwrap(),
+                peer.trace().frames.clone(),
+                peer.sealed_dispatch_counts()
+                    .and_then(|v| v.first())
+                    .copied(),
+            )
+        }
+        let after_receive = exchange(false).await;
+        let before_dispatch = exchange(true).await;
+        assert_eq!(after_receive.0, before_dispatch.0);
+        assert_eq!(after_receive.1, before_dispatch.1);
+        assert_eq!((after_receive.2, before_dispatch.2), (Some(0), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn client_flush_capture_rejects_write_failure_or_incomplete_eof() {
+        use tokio::io::AsyncWriteExt;
+        let (client, server) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(client);
+        let mut peer = Peer::spawn(r, w);
+        peer.capture_sent_frames();
+        drop(server);
+        let failed = std::panic::AssertUnwindSafe(peer.write_raw(b"{}\n"))
+            .catch_unwind()
+            .await;
+        assert!(failed.is_err());
+        let _ = peer.try_shutdown().await;
+        peer.collect().await;
+        assert!(peer.sealed_dispatch_counts().is_none());
+        for bytes in [b"{}".as_slice(), b"\n{}\n".as_slice(), b"{\r}\n".as_slice()] {
+            let (client, mut server) = tokio::io::duplex(64);
+            let (r, w) = tokio::io::split(client);
+            let mut peer = Peer::spawn(r, w);
+            peer.capture_sent_frames();
+            peer.try_shutdown().await.unwrap();
+            server.write_all(bytes).await.unwrap();
+            server.shutdown().await.unwrap();
+            peer.collect().await;
+            assert!(peer.sealed_dispatch_counts().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn client_flush_capture_preserves_legacy_blank_and_raw_observations() {
+        use tokio::io::AsyncWriteExt;
+        for capture in [false, true] {
+            let (client, mut server) = tokio::io::duplex(256);
+            let (r, w) = tokio::io::split(client);
+            let mut peer = Peer::spawn(r, w);
+            if capture {
+                peer.capture_sent_frames();
+            }
+            peer.write_raw(b"{\n}\n").await;
+            peer.try_shutdown().await.unwrap();
+            server.write_all(b"\n{}\n").await.unwrap();
+            server.shutdown().await.unwrap();
+            peer.collect().await;
+            assert_eq!(peer.sole_sent_frame(), Some(b"{\n}\n".as_slice()));
+            assert_eq!(
+                peer.captured_sent_frames(),
+                capture.then(|| vec![json!({})])
+            );
+            assert!(peer.observed_complete_frames());
+            assert!(peer.strict_sent_frames().is_none());
+            assert!(peer.sealed_dispatch_counts().is_none());
+        }
+    }
+
+    struct FailedFlush;
+    impl AsyncWrite for FailedFlush {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::other("controlled client flush failure")))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn client_flush_capture_rejects_failed_flush() {
+        let (client, _server) = tokio::io::duplex(128);
+        let (r, _) = tokio::io::split(client);
+        let mut peer = Peer::spawn(r, FailedFlush);
+        peer.capture_sent_frames();
+        let result = std::panic::AssertUnwindSafe(peer.write_raw(b"{}\n"))
+            .catch_unwind()
+            .await;
+        assert!(result.is_err());
+        assert!(peer.strict_sent_frames().is_none());
+    }
 }

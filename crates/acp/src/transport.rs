@@ -1063,7 +1063,7 @@ mod concurrent_admission_tests {
                 .connect_with(channel, async |cx| {
                     cx.send_notification(UntypedMessage::new(
                         "test/update",
-                        &serde_json::json!({}),
+                        serde_json::json!({}),
                     )?)?;
                     Ok(())
                 }),
@@ -1100,7 +1100,7 @@ mod concurrent_admission_tests {
                 .connect_with(peer, async |cx| {
                     cx.send_notification(UntypedMessage::new(
                         "test/update",
-                        &serde_json::json!({}),
+                        serde_json::json!({}),
                     )?)?;
                     futures::future::pending::<Result<(), agent_client_protocol::Error>>().await
                 }),
@@ -1175,7 +1175,7 @@ mod concurrent_admission_tests {
                 .builder()
                 .with_budget_hook(outbox.hook())
                 .connect_with(channel, async move |cx| {
-                    ready.send(cx.clone()).ok().expect("live test receiver");
+                    ready.send(cx.clone()).expect("live test receiver");
                     futures::future::pending::<Result<(), agent_client_protocol::Error>>().await
                 }),
         );
@@ -1189,7 +1189,7 @@ mod concurrent_admission_tests {
             .reserve_business_notification("test/update", serde_json::json!({}))
             .unwrap();
         cx.send_notification_with_context(
-            UntypedMessage::new("test/update", &serde_json::json!({})).unwrap(),
+            UntypedMessage::new("test/update", serde_json::json!({})).unwrap(),
             &outbox.notification_transfer(ticket),
         )
         .unwrap();
@@ -1222,7 +1222,7 @@ mod concurrent_admission_tests {
                 .with_budget_hook(outbox.hook())
                 .connect_with(lines, async |cx| {
                     cx.send_notification_with_context(
-                        UntypedMessage::new("test/update", &serde_json::json!({}))?,
+                        UntypedMessage::new("test/update", serde_json::json!({}))?,
                         &outbox.notification_transfer(ticket),
                     )?;
                     outbox.written(ticket).await.expect("physical receipt");

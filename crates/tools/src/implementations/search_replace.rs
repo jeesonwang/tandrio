@@ -146,6 +146,7 @@ impl Tool for SearchReplaceTool {
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&args.file_path, MAX_DISPLAY_BYTES),
             kind: EditKind::Update,
+            prior_existence_unknown: false,
             hunks: cap_hunks(hunks),
             additions,
             deletions,

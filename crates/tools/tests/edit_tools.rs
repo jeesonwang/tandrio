@@ -436,6 +436,83 @@ fn read_denied_ctx(dir: &Path) -> ToolContext {
 }
 
 #[tokio::test]
+async fn protected_writes_keep_prior_existence_unknown() {
+    let mut displays = Vec::new();
+    for existed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("note");
+        if existed {
+            fs::write(&target, "previous").unwrap();
+        }
+        let result = WriteFileTool
+            .run(
+                &read_denied_ctx(dir.path()),
+                WriteFileArgs {
+                    path: "note".into(),
+                    content: "replacement".into(),
+                },
+            )
+            .await;
+        assert!(result.ok);
+        assert_eq!(result.prompt_text, "wrote 1 lines to note");
+        assert_eq!(fs::read_to_string(target).unwrap(), "replacement");
+        displays.push(serde_json::to_value(result.display.unwrap()).unwrap());
+    }
+    assert_eq!(displays[0], displays[1]);
+    assert_eq!(displays[0]["data"]["prior_existence_unknown"], true);
+    assert_eq!(displays[0]["data"]["preview"], "replacement");
+}
+
+#[tokio::test]
+async fn edit_display_prior_existence_is_compatible_with_legacy_records() {
+    // This is the complete previous EditDisplay wire schema.
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct LegacyEditDisplay {
+        path: String,
+        kind: EditKind,
+        hunks: Vec<tools::DiffHunk>,
+        additions: usize,
+        deletions: usize,
+        line_count: Option<usize>,
+        preview: Option<String>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = ctx_at(&dir);
+    for (context, kind, unknown) in [
+        (&ctx, EditKind::Create, false),
+        (&ctx, EditKind::Update, false),
+        (&read_denied_ctx(dir.path()), EditKind::Update, true),
+    ] {
+        let result = WriteFileTool
+            .run(
+                context,
+                WriteFileArgs {
+                    path: "file".into(),
+                    content: "text".into(),
+                },
+            )
+            .await;
+        assert!(result.ok);
+        let Some(ToolDisplayData::Edit(edit)) = result.display else {
+            panic!("missing write result display");
+        };
+        let wire = serde_json::to_value(edit).unwrap();
+        let legacy: LegacyEditDisplay = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(legacy.kind, kind);
+        let old_wire = serde_json::to_value(legacy).unwrap();
+        let decoded: tools::EditDisplay = serde_json::from_value(old_wire.clone()).unwrap();
+        assert!(!decoded.prior_existence_unknown);
+        assert_eq!(decoded.kind, kind);
+        let mut expected = old_wire;
+        if unknown {
+            expected["prior_existence_unknown"] = true.into();
+        }
+        assert_eq!(wire, expected);
+    }
+}
+
+#[tokio::test]
 async fn changes_observer_records_only_confirmed_writes() {
     let dir = tempfile::tempdir().unwrap();
     let observer = RecordingObserver::new();

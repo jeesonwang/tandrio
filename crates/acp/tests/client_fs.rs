@@ -28,6 +28,514 @@ const EDITOR_AFTER: &str = "unsaved changed";
 const DISK_ORIGINAL: &str = "disk original";
 const UNICODE_CRLF: &str = "héllo\r\n世界";
 
+#[cfg(unix)]
+struct CaptureFilesFactory {
+    inner: acp::ShellSessionFactory,
+    files: Arc<Mutex<Option<Arc<dyn FileBackend>>>>,
+}
+
+#[cfg(unix)]
+#[async_trait]
+impl acp::SessionFactory for CaptureFilesFactory {
+    async fn prepare(
+        &self,
+        start: &acp::SessionStart,
+        bindings: &acp::SessionBindings,
+    ) -> acp::AcpResult<()> {
+        acp::SessionFactory::prepare(&self.inner, start, bindings).await
+    }
+    async fn create(
+        &self,
+        start: acp::SessionStart,
+        bindings: acp::SessionBindings,
+    ) -> acp::AcpResult<acp::RuntimeSession> {
+        *self.files.lock().unwrap() = Some(select_file_backend(
+            bindings.fs_caps.clone(),
+            &bindings.workspace,
+            bindings.workspace_mcp.clone(),
+        )?);
+        acp::SessionFactory::create(&self.inner, start, bindings).await
+    }
+    async fn catalog(
+        &self,
+        context: &acp::FactoryContext,
+    ) -> acp::AcpResult<Vec<shell::RouteSnapshot>> {
+        acp::SessionFactory::catalog(&self.inner, context).await
+    }
+}
+
+#[cfg(unix)]
+async fn alias_test_rig() -> (AcpTestRig, Arc<Mutex<Option<Arc<dyn FileBackend>>>>) {
+    let home = tempfile::tempdir().unwrap();
+    let storage = acp::SessionStorageLayout {
+        root: home.path().to_path_buf(),
+    };
+    let files = Arc::new(Mutex::new(None));
+    let factory = CaptureFilesFactory {
+        inner: acp::ShellSessionFactory::new(storage)
+            .with_sampler_factory(|| sampler::scripted_handle(Vec::new()).0),
+        files: files.clone(),
+    };
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        Arc::new(factory),
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(json!({"fs": {"readTextFile": true, "writeTextFile": true}}));
+    assert!(rig.initialize().await.get("result").is_some());
+    (rig, files)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ordinary_alias_retarget_after_rpc_keeps_canonical_target() {
+    let (mut rig, captured) = alias_test_rig().await;
+    let real = rig.cwd().canonicalize().unwrap();
+    let alias = rig.cwd().parent().unwrap().join("mutable-alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let file = real.join("note.txt");
+    std::fs::write(&file, "inside").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("note.txt");
+    std::fs::write(&outside_file, "outside").unwrap();
+    assert!(rig
+        .call("session/new", json!({"cwd": alias, "mcpServers": []}))
+        .await
+        .get("result")
+        .is_some());
+    let files = captured.lock().unwrap().clone().unwrap();
+    let id = files
+        .resolve(&file, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let task = {
+        let files = files.clone();
+        let id = id.clone();
+        tokio::spawn(async move { files.read_text(&id, &operation()).await })
+    };
+    let request = wait_method_id(&mut rig, "fs/read_text_file", 1).await;
+    let frame = fs_frames(&rig, "fs/read_text_file").pop().unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &alias).unwrap();
+    let sent = PathBuf::from(frame["params"]["path"].as_str().unwrap());
+    assert_eq!(sent, file);
+    let content = std::fs::read_to_string(sent).unwrap();
+    rig.send_value(json!({"jsonrpc":"2.0", "id":request, "result":{"content":content}}))
+        .await;
+    assert!(
+        matches!(task.await.unwrap().unwrap(), TextSnapshot::Present { text, .. } if text == "inside")
+    );
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let task = {
+        let files = files.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            files
+                .write_text(&id, "changed", WritePrecondition::None, &operation())
+                .await
+        })
+    };
+    let request = wait_method_id(&mut rig, "fs/write_text_file", 1).await;
+    let frame = fs_frames(&rig, "fs/write_text_file").pop().unwrap();
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &alias).unwrap();
+    let sent = PathBuf::from(frame["params"]["path"].as_str().unwrap());
+    assert_eq!(sent, file);
+    std::fs::write(sent, frame["params"]["content"].as_str().unwrap()).unwrap();
+    rig.send_value(json!({"jsonrpc":"2.0", "id":request, "result":{}}))
+        .await;
+    task.await.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+    assert_eq!(std::fs::read_to_string(outside_file).unwrap(), "outside");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_var_alias_respects_nested_roots_and_rejects_conflicting_duplicates() {
+    let (mut rig, captured) = alias_test_rig().await;
+    let real = rig.cwd().canonicalize().unwrap();
+    let alias = Path::new("/var").join(
+        real.strip_prefix("/private/var")
+            .expect("macOS test temp dir under /var"),
+    );
+    let nested = real.join("nested");
+    let alias_nested = real.join("other");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::create_dir(&alias_nested).unwrap();
+    let nested_alias = alias.join("other");
+    let opened = rig
+        .call(
+            "session/new",
+            json!({"cwd":alias, "additionalDirectories":[alias.join("nested"), nested_alias], "mcpServers":[]}),
+        )
+        .await;
+    assert!(opened.get("result").is_some(), "{opened}");
+    let files = captured.lock().unwrap().clone().unwrap();
+    for (i, (source, expected)) in [
+        (real.join("main.txt"), alias.join("main.txt")),
+        (nested.join("nested.txt"), alias.join("nested/nested.txt")),
+        (
+            alias_nested.join("other.txt"),
+            nested_alias.join("other.txt"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&source, "disk").unwrap();
+        let id = files
+            .resolve(&source, FileIntent::Read, &operation())
+            .await
+            .unwrap();
+        let task = {
+            let files = files.clone();
+            tokio::spawn(async move { files.read_text(&id, &operation()).await })
+        };
+        let request = wait_method_id(&mut rig, "fs/read_text_file", i + 1).await;
+        let frame = fs_frames(&rig, "fs/read_text_file").pop().unwrap();
+        assert_eq!(
+            Path::new(frame["params"]["path"].as_str().unwrap()),
+            expected
+        );
+        rig.send_value(json!({"jsonrpc":"2.0", "id":request, "result":{"content":"editor"}}))
+            .await;
+        assert!(
+            matches!(task.await.unwrap().unwrap(), TextSnapshot::Present { text, .. } if text == "editor")
+        );
+    }
+    let file = real.join("main.txt");
+    let id = files
+        .resolve(&file, FileIntent::Write, &operation())
+        .await
+        .unwrap();
+    let task = {
+        let files = files.clone();
+        tokio::spawn(async move {
+            files
+                .write_text(&id, "editor write", WritePrecondition::None, &operation())
+                .await
+        })
+    };
+    let request = wait_method_id(&mut rig, "fs/write_text_file", 1).await;
+    let frame = fs_frames(&rig, "fs/write_text_file").pop().unwrap();
+    assert_eq!(
+        Path::new(frame["params"]["path"].as_str().unwrap()),
+        alias.join("main.txt")
+    );
+    rig.send_value(json!({"jsonrpc":"2.0", "id":request, "result":{}}))
+        .await;
+    task.await.unwrap().unwrap();
+    let duplicate = rig
+        .call(
+            "session/new",
+            json!({"cwd":alias, "additionalDirectories":[real], "mcpServers":[]}),
+        )
+        .await;
+    assert!(duplicate.get("error").is_some(), "{duplicate}");
+    let overlap = rig
+        .call(
+            "session/new",
+            json!({"cwd":alias, "additionalDirectories":[nested], "mcpServers":[]}),
+        )
+        .await;
+    assert!(overlap.get("error").is_some(), "{overlap}");
+}
+
+#[cfg(target_os = "macos")]
+fn alias_e2e_route() -> shell::RouteSnapshot {
+    shell::RouteSnapshot {
+        route_name: "local".into(),
+        model_id: "alias-e2e-fixture".into(),
+        endpoint: sampler::EndpointUpdate {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: None,
+            api_backend: protocol::ApiBackend::ChatCompletions,
+            auth_scheme: protocol::AuthScheme::None,
+            headers: vec![],
+            query_params: vec![],
+            model: "alias-e2e-fixture".into(),
+            context_window: 32_000,
+            max_completion_tokens: 4_000,
+            context_window_overridden: true,
+            max_completion_tokens_overridden: true,
+            model_discovery: false,
+            models_url: None,
+            models_inherit_request_config: false,
+            include_stream_options: false,
+            accepts_images: false,
+        },
+        reasoning: false,
+        startup_thinking: None,
+        thinking_map: Default::default(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn macos_var_alias_read_file_tool_reads_unsaved_editor_buffer_and_survives_reload() {
+    use protocol::{ConversationItem, ConversationResponse, StopReason, ToolCall};
+    use sampler::{SamplingEvent, ScriptedResponse};
+    use std::collections::VecDeque;
+
+    let read_call = |id: &str| {
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![ToolCall {
+                    id: id.into(),
+                    name: "read_file".into(),
+                    arguments: json!({"target_file": "note.txt"}).to_string(),
+                }],
+            ),
+        }])
+    };
+    let done = || {
+        let mut response = ConversationResponse::assistant("done", vec![]);
+        response.stop_reason = Some(StopReason::Stop);
+        ScriptedResponse::Events(vec![
+            SamplingEvent::TextDelta {
+                request_id: String::new(),
+                text: "done".into(),
+            },
+            SamplingEvent::Completed {
+                request_id: String::new(),
+                response,
+            },
+        ])
+    };
+
+    let scripts = Arc::new(Mutex::new(VecDeque::from([
+        vec![read_call("alias-read-1"), done()],
+        vec![read_call("alias-read-2"), done()],
+        vec![read_call("canonical-read-1"), done()],
+    ])));
+    let home = tempfile::tempdir().unwrap();
+    let storage = acp::SessionStorageLayout {
+        root: home.path().to_path_buf(),
+    };
+    let scripts_for_factory = Arc::clone(&scripts);
+    let factory = acp::ShellSessionFactory::new(storage)
+        .with_route(alias_e2e_route())
+        .with_sampler_factory(move || {
+            let next = scripts_for_factory
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("expected scripted session");
+            sampler::scripted_handle(next).0
+        });
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        Arc::new(factory),
+        home,
+    )
+    .await;
+    rig.set_client_capabilities(json!({"fs": {"readTextFile": true, "writeTextFile": true}}));
+    assert!(rig.initialize().await.get("result").is_some());
+
+    let real = rig.cwd().canonicalize().unwrap();
+    let alias = Path::new("/var").join(
+        real.strip_prefix("/private/var")
+            .expect("macOS test temp dir under /var"),
+    );
+    let note_real = real.join("note.txt");
+    let note_alias = alias.join("note.txt");
+    const DISK_MARKER: &str = "IDE_DISK_8731";
+    const UNSAVED_ALIAS: &str = "IDE_UNSAVED_8731";
+    const UNSAVED_CANONICAL: &str = "IDE_UNSAVED_CANONICAL_8731";
+    std::fs::write(&note_real, DISK_MARKER).unwrap();
+
+    // Emulate VS Code ACP client exact path string matching with fallback to disk on miss.
+    let mut editor_docs: BTreeMap<String, String> =
+        BTreeMap::from([(note_alias.display().to_string(), UNSAVED_ALIAS.to_string())]);
+    let mut answered = HashSet::<String>::new();
+
+    async fn drive_alias_prompt(
+        rig: &mut AcpTestRig,
+        session: &str,
+        text: &str,
+        note_real: &Path,
+        docs: &BTreeMap<String, String>,
+        answered: &mut HashSet<String>,
+    ) {
+        let call_id = rig
+            .begin_call(
+                "session/prompt",
+                json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
+            )
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(resp) = rig.try_wait_id(&call_id, Duration::from_millis(20)).await {
+                assert_eq!(resp["result"]["stopReason"], "end_turn", "{resp}");
+                break;
+            }
+            rig.collect().await;
+            let requests = fs_frames(rig, "fs/read_text_file");
+            for req in requests {
+                let id = req["id"].clone();
+                if !answered.insert(id.to_string()) {
+                    continue;
+                }
+                let req_path = req["params"]["path"].as_str().unwrap();
+                let content = docs
+                    .get(req_path)
+                    .cloned()
+                    .unwrap_or_else(|| std::fs::read_to_string(note_real).unwrap());
+                rig.send_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"content": content}
+                }))
+                .await;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for prompt completion"
+            );
+        }
+    }
+
+    let opened = rig
+        .call("session/new", json!({"cwd": alias, "mcpServers": []}))
+        .await;
+    let alias_session = opened["result"]["sessionId"].as_str().unwrap().to_string();
+    drive_alias_prompt(
+        &mut rig,
+        &alias_session,
+        "read alias",
+        &note_real,
+        &editor_docs,
+        &mut answered,
+    )
+    .await;
+
+    let read_frames = fs_frames(&rig, "fs/read_text_file");
+    assert_eq!(read_frames.len(), 1);
+    assert_eq!(
+        Path::new(read_frames[0]["params"]["path"].as_str().unwrap()),
+        note_alias
+    );
+    let cell = rig.gateway().lifecycle().session(&alias_session).unwrap();
+    let items = cell.handle().items().await.unwrap();
+    let first_tool = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "alias-read-1" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("alias-read-1 tool result");
+    assert!(first_tool.content.contains(UNSAVED_ALIAS), "{first_tool:?}");
+    assert!(!first_tool.content.contains(DISK_MARKER), "{first_tool:?}");
+    drop(items);
+    drop(cell);
+
+    let closed = rig
+        .call("session/close", json!({"sessionId": alias_session}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
+
+    let reloaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": alias_session, "cwd": alias, "mcpServers": []}),
+        )
+        .await;
+    assert!(reloaded.get("result").is_some(), "{reloaded}");
+    drive_alias_prompt(
+        &mut rig,
+        &alias_session,
+        "read alias reloaded",
+        &note_real,
+        &editor_docs,
+        &mut answered,
+    )
+    .await;
+
+    let read_frames = fs_frames(&rig, "fs/read_text_file");
+    assert_eq!(read_frames.len(), 2);
+    assert_eq!(
+        Path::new(read_frames[1]["params"]["path"].as_str().unwrap()),
+        note_alias
+    );
+    let cell = rig.gateway().lifecycle().session(&alias_session).unwrap();
+    let items = cell.handle().items().await.unwrap();
+    let second_tool = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "alias-read-2" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("alias-read-2 tool result");
+    assert!(
+        second_tool.content.contains(UNSAVED_ALIAS),
+        "{second_tool:?}"
+    );
+    assert!(
+        !second_tool.content.contains(DISK_MARKER),
+        "{second_tool:?}"
+    );
+    drop(items);
+    drop(cell);
+
+    // Control: canonical /private/var root sends canonical path and reads canonical buffer.
+    editor_docs = BTreeMap::from([(
+        note_real.display().to_string(),
+        UNSAVED_CANONICAL.to_string(),
+    )]);
+    let canonical_opened = rig
+        .call("session/new", json!({"cwd": real, "mcpServers": []}))
+        .await;
+    let canonical_session = canonical_opened["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drive_alias_prompt(
+        &mut rig,
+        &canonical_session,
+        "read canonical control",
+        &note_real,
+        &editor_docs,
+        &mut answered,
+    )
+    .await;
+
+    let read_frames = fs_frames(&rig, "fs/read_text_file");
+    assert_eq!(read_frames.len(), 3);
+    assert_eq!(
+        Path::new(read_frames[2]["params"]["path"].as_str().unwrap()),
+        note_real
+    );
+    let cell = rig
+        .gateway()
+        .lifecycle()
+        .session(&canonical_session)
+        .unwrap();
+    let items = cell.handle().items().await.unwrap();
+    let canonical_tool = items
+        .iter()
+        .find_map(|item| match item {
+            ConversationItem::ToolResult(r) if r.tool_call_id == "canonical-read-1" => {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .expect("canonical-read-1 tool result");
+    assert!(
+        canonical_tool.content.contains(UNSAVED_CANONICAL),
+        "{canonical_tool:?}"
+    );
+    assert!(
+        !canonical_tool.content.contains(DISK_MARKER),
+        "{canonical_tool:?}"
+    );
+}
+
 struct Editor {
     files: Mutex<BTreeMap<String, String>>,
     answered: Mutex<HashSet<String>>,
@@ -162,6 +670,7 @@ async fn unsaved_buffer_and_four_capability_combinations() {
     let read_only = select_file_backend(FsCaps::new(true, false), &workspace, Some(same_origin))
         .expect("read-only prefers same-origin mcp");
     assert_eq!(read_only.authority(), "mcp:editor-ns");
+    assert!(read_only.disk_edit());
     let write_only = select_file_backend(FsCaps::new(false, true), &native_workspace, None)
         .expect("write-only without mcp is a disk edit");
     assert_eq!(write_only.authority(), "native");
@@ -3164,4 +3673,419 @@ async fn client_revision_conflict_is_unsent_and_fresh_retry_is_best_effort() {
     wait_pending(&client.rig, 0).await;
     client.rig.close_client().await;
     client.rig.join_agent().await;
+}
+
+struct MemoryMcpTransport {
+    files: Mutex<BTreeMap<String, (String, u64)>>,
+    calls: Mutex<Vec<String>>,
+    next_op: AtomicUsize,
+}
+
+impl MemoryMcpTransport {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            files: Mutex::new(BTreeMap::new()),
+            calls: Mutex::new(Vec::new()),
+            next_op: AtomicUsize::new(1),
+        })
+    }
+
+    fn insert(&self, path: &Path, text: &str) {
+        self.files
+            .lock()
+            .expect("mcp files")
+            .insert(path.to_string_lossy().into_owned(), (text.to_string(), 1));
+    }
+
+    fn text(&self, path: &Path) -> Option<String> {
+        self.files
+            .lock()
+            .expect("mcp files")
+            .get(&path.to_string_lossy().into_owned())
+            .map(|(text, _)| text.clone())
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("mcp calls").clone()
+    }
+}
+
+#[async_trait]
+impl McpMessageTransport for MemoryMcpTransport {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        _cancel: CancellationToken,
+    ) -> Result<Value, McpRpcError> {
+        self.calls
+            .lock()
+            .expect("mcp calls")
+            .push(method.to_string());
+        let params = params.unwrap_or_else(|| json!({}));
+        let path = params["path"].as_str().unwrap_or("").to_string();
+        match method {
+            "workspace/metadata" => Ok(json!({
+                "verified": format!("mcp-verified:{path}"),
+                "logicalPath": path
+            })),
+            "workspace/read" => {
+                let files = self.files.lock().expect("mcp files");
+                if let Some((text, rev)) = files.get(&path) {
+                    Ok(json!({ "text": text, "revision": format!("r{rev}") }))
+                } else {
+                    Ok(json!({ "missing": true }))
+                }
+            }
+            "workspace/revision" => {
+                let files = self.files.lock().expect("mcp files");
+                if let Some((_, rev)) = files.get(&path) {
+                    Ok(json!({ "revision": format!("r{rev}") }))
+                } else {
+                    Ok(json!({ "missing": true }))
+                }
+            }
+            "workspace/write" => {
+                let text = params["text"].as_str().unwrap_or("").to_string();
+                let mut files = self.files.lock().expect("mcp files");
+                let rev = files.get(&path).map(|(_, r)| r + 1).unwrap_or(1);
+                files.insert(path, (text.clone(), rev));
+                let op_id = self.next_op.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({
+                    "operationId": format!("mcp-op-{op_id}"),
+                    "text": text,
+                    "revision": format!("r{rev}")
+                }))
+            }
+            other => Err(McpRpcError {
+                code: -32601,
+                message: format!("unexpected method {other}"),
+                data: None,
+            }),
+        }
+    }
+
+    async fn notify(&self, method: &str, _params: Option<Value>) -> Result<(), McpRpcError> {
+        self.calls
+            .lock()
+            .expect("mcp calls")
+            .push(method.to_string());
+        Ok(())
+    }
+
+    fn notification_stream(&self) -> McpNotificationStream {
+        Box::pin(futures::stream::pending())
+    }
+}
+
+#[tokio::test]
+async fn write_only_ignores_read_only_mcp_for_local_and_remote() {
+    let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"fs": {"readTextFile": false, "writeTextFile": true}}));
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let local_note = cwd.join("write-only-local.txt");
+    let remote_note = cwd.join("write-only-remote.txt");
+    std::fs::write(&local_note, DISK_ORIGINAL).unwrap();
+    std::fs::write(&remote_note, DISK_ORIGINAL).unwrap();
+
+    let peer = rig.gateway().peer();
+    let caps = FsCaps::new(false, true).with_peer(peer, "sess-editor");
+    let native_workspace =
+        tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let remote_workspace =
+        tools::WorkspaceIdentity::new("remote-ws".into(), cwd.clone(), vec![]).unwrap();
+
+    let mcp = MemoryMcpTransport::new();
+    mcp.insert(&local_note, "mcp-read-only-local");
+    mcp.insert(&remote_note, "mcp-read-only-remote");
+
+    let local_ro_mcp = McpWorkspaceBinding::new(
+        "native",
+        "workspace/read",
+        "",
+        "",
+        "",
+        "workspace/metadata",
+        "",
+    )
+    .with_transport(mcp.clone(), "sess-editor");
+    let local_backend = select_file_backend(caps.clone(), &native_workspace, Some(local_ro_mcp))
+        .expect("local write-only falls back to explicit disk edit");
+    assert_eq!(local_backend.authority(), "native");
+    assert!(local_backend.disk_edit());
+
+    let (local_ctx, local_ledger) = context(&cwd, local_backend);
+    let local_preview = tools::permission_preview(
+        &local_ctx,
+        "wo-local-1",
+        "search_replace",
+        &json!({
+            "file_path": "write-only-local.txt",
+            "old_string": DISK_ORIGINAL,
+            "new_string": "disk updated"
+        }),
+    )
+    .await;
+    assert!(
+        local_preview.summary.contains("disk edit"),
+        "local fallback must declare disk edit: {}",
+        local_preview.summary
+    );
+    let local_out = tools::implementations::search_replace::SearchReplaceTool
+        .run(
+            &local_ctx,
+            tools::implementations::search_replace::SearchReplaceArgs {
+                file_path: "write-only-local.txt".into(),
+                old_string: DISK_ORIGINAL.into(),
+                new_string: "disk updated".into(),
+                replace_all: false,
+            },
+        )
+        .await;
+    assert!(local_out.ok, "{}", local_out.prompt_text);
+    assert_eq!(
+        std::fs::read_to_string(&local_note).unwrap(),
+        "disk updated"
+    );
+    assert_eq!(
+        local_ledger.file_text("write-only-local.txt"),
+        Some((DISK_ORIGINAL.into(), "disk updated".into()))
+    );
+
+    let remote_ro_mcp = McpWorkspaceBinding::new(
+        "remote-ws",
+        "workspace/read",
+        "",
+        "",
+        "",
+        "workspace/metadata",
+        "",
+    )
+    .with_transport(mcp.clone(), "sess-editor");
+    let remote_backend = select_file_backend(caps, &remote_workspace, Some(remote_ro_mcp))
+        .expect("remote write-only returns fail-closed unavailable backend");
+    assert_eq!(remote_backend.authority(), "workspace-unavailable");
+    let err = remote_backend
+        .resolve(&remote_note, FileIntent::Write, &operation())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), BackendErrorKind::Unsupported);
+
+    let (remote_ctx, _) = context(&cwd, remote_backend);
+    let remote_out = tools::implementations::write_file::WriteFileTool
+        .run(
+            &remote_ctx,
+            tools::implementations::write_file::WriteFileArgs {
+                path: "write-only-remote.txt".into(),
+                content: "should-not-write".into(),
+            },
+        )
+        .await;
+    assert!(!remote_out.ok);
+    assert_eq!(
+        std::fs::read_to_string(&remote_note).unwrap(),
+        DISK_ORIGINAL
+    );
+
+    rig.collect().await;
+    assert!(mcp.calls().is_empty(), "read-only mcp must never be called");
+    assert_eq!(
+        fs_count(&rig, "fs/read_text_file") + fs_count(&rig, "fs/write_text_file"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn write_only_with_same_namespace_rw_mcp_marks_disk_edit_on_single_source() {
+    let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"fs": {"readTextFile": false, "writeTextFile": true}}));
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let note = cwd.join("mcp-single-source.txt");
+    std::fs::write(&note, DISK_ORIGINAL).unwrap();
+
+    let mcp = MemoryMcpTransport::new();
+    mcp.insert(&note, "mcp-original");
+    let binding = McpWorkspaceBinding::new(
+        "mcp-ws",
+        "workspace/read",
+        "workspace/write",
+        "workspace/list",
+        "workspace/binary",
+        "workspace/metadata",
+        "workspace/revision",
+    )
+    .with_transport(mcp.clone(), "sess-editor");
+    let workspace = tools::WorkspaceIdentity::new("mcp-ws".into(), cwd.clone(), vec![]).unwrap();
+    let caps = FsCaps::new(false, true).with_peer(rig.gateway().peer(), "sess-editor");
+    let backend = select_file_backend(caps, &workspace, Some(binding))
+        .expect("same-namespace rw mcp selected");
+
+    assert_eq!(backend.authority(), "mcp:mcp-ws");
+    assert!(
+        backend.disk_edit(),
+        "same-namespace rw mcp under partial client caps must declare disk_edit"
+    );
+
+    let (ctx, ledger) = context(&cwd, backend);
+    let preview = tools::permission_preview(
+        &ctx,
+        "mcp-preview-1",
+        "search_replace",
+        &json!({
+            "file_path": "mcp-single-source.txt",
+            "old_string": "mcp-original",
+            "new_string": "mcp-edited"
+        }),
+    )
+    .await;
+    assert!(
+        preview.summary.contains("disk edit"),
+        "preview must honestly display disk edit: {}",
+        preview.summary
+    );
+    assert_eq!(deleted_line(&preview), "mcp-original");
+
+    let edited = tools::implementations::search_replace::SearchReplaceTool
+        .run(
+            &ctx,
+            tools::implementations::search_replace::SearchReplaceArgs {
+                file_path: "mcp-single-source.txt".into(),
+                old_string: "mcp-original".into(),
+                new_string: "mcp-edited".into(),
+                replace_all: false,
+            },
+        )
+        .await;
+    assert!(edited.ok, "{}", edited.prompt_text);
+    assert_eq!(mcp.text(&note).as_deref(), Some("mcp-edited"));
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), DISK_ORIGINAL);
+    assert_eq!(
+        ledger.file_text("mcp-single-source.txt"),
+        Some(("mcp-original".into(), "mcp-edited".into()))
+    );
+
+    rig.collect().await;
+    let calls = mcp.calls();
+    assert!(calls.iter().any(|m| m == "workspace/read"));
+    assert!(calls.iter().any(|m| m == "workspace/revision"));
+    assert!(calls.iter().any(|m| m == "workspace/write"));
+    assert_eq!(
+        fs_count(&rig, "fs/read_text_file") + fs_count(&rig, "fs/write_text_file"),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_only_client_backend_rejects_check_revision_early_and_quarantines_none_disconnect() {
+    let mut rig = AcpTestRig::start(ProtocolFlavor::V1).await;
+    rig.set_client_capabilities(json!({"fs": {"readTextFile": false, "writeTextFile": true}}));
+    let init = rig.initialize().await;
+    assert!(init.get("result").is_some(), "{init}");
+
+    let cwd = std::fs::canonicalize(rig.cwd()).unwrap();
+    let path = cwd.join("write-only-direct.txt");
+    std::fs::write(&path, DISK_ORIGINAL).unwrap();
+
+    let workspace = tools::WorkspaceIdentity::new("native".into(), cwd.clone(), vec![]).unwrap();
+    let peer = rig.gateway().peer();
+    let backend = Arc::new(ClientFileBackend::new(
+        peer.clone(),
+        "sess-editor".into(),
+        workspace,
+        FsCaps::new(false, true)
+            .with_peer(peer, "sess-editor")
+            .with_timeout(Duration::from_secs(5)),
+    ));
+    let op = operation();
+    let identity = backend
+        .resolve(&path, FileIntent::Write, &op)
+        .await
+        .unwrap();
+
+    // Hold the path lock to prove CheckRevision fails before acquiring lock or admission.
+    let lock = workspace_mutations().lock_for(&"client".to_string());
+    let lock_key = path.display().to_string();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        let _guard = lock.wait_for_path(&lock_key).await;
+        let _ = held_tx.send(());
+        let _ = release_rx.await;
+    });
+    tokio::time::timeout(Duration::from_secs(2), held_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let check_err = tokio::time::timeout(
+        Duration::from_millis(500),
+        backend.write_text(
+            &identity,
+            "should-not-send",
+            WritePrecondition::CheckRevision(tools::TextRevision { token: "r1".into() }),
+            &op,
+        ),
+    )
+    .await
+    .expect("CheckRevision with write_only must fail before waiting on path lock")
+    .unwrap_err();
+    assert_eq!(check_err.kind(), BackendErrorKind::Unsupported);
+    release_tx.send(()).unwrap();
+    holder.await.unwrap();
+
+    rig.collect().await;
+    assert_eq!(fs_count(&rig, "fs/read_text_file"), 0);
+    assert_eq!(fs_count(&rig, "fs/write_text_file"), 0);
+    assert_eq!(rig.pending_reverse_requests(), 0);
+    assert!(
+        !client_quarantined(&path),
+        "early CheckRevision rejection must not leave quarantine"
+    );
+
+    // WritePrecondition::None still sends fs/write_text_file and keeps CommitUnknown + quarantine on disconnect.
+    let backend_write = Arc::clone(&backend);
+    let identity_write = identity.clone();
+    let write_task = tokio::spawn(async move {
+        backend_write
+            .write_text(
+                &identity_write,
+                "after",
+                WritePrecondition::None,
+                &operation(),
+            )
+            .await
+    });
+    let _write_id = wait_method_id(&mut rig, "fs/write_text_file", 1).await;
+    assert_eq!(fs_count(&rig, "fs/read_text_file"), 0);
+
+    rig.close_client().await;
+    let err = tokio::time::timeout(Duration::from_secs(3), write_task)
+        .await
+        .expect("disconnected write must finish")
+        .expect("write task")
+        .unwrap_err();
+    assert_eq!(err.kind(), BackendErrorKind::CommitUnknown);
+    assert!(!err.proved_unstarted());
+    assert!(!err.operation_id.as_deref().unwrap_or("").is_empty());
+    assert!(
+        client_quarantined(&path),
+        "disconnect after sent write must retain quarantine"
+    );
+
+    let retry_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        backend.write_text(&identity, "retry", WritePrecondition::None, &operation()),
+    )
+    .await
+    .expect("quarantined retry must return immediately")
+    .unwrap_err();
+    assert_eq!(retry_err.kind(), BackendErrorKind::Conflict);
+    assert_eq!(fs_count(&rig, "fs/write_text_file"), 1);
+    assert_eq!(fs_count(&rig, "fs/read_text_file"), 0);
 }

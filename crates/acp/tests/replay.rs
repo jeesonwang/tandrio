@@ -4,6 +4,86 @@ use common::runtime::AcpTestRig;
 use serde_json::json;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_native_binding_fails_before_v1_replay() {
+    let home = tempfile::tempdir().unwrap();
+    let handles = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory = std::sync::Arc::new(LegacyFactory {
+        shell: acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let call = protocol::ToolCall {
+                id: "provider-a".into(),
+                name: "unknown_tool".into(),
+                arguments: "{}".into(),
+            };
+            sampler::scripted_handle(vec![
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("", vec![call]),
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("done", vec![]),
+                }]),
+            ])
+            .0
+        }),
+        handles: handles.clone(),
+    });
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let result = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "batch"}]}),
+        )
+        .await;
+    assert!(result.get("result").is_some());
+    let handle = handles.lock().unwrap()[0].clone();
+    let result = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(result.get("result").is_some());
+    let path = chat::projection_path(&handle.session_path());
+    let rows = std::fs::read_to_string(&path).unwrap();
+    let mut injected = false;
+    let mutated: Vec<_> = rows
+        .lines()
+        .map(|line| {
+            let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+            if !injected
+                && row["payload"]["acpPublic"] == 1
+                && row["payload"]["update"]["sessionUpdate"] == "tool_call"
+            {
+                row["payload"]["nativeProjection"] = serde_json::Value::Null;
+                injected = true;
+            }
+            serde_json::to_string(&row).unwrap()
+        })
+        .collect();
+    assert!(injected);
+    std::fs::write(&path, mutated.join("\n") + "\n").unwrap();
+    let before = rig.trace().frames.len();
+    let result = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(result.get("error").is_some());
+    assert!(rig.trace().frames[before..]
+        .iter()
+        .all(|frame| frame["method"] != "session/update"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn public_history_crosses_both_protocols_with_typed_tools_plans_and_shared_message_identity()
 {
     for (source, target) in [
@@ -611,9 +691,9 @@ async fn partial_multi_history(remove_third: bool, remove_second: bool) {
         )
         .await;
     assert!(prompt.get("result").is_some());
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while rig.gateway().lifecycle().session(&id).unwrap().is_busy() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
@@ -1351,6 +1431,198 @@ async fn abort_first_replay_barrier_holds_history_budget_until_actual_write() {
     .expect("confirmed session close must release the remaining live owners");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_edit_display_replays_relative_partial_hunks_in_the_session_workspace() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        check_replayed_partial_edit(version, "search_replace", "update", "Update", "modify").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_write_create_with_hunks_replays_without_a_line_count() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        check_replayed_partial_edit(version, "write_file", "create", "Create", "add").await;
+    }
+}
+
+async fn check_replayed_partial_edit(
+    version: ProtocolFlavor,
+    name: &str,
+    kind: &str,
+    label: &str,
+    operation: &str,
+) {
+    use agent_client_protocol::schema::{v1, v2};
+    let (cwd, value) = replay_edit_result(
+        version,
+        Some(name),
+        json!({"type":"edit","data":{"path":"src/file","kind":kind,
+        "hunks":[{"header":"@@ -8,1 +8,1 @@","lines":[
+            {"kind":"delete","old_line":8,"text":"before"},
+            {"kind":"insert","new_line":8,"text":"after"}]}],
+        "additions":1,"deletions":1}}),
+    )
+    .await;
+    if version == ProtocolFlavor::V2 {
+        serde_json::from_value::<v2::ToolCallUpdate>(value.clone()).unwrap();
+        assert_eq!(value["locations"][0]["path"], json!(cwd.join("src/file")));
+        assert_eq!(
+            value["content"][0],
+            json!({"type":"diff","changes":[{"operation":operation,"path":cwd.join("src/file"),"fileType":"text"}]})
+        );
+        assert_eq!(
+            value["content"][1]["content"]["text"],
+            "@@ -8,1 +8,1 @@\n-before\n+after"
+        );
+        assert_eq!(value["content"][2]["content"]["text"], "updated");
+        return;
+    }
+    let update: v1::ToolCallUpdate = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(
+        update.fields.locations.unwrap()[0].path,
+        cwd.join("src/file")
+    );
+    let text: Vec<_> = update
+        .fields
+        .content
+        .unwrap()
+        .into_iter()
+        .map(|block| match block {
+            v1::ToolCallContent::Content(content) => match content.content {
+                v1::ContentBlock::Text(text) => text.text,
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        text,
+        [
+            format!("{label} {} (+1, -1)", cwd.join("src/file").display()),
+            "@@ -8,1 +8,1 @@\n-before\n+after".into(),
+            "updated".into()
+        ]
+    );
+}
+
+async fn replay_edit_result(
+    version: ProtocolFlavor,
+    name: Option<&str>,
+    display: serde_json::Value,
+) -> (std::path::PathBuf, serde_json::Value) {
+    let mut rig = start(version).await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cell = rig.gateway().lifecycle().session(&id).unwrap();
+    let handle = cell.handle();
+    let cwd = handle.cwd();
+    handle
+        .push_item(protocol::ConversationItem::user("edit"))
+        .await
+        .unwrap();
+    if let Some(name) = name {
+        handle
+            .push_item(protocol::ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "edit".into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                }],
+            ))
+            .await
+            .unwrap();
+    }
+    let mut item = protocol::ConversationItem::tool_result("edit", "updated");
+    let protocol::ConversationItem::ToolResult(result) = &mut item else {
+        unreachable!()
+    };
+    result.display = Some(display);
+    assert!(
+        serde_json::from_value::<tools::ToolDisplayData>(result.display.clone().unwrap()).is_ok()
+    );
+    handle.push_item(item).await.unwrap();
+    let before = rig.trace().frames.len();
+    let loaded = match version {
+        ProtocolFlavor::V1 => {
+            rig.call(
+                "session/load",
+                json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+            )
+            .await
+        }
+        ProtocolFlavor::V2 => {
+            rig.call(
+                "session/resume",
+                json!({"sessionId":id,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}}),
+            )
+            .await
+        }
+    };
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let trace = rig.trace();
+    let value = trace.frames[before..]
+        .iter()
+        .map(|frame| &frame["params"]["update"])
+        .find(|update| {
+            update["sessionUpdate"] == "tool_call_update" && update["status"] == "completed"
+        })
+        .expect("replayed edit result");
+    (cwd, value.clone())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unrelated_edit_kinds_ignore_prior_existence_marker_in_history() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        for (name, kind, label, operation) in [
+            ("search_replace", "update", "Update", "modify"),
+            ("write_file", "delete", "Delete", "delete"),
+            ("write_file", "create", "Create", "add"),
+        ] {
+            let (cwd, update) = replay_edit_result(version, Some(name), json!({
+                "type":"edit","data":{"path":"src/file","kind":kind,"prior_existence_unknown":true,
+                    "hunks":[],"additions":0,"deletions":0}
+            })).await;
+            let path = cwd.join("src/file");
+            assert_eq!(update["locations"][0]["path"], json!(path));
+            let block = &update["content"][0];
+            match version {
+                ProtocolFlavor::V1 => assert_eq!(
+                    block["content"]["text"],
+                    format!("{label} {}", path.display())
+                ),
+                ProtocolFlavor::V2 => assert_eq!(
+                    block,
+                    &json!({"type":"diff","changes":[
+                        {"operation":operation,"path":path,"fileType":"text"}
+                    ]})
+                ),
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_write_history_preserves_text_without_a_file_operation() {
+    for version in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        for name in [None, Some("write_file")] {
+            let (cwd, value) = replay_edit_result(version, name, json!({
+            "type":"edit","data":{"path":"src/file","kind":"update","prior_existence_unknown":true,
+                "hunks":[],"additions":0,"deletions":0,"line_count":1,"preview":"replacement"}
+        })).await;
+            let path = cwd.join("src/file");
+            assert_eq!(value["locations"][0]["path"], json!(path));
+            let blocks = value["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 3);
+            assert!(blocks.iter().all(|block| block["type"] == "content"));
+            let summary = blocks[0]["content"]["text"].as_str().unwrap();
+            assert!(summary.starts_with(&format!("Write {}", path.display())));
+            assert_eq!(blocks[1]["content"]["text"], "replacement");
+            assert_eq!(blocks[2]["content"]["text"], "updated");
+        }
+    }
+}
+
 #[tokio::test]
 async fn legacy_repeated_provider_call_ids_gain_distinct_persistent_display_ids() {
     let home = tempfile::tempdir().unwrap();
@@ -1837,4 +2109,1157 @@ async fn idle_native_tool_barrier_waits_for_real_write_then_continues() {
     })
     .await
     .expect("confirmed close must retire the source claims");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_normal_duplicate_tool_call_ids_replay_preserves_selected_two_items_and_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let mut first = protocol::ConversationResponse::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: r#"{"which":"first"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: r#"{"which":"second"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "b".into(),
+                        name: "unknown_tool".into(),
+                        arguments: r#"{"which":"third"}"#.into(),
+                    },
+                ],
+            );
+            first.stop_reason = Some(protocol::StopReason::ToolCalls);
+            let mut second = protocol::ConversationResponse::assistant("done", vec![]);
+            second.stop_reason = Some(protocol::StopReason::Stop);
+            sampler::scripted_handle(vec![
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: first,
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: second,
+                }]),
+            ])
+            .0
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let path = rig
+        .gateway()
+        .lifecycle()
+        .session(&id)
+        .unwrap()
+        .handle()
+        .session_path();
+    let prompt = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "dup-normal"}]}),
+        )
+        .await;
+    assert!(prompt.get("result").is_some(), "{prompt}");
+    let live_calls: Vec<String> = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call")
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        live_calls.len(),
+        2,
+        "live must select 2 calls: {live_calls:?}"
+    );
+    assert_ne!(live_calls[0], live_calls[1]);
+
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+
+    // 1. Direct load preserves the exact 2 live tool_call IDs.
+    let before = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let direct_calls: Vec<String> = rig.trace().frames[before..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call")
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(direct_calls, live_calls);
+
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+
+    // 2. Remove public tool_call / tool_call_update rows from .projection to force native transcript replay.
+    let proj_path = chat::projection_path(&path);
+    let rows = std::fs::read_to_string(&proj_path).unwrap();
+    let kept: Vec<String> = rows
+        .lines()
+        .filter(|line| {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+                return true;
+            };
+            !(row["payload"]["acpPublic"] == 1
+                && matches!(
+                    row["payload"]["update"]["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ))
+        })
+        .map(str::to_string)
+        .collect();
+    std::fs::write(
+        &proj_path,
+        if kept.is_empty() {
+            String::new()
+        } else {
+            kept.join("\n") + "\n"
+        },
+    )
+    .unwrap();
+
+    let before = rig.trace().frames.len();
+    let reloaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(reloaded.get("result").is_some(), "{reloaded}");
+    let replay_updates: Vec<_> = rig.trace().frames[before..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .map(|f| f["params"]["update"].clone())
+        .collect();
+    let replay_calls: Vec<String> = replay_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .map(|u| u["toolCallId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        replay_calls, live_calls,
+        "native replay must emit exact 2 selected tool_calls with live IDs: {replay_updates:?}"
+    );
+    let replay_results: Vec<String> = replay_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call_update")
+        .map(|u| u["toolCallId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        replay_results, live_calls,
+        "native replay must bind tool_call_updates to exact live IDs: {replay_updates:?}"
+    );
+
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_max_tokens_duplicate_tool_call_ids_replay_binds_each_result_to_distinct_display_id() {
+    let home = tempfile::tempdir().unwrap();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let mut first = protocol::ConversationResponse::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: r#"{"seq":1}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: r#"{"seq":2}"#.into(),
+                    },
+                ],
+            );
+            first.stop_reason = Some(protocol::StopReason::MaxTokens);
+            let mut second = protocol::ConversationResponse::assistant("done", vec![]);
+            second.stop_reason = Some(protocol::StopReason::Stop);
+            sampler::scripted_handle(vec![
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: first,
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: second,
+                }]),
+            ])
+            .0
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let path = rig
+        .gateway()
+        .lifecycle()
+        .session(&id)
+        .unwrap()
+        .handle()
+        .session_path();
+    let prompt = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "dup-max-tokens"}]}),
+        )
+        .await;
+    assert!(prompt.get("result").is_some(), "{prompt}");
+
+    let live_updates: Vec<_> = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .map(|f| f["params"]["update"].clone())
+        .collect();
+    let live_calls: Vec<String> = live_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .map(|u| u["toolCallId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(live_calls.len(), 2, "{live_updates:?}");
+    assert_ne!(live_calls[0], live_calls[1]);
+    let live_results: Vec<String> = live_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "failed")
+        .map(|u| u["toolCallId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(live_results, live_calls, "{live_updates:?}");
+
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+
+    let proj_path = chat::projection_path(&path);
+    let rows = std::fs::read_to_string(&proj_path).unwrap();
+    let kept: Vec<String> = rows
+        .lines()
+        .filter(|line| {
+            let Ok(row) = serde_json::from_str::<serde_json::Value>(line) else {
+                return true;
+            };
+            !(row["payload"]["acpPublic"] == 1
+                && matches!(
+                    row["payload"]["update"]["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                ))
+        })
+        .map(str::to_string)
+        .collect();
+    std::fs::write(
+        &proj_path,
+        if kept.is_empty() {
+            String::new()
+        } else {
+            kept.join("\n") + "\n"
+        },
+    )
+    .unwrap();
+
+    let before = rig.trace().frames.len();
+    let reloaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(reloaded.get("result").is_some(), "{reloaded}");
+    let replay_updates: Vec<_> = rig.trace().frames[before..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .map(|f| f["params"]["update"].clone())
+        .collect();
+    let replay_calls: Vec<String> = replay_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .map(|u| u["toolCallId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(replay_calls, live_calls, "{replay_updates:?}");
+    let replay_results: Vec<String> = replay_updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call_update" && u["status"] == "failed")
+        .map(|u| u["toolCallId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        replay_results, live_calls,
+        "each max_tokens tool_call_update must bind to its distinct display_id: {replay_updates:?}"
+    );
+
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_crash_after_commit_before_first_finalize_preserves_sequence_and_skips_fabrication() {
+    let home = tempfile::tempdir().unwrap();
+    let probes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<sampler::ScriptedProbe>::new()));
+    let captured = probes.clone();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(move || {
+            let call_idx = captured.lock().unwrap().len();
+            let mut responses = Vec::new();
+            if call_idx == 0 {
+                let mut r1 = protocol::ConversationResponse::assistant(
+                    "",
+                    vec![
+                        protocol::ToolCall {
+                            id: "a".into(),
+                            name: "unknown_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                        protocol::ToolCall {
+                            id: "b".into(),
+                            name: "unknown_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                );
+                r1.stop_reason = Some(protocol::StopReason::ToolCalls);
+                responses.push(sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: r1,
+                    },
+                ]));
+            } else {
+                let mut r2 = protocol::ConversationResponse::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "c".into(),
+                        name: "unknown_tool".into(),
+                        arguments: "{}".into(),
+                    }],
+                );
+                r2.stop_reason = Some(protocol::StopReason::ToolCalls);
+                let mut r3 = protocol::ConversationResponse::assistant("done", vec![]);
+                r3.stop_reason = Some(protocol::StopReason::Stop);
+                responses.push(sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: r2,
+                    },
+                ]));
+                responses.push(sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: r3,
+                    },
+                ]));
+            }
+            let (handle, probe) = sampler::scripted_handle(responses);
+            captured.lock().unwrap().push(probe);
+            handle
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let path = rig
+        .gateway()
+        .lifecycle()
+        .session(&id)
+        .unwrap()
+        .handle()
+        .session_path();
+
+    chat::projection_fault::fail_reserve_verified_after(&path, 0);
+    let prompt1 = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "crash-before-finalize"}]}),
+        )
+        .await;
+    assert!(prompt1.get("error").is_some(), "{prompt1}");
+
+    let live_tool_frames: Vec<_> = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| {
+            matches!(
+                f["params"]["update"]["sessionUpdate"].as_str(),
+                Some("tool_call" | "tool_call_update")
+            )
+        })
+        .collect();
+    assert!(
+        live_tool_frames.is_empty(),
+        "no tool_call may publish before first finalize: {live_tool_frames:?}"
+    );
+
+    let closed1 = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed1.get("result").is_some(), "{closed1}");
+
+    let disk_before = std::fs::read_to_string(&path).unwrap();
+    assert!(disk_before.contains(r#""schema_version":4"#));
+    assert!(disk_before.contains(r#""next_sequence":3"#));
+
+    let before_load = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    assert_eq!(
+        probes.lock().unwrap()[1]
+            .submits
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "load must not sample or re-execute"
+    );
+    let replay_frames = serde_json::to_string(&rig.trace().frames[before_load..]).unwrap();
+    assert!(
+        !replay_frames.contains("legacy-display-"),
+        "v4 crash replay must not fabricate legacy display IDs: {replay_frames}"
+    );
+
+    let before_p2 = rig.trace().frames.len();
+    let prompt2 = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "after-reload"}]}),
+        )
+        .await;
+    assert!(prompt2.get("result").is_some(), "{prompt2}");
+    let p2_calls: Vec<String> = rig.trace().frames[before_p2..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call")
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(p2_calls.len(), 1);
+    assert!(
+        p2_calls[0].ends_with(":3"),
+        "next prompt must not reuse seq 1..2: {p2_calls:?}"
+    );
+
+    probes.lock().unwrap().clear();
+    let closed2 = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed2.get("result").is_some(), "{closed2}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_max_tokens_second_item_finalize_io_failure_preserves_first_item_prefix() {
+    let home = tempfile::tempdir().unwrap();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let mut first = protocol::ConversationResponse::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: r#"{"part":1}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: r#"{"part":2}"#.into(),
+                    },
+                ],
+            );
+            first.stop_reason = Some(protocol::StopReason::MaxTokens);
+            sampler::scripted_handle(vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: first,
+                },
+            ])])
+            .0
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let path = rig
+        .gateway()
+        .lifecycle()
+        .session(&id)
+        .unwrap()
+        .handle()
+        .session_path();
+
+    chat::projection_fault::fail_reserve_verified_after(&path, 1);
+    let prompt = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "max-tokens-partial-fail"}]}),
+        )
+        .await;
+    assert!(prompt.get("error").is_some(), "{prompt}");
+
+    let live_calls: Vec<String> = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call")
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        live_calls.len(),
+        1,
+        "item 2 must remain unpublished: {live_calls:?}"
+    );
+    let live_updates: Vec<String> = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| {
+            f["params"]["update"]["sessionUpdate"] == "tool_call_update"
+                && f["params"]["update"]["status"] == "failed"
+        })
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(live_updates, live_calls);
+
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    let disk = std::fs::read_to_string(&path).unwrap();
+    let result_lines: Vec<_> = disk
+        .lines()
+        .filter(|l| l.contains(r#""type":"tool_result""#))
+        .collect();
+    assert_eq!(result_lines.len(), 1, "{result_lines:?}");
+    assert!(result_lines[0].contains(&live_calls[0]));
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_multi_assistant_same_turn_and_empty_provider_ids_replay_distinct() {
+    let home = tempfile::tempdir().unwrap();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let s1 = protocol::ConversationResponse {
+                items: vec![
+                    protocol::ConversationItem::assistant(
+                        "",
+                        vec![
+                            protocol::ToolCall {
+                                id: "".into(),
+                                name: "unknown_tool".into(),
+                                arguments: r#"{"step":1}"#.into(),
+                            },
+                            protocol::ToolCall {
+                                id: "same".into(),
+                                name: "unknown_tool".into(),
+                                arguments: r#"{"step":2}"#.into(),
+                            },
+                        ],
+                    ),
+                    protocol::ConversationItem::Reasoning(protocol::ReasoningItem {
+                        scope: protocol::ProviderScope::new(
+                            protocol::ApiBackend::ChatCompletions,
+                            "test",
+                            "m",
+                        ),
+                        text: Some("thinking".into()),
+                        encrypted: None,
+                        id: None,
+                        raw: None,
+                        duration_ms: None,
+                    }),
+                    protocol::ConversationItem::assistant(
+                        "",
+                        vec![
+                            protocol::ToolCall {
+                                id: "".into(),
+                                name: "unknown_tool".into(),
+                                arguments: r#"{"step":3}"#.into(),
+                            },
+                            protocol::ToolCall {
+                                id: "same".into(),
+                                name: "unknown_tool".into(),
+                                arguments: r#"{"step":4}"#.into(),
+                            },
+                        ],
+                    ),
+                ],
+                usage: None,
+                stop_reason: Some(protocol::StopReason::ToolCalls),
+            };
+            let mut s2 = protocol::ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "same".into(),
+                    name: "unknown_tool".into(),
+                    arguments: r#"{"step":5}"#.into(),
+                }],
+            );
+            s2.stop_reason = Some(protocol::StopReason::ToolCalls);
+            let mut s3 = protocol::ConversationResponse::assistant("done", vec![]);
+            s3.stop_reason = Some(protocol::StopReason::Stop);
+            sampler::scripted_handle(vec![
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: s1,
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: s2,
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: s3,
+                }]),
+            ])
+            .0
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let path = rig
+        .gateway()
+        .lifecycle()
+        .session(&id)
+        .unwrap()
+        .handle()
+        .session_path();
+
+    let prompt = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "multi-assistant"}]}),
+        )
+        .await;
+    assert!(prompt.get("result").is_some(), "{prompt}");
+
+    let live_calls: Vec<String> = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call")
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(live_calls.len(), 4, "{live_calls:?}");
+    let unique: std::collections::HashSet<_> = live_calls.iter().collect();
+    assert_eq!(unique.len(), 4, "{live_calls:?}");
+
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+
+    let proj_path = chat::projection_path(&path);
+    let filtered: Vec<String> = std::fs::read_to_string(&proj_path)
+        .unwrap()
+        .lines()
+        .filter(|line| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                return true;
+            };
+            let kind = v
+                .get("payload")
+                .and_then(|p| p.get("update"))
+                .and_then(|u| u.get("sessionUpdate"))
+                .and_then(|s| s.as_str());
+            !matches!(kind, Some("tool_call" | "tool_call_update"))
+        })
+        .map(str::to_owned)
+        .collect();
+    std::fs::write(&proj_path, format!("{}\n", filtered.join("\n"))).unwrap();
+
+    let before = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let replay_calls: Vec<String> = rig.trace().frames[before..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call")
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let replay_results: Vec<String> = rig.trace().frames[before..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call_update")
+        .map(|f| {
+            f["params"]["update"]["toolCallId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(replay_calls, live_calls);
+    assert_eq!(replay_results, live_calls);
+
+    let closed2 = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed2.get("result").is_some(), "{closed2}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_tampered_acp_identity_fails_closed_before_replay_and_provider_request() {
+    let home = tempfile::tempdir().unwrap();
+    let probes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<sampler::ScriptedProbe>::new()));
+    let captured = probes.clone();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(move || {
+            let mut r1 = protocol::ConversationResponse::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "c1".into(),
+                        name: "unknown_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c2".into(),
+                        name: "unknown_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            );
+            r1.stop_reason = Some(protocol::StopReason::ToolCalls);
+            let mut r2 = protocol::ConversationResponse::assistant("done", vec![]);
+            r2.stop_reason = Some(protocol::StopReason::Stop);
+            let (handle, probe) = sampler::scripted_handle(vec![
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: r1,
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: r2,
+                }]),
+            ]);
+            captured.lock().unwrap().push(probe);
+            handle
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let path = rig
+        .gateway()
+        .lifecycle()
+        .session(&id)
+        .unwrap()
+        .handle()
+        .session_path();
+
+    let prompt = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "tamper-test"}]}),
+        )
+        .await;
+    assert!(prompt.get("result").is_some(), "{prompt}");
+
+    probes.lock().unwrap().clear();
+    let closed = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Tamper first tool_result's acp_identity.display_id to match the second tool_result's display_id.
+    let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let result_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains(r#""type":"tool_result""#))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(result_indices.len(), 2);
+    let mut first_val: serde_json::Value = serde_json::from_str(&lines[result_indices[0]]).unwrap();
+    let second_val: serde_json::Value = serde_json::from_str(&lines[result_indices[1]]).unwrap();
+    first_val["acp_identity"]["display_id"] = second_val["acp_identity"]["display_id"].clone();
+    lines[result_indices[0]] = serde_json::to_string(&first_val).unwrap();
+    let tampered = format!("{}\n", lines.join("\n"));
+    std::fs::write(&path, &tampered).unwrap();
+
+    let before_load = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(
+        loaded.get("error").is_some(),
+        "tampered v4 must fail closed: {loaded}"
+    );
+    let emitted_updates: Vec<_> = rig.trace().frames[before_load..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .collect();
+    assert!(
+        emitted_updates.is_empty(),
+        "fail-closed v4 load must emit zero replay updates: {emitted_updates:?}"
+    );
+    let total_submits: u32 = probes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| p.submits.load(std::sync::atomic::Ordering::SeqCst))
+        .sum();
+    assert_eq!(total_submits, 0);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), tampered);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v4_metadata_never_leaks_to_provider_requests() {
+    let home = tempfile::tempdir().unwrap();
+    let probes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<sampler::ScriptedProbe>::new()));
+    let captured = probes.clone();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(move || {
+            let call_idx = captured.lock().unwrap().len();
+            let responses = if call_idx == 0 {
+                let mut r1 = protocol::ConversationResponse::assistant(
+                    "",
+                    vec![
+                        protocol::ToolCall {
+                            id: "dup".into(),
+                            name: "unknown_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                        protocol::ToolCall {
+                            id: "dup".into(),
+                            name: "unknown_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                );
+                r1.stop_reason = Some(protocol::StopReason::ToolCalls);
+                let mut r2 = protocol::ConversationResponse::assistant("done1", vec![]);
+                r2.stop_reason = Some(protocol::StopReason::Stop);
+                vec![
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: r1,
+                    }]),
+                    sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: r2,
+                    }]),
+                ]
+            } else {
+                let mut r3 = protocol::ConversationResponse::assistant("done2", vec![]);
+                r3.stop_reason = Some(protocol::StopReason::Stop);
+                vec![sampler::ScriptedResponse::Events(vec![
+                    sampler::SamplingEvent::Completed {
+                        request_id: String::new(),
+                        response: r3,
+                    },
+                ])]
+            };
+            let (handle, probe) = sampler::scripted_handle(responses);
+            captured.lock().unwrap().push(probe);
+            handle
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+
+    let p1 = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "first"}]}),
+        )
+        .await;
+    assert!(p1.get("result").is_some(), "{p1}");
+    let c1 = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(c1.get("result").is_some(), "{c1}");
+
+    let l1 = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(l1.get("result").is_some(), "{l1}");
+    let p2 = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "second"}]}),
+        )
+        .await;
+    assert!(p2.get("result").is_some(), "{p2}");
+
+    for probe in probes.lock().unwrap().iter() {
+        let reqs = probe.requests.lock().unwrap();
+        let serialized = serde_json::to_string(&*reqs).unwrap();
+        for needle in [
+            "identity_watermark",
+            "tool_batch_identity",
+            "acp_identity",
+            "tool:v4:",
+        ] {
+            assert!(
+                !serialized.contains(needle),
+                "provider request leaked v4 metadata `{needle}`: {serialized}"
+            );
+        }
+    }
+    probes.lock().unwrap().clear();
+
+    let c2 = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(c2.get("result").is_some(), "{c2}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while rig.content_bytes() != rig.writer_idle_bytes() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v4_batch_unselected_duplicate_does_not_skew_replay_tool_ordinal() {
+    let home = tempfile::tempdir().unwrap();
+    let factory = std::sync::Arc::new(
+        acp::ShellSessionFactory::new(acp::SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_sampler_factory(|| {
+            let mut r1 = protocol::ConversationResponse::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "unknown_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c3".into(),
+                        name: "unknown_tool".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            );
+            r1.stop_reason = Some(protocol::StopReason::ToolCalls);
+            let mut r2 = protocol::ConversationResponse::assistant("done", vec![]);
+            r2.stop_reason = Some(protocol::StopReason::Stop);
+            sampler::scripted_handle(vec![
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: r1,
+                }]),
+                sampler::ScriptedResponse::Events(vec![sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: r2,
+                }]),
+            ])
+            .0
+        }),
+    );
+    let mut rig = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        home,
+    )
+    .await;
+    rig.initialize().await;
+    let id = rig.open_session().await;
+    let cwd = rig.cwd().to_path_buf();
+    let p1 = rig
+        .call(
+            "session/prompt",
+            json!({"sessionId": id, "prompt": [{"type": "text", "text": "go"}]}),
+        )
+        .await;
+    assert!(p1.get("result").is_some(), "{p1}");
+    let c1 = rig.call("session/close", json!({"sessionId": id})).await;
+    assert!(c1.get("result").is_some(), "{c1}");
+
+    let before = rig.trace().frames.len();
+    let loaded = rig
+        .call(
+            "session/load",
+            json!({"sessionId": id, "cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+    assert!(loaded.get("result").is_some(), "{loaded}");
+    let replayed: Vec<_> = rig.trace().frames[before..]
+        .iter()
+        .filter(|f| f["method"] == "session/update")
+        .map(|f| &f["params"]["update"])
+        .collect();
+    let tool_calls: Vec<_> = replayed
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .collect();
+    assert_eq!(tool_calls.len(), 2, "{replayed:?}");
+    assert_ne!(tool_calls[0]["toolCallId"], tool_calls[1]["toolCallId"]);
 }

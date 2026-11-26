@@ -9,6 +9,8 @@ struct SlotOwner {
     // Item payload is dropped by HistoryItems before its claim.
     _content: Option<ContentReservation>,
     proof: Option<NativeOccurrenceProof>,
+    tool_batch: Option<crate::ToolBatchRecord>,
+    tool_result_binding: Option<crate::ToolResultBinding>,
 }
 
 pub(crate) struct HistoryItems {
@@ -36,6 +38,10 @@ impl PreparedItem {
     pub(crate) fn item(&self) -> &ConversationItem {
         &self.item
     }
+
+    pub(crate) fn tool_result_binding(&self) -> Option<&crate::ToolResultBinding> {
+        self.owner.tool_result_binding.as_ref()
+    }
 }
 
 impl<'a> IntoIterator for &'a HistoryItems {
@@ -58,6 +64,8 @@ impl HistoryItems {
             .map(|_| SlotOwner {
                 _content: None,
                 proof: None,
+                tool_batch: None,
+                tool_result_binding: None,
             })
             .collect();
         Self {
@@ -71,6 +79,66 @@ impl HistoryItems {
     }
     pub(crate) fn budget(&self) -> Option<&Arc<ContentBudget>> {
         self.budget.as_ref()
+    }
+    pub(crate) fn tool_batch(&self, index: usize) -> Option<&crate::ToolBatchRecord> {
+        self.owners.get(index)?.tool_batch.as_ref()
+    }
+    pub(crate) fn tool_result_binding(&self, index: usize) -> Option<&crate::ToolResultBinding> {
+        self.owners.get(index)?.tool_result_binding.as_ref()
+    }
+    pub(crate) fn tool_batches_vec(&self) -> Vec<Option<crate::ToolBatchRecord>> {
+        self.owners
+            .iter()
+            .map(|owner| owner.tool_batch.clone())
+            .collect()
+    }
+    pub(crate) fn tool_result_bindings_vec(&self) -> Vec<Option<crate::ToolResultBinding>> {
+        self.owners
+            .iter()
+            .map(|owner| owner.tool_result_binding.clone())
+            .collect()
+    }
+    pub(crate) fn has_v4_metadata(&self) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| owner.tool_batch.is_some() || owner.tool_result_binding.is_some())
+    }
+    pub(crate) fn set_identities_at(
+        &mut self,
+        index: usize,
+        tool_batch: Option<crate::ToolBatchRecord>,
+        tool_result_binding: Option<crate::ToolResultBinding>,
+    ) -> ChatResult<()> {
+        let Some(owner) = self.owners.get_mut(index) else {
+            return Err(ChatError::PersistenceFailed(
+                "identity index out of bounds".into(),
+            ));
+        };
+        let extra = slot_heap_bytes(
+            &self.items[index],
+            tool_batch.as_ref(),
+            tool_result_binding.as_ref(),
+            false,
+        )
+        .saturating_sub(slot_heap_bytes(
+            &self.items[index],
+            owner.tool_batch.as_ref(),
+            owner.tool_result_binding.as_ref(),
+            false,
+        ));
+        if extra > 0 {
+            if let Some(mut extra_hold) = reserve(self.budget.as_ref(), 0, extra)? {
+                match &mut owner._content {
+                    Some(content) => content
+                        .merge_owned(&mut extra_hold)
+                        .map_err(|_| ChatError::ContentBudgetExceeded)?,
+                    None => owner._content = Some(extra_hold),
+                }
+            }
+        }
+        owner.tool_batch = tool_batch;
+        owner.tool_result_binding = tool_result_binding;
+        Ok(())
     }
     // None/TUI compatibility does not retroactively fund old allocations. All
     // later independent copies still use this exact native ledger. Real ACP
@@ -106,30 +174,75 @@ impl HistoryItems {
         items: Vec<ConversationItem>,
         budget: Option<&Arc<ContentBudget>>,
     ) -> ChatResult<Self> {
-        Self::adopt_inner(items, budget, false)
+        Self::adopt_inner(items, Vec::new(), Vec::new(), budget, false)
     }
     pub(crate) fn adopt_stamped(
         items: Vec<ConversationItem>,
         budget: Option<&Arc<ContentBudget>>,
     ) -> ChatResult<Self> {
-        Self::adopt_inner(items, budget, true)
+        Self::adopt_inner(items, Vec::new(), Vec::new(), budget, true)
+    }
+    pub(crate) fn adopt_with_identities(
+        items: Vec<ConversationItem>,
+        tool_batches: Vec<Option<crate::ToolBatchRecord>>,
+        tool_result_bindings: Vec<Option<crate::ToolResultBinding>>,
+        budget: Option<&Arc<ContentBudget>>,
+    ) -> ChatResult<Self> {
+        Self::adopt_inner(items, tool_batches, tool_result_bindings, budget, false)
+    }
+    pub(crate) fn adopt_stamped_with_batch(
+        items: Vec<ConversationItem>,
+        batch: Option<(crate::ToolBatchRecord, usize)>,
+        budget: Option<&Arc<ContentBudget>>,
+    ) -> ChatResult<Self> {
+        let mut tool_batches = vec![None; items.len()];
+        if let Some((record, idx)) = batch {
+            if idx >= tool_batches.len() {
+                return Err(ChatError::PersistenceFailed(
+                    "tool_batch index out of bounds".into(),
+                ));
+            }
+            tool_batches[idx] = Some(record);
+        }
+        Self::adopt_inner(items, tool_batches, Vec::new(), budget, true)
     }
     fn adopt_inner(
         mut source: Vec<ConversationItem>,
+        mut tool_batches: Vec<Option<crate::ToolBatchRecord>>,
+        mut tool_result_bindings: Vec<Option<crate::ToolResultBinding>>,
         budget: Option<&Arc<ContentBudget>>,
         stamp: bool,
     ) -> ChatResult<Self> {
         let n = source.len();
+        if tool_batches.is_empty() {
+            tool_batches.resize_with(n, || None);
+        } else if tool_batches.len() != n {
+            return Err(ChatError::PersistenceFailed(
+                "tool_batches length mismatch".into(),
+            ));
+        }
+        if tool_result_bindings.is_empty() {
+            tool_result_bindings.resize_with(n, || None);
+        } else if tool_result_bindings.len() != n {
+            return Err(ChatError::PersistenceFailed(
+                "tool_result_bindings length mismatch".into(),
+            ));
+        }
         let source_buffer_bytes = source
             .capacity()
             .saturating_mul(size_of::<ConversationItem>());
-        let bytes = source.iter().fold(
+        let bytes = source.iter().enumerate().fold(
             source_buffer_bytes.saturating_add(n.saturating_mul(native_history_growth_bytes())),
-            |sum, item| {
+            |sum, (idx, item)| {
                 let missing = stamp && (matches!(item, ConversationItem::User(u) if u.created_at.is_none())
                     || matches!(item, ConversationItem::Assistant(a) if a.created_at.is_none()));
-                sum.saturating_add(heap_bytes(item, false))
-                    .saturating_add(if missing { 38 } else { 0 })
+                sum.saturating_add(slot_heap_bytes(
+                    item,
+                    tool_batches[idx].as_ref(),
+                    tool_result_bindings[idx].as_ref(),
+                    false,
+                ))
+                .saturating_add(if missing { 38 } else { 0 })
             },
         );
         let mut content = reserve(budget, n, bytes)?;
@@ -143,10 +256,18 @@ impl HistoryItems {
                 crate::actor::stamp_created_at(item);
             }
         }
-        for item in &source {
+        for (idx, item) in source.iter().enumerate() {
+            let batch = tool_batches[idx].take();
+            let binding = tool_result_bindings[idx].take();
             owners.push(SlotOwner {
-                _content: split(&mut content, 1, heap_bytes(item, false))?,
+                _content: split(
+                    &mut content,
+                    1,
+                    slot_heap_bytes(item, batch.as_ref(), binding.as_ref(), false),
+                )?,
                 proof: None,
+                tool_batch: batch,
+                tool_result_binding: binding,
             });
         }
         items.append(&mut source);
@@ -230,14 +351,23 @@ impl HistoryItems {
     }
     pub(crate) fn prepare_item(
         &mut self,
+        item: ConversationItem,
+        stamp: bool,
+    ) -> ChatResult<PreparedItem> {
+        self.prepare_item_with_binding(item, None, stamp)
+    }
+    pub(crate) fn prepare_item_with_binding(
+        &mut self,
         mut item: ConversationItem,
+        binding: Option<crate::ToolResultBinding>,
         stamp: bool,
     ) -> ChatResult<PreparedItem> {
         let needs_stamp = stamp
             && (matches!(&item, ConversationItem::User(u) if u.created_at.is_none())
                 || matches!(&item, ConversationItem::Assistant(a) if a.created_at.is_none()));
         // chrono 0.4.45 allocates capacity 38 for to_rfc3339_opts.
-        let bytes = heap_bytes(&item, false).saturating_add(if needs_stamp { 38 } else { 0 });
+        let bytes = slot_heap_bytes(&item, None, binding.as_ref(), false)
+            .saturating_add(if needs_stamp { 38 } else { 0 });
         let extra = if self.legacy_capacity {
             0
         } else {
@@ -256,6 +386,8 @@ impl HistoryItems {
             owner: SlotOwner {
                 _content: content,
                 proof: None,
+                tool_batch: None,
+                tool_result_binding: binding,
             },
             growth: None,
         })
@@ -340,6 +472,8 @@ impl HistoryItems {
             owner: SlotOwner {
                 _content: Some(actual),
                 proof: None,
+                tool_batch: None,
+                tool_result_binding: None,
             },
             growth: pending,
         })
@@ -368,6 +502,8 @@ impl HistoryItems {
             owner: SlotOwner {
                 _content: Some(content),
                 proof,
+                tool_batch: None,
+                tool_result_binding: None,
             },
             growth: None,
         });
@@ -397,6 +533,8 @@ impl HistoryItems {
             owners.push(SlotOwner {
                 _content: paid,
                 proof: None,
+                tool_batch: None,
+                tool_result_binding: None,
             });
         }
         Ok(Self {
@@ -416,13 +554,20 @@ impl HistoryItems {
     }
     fn prepare_clone_kind(&self, mutable: bool) -> ChatResult<ClonePermit> {
         let n = self.len();
-        let bytes = self.items.iter().fold(
+        let bytes = self.items.iter().zip(&self.owners).fold(
             n.saturating_mul(if mutable {
                 native_history_growth_bytes()
             } else {
                 slot_bytes()
             }),
-            |sum, item| sum.saturating_add(heap_bytes(item, true)),
+            |sum, (item, owner)| {
+                sum.saturating_add(slot_heap_bytes(
+                    item,
+                    owner.tool_batch.as_ref(),
+                    owner.tool_result_binding.as_ref(),
+                    true,
+                ))
+            },
         );
         Ok(ClonePermit {
             content: reserve(self.budget(), n, bytes)?,
@@ -448,11 +593,22 @@ impl HistoryItems {
         let mut items = Vec::with_capacity(n);
         let mut owners = Vec::with_capacity(n);
         for (item, owner) in self.items.iter().zip(&self.owners) {
-            let paid = split(&mut content, 1, heap_bytes(item, true))?;
+            let paid = split(
+                &mut content,
+                1,
+                slot_heap_bytes(
+                    item,
+                    owner.tool_batch.as_ref(),
+                    owner.tool_result_binding.as_ref(),
+                    true,
+                ),
+            )?;
             items.push(item.clone());
             owners.push(SlotOwner {
                 _content: paid,
                 proof: owner.proof,
+                tool_batch: owner.tool_batch.clone(),
+                tool_result_binding: owner.tool_result_binding.clone(),
             });
         }
         Ok(Self {
@@ -489,9 +645,18 @@ impl HistoryItems {
         if let Some(budget) = source.budget() {
             self.attach_native_budget(budget)?;
         }
-        let bytes = source.iter().fold(0usize, |sum, item| {
-            sum.saturating_add(heap_bytes(item, true))
-        });
+        let bytes = source
+            .items
+            .iter()
+            .zip(&source.owners)
+            .fold(0usize, |sum, (item, owner)| {
+                sum.saturating_add(slot_heap_bytes(
+                    item,
+                    owner.tool_batch.as_ref(),
+                    owner.tool_result_binding.as_ref(),
+                    true,
+                ))
+            });
         let extra = if self.legacy_capacity {
             0
         } else {
@@ -503,11 +668,22 @@ impl HistoryItems {
         }
         self.prepare_capacity(source.len())?;
         for (item, owner) in source.items.iter().zip(&source.owners) {
-            let paid = split(&mut content, 1, heap_bytes(item, true))?;
+            let paid = split(
+                &mut content,
+                1,
+                slot_heap_bytes(
+                    item,
+                    owner.tool_batch.as_ref(),
+                    owner.tool_result_binding.as_ref(),
+                    true,
+                ),
+            )?;
             self.items.push(item.clone());
             self.owners.push(SlotOwner {
                 _content: paid,
                 proof: owner.proof,
+                tool_batch: owner.tool_batch.clone(),
+                tool_result_binding: owner.tool_result_binding.clone(),
             });
         }
         self.trim_growth();
@@ -582,6 +758,39 @@ impl HistoryItems {
     pub(crate) fn merged_snapshot(&self, live: &Self) -> ChatResult<HistorySnapshot> {
         self.merged(live, true)?.into_snapshot()
     }
+    pub(crate) fn merged_replay_bundle(
+        &self,
+        live: &Self,
+        is_v4: bool,
+    ) -> ChatResult<crate::ReplayHistoryBundle> {
+        let merged = self.merged(live, true)?;
+        let batches_vec = merged.tool_batches_vec();
+        let bindings_vec = merged.tool_result_bindings_vec();
+        let has_v4 = is_v4 || merged.has_v4_metadata();
+        if has_v4 {
+            crate::identity_batch::validate_history_identities(
+                &merged.items,
+                &batches_vec,
+                &bindings_vec,
+            )?;
+        }
+        let tool_batches = batches_vec
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.map(|b| (i, b)))
+            .collect();
+        let tool_result_bindings = bindings_vec
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.map(|b| (i, b)))
+            .collect();
+        Ok(crate::ReplayHistoryBundle {
+            items: merged.into_snapshot()?,
+            is_v4: has_v4,
+            tool_batches,
+            tool_result_bindings,
+        })
+    }
     pub(crate) fn merged(&self, live: &Self, overlay: bool) -> ChatResult<Self> {
         let budget = live.budget().or(self.budget());
         if let (Some(a), Some(b)) = (self.budget(), live.budget()) {
@@ -602,18 +811,21 @@ impl HistoryItems {
         let bytes = positions.iter().fold(
             n.saturating_mul(native_history_growth_bytes()),
             |sum, position| {
-                let item = if position.live {
-                    &live[position.index]
-                } else {
-                    &self[position.index]
-                };
+                let source = if position.live { live } else { self };
+                let item = &source[position.index];
                 sum.saturating_add(if position.environment {
                     match item {
                         ConversationItem::User(u) => u.content.len(),
                         _ => unreachable!(),
                     }
                 } else {
-                    heap_bytes(item, true)
+                    let owner = &source.owners[position.index];
+                    slot_heap_bytes(
+                        item,
+                        owner.tool_batch.as_ref(),
+                        owner.tool_result_binding.as_ref(),
+                        true,
+                    )
                 })
             },
         );
@@ -625,20 +837,44 @@ impl HistoryItems {
         for position in positions {
             let source = if position.live { live } else { self };
             let item = &source[position.index];
-            let (copy, paid, proof) = if position.environment {
+            let (copy, paid, proof, tool_batch, tool_result_binding) = if position.environment {
                 let ConversationItem::User(user) = item else {
                     unreachable!()
                 };
                 let paid = split(&mut content, 1, user.content.len())?;
-                (ConversationItem::user(user.content.clone()), paid, None)
+                (
+                    ConversationItem::user(user.content.clone()),
+                    paid,
+                    None,
+                    None,
+                    None,
+                )
             } else {
-                let paid = split(&mut content, 1, heap_bytes(item, true))?;
-                (item.clone(), paid, source.owners[position.index].proof)
+                let owner = &source.owners[position.index];
+                let paid = split(
+                    &mut content,
+                    1,
+                    slot_heap_bytes(
+                        item,
+                        owner.tool_batch.as_ref(),
+                        owner.tool_result_binding.as_ref(),
+                        true,
+                    ),
+                )?;
+                (
+                    item.clone(),
+                    paid,
+                    owner.proof,
+                    owner.tool_batch.clone(),
+                    owner.tool_result_binding.clone(),
+                )
             };
             items.push(copy);
             owners.push(SlotOwner {
                 _content: paid,
                 proof,
+                tool_batch,
+                tool_result_binding,
             });
         }
         Ok(Self {
@@ -651,11 +887,12 @@ impl HistoryItems {
         })
     }
     pub(crate) fn matches_repaired_prefix(&self, prefix: &[ConversationItem]) -> bool {
-        let mut repairs = missing_tool_results(self).peekable();
+        let repairs_vec = missing_tool_repairs(self, &self.owners);
+        let mut repairs = repairs_vec.into_iter().peekable();
         let mut cursor = 0;
         for index in 0..=self.len() {
-            while repairs.peek().is_some_and(|(at, _)| *at == index) {
-                let (_, id) = repairs.next().expect("peeked repair");
+            while repairs.peek().is_some_and(|(at, _, _)| *at == index) {
+                let (_, id, _) = repairs.next().expect("peeked repair");
                 let Some(ConversationItem::ToolResult(result)) = prefix.get(cursor) else {
                     return false;
                 };
@@ -681,29 +918,49 @@ impl HistoryItems {
         cursor == prefix.len()
     }
     pub(crate) fn repair(&mut self, spare: usize) -> ChatResult<usize> {
-        let count = self
-            .iter()
-            .filter_map(|item| {
-                if let ConversationItem::Assistant(a) = item {
-                    Some(a.tool_calls.len())
+        let mut count = 0usize;
+        let mut missing_bytes = 0usize;
+        for (idx, item) in self.items.iter().enumerate() {
+            if let ConversationItem::Assistant(assistant) = item {
+                if let Some(batch) = self.owners[idx].tool_batch.as_ref() {
+                    for entry in &batch.entries {
+                        if entry.selected {
+                            count = count.saturating_add(1);
+                            let entry_bytes =
+                                size_of::<(usize, String, Option<crate::ToolResultBinding>)>()
+                                    .saturating_add(entry.provider_call_id.len().saturating_mul(2))
+                                    .saturating_add(batch.batch_id.len())
+                                    .saturating_add(
+                                        entry.display_id.as_ref().map_or(0, String::len),
+                                    );
+                            missing_bytes = missing_bytes.saturating_add(entry_bytes);
+                        }
+                    }
                 } else {
-                    None
+                    for call in &assistant.tool_calls {
+                        count = count.saturating_add(1);
+                        missing_bytes = missing_bytes.saturating_add(
+                            size_of::<(usize, String, Option<crate::ToolResultBinding>)>()
+                                .saturating_add(call.id.len()),
+                        );
+                    }
                 }
-            })
-            .sum::<usize>();
+            }
+        }
         let _scratch = reserve(
             self.budget(),
             0,
-            count.saturating_mul(size_of::<(usize, PreparedItem)>()),
+            missing_bytes.saturating_add(count.saturating_mul(size_of::<(usize, PreparedItem)>())),
         )?;
-        let mut repairs = Vec::with_capacity(count);
-        for (end, id) in missing_tool_results(self) {
+        let missing = missing_tool_repairs(&self.items, &self.owners);
+        let mut repairs = Vec::with_capacity(missing.len());
+        for (end, id, binding) in missing {
+            let item = ConversationItem::tool_result(id, "interrupted");
             let content = reserve(
                 self.budget(),
                 1,
-                id.len().saturating_add("interrupted".len()),
+                slot_heap_bytes(&item, None, binding.as_ref(), false),
             )?;
-            let item = ConversationItem::tool_result(id.to_string(), "interrupted");
             repairs.push((
                 end,
                 PreparedItem {
@@ -712,6 +969,8 @@ impl HistoryItems {
                     owner: SlotOwner {
                         _content: content,
                         proof: None,
+                        tool_batch: None,
+                        tool_result_binding: binding,
                     },
                 },
             ));
@@ -737,17 +996,41 @@ impl HistoryItems {
     }
 }
 
-// Shared repair selection for both mutation and rollback prefix validation.
-// References carry the exact source call; iteration itself allocates nothing.
-fn missing_tool_results(items: &[ConversationItem]) -> impl Iterator<Item = (usize, &str)> {
-    items.iter().enumerate().flat_map(move |(index, item)| {
-        let calls = match item {
-            ConversationItem::Assistant(a) => a.tool_calls.as_slice(),
-            _ => &[],
+fn missing_tool_repairs(
+    items: &[ConversationItem],
+    owners: &[SlotOwner],
+) -> Vec<(usize, String, Option<crate::ToolResultBinding>)> {
+    let mut covered_by_later_batch = vec![false; items.len()];
+    for (idx, owner) in owners.iter().enumerate() {
+        if let Some(batch) = &owner.tool_batch {
+            if let Ok(window) = crate::identity_batch::batch_assistant_indices(
+                items,
+                |p| p < idx && owners[p].tool_batch.is_some(),
+                idx,
+                batch.assistant_count,
+            ) {
+                for &pos in window.iter().take(window.len().saturating_sub(1)) {
+                    covered_by_later_batch[pos] = true;
+                }
+            }
+        }
+    }
+
+    let mut repairs = Vec::new();
+    let mut index = 0;
+    while index < items.len() {
+        let ConversationItem::Assistant(assistant) = &items[index] else {
+            index += 1;
+            continue;
         };
-        let mut end = index + 1;
-        while !calls.is_empty()
-            && items.get(end).is_some_and(|item| {
+        if covered_by_later_batch[index] {
+            index += 1;
+            continue;
+        }
+        if let Some(batch) = owners[index].tool_batch.as_ref() {
+            let mut occupied = std::collections::HashSet::new();
+            let mut end = index + 1;
+            while items.get(end).is_some_and(|item| {
                 matches!(
                     item,
                     ConversationItem::Reasoning(_)
@@ -757,17 +1040,67 @@ fn missing_tool_results(items: &[ConversationItem]) -> impl Iterator<Item = (usi
                         | ConversationItem::SubagentNotice(_)
                         | ConversationItem::ToolResult(_)
                 )
-            })
-        {
+            }) {
+                if matches!(items[end], ConversationItem::ToolResult(_)) {
+                    if let Some(binding) = owners[end].tool_result_binding.as_ref() {
+                        if binding.batch_id == batch.batch_id {
+                            occupied.insert((binding.assistant_offset, binding.raw_index));
+                        }
+                    }
+                }
+                end += 1;
+            }
+            for entry in &batch.entries {
+                if entry.selected && !occupied.contains(&(entry.assistant_offset, entry.raw_index))
+                {
+                    if let Some(display_id) = &entry.display_id {
+                        repairs.push((
+                            end,
+                            entry.provider_call_id.clone(),
+                            Some(crate::ToolResultBinding {
+                                version: crate::identity_batch::TOOL_RESULT_BINDING_VERSION,
+                                batch_id: batch.batch_id.clone(),
+                                assistant_offset: entry.assistant_offset,
+                                raw_index: entry.raw_index,
+                                display_id: display_id.clone(),
+                                provider_call_id: entry.provider_call_id.clone(),
+                                source: crate::ToolResultSource::Synthetic,
+                            }),
+                        ));
+                    }
+                }
+            }
+            index = end;
+            continue;
+        }
+        if assistant.tool_calls.is_empty() {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        while items.get(end).is_some_and(|item| {
+            matches!(
+                item,
+                ConversationItem::Reasoning(_)
+                    | ConversationItem::BackendToolCall(_)
+                    | ConversationItem::SessionMeta(_)
+                    | ConversationItem::Route(_)
+                    | ConversationItem::SubagentNotice(_)
+                    | ConversationItem::ToolResult(_)
+            )
+        }) {
             end += 1;
         }
-        calls.iter().filter_map(move |call| {
-            (!items[index + 1..end].iter().any(
+        for call in &assistant.tool_calls {
+            if !items[index + 1..end].iter().any(
                 |item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id == call.id),
-            ))
-            .then_some((end, call.id.as_str()))
-        })
-    })
+            ) {
+                repairs.push((end, call.id.clone(), None));
+            }
+        }
+        index = end;
+    }
+    repairs
 }
 
 struct SnapshotAllocation {
@@ -938,6 +1271,21 @@ fn split(
         .transpose()
 }
 pub(crate) use protocol::item_heap_bytes as heap_bytes;
+
+fn slot_heap_bytes(
+    item: &ConversationItem,
+    tool_batch: Option<&crate::ToolBatchRecord>,
+    tool_result_binding: Option<&crate::ToolResultBinding>,
+    exact: bool,
+) -> usize {
+    heap_bytes(item, exact)
+        .saturating_add(tool_batch.map_or(0, |b| {
+            crate::identity_batch::tool_batch_heap_bytes(b, exact)
+        }))
+        .saturating_add(tool_result_binding.map_or(0, |b| {
+            crate::identity_batch::tool_result_binding_heap_bytes(b, exact)
+        }))
+}
 
 fn slot_bytes() -> usize {
     size_of::<ConversationItem>() + size_of::<SlotOwner>()

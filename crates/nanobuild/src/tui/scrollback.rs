@@ -2581,6 +2581,7 @@ mod tests {
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                     path: "docs/CHANGELOG.md".into(),
                     kind: tools::EditKind::Update,
+                    prior_existence_unknown: false,
                     hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![tools::DiffLine {
@@ -2679,6 +2680,7 @@ mod tests {
                 display: Some(ToolDisplayData::Edit(tools::EditDisplay {
                     path: "docs/CHANGELOG.md".into(),
                     kind: tools::EditKind::Update,
+                    prior_existence_unknown: false,
                     hunks: vec![tools::DiffHunk {
                         header: "@@ -1 +1 @@".into(),
                         lines: vec![
@@ -3725,6 +3727,7 @@ mod tests {
                 ToolDisplayData::Edit(EditDisplay {
                     path: "a.rs".into(),
                     kind: EditKind::Update,
+                    prior_existence_unknown: false,
                     additions: 1,
                     deletions: 0,
                     line_count: None,

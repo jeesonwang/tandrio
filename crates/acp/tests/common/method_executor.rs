@@ -819,8 +819,8 @@ impl LifecycleSnapshot {
             }
             for entry in std::fs::read_dir(directory.path())? {
                 let entry = entry?;
-                if !entry.file_type()?.is_file()
-                    || entry.path().extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                if entry.path().extension().and_then(|ext| ext.to_str()) != Some("jsonl")
+                    || !entry.file_type()?.is_file()
                 {
                     continue;
                 }
@@ -1369,7 +1369,7 @@ pub enum EvidenceError {
 }
 
 #[derive(Clone, Debug)]
-struct WrittenProof {
+pub struct WrittenProof {
     connection: acp::ConnectionId,
     ticket: acp::WriteTicket,
     flush: u64,
@@ -1775,8 +1775,13 @@ impl PromptRig {
         use std::sync::{Arc, Mutex};
         let home = tempfile::tempdir().unwrap();
         if isolated {
-            let root = std::fs::canonicalize(std::env::var_os("TMPDIR").expect("isolated TMPDIR"))
-                .unwrap();
+            let root = std::fs::canonicalize(
+                std::env::var_os("TMPDIR")
+                    .filter(|value| !value.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(std::env::temp_dir),
+            )
+            .unwrap();
             assert!(std::fs::canonicalize(home.path())
                 .unwrap()
                 .starts_with(root));
@@ -4833,7 +4838,7 @@ fn legacy_receipt_matches(gateway: &acp::Gateway, id: &RpcId, proof: &WrittenPro
         && control.ticket_flush(proof.ticket) == Some(proof.flush)
 }
 
-async fn confirm_written(
+pub async fn confirm_written(
     gateway: &acp::Gateway,
     id: &RpcId,
 ) -> Result<WrittenProof, EvidenceError> {
@@ -4937,6 +4942,9 @@ pub enum LockedNaContract {
     V1InitializeNoSession,
     /// schema 1.11.0 src/v2/agent.rs::InitializeRequest has no session field.
     V2InitializeNoSession,
+    /// Logout has no selector for a session, account, or provider.
+    V1LogoutNoResource,
+    V2LogoutNoResource,
     /// schema 1.11.0 src/v1/agent.rs::ListProvidersRequest schema defines no resource selector.
     V1ListProvidersNoResource,
     /// schema 1.11.0 src/v2/agent.rs::ListProvidersRequest schema defines no resource selector.
@@ -4944,14 +4952,216 @@ pub enum LockedNaContract {
 }
 
 #[derive(Clone, Debug)]
+enum NaProbe {
+    Observed(Box<Observed>),
+    ExtensionResponse {
+        id: RpcId,
+        outcome: ResponseExpectation,
+        written: WrittenProof,
+    },
+}
+
+impl NaProbe {
+    fn report(&self) -> Value {
+        match self {
+            Self::Observed(probe) => probe.report(),
+            Self::ExtensionResponse {
+                id,
+                outcome,
+                written,
+            } => json!({
+                "id":id.value(), "outcome":format!("{outcome:?}"), "proof_kind":"outbox_written",
+                "connection":format!("{:?}",written.connection),
+                "ticket":format!("{:?}",written.ticket), "physical_flush":written.flush
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct NotApplicable {
     method: MethodKey,
     dimension: Dimension,
     contract: &'static str,
-    probe: Option<Observed>,
+    probe: Option<NaProbe>,
+}
+
+/// Resolve the pinned identity only among the package entries of the lockfile.
+pub fn has_locked_schema(lock: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct CargoLock {
+        package: Vec<Package>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Package {
+        name: String,
+        version: String,
+        source: Option<String>,
+        checksum: Option<String>,
+    }
+
+    let Ok(parsed) = toml::from_str::<CargoLock>(lock) else {
+        return false;
+    };
+    let mut schemas = parsed
+        .package
+        .iter()
+        .filter(|p| p.name == "agent-client-protocol-schema");
+    let Some(schema) = schemas.next() else {
+        return false;
+    };
+    schemas.next().is_none()
+        && schema.version == "1.11.0"
+        && schema.source.as_deref() == Some("registry+https://github.com/rust-lang/crates.io-index")
+        && schema.checksum.as_deref()
+            == Some("3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823")
+}
+
+/// Match the extension advertisement at the wire coordinates for this version.
+pub fn extension_negotiated(
+    sent: &[Value],
+    received: &[Value],
+    version: u32,
+    capability: &str,
+) -> bool {
+    if negotiated_protocol(sent, received) != Some(version) {
+        return false;
+    }
+    let Some(initialized) = received
+        .iter()
+        .find(|frame| frame.get("id") == sent[0].get("id") && frame.get("result").is_some())
+    else {
+        return false;
+    };
+    let (client, agent) = match version {
+        1 => (
+            &sent[0]["params"]["clientCapabilities"],
+            &initialized["result"]["agentCapabilities"],
+        ),
+        2 => (&sent[0]["params"]["capabilities"], &initialized["result"]),
+        _ => return false,
+    };
+    [client, agent].iter().all(|side| {
+        let extension = &side["_meta"]["nanobuild"];
+        extension["version"] == 1 && extension[capability].is_object()
+    })
 }
 
 impl NotApplicable {
+    const REQUEST_REQUIRES_RESPONSE: &'static str =
+        "schema 1.11.0 rpc.rs::Request/RequestId versus Notification: present id requires a response";
+
+    /// The extension's response proves only that ZeroResponse does not apply.
+    /// Keep this proof separate from observations of state or side effects.
+    pub fn extension_response(
+        rig: &crate::common::runtime::AcpTestRig,
+        key: &MethodKey,
+        id: &RpcId,
+        receipt: &WrittenProof,
+    ) -> Result<Self, EvidenceError> {
+        Self::extension_response_with_lock(
+            include_str!("../../../../Cargo.lock"),
+            rig,
+            key,
+            id,
+            receipt,
+        )
+    }
+
+    /// A substituted lock may only be used by rejection controls. No resulting
+    /// exemption escapes to the report through this entry point.
+    pub fn assert_extension_rejects_lock(
+        lock: &str,
+        rig: &crate::common::runtime::AcpTestRig,
+        key: &MethodKey,
+        id: &RpcId,
+        receipt: &WrittenProof,
+    ) {
+        assert!(matches!(
+            Self::extension_response_with_lock(lock, rig, key, id, receipt),
+            Err(EvidenceError::InvalidDimension)
+        ));
+    }
+
+    fn extension_response_with_lock(
+        lock: &str,
+        rig: &crate::common::runtime::AcpTestRig,
+        key: &MethodKey,
+        id: &RpcId,
+        receipt: &WrittenProof,
+    ) -> Result<Self, EvidenceError> {
+        if !has_locked_schema(lock) {
+            return Err(EvidenceError::InvalidDimension);
+        }
+        let capability = match key.method.as_str() {
+            "_nanobuild/queue" => "queue",
+            "_nanobuild/steer" => "steer",
+            "_nanobuild/tasks/kill" => "taskKill",
+            _ => return Err(EvidenceError::UndeclaredMethod),
+        };
+        if key.side != "agent" || key.message != "request" {
+            return Err(EvidenceError::UnsupportedDirection);
+        }
+        if key.version != rig.protocol_flavor().version() {
+            return Err(EvidenceError::WrongProtocolFlavor);
+        }
+        let sent = rig
+            .captured_sent_frames()
+            .ok_or(EvidenceError::LiveInputNotProven)?;
+        let received = &rig.trace().frames;
+        if !rig.observed_complete_frames()
+            || !extension_negotiated(&sent, received, key.version, capability)
+        {
+            return Err(EvidenceError::UnnegotiatedProtocol);
+        }
+        let mut ledger = RpcLedger::default();
+        for (direction, frames) in [
+            (Direction::ClientToAgent, sent.as_slice()),
+            (Direction::AgentToClient, received.as_slice()),
+        ] {
+            for frame in frames {
+                ledger.observe(direction, frame.clone());
+            }
+        }
+        ledger.validate().map_err(EvidenceError::InvalidCapture)?;
+        let (request, response) = ledger.selected_exchange(key, id)?;
+        let outcome = match capability {
+            "queue"
+                if request["params"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.trim().is_empty())
+                    && response["error"]["code"] == -32602
+                    && response["error"]["data"] == "queue text is empty" =>
+            {
+                ResponseExpectation::Error(-32602)
+            }
+            "steer"
+                if response["error"]["code"] == -32602
+                    && response["error"]["data"] == "steer target is not active" =>
+            {
+                ResponseExpectation::Error(-32602)
+            }
+            "taskKill" if response["result"]["outcome"] == "notFound" => {
+                ResponseExpectation::Success
+            }
+            _ => return Err(EvidenceError::WrongOutcome),
+        };
+        if !legacy_receipt_matches(&rig.gateway(), id, receipt) {
+            return Err(EvidenceError::WrittenNotConfirmed);
+        }
+        Ok(Self {
+            method: key.clone(),
+            dimension: Dimension::ZeroResponse,
+            contract: Self::REQUEST_REQUIRES_RESPONSE,
+            probe: Some(NaProbe::ExtensionResponse {
+                id: id.clone(),
+                outcome,
+                written: receipt.clone(),
+            }),
+        })
+    }
+
     pub fn from_locked_contract(
         method: MethodKey,
         dimension: Dimension,
@@ -4960,8 +5170,9 @@ impl NotApplicable {
         // This whitelist concerns only the specific absent target, not arbitrary
         // unknown resources or runtime success. Dependency changes must receive
         // a fresh source review before these specific exemptions can be reused.
-        const LOCKED_SCHEMA: &str = "name = \"agent-client-protocol-schema\"\nversion = \"1.11.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823\"";
-        if !include_str!("../../../../Cargo.lock").contains(LOCKED_SCHEMA) {
+        static SCHEMA_MATCHES: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| has_locked_schema(include_str!("../../../../Cargo.lock")));
+        if !*SCHEMA_MATCHES {
             return Err(EvidenceError::InvalidDimension);
         }
         let (version, method_name, source) = match contract {
@@ -4969,6 +5180,10 @@ impl NotApplicable {
                 "Cargo.lock agent-client-protocol-schema 1.11.0 sha256:3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823 src/v1/agent.rs::InitializeRequest: no session target"),
             Some(LockedNaContract::V2InitializeNoSession) => (2, "initialize",
                 "Cargo.lock agent-client-protocol-schema 1.11.0 sha256:3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823 src/v2/agent.rs::InitializeRequest: no session target"),
+            Some(LockedNaContract::V1LogoutNoResource) => (1, "logout",
+                "Cargo.lock agent-client-protocol-schema 1.11.0 sha256:3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823 src/v1/agent.rs::LogoutRequest: only reserved _meta; no caller-selected resource"),
+            Some(LockedNaContract::V2LogoutNoResource) => (2, "auth/logout",
+                "Cargo.lock agent-client-protocol-schema 1.11.0 sha256:3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823 src/v2/agent.rs::LogoutAuthRequest: only reserved _meta; no caller-selected resource"),
             Some(LockedNaContract::V1ListProvidersNoResource) => (1, "providers/list",
                 "Cargo.lock agent-client-protocol-schema 1.11.0 sha256:3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823 src/v1/agent.rs::ListProvidersRequest: schema defines no resource selector"),
             Some(LockedNaContract::V2ListProvidersNoResource) => (2, "providers/list",
@@ -4998,9 +5213,10 @@ impl NotApplicable {
             return Err(EvidenceError::UnnegotiatedProtocol);
         }
         Ok(Self {
-            method: probe.method.clone(), dimension: Dimension::ZeroResponse,
-            contract: "schema 1.11.0 rpc.rs::Request/RequestId versus Notification: present id requires a response",
-            probe: Some(probe.clone()),
+            method: probe.method.clone(),
+            dimension: Dimension::ZeroResponse,
+            contract: Self::REQUEST_REQUIRES_RESPONSE,
+            probe: Some(NaProbe::Observed(Box::new(probe.clone()))),
         })
     }
 }
@@ -5202,7 +5418,7 @@ impl ExecutionCoverage {
         if reason
             .probe
             .as_ref()
-            .is_some_and(|probe| matches!(&probe.proof, ResponseProof::StartupPeerEof { .. }))
+            .is_some_and(|probe| matches!(probe, NaProbe::Observed(observed) if matches!(observed.proof, ResponseProof::StartupPeerEof { .. })))
         {
             return Err(CoverageError::UnnegotiatedProtocol(reason.method));
         }
@@ -5241,7 +5457,7 @@ impl ExecutionCoverage {
                         json!({"status":"OBSERVED","proof":observed.report()})
                     }
                     DimensionEvidence::NotApplicable(reason) => {
-                        json!({"status":"N/A","contract":reason.contract,"probe":reason.probe.as_ref().map(Observed::report)})
+                        json!({"status":"N/A","contract":reason.contract,"probe":reason.probe.as_ref().map(NaProbe::report)})
                     }
                 }).collect::<Vec<_>>();
                 json!({
@@ -5302,6 +5518,41 @@ fn busy_fork_storage(
     Ok(entries)
 }
 
+fn busy_fork_storage_settled(
+    prompt: &PromptSuccessSnapshot,
+    storage: &BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+) -> bool {
+    if storage
+        .keys()
+        .any(|path| path.extension().and_then(|ext| ext.to_str()) == Some("tmp"))
+    {
+        return false;
+    }
+    let Some(turn) = &prompt.turn else {
+        return true;
+    };
+    let Some(base_name) = prompt.path.file_name() else {
+        return false;
+    };
+    let mut projection_name = base_name.to_os_string();
+    projection_name.push(".projection");
+    let Some(Some(bytes)) = storage.iter().find_map(|(path, content)| {
+        (path.file_name() == Some(projection_name.as_os_str())).then_some(content)
+    }) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|row| {
+            row["type"] == "record"
+                && row["kind"] == "user"
+                && row["source"]["owner"]["turn_id"] == turn.prompt_id.as_str()
+        })
+    })
+}
+
 fn busy_fork_config_matches(
     a: &shell::CommittedConfig,
     b: &shell::CommittedConfig,
@@ -5344,8 +5595,14 @@ impl PromptRig {
         let sidecar_path = prompt.path.with_extension("config.json");
         let sidecar = read_config_sidecar(&sidecar_path)
             .map_err(|_| EvidenceError::LifecycleSnapshotUnavailable)?;
-        let storage = busy_fork_storage(&self.history_root)
-            .map_err(|_| EvidenceError::LifecycleSnapshotUnavailable)?;
+        let map_storage_error = |error: std::io::Error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                EvidenceError::UnsettledBoundary
+            } else {
+                EvidenceError::LifecycleSnapshotUnavailable
+            }
+        };
+        let storage = busy_fork_storage(&self.history_root).map_err(map_storage_error)?;
         let config = cell
             .handle()
             .config_snapshot()
@@ -5357,14 +5614,13 @@ impl PromptRig {
             .config_snapshot()
             .await
             .map_err(|_| EvidenceError::LifecycleSnapshotUnavailable)?;
-        if prompt != again
+        if !busy_fork_storage_settled(&prompt, &storage)
+            || prompt != again
             || !busy_fork_config_matches(&config, &config_again, true)
             || sidecar
                 != read_config_sidecar(&sidecar_path)
                     .map_err(|_| EvidenceError::LifecycleSnapshotUnavailable)?
-            || storage
-                != busy_fork_storage(&self.history_root)
-                    .map_err(|_| EvidenceError::LifecycleSnapshotUnavailable)?
+            || storage != busy_fork_storage(&self.history_root).map_err(map_storage_error)?
         {
             return Err(EvidenceError::UnsettledBoundary);
         }

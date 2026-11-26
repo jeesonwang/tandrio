@@ -10,7 +10,6 @@ import argparse
 import asyncio
 import json
 import os
-import signal
 import threading
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +42,8 @@ class ScenarioReport:
     fs_reads: int = 0
     chat_requests: int = 0
     rpc_error: int | None = None
+    exit_timed_out: bool = False
+    descendant_cleanup: str = "not_observed"
 
     def to_json(self):
         # Closed schema: no arbitrary traffic, method strings, paths, env or secrets.
@@ -69,14 +70,17 @@ class ScenarioReport:
         if self.rpc_error is not None and type(self.rpc_error) is not int:
             raise ValueError("invalid report error code")
         if (
-            type(self.unsaved_buffer_seen) is not bool
+            type(self.exit_timed_out) is not bool
+            or type(self.unsaved_buffer_seen) is not bool
             or type(self.prompt_reexecuted_after_resume) is not bool
         ):
             raise ValueError("invalid report flags")
+        if self.descendant_cleanup != "not_observed":
+            raise ValueError("invalid descendant cleanup observation")
         if self.buffer_source not in _BUFFERS:
             raise ValueError("invalid buffer source")
         if self.status == "agent_pass":
-            if self.prompt_reexecuted_after_resume or self.unconfirmed_cleanup != 0:
+            if self.exit_timed_out or self.prompt_reexecuted_after_resume or self.unconfirmed_cleanup != 0:
                 raise ValueError("invalid passing report")
             if self.protocol_version == 1:
                 if (
@@ -95,6 +99,7 @@ class ScenarioReport:
 
 
 _AUTO = object()
+_DRAIN_TIMEOUT = 20
 
 
 def _key(value):
@@ -140,10 +145,13 @@ class ProcessClient:
         self.pending = {}
         self.used_ids = set()
         self.callbacks = {}
+        self.notification_count = 0
         self.notifications = asyncio.Queue(maxsize=queue_limit)
         self.write_lock = asyncio.Lock()
         self.failure = None
         self.closed = False
+        self.exit_timed_out = False
+        self.cleanup_failed = False
         self.serial = 0
         self.last_error_code = None
         self.stderr_text = ""
@@ -312,6 +320,7 @@ class ProcessClient:
                         if task:
                             task.cancel()
                     else:
+                        self.notification_count += 1
                         self.notifications.put_nowait(
                             (message["method"], message.get("params", {}))
                         )
@@ -358,78 +367,81 @@ class ProcessClient:
             self.stderr_text = "\n".join(kept)
 
     async def finish(self):
-        """Close stdin and wait for a clean exit. Kill the process group on timeout."""
-        if self.process.stdin is not None and not self.process.stdin.is_closing():
-            self.process.stdin.close()
+        """Close stdin and wait for a clean exit. Stop the owned child on timeout."""
+        self.process.stdin.close()
         if self.process.returncode is None:
             try:
                 await asyncio.wait_for(self.process.wait(), 20)
             except TimeoutError:
-                await self._kill()
-        self.closed = True
+                self.exit_timed_out = True
+                await self._stop_child()
         self.reader.cancel()
         tasks = [self.reader, *self.callbacks.values()]
         if self.stderr_task is not None:
             tasks.append(self.stderr_task)
-        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*tasks, return_exceptions=True), _DRAIN_TIMEOUT
+            )
+        except TimeoutError:
+            self.exit_timed_out = True
+        try:
+            self._close_pipes()
+        except Exception:
+            self.cleanup_failed = True
+            raise
+        self.closed = True
+        if self.exit_timed_out:
+            raise TimeoutError("peer shutdown timed out")
         return self.process.returncode
 
-    async def _kill(self):
-        try:
-            if os.name == "posix":
-                os.killpg(self.process.pid, signal.SIGTERM)
-            else:
-                self.process.terminate()
-        except ProcessLookupError:
-            return
-        try:
-            await asyncio.wait_for(self.process.wait(), 0.5)
-        except TimeoutError:
+    def _close_pipes(self):
+        # asyncio.Process exposes no public way to release inherited pipe readers.
+        # Close only transports opened by this client for its own subprocess.
+        for fd in (0, 1, 2):
+            pipe = self.process._transport.get_pipe_transport(fd)
+            if pipe is not None:
+                pipe.close()
+
+    async def _stop_child(self):
+        # A reaped leader no longer identifies the members of its old group.
+        for stop in (self.process.terminate, self.process.kill):
+            if self.process.returncode is not None:
+                break
             try:
-                if os.name == "posix":
-                    os.killpg(self.process.pid, signal.SIGKILL)
-                else:
-                    self.process.kill()
+                stop()
             except ProcessLookupError:
-                return
-            await self.process.wait()
+                pass
+            try:
+                await asyncio.wait_for(self.process.wait(), 0.5)
+            except TimeoutError:
+                continue
+        if self.process.returncode is None:
+            raise TimeoutError("child exit unconfirmed")
 
     async def close(self):
         if self.closed:
             return
-        self.closed = True
         self._fail("transport closed")
-        self.reader.cancel()
-        tasks = tuple(self.callbacks.values())
+        tasks = [self.reader, *self.callbacks.values()]
+        if self.stderr_task is not None:
+            tasks.append(self.stderr_task)
         for task in tasks:
             task.cancel()
-        if self.stderr_task is not None:
-            self.stderr_task.cancel()
-            tasks = (*tasks, self.stderr_task)
-        await asyncio.gather(self.reader, *tasks, return_exceptions=True)
-        self.process.stdin.close()
-        if self.process.returncode is None:
+        try:
             try:
-                await asyncio.wait_for(self.process.wait(), 0.25)
-            except TimeoutError:
-                try:
-                    if os.name == "posix":
-                        os.killpg(self.process.pid, signal.SIGTERM)
-                    else:
-                        self.process.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(self.process.wait(), 0.5)
-                except TimeoutError:
+                self._close_pipes()
+            finally:
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if self.process.returncode is None:
                     try:
-                        if os.name == "posix":
-                            os.killpg(self.process.pid, signal.SIGKILL)
-                        else:
-                            self.process.kill()
-                    except ProcessLookupError:
-                        pass
-                    await self.process.wait()
+                        await asyncio.wait_for(self.process.wait(), 0.25)
+                    except TimeoutError:
+                        await self._stop_child()
+        except Exception:
+            self.cleanup_failed = True
+            raise
+        self.closed = self.process.returncode is not None
 
 
 _DISK = "DISK-ORIGINAL-MARKER"
@@ -602,26 +614,24 @@ def _config(port):
     )
 
 
-async def _drain(client, bucket):
+async def _drain(client, idle):
     while True:
         try:
-            method, params = await client.next_notification(timeout=0.2)
+            _, params = await client.next_notification(timeout=0.2)
         except TimeoutError:
             if client.closed or client.failure is not None:
                 return
             continue
         except (WireError, asyncio.CancelledError):
             return
-        bucket.append(method)
         update = params.get("update") if isinstance(params, dict) else None
         if (
             isinstance(update, dict)
             and update.get("sessionUpdate") == "state_update"
             and update.get("state") == "idle"
         ):
-            reason = update.get("stopReason")
-            if isinstance(reason, str):
-                bucket.append("idle:" + reason)
+            if update.get("stopReason") == "end_turn":
+                idle.set()
 
 
 async def _on_request(method, params, state):
@@ -652,7 +662,7 @@ async def _on_request(method, params, state):
 async def _agent_turn(
     binary, workspace, state_dir, protocol, session, chat, counts, resume
 ):
-    notes = []
+    idle = asyncio.Event()
 
     async def callback(method, params):
         return await _on_request(method, params, counts)
@@ -665,8 +675,10 @@ async def _agent_turn(
         capture_stderr=True,
         queue_limit=1024,
     )
-    drainer = asyncio.create_task(_drain(client, notes))
+    drainer = asyncio.create_task(_drain(client, idle))
     requests = 0
+    reexecuted = False
+    cancellation = None
     try:
         if protocol == 1:
             init_params = {
@@ -693,6 +705,7 @@ async def _agent_turn(
         requests += 1
         if resume:
             before = chat.chat
+            counts["resume_chat_before"] = before
             params = {
                 "sessionId": session,
                 "cwd": str(workspace),
@@ -734,7 +747,7 @@ async def _agent_turn(
                     raise WireError("prompt did not end")
             else:
                 deadline = asyncio.get_running_loop().time() + 20
-                while "idle:end_turn" not in notes:
+                while not idle.is_set():
                     if asyncio.get_running_loop().time() >= deadline:
                         raise WireError("prompt did not end")
                     await asyncio.sleep(0.05)
@@ -744,26 +757,65 @@ async def _agent_turn(
             "observed": observed,
             "session": session,
             "requests": requests,
-            "notes": len(notes),
+            "notes": client.notification_count,
             "exit": code,
             "stderr": client.stderr_text,
             "reexecuted": reexecuted,
             "rpc_error": client.last_error_code,
         }
+    except asyncio.CancelledError as error:
+        cancellation = error
+        raise
     except Exception:
         code = client.last_error_code
         try:
-            exit_code = await client.finish()
+            if not client.closed:
+                await client.finish()
+            exit_code = client.process.returncode
+        except asyncio.CancelledError as error:
+            cancellation = error
+            raise
         except Exception:
-            exit_code = None
-        raise _TurnFailed(code, exit_code, client.stderr_text) from None
+            exit_code = client.process.returncode
+        raise _TurnFailed(
+            code, exit_code, client.stderr_text, requests,
+            client.notification_count, client.exit_timed_out, reexecuted,
+        ) from None
     finally:
         drainer.cancel()
-        await asyncio.gather(drainer, return_exceptions=True)
+        # An RPC failure can itself be interrupted while waiting for finish().
+        # Keep the cleanup task owned and await it even on repeated cancellation.
+        cleanup = asyncio.gather(client.close(), drainer, return_exceptions=True)
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as error:
+                cancellation = error
+        close_result, drain_result = cleanup.result()
+        cleanup_failed = (
+            client.cleanup_failed
+            or isinstance(close_result, BaseException)
+            or (isinstance(drain_result, BaseException)
+                and not isinstance(drain_result, asyncio.CancelledError))
+        )
+        if cleanup_failed:
+            counts["cleanup_failed"] = True
+            if cancellation is not None:
+                raise cancellation from WireError("child cleanup unconfirmed")
+            raise _TurnFailed(
+                client.last_error_code, client.process.returncode, client.stderr_text,
+                requests, client.notification_count, client.exit_timed_out, reexecuted,
+            ) from None
+        if cancellation is not None:
+            raise cancellation
 
 
 class _TurnFailed(Exception):
-    def __init__(self, rpc_error, exit_code, stderr):
+    def __init__(self, rpc_error, exit_code, stderr, requests, notes, exit_timed_out, reexecuted):
+        self.reexecuted = reexecuted
+        self.exit_timed_out = exit_timed_out
+        self.requests = requests
+        self.notes = notes
         self.rpc_error = rpc_error
         self.exit_code = exit_code
         self.stderr = stderr
@@ -796,12 +848,17 @@ async def _full(binary, protocol, output):
         exits = []
         reexecuted = False
         rpc_error = None
+        exit_timed_out = False
         shutdowns = []
         counts = {"fs_reads": 0}
         try:
             first = await _agent_turn(
                 binary, workspace, state_dir, protocol, None, chat, counts, False
             )
+            requests = first["requests"]
+            notes = first["notes"]
+            exits.append(first["exit"])
+            shutdowns.append(_shutdown_counts(first["stderr"]))
             second = await _agent_turn(
                 binary,
                 workspace,
@@ -813,9 +870,12 @@ async def _full(binary, protocol, output):
                 True,
             )
         except _TurnFailed as failed:
+            reexecuted = failed.reexecuted
+            exit_timed_out = failed.exit_timed_out
             rpc_error = failed.rpc_error
-            if failed.exit_code is not None:
-                exits.append(failed.exit_code)
+            requests += failed.requests
+            notes += failed.notes
+            exits.append(failed.exit_code)
             parsed = _shutdown_counts(failed.stderr)
             shutdowns.append(parsed)
         else:
@@ -828,13 +888,12 @@ async def _full(binary, protocol, output):
                 type(turn["observed"]) is int and turn["observed"] == protocol
                 for turn in (first, second)
             )
-            requests = first["requests"] + second["requests"]
-            notes = first["notes"] + second["notes"]
-            exits = [first["exit"], second["exit"]]
+            requests += second["requests"]
+            notes += second["notes"]
+            exits.append(second["exit"])
             reexecuted = second["reexecuted"]
             rpc_error = second["rpc_error"] or first["rpc_error"]
-            for item in (first["stderr"], second["stderr"]):
-                shutdowns.append(_shutdown_counts(item))
+            shutdowns.append(_shutdown_counts(second["stderr"]))
     finally:
         try:
             if chat is not None:
@@ -843,6 +902,8 @@ async def _full(binary, protocol, output):
             import shutil
 
             shutil.rmtree(root, ignore_errors=True)
+    if "resume_chat_before" in counts:
+        reexecuted = chat.chat > counts["resume_chat_before"]
     if chat.saw_unsaved and not chat.saw_disk:
         source = "unsaved"
     elif chat.saw_disk and not chat.saw_unsaved:
@@ -851,7 +912,7 @@ async def _full(binary, protocol, output):
         source = "not_observed"
     fs_reads = counts["fs_reads"]
     unsaved = source == "unsaved" and fs_reads >= 1
-    shutdown_ok = len(shutdowns) == 2 and all(
+    shutdown_ok = not counts.get("cleanup_failed") and not exit_timed_out and len(shutdowns) == 2 and all(
         item is not None and item[0] == 0 and item[1] == 0 for item in shutdowns
     )
     cleanup = 0
@@ -887,6 +948,7 @@ async def _full(binary, protocol, output):
         fs_reads=fs_reads,
         chat_requests=chat.chat,
         rpc_error=rpc_error,
+        exit_timed_out=exit_timed_out,
     )
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)

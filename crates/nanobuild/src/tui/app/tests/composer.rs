@@ -57,6 +57,7 @@ fn edit_header_preserves_count_colors_in_terminal_paint() {
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
             path: "/workspace/progress.md".into(),
             kind: tools::EditKind::Update,
+            prior_existence_unknown: false,
             hunks: vec![],
             additions: 6,
             deletions: 1,
@@ -1330,6 +1331,7 @@ fn expanded_edit_header_stays_bright_until_collapsed() {
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
             path: "crates/nanobuild/src/tui/transcript.rs".into(),
             kind: tools::EditKind::Update,
+            prior_existence_unknown: false,
             hunks: Vec::new(),
             additions: 1,
             deletions: 0,

@@ -1,0 +1,1055 @@
+//! Persistent V4 tool-batch and tool-result identity planning and validation.
+
+use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
+use std::path::Path;
+use std::sync::Arc;
+
+use protocol::{ContentBudget, ContentReservation, ConversationItem};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::projection::ProjectionJournal;
+use crate::{ChatError, ChatResult, HistorySnapshot};
+
+pub const IDENTITY_WATERMARK_VERSION: u32 = 1;
+pub const TOOL_BATCH_IDENTITY_VERSION: u32 = 1;
+pub const TOOL_RESULT_BINDING_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityWatermark {
+    pub version: u32,
+    pub namespace: String,
+    pub history_epoch: u64,
+    pub next_sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolBatchMode {
+    Normal,
+    Truncated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolBatchRequest {
+    pub mode: ToolBatchMode,
+    pub turn_id: String,
+    pub executor_id: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolBatchCallEntry {
+    pub assistant_offset: usize,
+    pub raw_index: usize,
+    pub provider_call_id: String,
+    pub selected: bool,
+    pub display_id: Option<String>,
+    pub sequence: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolBatchRecord {
+    pub version: u32,
+    pub batch_id: String,
+    pub turn_id: String,
+    pub executor_id: String,
+    pub history_epoch: u64,
+    pub mode: ToolBatchMode,
+    pub assistant_count: usize,
+    pub entries: Vec<ToolBatchCallEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolResultSource {
+    Observed,
+    Synthetic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolResultBinding {
+    pub version: u32,
+    pub batch_id: String,
+    pub assistant_offset: usize,
+    pub raw_index: usize,
+    pub display_id: String,
+    pub provider_call_id: String,
+    pub source: ToolResultSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommittedSample {
+    pub next_assistant_ordinal: u64,
+    pub tool_batch: Option<ToolBatchRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayHistoryBundle {
+    pub items: HistorySnapshot,
+    pub is_v4: bool,
+    pub tool_batches: Vec<(usize, ToolBatchRecord)>,
+    pub tool_result_bindings: Vec<(usize, ToolResultBinding)>,
+}
+
+pub(crate) fn is_valid_namespace(namespace: &str) -> bool {
+    namespace.len() == 32 && namespace.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn format_v4_tool_display_id(
+    namespace: &str,
+    executor_id: &str,
+    history_epoch: u64,
+    sequence: u64,
+) -> String {
+    format!(
+        "tool:v4:{namespace}:{}:{executor_id}:{history_epoch}:{sequence}",
+        executor_id.len()
+    )
+}
+
+fn str_bytes(s: &String, exact: bool) -> usize {
+    if exact {
+        s.len()
+    } else {
+        s.capacity()
+    }
+}
+
+pub(crate) fn tool_batch_heap_bytes(batch: &ToolBatchRecord, exact: bool) -> usize {
+    let entries_cap = if exact {
+        batch.entries.len()
+    } else {
+        batch.entries.capacity()
+    };
+    let mut total = str_bytes(&batch.batch_id, exact)
+        .saturating_add(str_bytes(&batch.turn_id, exact))
+        .saturating_add(str_bytes(&batch.executor_id, exact))
+        .saturating_add(entries_cap.saturating_mul(size_of::<ToolBatchCallEntry>()));
+    for entry in &batch.entries {
+        total = total
+            .saturating_add(str_bytes(&entry.provider_call_id, exact))
+            .saturating_add(entry.display_id.as_ref().map_or(0, |s| str_bytes(s, exact)));
+    }
+    total
+}
+
+pub(crate) fn tool_result_binding_heap_bytes(binding: &ToolResultBinding, exact: bool) -> usize {
+    str_bytes(&binding.batch_id, exact)
+        .saturating_add(str_bytes(&binding.display_id, exact))
+        .saturating_add(str_bytes(&binding.provider_call_id, exact))
+}
+
+fn fresh_namespace() -> String {
+    Uuid::now_v7().simple().to_string()
+}
+
+pub(crate) fn validate_watermark(watermark: &IdentityWatermark) -> ChatResult<()> {
+    if watermark.version != IDENTITY_WATERMARK_VERSION {
+        return Err(ChatError::PersistenceFailed(format!(
+            "unsupported identity watermark version {}",
+            watermark.version
+        )));
+    }
+    if !is_valid_namespace(&watermark.namespace) {
+        return Err(ChatError::PersistenceFailed(
+            "invalid identity watermark namespace".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn reserve_checked(
+    budget: Option<&Arc<ContentBudget>>,
+    bytes: usize,
+) -> ChatResult<Option<ContentReservation>> {
+    budget
+        .map(|b| b.try_reserve(0, bytes))
+        .transpose()
+        .map_err(|_| ChatError::ContentBudgetExceeded)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_tool_batch(
+    existing_items: &[ConversationItem],
+    existing_batches: &[Option<ToolBatchRecord>],
+    existing_bindings: &[Option<ToolResultBinding>],
+    response_items: &[ConversationItem],
+    request: &ToolBatchRequest,
+    history_epoch: u64,
+    current_watermark: Option<&IdentityWatermark>,
+    session_path: Option<&Path>,
+    budget: Option<&Arc<ContentBudget>>,
+) -> ChatResult<(Option<(ToolBatchRecord, usize)>, IdentityWatermark)> {
+    let assistant_indices: Vec<usize> = response_items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| matches!(item, ConversationItem::Assistant(_)).then_some(idx))
+        .collect();
+    let Some(&last_assistant_idx) = assistant_indices.last() else {
+        let wm = match current_watermark {
+            Some(wm) => {
+                validate_watermark(wm)?;
+                wm.clone()
+            }
+            None => IdentityWatermark {
+                version: IDENTITY_WATERMARK_VERSION,
+                namespace: fresh_namespace(),
+                history_epoch,
+                next_sequence: 1,
+            },
+        };
+        return Ok((None, wm));
+    };
+
+    let first_assistant_idx = assistant_indices[0];
+    if response_items[first_assistant_idx..=last_assistant_idx]
+        .iter()
+        .any(|item| {
+            matches!(
+                item,
+                ConversationItem::User(_) | ConversationItem::ToolResult(_)
+            )
+        })
+    {
+        return Err(ChatError::PersistenceFailed(
+            "unexpected user or tool_result inside assistant batch".into(),
+        ));
+    }
+
+    let assistant_count = assistant_indices.len();
+
+    let mut total_calls: usize = 0;
+    let mut call_id_bytes: usize = 0;
+    for &idx in &assistant_indices {
+        if let ConversationItem::Assistant(assistant) = &response_items[idx] {
+            total_calls = total_calls
+                .checked_add(assistant.tool_calls.len())
+                .ok_or(ChatError::ContentBudgetExceeded)?;
+            for call in &assistant.tool_calls {
+                call_id_bytes = call_id_bytes
+                    .checked_add(call.id.len())
+                    .ok_or(ChatError::ContentBudgetExceeded)?;
+            }
+        }
+    }
+
+    if total_calls == 0 {
+        let wm = match current_watermark {
+            Some(wm) => {
+                validate_watermark(wm)?;
+                wm.clone()
+            }
+            None => IdentityWatermark {
+                version: IDENTITY_WATERMARK_VERSION,
+                namespace: fresh_namespace(),
+                history_epoch,
+                next_sequence: 1,
+            },
+        };
+        return Ok((None, wm));
+    }
+
+    let (projection_ids, _projection_holds) = match (current_watermark, session_path) {
+        (None, Some(path)) => {
+            ProjectionJournal::open(path)?.collect_existing_ids_bounded(budget)?
+        }
+        _ => (HashSet::new(), Vec::new()),
+    };
+
+    let mut existing_count = existing_items.len();
+    let mut existing_str_bytes: usize = 0;
+    for item in existing_items {
+        if let ConversationItem::Assistant(assistant) = item {
+            if let Some(display) = &assistant.display {
+                existing_str_bytes = existing_str_bytes
+                    .checked_add(display.id.len())
+                    .ok_or(ChatError::ContentBudgetExceeded)?;
+            }
+        }
+    }
+    for batch in existing_batches.iter().flatten() {
+        existing_count = existing_count
+            .checked_add(batch.entries.len().saturating_add(1))
+            .ok_or(ChatError::ContentBudgetExceeded)?;
+        existing_str_bytes = existing_str_bytes
+            .checked_add(batch.batch_id.len())
+            .ok_or(ChatError::ContentBudgetExceeded)?;
+        for entry in &batch.entries {
+            if let Some(id) = &entry.display_id {
+                existing_str_bytes = existing_str_bytes
+                    .checked_add(id.len())
+                    .ok_or(ChatError::ContentBudgetExceeded)?;
+            }
+        }
+    }
+    for binding in existing_bindings.iter().flatten() {
+        existing_count = existing_count
+            .checked_add(1)
+            .ok_or(ChatError::ContentBudgetExceeded)?;
+        existing_str_bytes = existing_str_bytes
+            .checked_add(binding.display_id.len())
+            .ok_or(ChatError::ContentBudgetExceeded)?;
+    }
+
+    let display_id_len = 8usize
+        .checked_add(32)
+        .and_then(|n| n.checked_add(24))
+        .and_then(|n| n.checked_add(request.executor_id.len()))
+        .and_then(|n| n.checked_add(48))
+        .ok_or(ChatError::ContentBudgetExceeded)?;
+    let per_entry_bytes = size_of::<ToolBatchCallEntry>()
+        .checked_add(display_id_len)
+        .and_then(|n| n.checked_add(64))
+        .ok_or(ChatError::ContentBudgetExceeded)?;
+    let batch_bytes = total_calls
+        .checked_mul(per_entry_bytes)
+        .and_then(|n| n.checked_add(call_id_bytes.saturating_mul(2)))
+        .and_then(|n| n.checked_add(request.turn_id.len()))
+        .and_then(|n| n.checked_add(request.executor_id.len()))
+        .and_then(|n| n.checked_add(size_of::<ToolBatchRecord>()))
+        .and_then(|n| n.checked_add(256))
+        .ok_or(ChatError::ContentBudgetExceeded)?;
+    let set_bytes = existing_count
+        .checked_mul(size_of::<String>().saturating_add(32))
+        .and_then(|n| n.checked_add(existing_str_bytes))
+        .and_then(|n| n.checked_add(total_calls.checked_mul(size_of::<&str>().saturating_add(32))?))
+        .ok_or(ChatError::ContentBudgetExceeded)?;
+    let total_reserve = batch_bytes
+        .checked_add(set_bytes)
+        .ok_or(ChatError::ContentBudgetExceeded)?;
+    let _work_hold = reserve_checked(budget, total_reserve)?;
+
+    let mut existing_ids: HashSet<&str> = HashSet::with_capacity(existing_count);
+    let mut existing_batch_ids: HashSet<&str> = HashSet::new();
+    for item in existing_items {
+        if let ConversationItem::Assistant(assistant) = item {
+            if let Some(display) = &assistant.display {
+                existing_ids.insert(display.id.as_str());
+            }
+        }
+    }
+    for batch in existing_batches.iter().flatten() {
+        existing_batch_ids.insert(batch.batch_id.as_str());
+        for entry in &batch.entries {
+            if let Some(id) = &entry.display_id {
+                existing_ids.insert(id.as_str());
+            }
+        }
+    }
+    for binding in existing_bindings.iter().flatten() {
+        existing_ids.insert(binding.display_id.as_str());
+    }
+
+    let (namespace, start_seq) = match current_watermark {
+        Some(wm) => {
+            validate_watermark(wm)?;
+            (wm.namespace.clone(), wm.next_sequence)
+        }
+        None => {
+            let mut chosen = None;
+            for _ in 0..8 {
+                let candidate = fresh_namespace();
+                let tool_prefix = format!("tool:v4:{candidate}:");
+                let batch_prefix = format!("b:{candidate}:");
+                let collides = projection_ids
+                    .iter()
+                    .any(|id| id.starts_with(&tool_prefix) || id.starts_with(&batch_prefix))
+                    || existing_ids
+                        .iter()
+                        .any(|id| id.starts_with(&tool_prefix) || id.starts_with(&batch_prefix))
+                    || existing_batch_ids
+                        .iter()
+                        .any(|id| id.starts_with(&batch_prefix));
+                if !collides {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            let ns = chosen.ok_or_else(|| {
+                ChatError::PersistenceFailed("failed to allocate unique identity namespace".into())
+            })?;
+            (ns, 1)
+        }
+    };
+
+    let batch_id = format!("b:{namespace}:{start_seq}");
+    if existing_batch_ids.contains(batch_id.as_str())
+        || projection_ids.contains(&batch_id)
+        || existing_ids.contains(batch_id.as_str())
+    {
+        return Err(ChatError::PersistenceFailed(format!(
+            "v4 tool batch id collision: {batch_id}"
+        )));
+    }
+
+    let mut next_seq = start_seq;
+    let mut seen_provider_ids = HashSet::with_capacity(total_calls);
+    let mut batch_display_ids = HashSet::with_capacity(total_calls);
+    let mut entries = Vec::with_capacity(total_calls);
+
+    for (assistant_offset, &item_idx) in assistant_indices.iter().enumerate() {
+        let ConversationItem::Assistant(assistant) = &response_items[item_idx] else {
+            unreachable!("validated assistant indices");
+        };
+        for (raw_index, call) in assistant.tool_calls.iter().enumerate() {
+            let selected = match request.mode {
+                ToolBatchMode::Normal => {
+                    call.id.is_empty() || seen_provider_ids.insert(call.id.as_str())
+                }
+                ToolBatchMode::Truncated => true,
+            };
+            if selected {
+                let seq = next_seq;
+                next_seq = seq.checked_add(1).ok_or_else(|| {
+                    ChatError::PersistenceFailed("identity sequence exhausted".into())
+                })?;
+                let display_id =
+                    format_v4_tool_display_id(&namespace, &request.executor_id, history_epoch, seq);
+                if projection_ids.contains(&display_id)
+                    || existing_ids.contains(display_id.as_str())
+                    || !batch_display_ids.insert(display_id.clone())
+                {
+                    return Err(ChatError::PersistenceFailed(format!(
+                        "v4 tool display id collision: {display_id}"
+                    )));
+                }
+                entries.push(ToolBatchCallEntry {
+                    assistant_offset,
+                    raw_index,
+                    provider_call_id: call.id.clone(),
+                    selected: true,
+                    display_id: Some(display_id),
+                    sequence: Some(seq),
+                });
+            } else {
+                entries.push(ToolBatchCallEntry {
+                    assistant_offset,
+                    raw_index,
+                    provider_call_id: call.id.clone(),
+                    selected: false,
+                    display_id: None,
+                    sequence: None,
+                });
+            }
+        }
+    }
+
+    let record = ToolBatchRecord {
+        version: TOOL_BATCH_IDENTITY_VERSION,
+        batch_id,
+        turn_id: request.turn_id.clone(),
+        executor_id: request.executor_id.clone(),
+        history_epoch,
+        mode: request.mode,
+        assistant_count,
+        entries,
+    };
+    let candidate_watermark = IdentityWatermark {
+        version: IDENTITY_WATERMARK_VERSION,
+        namespace,
+        history_epoch,
+        next_sequence: next_seq,
+    };
+    Ok((Some((record, last_assistant_idx)), candidate_watermark))
+}
+
+pub fn batch_assistant_indices<F>(
+    items: &[ConversationItem],
+    has_batch_at: F,
+    end_idx: usize,
+    assistant_count: usize,
+) -> ChatResult<Vec<usize>>
+where
+    F: Fn(usize) -> bool,
+{
+    if assistant_count == 0 || !matches!(items.get(end_idx), Some(ConversationItem::Assistant(_))) {
+        return Err(ChatError::PersistenceFailed(
+            "invalid tool_batch_identity assistant_count".into(),
+        ));
+    }
+    let mut indices = Vec::with_capacity(assistant_count);
+    indices.push(end_idx);
+    let mut pos = end_idx;
+    while indices.len() < assistant_count && pos > 0 {
+        pos -= 1;
+        match &items[pos] {
+            ConversationItem::User(_) | ConversationItem::ToolResult(_) => {
+                return Err(ChatError::PersistenceFailed(
+                    "tool_batch_identity window crosses user or tool_result boundary".into(),
+                ));
+            }
+            ConversationItem::Assistant(_) => {
+                if has_batch_at(pos) {
+                    return Err(ChatError::PersistenceFailed(
+                        "overlapping tool_batch_identity in assistant window".into(),
+                    ));
+                }
+                indices.push(pos);
+            }
+            _ => {}
+        }
+    }
+    if indices.len() != assistant_count {
+        return Err(ChatError::PersistenceFailed(
+            "tool_batch_identity preceding items do not contain expected assistants".into(),
+        ));
+    }
+    indices.reverse();
+    Ok(indices)
+}
+
+pub(crate) fn validate_history_identities(
+    items: &[ConversationItem],
+    tool_batches: &[Option<ToolBatchRecord>],
+    tool_result_bindings: &[Option<ToolResultBinding>],
+) -> ChatResult<()> {
+    if items.len() != tool_batches.len() || items.len() != tool_result_bindings.len() {
+        return Err(ChatError::PersistenceFailed(
+            "identity metadata length mismatch".into(),
+        ));
+    }
+
+    let mut seen_batch_ids = HashSet::new();
+    let mut seen_display_ids = HashSet::new();
+    let mut batches_by_id: HashMap<&str, (usize, &ToolBatchRecord)> = HashMap::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if tool_batches[idx].is_some() && !matches!(item, ConversationItem::Assistant(_)) {
+            return Err(ChatError::PersistenceFailed(
+                "tool_batch_identity attached to non-assistant item".into(),
+            ));
+        }
+        if tool_result_bindings[idx].is_some() && !matches!(item, ConversationItem::ToolResult(_)) {
+            return Err(ChatError::PersistenceFailed(
+                "acp_identity attached to non-tool_result item".into(),
+            ));
+        }
+    }
+
+    for (idx, maybe_batch) in tool_batches.iter().enumerate() {
+        let Some(batch) = maybe_batch.as_ref() else {
+            continue;
+        };
+        if batch.version != TOOL_BATCH_IDENTITY_VERSION {
+            return Err(ChatError::PersistenceFailed(format!(
+                "unsupported tool_batch_identity version {}",
+                batch.version
+            )));
+        }
+        if batch.batch_id.is_empty() || !seen_batch_ids.insert(batch.batch_id.as_str()) {
+            return Err(ChatError::PersistenceFailed(
+                "duplicate or empty tool_batch_identity batch_id".into(),
+            ));
+        }
+        let window = batch_assistant_indices(
+            items,
+            |pos| pos < idx && tool_batches[pos].is_some(),
+            idx,
+            batch.assistant_count,
+        )?;
+        let mut expected_entries = 0usize;
+        for &pos in &window {
+            let ConversationItem::Assistant(assistant) = &items[pos] else {
+                unreachable!("validated assistant window");
+            };
+            expected_entries = expected_entries.saturating_add(assistant.tool_calls.len());
+        }
+        if expected_entries == 0 || batch.entries.len() != expected_entries {
+            return Err(ChatError::PersistenceFailed(
+                "tool_batch_identity entry count mismatch".into(),
+            ));
+        }
+
+        let mut entry_iter = batch.entries.iter();
+        let mut seen_provider_ids = HashSet::new();
+        for (offset, &pos) in window.iter().enumerate() {
+            let ConversationItem::Assistant(assistant) = &items[pos] else {
+                unreachable!();
+            };
+            for (raw_index, call) in assistant.tool_calls.iter().enumerate() {
+                let entry = entry_iter.next().ok_or_else(|| {
+                    ChatError::PersistenceFailed("missing tool_batch_identity entry".into())
+                })?;
+                if entry.assistant_offset != offset
+                    || entry.raw_index != raw_index
+                    || entry.provider_call_id != call.id
+                {
+                    return Err(ChatError::PersistenceFailed(
+                        "tool_batch_identity entry does not match assistant tool call".into(),
+                    ));
+                }
+                let expected_selected = match batch.mode {
+                    ToolBatchMode::Normal => {
+                        call.id.is_empty() || seen_provider_ids.insert(call.id.as_str())
+                    }
+                    ToolBatchMode::Truncated => true,
+                };
+                if entry.selected != expected_selected {
+                    return Err(ChatError::PersistenceFailed(
+                        "tool_batch_identity entry selection violates mode rule".into(),
+                    ));
+                }
+                if entry.selected {
+                    let Some(display_id) = entry.display_id.as_deref() else {
+                        return Err(ChatError::PersistenceFailed(
+                            "selected tool_batch_identity entry missing display_id".into(),
+                        ));
+                    };
+                    if display_id.is_empty() || !seen_display_ids.insert(display_id) {
+                        return Err(ChatError::PersistenceFailed(
+                            "duplicate or empty tool_batch_identity display_id".into(),
+                        ));
+                    }
+                    if entry.sequence.is_none() {
+                        return Err(ChatError::PersistenceFailed(
+                            "selected tool_batch_identity entry missing sequence".into(),
+                        ));
+                    }
+                } else if entry.display_id.is_some() || entry.sequence.is_some() {
+                    return Err(ChatError::PersistenceFailed(
+                        "unselected tool_batch_identity entry must not carry display_id or sequence"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        batches_by_id.insert(batch.batch_id.as_str(), (idx, batch));
+    }
+
+    let mut occupied_slots: HashSet<(&str, usize, usize)> = HashSet::new();
+    let mut active_batch: Option<(usize, &ToolBatchRecord)> = None;
+
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            ConversationItem::User(_) => {
+                active_batch = None;
+            }
+            ConversationItem::Assistant(_) => {
+                active_batch = tool_batches[idx].as_ref().map(|batch| (idx, batch));
+            }
+            ConversationItem::ToolResult(result) => {
+                match (&active_batch, &tool_result_bindings[idx]) {
+                    (Some((active_idx, _)), Some(binding)) => {
+                        if binding.version != TOOL_RESULT_BINDING_VERSION {
+                            return Err(ChatError::PersistenceFailed(format!(
+                                "unsupported tool result binding version {}",
+                                binding.version
+                            )));
+                        }
+                        let Some(&(batch_idx, batch)) =
+                            batches_by_id.get(binding.batch_id.as_str())
+                        else {
+                            return Err(ChatError::PersistenceFailed(
+                                "tool result binding references unknown batch_id".into(),
+                            ));
+                        };
+                        if batch_idx != *active_idx {
+                            return Err(ChatError::PersistenceFailed(
+                                "tool result binding batch_id does not match enclosing batch"
+                                    .into(),
+                            ));
+                        }
+                        let Some(entry) = batch.entries.iter().find(|e| {
+                            e.assistant_offset == binding.assistant_offset
+                                && e.raw_index == binding.raw_index
+                        }) else {
+                            return Err(ChatError::PersistenceFailed(
+                                "tool result binding coordinates not found in batch".into(),
+                            ));
+                        };
+                        if !entry.selected
+                            || entry.display_id.as_deref() != Some(binding.display_id.as_str())
+                            || entry.provider_call_id != binding.provider_call_id
+                            || binding.provider_call_id != result.tool_call_id
+                        {
+                            return Err(ChatError::PersistenceFailed(
+                                "tool result binding does not match batch entry or tool_call_id"
+                                    .into(),
+                            ));
+                        }
+                        if !occupied_slots.insert((
+                            binding.batch_id.as_str(),
+                            binding.assistant_offset,
+                            binding.raw_index,
+                        )) {
+                            return Err(ChatError::PersistenceFailed(
+                                "duplicate tool result binding for batch entry".into(),
+                            ));
+                        }
+                    }
+                    (Some(_), None) => {
+                        return Err(ChatError::PersistenceFailed(
+                            "tool result in v4 batch region is missing acp_identity binding".into(),
+                        ));
+                    }
+                    (None, Some(_)) => {
+                        return Err(ChatError::PersistenceFailed(
+                            "acp_identity binding present outside v4 tool batch region".into(),
+                        ));
+                    }
+                    (None, None) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn is_leading_envelope_item(item: &ConversationItem) -> bool {
+    matches!(
+        item,
+        ConversationItem::System(_) | ConversationItem::SessionMeta(_)
+    ) || item.is_environment_context()
+}
+
+pub(crate) fn sanitize_history_identities(
+    items: &[ConversationItem],
+    tool_batches: &mut [Option<ToolBatchRecord>],
+    tool_result_bindings: &mut [Option<ToolResultBinding>],
+) -> ChatResult<()> {
+    if items.len() != tool_batches.len() || items.len() != tool_result_bindings.len() {
+        return Err(ChatError::PersistenceFailed(
+            "identity metadata length mismatch".into(),
+        ));
+    }
+    let mut surviving_batches = HashMap::<String, usize>::new();
+    for idx in 0..items.len() {
+        if let Some(batch) = tool_batches[idx].as_ref() {
+            let valid_window = batch_assistant_indices(
+                items,
+                |p| p < idx && tool_batches[p].is_some(),
+                idx,
+                batch.assistant_count,
+            )
+            .is_ok();
+            if valid_window {
+                surviving_batches.insert(batch.batch_id.clone(), idx);
+            } else {
+                tool_batches[idx] = None;
+            }
+        }
+    }
+    for idx in 0..items.len() {
+        if let Some(binding) = tool_result_bindings[idx].as_ref() {
+            let valid_region = surviving_batches
+                .get(&binding.batch_id)
+                .is_some_and(|&batch_idx| {
+                    batch_idx < idx
+                        && !items[batch_idx + 1..idx].iter().any(|item| {
+                            matches!(
+                                item,
+                                ConversationItem::User(_) | ConversationItem::Assistant(_)
+                            )
+                        })
+                });
+            if !valid_region {
+                tool_result_bindings[idx] = None;
+            }
+        }
+    }
+    if tool_batches.iter().any(Option::is_some) || tool_result_bindings.iter().any(Option::is_some)
+    {
+        validate_history_identities(items, tool_batches, tool_result_bindings)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn v4_content_budget_exhaustion_rejects_cleanly() {
+        let budget = Arc::new(ContentBudget::new(10, 128));
+        let request = ToolBatchRequest {
+            mode: ToolBatchMode::Normal,
+            turn_id: "t1".into(),
+            executor_id: "exec".into(),
+            session_id: "sess".into(),
+        };
+        let items = vec![ConversationItem::assistant(
+            "",
+            vec![
+                protocol::ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+                protocol::ToolCall {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        )];
+        let err = plan_tool_batch(
+            &[],
+            &[],
+            &[],
+            &items,
+            &request,
+            0,
+            None,
+            None,
+            Some(&budget),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ChatError::ContentBudgetExceeded), "{err}");
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn v4_multi_assistant_with_interleaved_reasoning_plans_and_validates() {
+        let request = ToolBatchRequest {
+            mode: ToolBatchMode::Normal,
+            turn_id: "t1".into(),
+            executor_id: "exec".into(),
+            session_id: "sess".into(),
+        };
+        let response_items = vec![
+            ConversationItem::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "".into(),
+                        name: "t_empty1".into(),
+                        arguments: "{}".into(),
+                    },
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "t_dup1".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            ),
+            ConversationItem::Reasoning(protocol::ReasoningItem {
+                scope: protocol::ProviderScope::new(
+                    protocol::ApiBackend::ChatCompletions,
+                    "test",
+                    "m",
+                ),
+                text: Some("thinking".into()),
+                encrypted: None,
+                id: None,
+                raw: None,
+                duration_ms: None,
+            }),
+            ConversationItem::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "".into(),
+                        name: "t_empty2".into(),
+                        arguments: "{}".into(),
+                    },
+                    protocol::ToolCall {
+                        id: "dup".into(),
+                        name: "t_dup2".into(),
+                        arguments: "{}".into(),
+                    },
+                ],
+            ),
+        ];
+        let (planned, wm) = plan_tool_batch(
+            &[],
+            &[],
+            &[],
+            &response_items,
+            &request,
+            0,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (batch, end_idx) = planned.expect("batch");
+        assert_eq!(end_idx, 2);
+        assert_eq!(batch.assistant_count, 2);
+        assert_eq!(batch.entries.len(), 4);
+        assert!(batch.entries[0].selected);
+        assert!(batch.entries[1].selected);
+        assert!(batch.entries[2].selected);
+        assert!(!batch.entries[3].selected);
+        assert_eq!(wm.next_sequence, 4);
+
+        let mut all_items = vec![ConversationItem::system("sys"), ConversationItem::user("u")];
+        all_items.extend(response_items);
+        all_items.push(ConversationItem::tool_result("", "r0"));
+        all_items.push(ConversationItem::tool_result("dup", "r1"));
+        all_items.push(ConversationItem::tool_result("", "r2"));
+        let batches = vec![
+            None,
+            None,
+            None,
+            None,
+            Some(batch.clone()),
+            None,
+            None,
+            None,
+        ];
+        let bindings = vec![
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ToolResultBinding {
+                version: TOOL_RESULT_BINDING_VERSION,
+                batch_id: batch.batch_id.clone(),
+                assistant_offset: 0,
+                raw_index: 0,
+                display_id: batch.entries[0].display_id.clone().unwrap(),
+                provider_call_id: "".into(),
+                source: ToolResultSource::Observed,
+            }),
+            Some(ToolResultBinding {
+                version: TOOL_RESULT_BINDING_VERSION,
+                batch_id: batch.batch_id.clone(),
+                assistant_offset: 0,
+                raw_index: 1,
+                display_id: batch.entries[1].display_id.clone().unwrap(),
+                provider_call_id: "dup".into(),
+                source: ToolResultSource::Observed,
+            }),
+            Some(ToolResultBinding {
+                version: TOOL_RESULT_BINDING_VERSION,
+                batch_id: batch.batch_id.clone(),
+                assistant_offset: 1,
+                raw_index: 0,
+                display_id: batch.entries[2].display_id.clone().unwrap(),
+                provider_call_id: "".into(),
+                source: ToolResultSource::Observed,
+            }),
+        ];
+        validate_history_identities(&all_items, &batches, &bindings).unwrap();
+    }
+
+    #[test]
+    fn v4_heap_bytes_respect_exact_vs_capacity() {
+        let mut batch_id = String::with_capacity(256);
+        batch_id.push_str("b:1");
+        let mut turn_id = String::with_capacity(128);
+        turn_id.push_str("t1");
+        let mut executor_id = String::with_capacity(64);
+        executor_id.push_str("e1");
+        let mut provider_call_id = String::with_capacity(512);
+        provider_call_id.push_str("c1");
+        let mut display_id = String::with_capacity(1024);
+        display_id.push_str("d1");
+
+        let mut entries = Vec::with_capacity(4);
+        entries.push(ToolBatchCallEntry {
+            assistant_offset: 0,
+            raw_index: 0,
+            provider_call_id,
+            selected: true,
+            display_id: Some(display_id),
+            sequence: Some(1),
+        });
+        let batch = ToolBatchRecord {
+            version: TOOL_BATCH_IDENTITY_VERSION,
+            batch_id,
+            turn_id,
+            executor_id,
+            history_epoch: 0,
+            mode: ToolBatchMode::Normal,
+            assistant_count: 1,
+            entries,
+        };
+        assert_eq!(
+            tool_batch_heap_bytes(&batch, true),
+            3 + 2 + 2 + size_of::<ToolBatchCallEntry>() + 2 + 2
+        );
+        assert_eq!(
+            tool_batch_heap_bytes(&batch, false),
+            256 + 128 + 64 + 4 * size_of::<ToolBatchCallEntry>() + 512 + 1024
+        );
+
+        let mut b_batch_id = String::with_capacity(256);
+        b_batch_id.push_str("b:1");
+        let mut b_display_id = String::with_capacity(1024);
+        b_display_id.push_str("d1");
+        let mut b_provider_call_id = String::with_capacity(512);
+        b_provider_call_id.push_str("c1");
+        let binding = ToolResultBinding {
+            version: TOOL_RESULT_BINDING_VERSION,
+            batch_id: b_batch_id,
+            assistant_offset: 0,
+            raw_index: 0,
+            display_id: b_display_id,
+            provider_call_id: b_provider_call_id,
+            source: ToolResultSource::Observed,
+        };
+        assert_eq!(tool_result_binding_heap_bytes(&binding, true), 3 + 2 + 2);
+        assert_eq!(
+            tool_result_binding_heap_bytes(&binding, false),
+            256 + 1024 + 512
+        );
+    }
+
+    #[test]
+    fn v4_plan_tool_batch_with_watermark_skips_projection_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        // Write invalid JSON to .projection; steady-state plan_tool_batch with Some(watermark)
+        // must not read .projection at all.
+        std::fs::write(crate::projection_path(&session), b"{corrupt\n").unwrap();
+        let wm = IdentityWatermark {
+            version: IDENTITY_WATERMARK_VERSION,
+            namespace: "0123456789abcdef0123456789abcdef".into(),
+            history_epoch: 0,
+            next_sequence: 5,
+        };
+        let request = ToolBatchRequest {
+            mode: ToolBatchMode::Normal,
+            turn_id: "t1".into(),
+            executor_id: "exec".into(),
+            session_id: "s".into(),
+        };
+        let response_items = vec![ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        )];
+        let (planned, next_wm) = plan_tool_batch(
+            &[],
+            &[],
+            &[],
+            &response_items,
+            &request,
+            0,
+            Some(&wm),
+            Some(&session),
+            None,
+        )
+        .unwrap();
+        let (batch, _) = planned.expect("planned batch");
+        assert_eq!(batch.batch_id, "b:0123456789abcdef0123456789abcdef:5");
+        assert_eq!(next_wm.next_sequence, 6);
+
+        // When current_watermark is None (initial namespace allocation), .projection IS scanned.
+        let err = plan_tool_batch(
+            &[],
+            &[],
+            &[],
+            &response_items,
+            &request,
+            0,
+            None,
+            Some(&session),
+            None,
+        )
+        .unwrap_err();
+        assert!(!err.to_string().is_empty());
+    }
+}

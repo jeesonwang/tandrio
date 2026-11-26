@@ -290,6 +290,10 @@ pub struct DiffHunk {
 pub struct EditDisplay {
     pub path: String,
     pub kind: EditKind,
+    /// A completed write could not observe the target before committing it.
+    /// In that case `kind` is retained only for older display readers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prior_existence_unknown: bool,
     pub hunks: Vec<DiffHunk>,
     pub additions: usize,
     pub deletions: usize,
@@ -462,6 +466,7 @@ fn write_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
     Some(ToolDisplayData::Edit(EditDisplay {
         path,
         kind: EditKind::Create,
+        prior_existence_unknown: false,
         hunks: Vec::new(),
         additions: 0,
         deletions: 0,
@@ -474,6 +479,7 @@ fn replace_started(args: &serde_json::Value) -> Option<ToolDisplayData> {
     Some(ToolDisplayData::Edit(EditDisplay {
         path: clamp_display_text(args.get("file_path")?.as_str()?, MAX_DISPLAY_BYTES),
         kind: EditKind::Update,
+        prior_existence_unknown: false,
         hunks: Vec::new(),
         additions: 0,
         deletions: 0,

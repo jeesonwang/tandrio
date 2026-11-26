@@ -292,6 +292,7 @@ async fn search_replace_edit(ctx: &ToolContext, args: &Value) -> Result<EditDisp
     Ok(EditDisplay {
         path: clamp_display_text(&file_path, MAX_DISPLAY_BYTES),
         kind: EditKind::Update,
+        prior_existence_unknown: false,
         hunks: cap_hunks(hunks),
         additions,
         deletions,

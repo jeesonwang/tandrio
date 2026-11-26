@@ -9,9 +9,19 @@ mod legacy_budget;
 use append_cache::{AppendValidation, ValidatedBytes, ValidationWriter};
 
 const APPEND_IO_BUFFER_BYTES: usize = 32 * 1024;
+const MAX_CHAT_BATCH: usize = 32;
 // Six structural bytes and up to 112 encoded bytes, including the
 // maximum decimal row count, wrap the original header unchanged.
 const PACKED_HEADER_OVERHEAD: usize = 6 * 128 + 112 * 4;
+
+#[derive(Clone, Copy)]
+pub struct PreparedPublicAppend<'a> {
+    pub id: &'a str,
+    pub kind: DisplayKind,
+    pub source: &'a DisplaySource,
+    pub payload: &'a Value,
+    pub packed: bool,
+}
 
 pub(crate) struct AllocationCounter {
     bytes: usize,
@@ -1260,6 +1270,34 @@ pub(crate) struct FundedJournal {
 
 type FundedReplay = (Vec<(DisplayRecord, bool)>, protocol::ContentReservation);
 
+pub mod fault {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static RESERVE_FAILURES: Mutex<Vec<(PathBuf, usize)>> = Mutex::new(Vec::new());
+
+    pub fn fail_reserve_verified_after(session_path: &Path, skip: usize) {
+        RESERVE_FAILURES
+            .lock()
+            .expect("projection fault lock")
+            .push((super::projection_path(session_path), skip));
+    }
+
+    pub(crate) fn take_reserve_failure(journal_path: &Path) -> bool {
+        let mut guard = RESERVE_FAILURES.lock().expect("projection fault lock");
+        let Some(pos) = guard.iter().position(|(p, _)| p == journal_path) else {
+            return false;
+        };
+        if guard[pos].1 > 0 {
+            guard[pos].1 -= 1;
+            false
+        } else {
+            guard.remove(pos);
+            true
+        }
+    }
+}
+
 impl ProjectionJournal {
     pub(crate) fn transaction_snapshot_with_budget(
         &self,
@@ -1416,6 +1454,158 @@ impl ProjectionJournal {
             source,
         });
         write_lines_with_header(&self.path, &header, &lines)
+    }
+
+    pub fn reserve_exact_verified(
+        &self,
+        id: impl Into<String>,
+        kind: DisplayKind,
+        source: DisplaySource,
+    ) -> ChatResult<()> {
+        if fault::take_reserve_failure(&self.path) {
+            return Err(ChatError::Io(std::io::Error::other(
+                "injected projection reserve failure",
+            )));
+        }
+        let _io = JOURNAL_IO.lock().unwrap_or_else(|error| error.into_inner());
+        let id = id.into();
+        let (header, mut lines) = read_journal(&self.path, None)?;
+        if check_reserve_conflict(&lines, &id, kind, &source)? {
+            return Ok(());
+        }
+        lines.push(JournalLine::Reserve {
+            raw: Value::Null,
+            id,
+            kind,
+            source,
+        });
+        write_lines_with_header(&self.path, &header, &lines)
+    }
+
+    pub fn reserve_and_append_native_tool_verified(
+        &self,
+        id: &str,
+        kind: DisplayKind,
+        source: DisplaySource,
+        payload: Value,
+    ) -> ChatResult<()> {
+        if fault::take_reserve_failure(&self.path) {
+            return Err(ChatError::Io(std::io::Error::other(
+                "injected projection reserve failure",
+            )));
+        }
+        let _io = JOURNAL_IO.lock().unwrap_or_else(|error| error.into_inner());
+        let (header, mut lines) = read_journal(&self.path, None)?;
+        if header.packed_legacy_rows.is_some() && payload["acpPublic"] == 2 {
+            return Err(ChatError::PersistenceFailed(
+                "packed projection requires prepared append".into(),
+            ));
+        }
+        let matched = check_reserve_conflict(&lines, id, kind, &source)?;
+        if !matched {
+            lines.push(JournalLine::Reserve {
+                raw: Value::Null,
+                id: id.to_string(),
+                kind,
+                source: source.clone(),
+            });
+        }
+        let public_id = format!("acp-public-{}", lines.len());
+        lines.push(JournalLine::Reserve {
+            raw: Value::Null,
+            id: public_id.clone(),
+            kind,
+            source: source.clone(),
+        });
+        lines.push(JournalLine::Record {
+            raw: Value::Null,
+            id: public_id,
+            kind,
+            source,
+            payload,
+        });
+        write_lines_with_header(&self.path, &header, &lines)
+    }
+
+    pub fn collect_existing_ids_bounded(
+        &self,
+        budget: Option<&std::sync::Arc<protocol::ContentBudget>>,
+    ) -> ChatResult<(
+        std::collections::HashSet<String>,
+        Vec<protocol::ContentReservation>,
+    )> {
+        let _io = JOURNAL_IO.lock().unwrap_or_else(|error| error.into_inner());
+        let funded = self.funded_journal(budget)?;
+        let mut count = 0usize;
+        let mut str_bytes = 0usize;
+        for line in &funded.lines {
+            match line {
+                JournalLine::Reserve { id, .. } => {
+                    count = count
+                        .checked_add(1)
+                        .ok_or(ChatError::ContentBudgetExceeded)?;
+                    str_bytes = str_bytes
+                        .checked_add(id.len())
+                        .ok_or(ChatError::ContentBudgetExceeded)?;
+                }
+                JournalLine::Record { id, payload, .. } => {
+                    count = count
+                        .checked_add(1)
+                        .ok_or(ChatError::ContentBudgetExceeded)?;
+                    str_bytes = str_bytes
+                        .checked_add(id.len())
+                        .ok_or(ChatError::ContentBudgetExceeded)?;
+                    if let Some(native_id) = payload
+                        .get("nativeProjection")
+                        .and_then(|np| np.get("displayId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        count = count
+                            .checked_add(1)
+                            .ok_or(ChatError::ContentBudgetExceeded)?;
+                        str_bytes = str_bytes
+                            .checked_add(native_id.len())
+                            .ok_or(ChatError::ContentBudgetExceeded)?;
+                    }
+                }
+                JournalLine::Unknown(_) => {}
+            }
+        }
+        let mut reservations = Vec::new();
+        if let Some(budget) = budget {
+            let reserve_bytes = count
+                .checked_mul(std::mem::size_of::<String>().saturating_add(32))
+                .and_then(|n| n.checked_add(str_bytes))
+                .ok_or(ChatError::ContentBudgetExceeded)?;
+            if reserve_bytes > 0 {
+                reservations.push(
+                    budget
+                        .try_reserve(0, reserve_bytes)
+                        .map_err(|_| ChatError::ContentBudgetExceeded)?,
+                );
+            }
+        }
+        let mut ids = std::collections::HashSet::with_capacity(count);
+        for line in &funded.lines {
+            match line {
+                JournalLine::Reserve { id, .. } => {
+                    ids.insert(id.clone());
+                }
+                JournalLine::Record { id, payload, .. } => {
+                    ids.insert(id.clone());
+                    if let Some(native_id) = payload
+                        .get("nativeProjection")
+                        .and_then(|np| np.get("displayId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        ids.insert(native_id.to_string());
+                    }
+                }
+                JournalLine::Unknown(_) => {}
+            }
+        }
+        drop(funded);
+        Ok((ids, reservations))
     }
 
     pub async fn reserve(&self, kind: DisplayKind, source: DisplaySource) -> ChatResult<DisplayId> {
@@ -2016,6 +2206,143 @@ impl ProjectionJournal {
         )
     }
 
+    /// Fast path for flushing multiple already-prepared rows in one atomic replacement
+    /// when the append validation cache is warm. Declines (`Ok(false)`) with zero file
+    /// mutation whenever schema upgrade, deduplication uncertainty, or slow-path error
+    /// attribution is required.
+    pub fn try_append_public_batch_prepared(
+        &self,
+        rows: &[PreparedPublicAppend<'_>],
+        workspace: &AppendWorkspace,
+    ) -> ChatResult<bool> {
+        use std::io::{Seek, SeekFrom};
+
+        if rows.len() < 2 || rows.len() > MAX_CHAT_BATCH {
+            return Ok(false);
+        }
+        let _io = JOURNAL_IO.lock().unwrap_or_else(|error| error.into_inner());
+        let state = append_state(workspace);
+        {
+            let work = state.lock().unwrap_or_else(|e| e.into_inner());
+            if work.path != self.path {
+                return Err(ChatError::ContentBudgetExceeded);
+            }
+        }
+        register_append_workspace(&self.path, workspace, &state)?;
+        {
+            let work = state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cache) = work.validation.as_deref() else {
+                return Ok(false);
+            };
+            let Some(old) = cache.file else {
+                return Ok(false);
+            };
+            let Some(file) = append_reader(&self.path)? else {
+                return Ok(false);
+            };
+            if file.metadata()?.len() != old.len {
+                return Ok(false);
+            }
+            for (index, row) in rows.iter().enumerate() {
+                if old.schema_version == PACKED_SCHEMA_VERSION {
+                    if row.packed {
+                        if validate_packed_payload(row.payload).is_err() {
+                            return Ok(false);
+                        }
+                    } else if row.payload["acpPublic"] == 2 {
+                        return Ok(false);
+                    }
+                } else if row.packed {
+                    return Ok(false);
+                }
+                if cache.contains_possible(row.id) {
+                    return Ok(false);
+                }
+                if rows[..index].iter().any(|prev| prev.id == row.id) {
+                    return Ok(false);
+                }
+            }
+        }
+        for row in rows {
+            let borrowed = BorrowedLine::record(row.id, row.kind, row.source, row.payload);
+            if prepare_append_readers(&self.path, &borrowed).is_err() {
+                return Ok(false);
+            }
+        }
+        let mut work = state.lock().unwrap_or_else(|e| e.into_inner());
+        if work.path != self.path {
+            return Err(ChatError::ContentBudgetExceeded);
+        }
+        work.line.clear();
+        let mut file = append_reader(&self.path)?;
+        let Some(input) = file.as_mut() else {
+            return Ok(false);
+        };
+        let Some(old) = work.validation.as_deref().and_then(|cache| cache.file) else {
+            return Ok(false);
+        };
+        if input.metadata()?.len() != old.len {
+            return Ok(false);
+        }
+        let old = work
+            .validation
+            .as_deref_mut()
+            .and_then(|cache| cache.file.take());
+        let Some(old) = old else {
+            return Ok(false);
+        };
+        #[cfg(test)]
+        BEFORE_CACHED_COPY.with(|hook| {
+            if let Some(mutate) = hook.borrow_mut().take() {
+                mutate();
+            }
+        });
+        let first = BorrowedLine::record(rows[0].id, rows[0].kind, rows[0].source, rows[0].payload);
+        let mut borrowed = [first; MAX_CHAT_BATCH];
+        for (slot, row) in borrowed[1..rows.len()].iter_mut().zip(rows.iter().skip(1)) {
+            *slot = BorrowedLine::record(row.id, row.kind, row.source, row.payload);
+        }
+        match self.write_public_append_batch(
+            &mut work.line,
+            &borrowed[..rows.len()],
+            Some(input),
+            true,
+            Some(old),
+            AppendPublication {
+                schema_version: old.schema_version,
+                upgrade: None,
+                track: true,
+                #[cfg(unix)]
+                expected_name: None,
+            },
+        ) {
+            Ok(next) => {
+                if let Some(cache) = work.validation.as_deref_mut() {
+                    for row in rows {
+                        cache.insert(row.id);
+                    }
+                    cache.file = next;
+                }
+                Ok(true)
+            }
+            Err(failure) => {
+                if failure.prefix_verified {
+                    return Err(failure.error);
+                }
+                if !matches!(failure.error, ChatError::ConcurrentMutation) {
+                    input.seek(SeekFrom::Start(0))?;
+                    if old.matches_file(input)? {
+                        return Err(failure.error);
+                    }
+                }
+                if let Some(cache) = work.validation.as_deref_mut() {
+                    cache.reset();
+                }
+                Ok(false)
+            }
+        }
+    }
+
     fn append_once_prepared(
         &self,
         row: BorrowedLine<'_>,
@@ -2310,6 +2637,25 @@ impl ProjectionJournal {
         verified: Option<ValidatedBytes>,
         publication: AppendPublication,
     ) -> Result<Option<ValidatedBytes>, AppendWriteFailure> {
+        self.write_public_append_batch(
+            line,
+            std::slice::from_ref(row),
+            file,
+            final_newline,
+            verified,
+            publication,
+        )
+    }
+
+    fn write_public_append_batch(
+        &self,
+        line: &mut Vec<u8>,
+        rows: &[BorrowedLine<'_>],
+        file: Option<&mut std::fs::File>,
+        final_newline: bool,
+        verified: Option<ValidatedBytes>,
+        publication: AppendPublication,
+    ) -> Result<Option<ValidatedBytes>, AppendWriteFailure> {
         use std::io::{Read, Write};
 
         #[cfg(test)]
@@ -2375,16 +2721,18 @@ impl ProjectionJournal {
                 } else {
                     output.write_all(b"{\"schema_version\":1}\n")?;
                 }
-                write_public_line(
-                    &mut output,
-                    line,
-                    &BorrowedLine {
-                        ty: "reserve",
-                        payload: None,
-                        ..*row
-                    },
-                )?;
-                write_public_line(&mut output, line, row)?;
+                for row in rows {
+                    write_public_line(
+                        &mut output,
+                        line,
+                        &BorrowedLine {
+                            ty: "reserve",
+                            payload: None,
+                            ..*row
+                        },
+                    )?;
+                    write_public_line(&mut output, line, row)?;
+                }
                 next = output.validated(publication.schema_version);
                 Ok(())
             },
@@ -2981,6 +3329,50 @@ fn validate_packed_pair(
     } else {
         Err(damaged())
     }
+}
+
+fn check_reserve_conflict(
+    lines: &[JournalLine],
+    id: &str,
+    kind: DisplayKind,
+    source: &DisplaySource,
+) -> ChatResult<bool> {
+    let mut matched = false;
+    for line in lines {
+        match line {
+            JournalLine::Reserve {
+                id: existing,
+                kind: existing_kind,
+                source: existing_source,
+                ..
+            } if existing == id => {
+                if *existing_kind != kind || existing_source != source {
+                    return Err(ChatError::PersistenceFailed(format!(
+                        "projection display id `{id}` conflicts with existing reservation"
+                    )));
+                }
+                matched = true;
+            }
+            JournalLine::Record { id: existing, .. } if existing == id => {
+                return Err(ChatError::PersistenceFailed(format!(
+                    "projection display id `{id}` already recorded"
+                )));
+            }
+            JournalLine::Record { payload, .. }
+                if payload
+                    .get("nativeProjection")
+                    .and_then(|np| np.get("displayId"))
+                    .and_then(|v| v.as_str())
+                    == Some(id) =>
+            {
+                return Err(ChatError::PersistenceFailed(format!(
+                    "projection display id `{id}` conflicts with nativeProjection"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(matched)
 }
 
 fn write_lines_with_header(
@@ -6083,5 +6475,460 @@ mod once_tests {
                 .is_err());
             assert_eq!(std::fs::read(&journal.path).unwrap(), replaced);
         }
+    }
+
+    #[test]
+    fn once_batch_prepared_publishes_multiple_rows_in_one_atomic_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = ProjectionJournal::open(&dir.path().join("batch.jsonl")).unwrap();
+        let budget = protocol::ContentBudget::new(128, 4 * 1024 * 1024);
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "batch-sync".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            history_epoch: 0,
+        };
+        let seed_payload = serde_json::json!({"text": "seed"});
+        let workspace = journal
+            .prepare_public_append(
+                "seed",
+                DisplayKind::Assistant,
+                &source,
+                &seed_payload,
+                &budget,
+                None,
+            )
+            .unwrap();
+        journal
+            .append_public_once_prepared(
+                "seed",
+                DisplayKind::Assistant,
+                &source,
+                &seed_payload,
+                &workspace,
+            )
+            .unwrap();
+
+        let payloads = [
+            serde_json::json!({"text": "batch-1"}),
+            serde_json::json!({"text": "batch-2"}),
+            serde_json::json!({"text": "batch-3"}),
+        ];
+        let ids = ["b1", "b2", "b3"];
+        for (id, payload) in ids.iter().zip(&payloads) {
+            journal
+                .prepare_public_append(
+                    id,
+                    DisplayKind::Assistant,
+                    &source,
+                    payload,
+                    &budget,
+                    Some(workspace.clone()),
+                )
+                .unwrap();
+        }
+        let batch = [
+            PreparedPublicAppend {
+                id: ids[0],
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &payloads[0],
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: ids[1],
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &payloads[1],
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: ids[2],
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &payloads[2],
+                packed: false,
+            },
+        ];
+
+        HISTORICAL_IDENTITY_ROWS.with(|rows| rows.set(0));
+        append_cache::SOURCE_RECHECKS.with(|checks| checks.set(0));
+        assert!(journal
+            .try_append_public_batch_prepared(&batch, &workspace)
+            .unwrap());
+        assert_eq!(HISTORICAL_IDENTITY_ROWS.with(|rows| rows.get()), 0);
+        assert_eq!(append_cache::SOURCE_RECHECKS.with(|checks| checks.get()), 0);
+
+        let lines = read_lines(&journal.path).unwrap();
+        let record_ids: Vec<&str> = lines
+            .iter()
+            .filter_map(|line| match line {
+                JournalLine::Record { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(record_ids, vec!["seed", "b1", "b2", "b3"]);
+
+        // Subsequent single append still hits warm cache populated by the batch.
+        let follow_payload = serde_json::json!({"text": "follow"});
+        journal
+            .prepare_public_append(
+                "follow",
+                DisplayKind::Assistant,
+                &source,
+                &follow_payload,
+                &budget,
+                Some(workspace.clone()),
+            )
+            .unwrap();
+        journal
+            .append_public_once_prepared(
+                "follow",
+                DisplayKind::Assistant,
+                &source,
+                &follow_payload,
+                &workspace,
+            )
+            .unwrap();
+        assert_eq!(HISTORICAL_IDENTITY_ROWS.with(|rows| rows.get()), 0);
+
+        // One parent-sync fault fails a 3-row batch after one atomic rename containing all 3 rows.
+        let retry_payloads = [
+            serde_json::json!({"text": "r1"}),
+            serde_json::json!({"text": "r2"}),
+            serde_json::json!({"text": "r3"}),
+        ];
+        let retry_ids = ["r1", "r2", "r3"];
+        for (id, payload) in retry_ids.iter().zip(&retry_payloads) {
+            journal
+                .prepare_public_append(
+                    id,
+                    DisplayKind::Assistant,
+                    &source,
+                    payload,
+                    &budget,
+                    Some(workspace.clone()),
+                )
+                .unwrap();
+        }
+        let retry_batch = [
+            PreparedPublicAppend {
+                id: retry_ids[0],
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &retry_payloads[0],
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: retry_ids[1],
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &retry_payloads[1],
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: retry_ids[2],
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &retry_payloads[2],
+                packed: false,
+            },
+        ];
+        crate::persist::fault::fail_parent_sync_for(journal.path.clone());
+        assert!(journal
+            .try_append_public_batch_prepared(&retry_batch, &workspace)
+            .is_err());
+        let after_fault_ids: Vec<String> = read_lines(&journal.path)
+            .unwrap()
+            .into_iter()
+            .filter_map(|line| match line {
+                JournalLine::Record { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            after_fault_ids,
+            vec!["seed", "b1", "b2", "b3", "follow", "r1", "r2", "r3"]
+        );
+
+        drop(workspace);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn once_batch_prepared_declines_upgrade_or_duplicate_without_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = ProjectionJournal::open(&dir.path().join("decline.jsonl")).unwrap();
+        let budget = protocol::ContentBudget::new(128, 4 * 1024 * 1024);
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "batch-decline".into(),
+                executor_id: None,
+                turn_id: None,
+            },
+            history_epoch: 0,
+        };
+        let plain = serde_json::json!({"text": "seed"});
+        let workspace = journal
+            .prepare_public_append(
+                "seed",
+                DisplayKind::Assistant,
+                &source,
+                &plain,
+                &budget,
+                None,
+            )
+            .unwrap();
+
+        // Cold cache (nothing flushed yet) declines batching without creating the file.
+        let two_plain = [
+            PreparedPublicAppend {
+                id: "p1",
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &plain,
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: "p2",
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &plain,
+                packed: false,
+            },
+        ];
+        assert!(!journal
+            .try_append_public_batch_prepared(&two_plain, &workspace)
+            .unwrap());
+        assert!(!journal.path.exists());
+
+        // Seed schema_version=1 file and warm cache.
+        journal
+            .append_public_once_prepared(
+                "seed",
+                DisplayKind::Assistant,
+                &source,
+                &plain,
+                &workspace,
+            )
+            .unwrap();
+        let baseline_bytes = std::fs::read(&journal.path).unwrap();
+
+        // Fewer than 2 rows declines.
+        assert!(!journal
+            .try_append_public_batch_prepared(&two_plain[..1], &workspace)
+            .unwrap());
+        assert_eq!(std::fs::read(&journal.path).unwrap(), baseline_bytes);
+
+        // Duplicate ID within batch declines without mutation.
+        let dup_in_batch = [
+            PreparedPublicAppend {
+                id: "dup",
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &plain,
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: "dup",
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &plain,
+                packed: false,
+            },
+        ];
+        assert!(!journal
+            .try_append_public_batch_prepared(&dup_in_batch, &workspace)
+            .unwrap());
+        assert_eq!(std::fs::read(&journal.path).unwrap(), baseline_bytes);
+
+        // Already-seen ID in cache declines without mutation.
+        let cached_dup = [
+            PreparedPublicAppend {
+                id: "seed",
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &plain,
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: "fresh",
+                kind: DisplayKind::Assistant,
+                source: &source,
+                payload: &plain,
+                packed: false,
+            },
+        ];
+        assert!(!journal
+            .try_append_public_batch_prepared(&cached_dup, &workspace)
+            .unwrap());
+        assert_eq!(std::fs::read(&journal.path).unwrap(), baseline_bytes);
+
+        // Packed row on schema_version=1 file declines so slow path can perform 1->2 upgrade.
+        let packed_payload = serde_json::json!({
+            "acpPublic": 2,
+            "flavor": "v2",
+            "update": {
+                "sessionUpdate": "terminal_output",
+                "output": {
+                    "data": {
+                        "codec": PACKED_TERMINAL_CODEC,
+                        "size": 10,
+                        "data": "eJxLTKQtAA=="
+                    }
+                }
+            }
+        });
+        let upgrade_needed = [
+            PreparedPublicAppend {
+                id: "u1",
+                kind: DisplayKind::Tool,
+                source: &source,
+                payload: &plain,
+                packed: false,
+            },
+            PreparedPublicAppend {
+                id: "u2",
+                kind: DisplayKind::Tool,
+                source: &source,
+                payload: &packed_payload,
+                packed: true,
+            },
+        ];
+        assert!(!journal
+            .try_append_public_batch_prepared(&upgrade_needed, &workspace)
+            .unwrap());
+        assert_eq!(std::fs::read(&journal.path).unwrap(), baseline_bytes);
+
+        // Exceeding batch cap (33 rows) declines cleanly without mutation.
+        let over_cap = [PreparedPublicAppend {
+            id: "x",
+            kind: DisplayKind::Assistant,
+            source: &source,
+            payload: &plain,
+            packed: false,
+        }; 33];
+        assert!(!journal
+            .try_append_public_batch_prepared(&over_cap, &workspace)
+            .unwrap());
+        assert_eq!(std::fs::read(&journal.path).unwrap(), baseline_bytes);
+
+        drop(workspace);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
+
+    #[test]
+    fn v4_reserve_exact_verified_conflicts_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("s.jsonl");
+        let journal = ProjectionJournal::open(&session).unwrap();
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "s".into(),
+                executor_id: Some("e".into()),
+                turn_id: Some("t1".into()),
+            },
+            history_epoch: 0,
+        };
+        journal
+            .reserve_exact_verified("tool:v4:ns:1:e:0:1", DisplayKind::Tool, source.clone())
+            .unwrap();
+        // Idempotent repeat with identical kind + source succeeds.
+        journal
+            .reserve_exact_verified("tool:v4:ns:1:e:0:1", DisplayKind::Tool, source.clone())
+            .unwrap();
+        // Conflict on kind or source fails closed.
+        let other_source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "s".into(),
+                executor_id: Some("e".into()),
+                turn_id: Some("t2".into()),
+            },
+            history_epoch: 0,
+        };
+        let err = journal
+            .reserve_exact_verified("tool:v4:ns:1:e:0:1", DisplayKind::Tool, other_source)
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
+
+        // Conflict with existing recorded/nativeProjection entry fails closed.
+        journal
+            .append_public(
+                DisplayKind::Tool,
+                source.clone(),
+                serde_json::json!({"nativeProjection":{"kind":"tool","ordinal":0,"displayId":"tool:v4:ns:1:e:0:2"}}),
+            )
+            .unwrap();
+        let err = journal
+            .reserve_exact_verified("tool:v4:ns:1:e:0:2", DisplayKind::Tool, source)
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
+    }
+
+    #[test]
+    fn v4_reserve_and_append_native_tool_verified_combines_reserve_and_native_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("combined.jsonl");
+        let journal = ProjectionJournal::open(&session).unwrap();
+        let source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "combined".into(),
+                executor_id: Some("e".into()),
+                turn_id: Some("t1".into()),
+            },
+            history_epoch: 0,
+        };
+        let other_source = DisplaySource {
+            owner: protocol::ExecutionOwner {
+                session_id: "combined".into(),
+                executor_id: Some("e".into()),
+                turn_id: Some("t2".into()),
+            },
+            history_epoch: 0,
+        };
+
+        let id = "tool:v4:0123456789abcdef0123456789abcdef:1:e:0:1";
+        let payload = serde_json::json!({
+            "nativeProjection": {
+                "kind": "tool",
+                "ordinal": 0,
+                "displayId": id,
+            }
+        });
+        journal
+            .reserve_and_append_native_tool_verified(
+                id,
+                DisplayKind::Tool,
+                source.clone(),
+                payload.clone(),
+            )
+            .unwrap();
+
+        let contents = std::fs::read(&journal.path).unwrap();
+        // Subsequent call with the same id conflicts because it is already in nativeProjection.
+        let err = journal
+            .reserve_and_append_native_tool_verified(id, DisplayKind::Tool, source.clone(), payload)
+            .unwrap_err();
+        assert!(err.to_string().contains("conflicts"), "{err}");
+        assert_eq!(std::fs::read(&journal.path).unwrap(), contents);
+
+        // Pre-reserved id with conflicting source fails closed without modifying .projection.
+        let id2 = "tool:v4:0123456789abcdef0123456789abcdef:1:e:0:2";
+        journal
+            .reserve_exact_verified(id2, DisplayKind::Tool, source)
+            .unwrap();
+        let before_conflict = std::fs::read(&journal.path).unwrap();
+        let err2 = journal
+            .reserve_and_append_native_tool_verified(
+                id2,
+                DisplayKind::Tool,
+                other_source,
+                serde_json::json!({"nativeProjection": {"kind": "tool", "ordinal": 1, "displayId": id2}}),
+            )
+            .unwrap_err();
+        assert!(err2.to_string().contains("conflicts"), "{err2}");
+        assert_eq!(std::fs::read(&journal.path).unwrap(), before_conflict);
     }
 }

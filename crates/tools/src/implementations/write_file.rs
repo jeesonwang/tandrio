@@ -45,15 +45,16 @@ impl Tool for WriteFileTool {
             .read_guard
             .as_ref()
             .is_some_and(|guard| guard.blocks_read(&path, &ctx.read_phase));
-        let (existed, precondition) = if read_blocked {
+        let (kind, precondition) = if read_blocked {
             // The guard hid the bytes, so this is not TextSnapshot::Missing.
-            (true, WritePrecondition::None)
+            (None, WritePrecondition::None)
         } else {
             match ctx.read_text_snapshot(&path).await {
-                Ok(TextSnapshot::Present { revision, .. }) => {
-                    (true, WritePrecondition::CheckRevision(revision))
-                }
-                Ok(TextSnapshot::Missing) => (false, WritePrecondition::None),
+                Ok(TextSnapshot::Present { revision, .. }) => (
+                    Some(EditKind::Update),
+                    WritePrecondition::CheckRevision(revision),
+                ),
+                Ok(TextSnapshot::Missing) => (Some(EditKind::Create), WritePrecondition::None),
                 Err(err) if err.kind() == BackendErrorKind::Cancelled => {
                     return ToolRunResult::new(false, "cancelled", "write_file failed");
                 }
@@ -88,11 +89,6 @@ impl Tool for WriteFileTool {
         }
 
         let n = args.content.lines().count();
-        let kind = if existed {
-            EditKind::Update
-        } else {
-            EditKind::Create
-        };
         ToolRunResult::new(
             true,
             format!("wrote {n} lines to {}", args.path),
@@ -100,7 +96,8 @@ impl Tool for WriteFileTool {
         )
         .with_display(ToolDisplayData::Edit(EditDisplay {
             path: clamp_display_text(&args.path, MAX_DISPLAY_BYTES),
-            kind,
+            kind: kind.unwrap_or(EditKind::Update),
+            prior_existence_unknown: kind.is_none(),
             hunks: Vec::new(),
             additions: 0,
             deletions: 0,

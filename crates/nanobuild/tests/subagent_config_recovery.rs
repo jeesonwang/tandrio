@@ -351,6 +351,15 @@ async fn boot_missing_mcp_credentials_rejects_append_before_parent_taint() {
             .unwrap()
             .unwrap()
             .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while handle.open_checkpoint_taints().is_none()
+                || probe.submits.load(Ordering::SeqCst) < 1
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("parent checkpoint and first sampler submit must be open before spawning children");
         let control = handle.subagent_control().unwrap();
         let mut resident_ids = Vec::new();
         for _ in 0..4 {
@@ -492,7 +501,9 @@ fn mcp_reload_environment_probe() {
             .unwrap();
         first.accepted.await.unwrap().unwrap();
         timeout(Duration::from_secs(5), async {
-            while handle.open_checkpoint_taints().is_none() {
+            while handle.open_checkpoint_taints().is_none()
+                || probe.submits.load(Ordering::SeqCst) < 1
+            {
                 tokio::task::yield_now().await;
             }
         })

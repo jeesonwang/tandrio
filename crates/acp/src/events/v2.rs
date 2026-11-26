@@ -793,7 +793,14 @@ impl V2Events {
         status: v2::ToolCallStatus,
         reason: Option<&str>,
     ) -> v2::SessionUpdate {
-        let (kind, locations, mut content) = display_parts(&self.cwd, call_id, name, display);
+        let stage = match status {
+            v2::ToolCallStatus::Pending | v2::ToolCallStatus::InProgress => {
+                super::DisplayStage::Preview
+            }
+            _ => super::DisplayStage::Result,
+        };
+        let (kind, locations, mut content) =
+            display_parts(&self.cwd, call_id, name, display, stage);
         if let Some(reason) = reason {
             content.insert(0, text_tool(reason));
         }
@@ -1011,6 +1018,7 @@ pub(crate) fn display_parts(
     call_id: &str,
     name: &str,
     display: Option<&ToolDisplayData>,
+    stage: super::DisplayStage,
 ) -> (
     v2::ToolKind,
     Vec<v2::ToolCallLocation>,
@@ -1037,23 +1045,31 @@ pub(crate) fn display_parts(
                 EditKind::Create | EditKind::Update => v2::ToolKind::Edit,
             };
             let path = absolute_path(cwd, &edit.path);
-            let change = match edit.kind {
-                EditKind::Delete => v2::DiffChange::delete(path).file_type(v2::DiffFileType::Text),
-                EditKind::Create => v2::DiffChange::add(path).file_type(v2::DiffFileType::Text),
-                EditKind::Update => v2::DiffChange::modify(path).file_type(v2::DiffFileType::Text),
+            let location = v2::ToolCallLocation::new(path.clone());
+            let unclassified = stage.unclassified_write(name, edit);
+            let first = if unclassified {
+                text_tool(&format!("Write {}", path.display()))
+            } else {
+                let change = match edit.kind {
+                    EditKind::Delete => v2::DiffChange::delete(path),
+                    EditKind::Create => v2::DiffChange::add(path),
+                    EditKind::Update => v2::DiffChange::modify(path),
+                }
+                .file_type(v2::DiffFileType::Text);
+                v2::ToolCallContent::Diff(v2::Diff::new(vec![change]))
             };
-            let mut diff = v2::Diff::new(vec![change]);
-            let (old_text, new_text) = diff_texts(&edit.hunks, edit.preview.as_deref());
-            if !new_text.is_empty() || !old_text.is_empty() {
-                diff = diff.with_patch(v2::DiffPatch::new(patch_text(
-                    &edit.path, &old_text, &new_text,
-                )));
+            let mut content = vec![first];
+            // Display hunks may be truncated and do not carry the original line endings.
+            let observed = observed_diff(&edit.hunks);
+            if !observed.is_empty() {
+                content.push(text_tool(&observed));
             }
-            (
-                kind,
-                vec![v2::ToolCallLocation::new(PathBuf::from(&edit.path))],
-                vec![v2::ToolCallContent::Diff(diff)],
-            )
+            if let Some(preview) = &edit.preview {
+                if unclassified || !preview.is_empty() {
+                    content.push(text_tool(preview));
+                }
+            }
+            (kind, vec![location], content)
         }
         ToolDisplayData::Read(read) => (
             v2::ToolKind::Read,
@@ -1157,40 +1173,26 @@ fn absolute_path(cwd: &std::path::Path, path: &str) -> PathBuf {
     }
 }
 
-fn diff_texts(hunks: &[DiffHunk], preview: Option<&str>) -> (String, String) {
-    let mut old_text = String::new();
-    let mut new_text = String::new();
+pub(super) fn observed_diff(hunks: &[DiffHunk]) -> String {
+    let mut observed = String::new();
     for hunk in hunks {
+        if !hunk.header.is_empty() {
+            observed.push_str(&hunk.header);
+            observed.push('\n');
+        }
         for line in &hunk.lines {
             match line.kind {
-                DiffLineKind::Context => {
-                    old_text.push_str(&line.text);
-                    old_text.push('\n');
-                    new_text.push_str(&line.text);
-                    new_text.push('\n');
-                }
-                DiffLineKind::Delete => {
-                    old_text.push_str(&line.text);
-                    old_text.push('\n');
-                }
-                DiffLineKind::Insert => {
-                    new_text.push_str(&line.text);
-                    new_text.push('\n');
-                }
+                DiffLineKind::Context => observed.push(' '),
+                DiffLineKind::Delete => observed.push('-'),
+                DiffLineKind::Insert => observed.push('+'),
                 DiffLineKind::Hunk => {}
             }
+            observed.push_str(&line.text);
+            observed.push('\n');
         }
     }
-    if new_text.is_empty() {
-        if let Some(preview) = preview {
-            new_text = preview.to_string();
-        }
-    }
-    (old_text, new_text)
-}
-
-fn patch_text(path: &str, old_text: &str, new_text: &str) -> String {
-    format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{old_text}{new_text}")
+    observed.pop();
+    observed
 }
 
 fn stop_reason(outcome: &TurnOutcome, cause: Option<&StopCause>) -> v2::StopReason {
@@ -1241,6 +1243,151 @@ fn error_stop(message: &str) -> v2::StopReason {
 
 #[cfg(test)]
 mod tests {
+    fn live_edit_update(hunks: Vec<DiffHunk>, preview: Option<&str>) -> serde_json::Value {
+        let mut events = V2Events::default();
+        events.set_cwd(PathBuf::from("/workspace"));
+        let updates = events
+            .translate(&SessionEvent::ToolCallPrepared {
+                call_id: "edit-1".into(),
+                name: "search_replace".into(),
+                summary: "edit f".into(),
+                display: Some(ToolDisplayData::Edit(tools::EditDisplay {
+                    path: "f".into(),
+                    kind: EditKind::Update,
+                    prior_existence_unknown: false,
+                    hunks,
+                    additions: 1,
+                    deletions: 1,
+                    line_count: None,
+                    preview: preview.map(str::to_owned),
+                })),
+            })
+            .unwrap();
+        serde_json::to_value(&updates[0]).unwrap()
+    }
+
+    #[test]
+    fn write_preview_keeps_path_and_content_without_declaring_creation() {
+        let args = serde_json::json!({"path": "f", "content": "sample"});
+        let display = tools::started_display("write_file", &args);
+        let mut events = V2Events::default();
+        events.set_cwd(PathBuf::from("/workspace"));
+        for event in [
+            SessionEvent::ToolCallPrepared {
+                call_id: "write-1".into(),
+                name: "write_file".into(),
+                summary: "write f".into(),
+                display: display.clone(),
+            },
+            SessionEvent::ToolStarted {
+                call_id: "write-1".into(),
+                name: "write_file".into(),
+                summary: "write f".into(),
+                display,
+            },
+        ] {
+            let updates = events.translate(&event).unwrap();
+            let update = serde_json::to_value(&updates[0]).unwrap();
+            assert_eq!(update["sessionUpdate"], "tool_call_update");
+            assert_eq!(update["toolCallId"], "write-1");
+            assert_eq!(update["kind"], "edit");
+            assert_eq!(
+                update["locations"],
+                serde_json::json!([{"path":"/workspace/f"}])
+            );
+            assert_eq!(
+                update["content"],
+                serde_json::json!([text_tool("Write /workspace/f"), text_tool("sample")])
+            );
+        }
+    }
+
+    #[test]
+    fn completed_protected_write_projects_neutral_content_in_both_versions() {
+        let display = serde_json::from_value(serde_json::json!({
+            "type":"edit","data":{"path":"note","kind":"update","prior_existence_unknown":true,
+                "hunks":[],"additions":0,"deletions":0,"line_count":1,"preview":"replacement"}
+        }))
+        .unwrap();
+        let event = SessionEvent::tool_finished(
+            "write-1",
+            "write_file",
+            InvocationOutcome::Succeeded,
+            "note (1 line)",
+            "wrote 1 line",
+            false,
+            Some(display),
+        );
+        let cwd = PathBuf::from("/workspace");
+        let v1 = crate::events::V1Events::default()
+            .translate(&cwd, &event)
+            .unwrap();
+        let mut events = V2Events::default();
+        events.set_cwd(cwd);
+        let v2 = events.translate(&event).unwrap();
+        for update in [
+            serde_json::to_value(&v1[0]).unwrap(),
+            serde_json::to_value(&v2[0]).unwrap(),
+        ] {
+            assert_eq!(update["status"], "completed");
+            assert_eq!(update["toolCallId"], "write-1");
+            assert_eq!(update["locations"][0]["path"], "/workspace/note");
+            let blocks = update["content"].as_array().unwrap();
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks.iter().all(|block| block["type"] == "content"));
+            assert!(blocks[0]["content"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Write /workspace/note"));
+            assert_eq!(blocks[1]["content"]["text"], "replacement");
+        }
+    }
+
+    #[test]
+    fn live_edit_preserves_observed_lines_without_claiming_a_patch() {
+        let lines = [
+            (DiffLineKind::Delete, Some(1), None, "a"),
+            (DiffLineKind::Insert, None, Some(1), "b"),
+        ]
+        .into_iter()
+        .map(|(kind, old_line, new_line, text)| tools::DiffLine {
+            kind,
+            old_line,
+            new_line,
+            text: text.into(),
+        })
+        .collect();
+        let update = live_edit_update(
+            vec![DiffHunk {
+                header: "@@ -1 +1 @@".into(),
+                lines,
+            }],
+            None,
+        );
+        let diff = &update["content"][0];
+        assert!(
+            diff.get("patch").is_none(),
+            "line-ending information is unavailable"
+        );
+        assert_eq!(diff["changes"][0]["path"], "/workspace/f");
+        assert_eq!(diff["changes"][0]["operation"], "modify");
+        assert_eq!(
+            update["content"][1]["content"]["text"],
+            "@@ -1 +1 @@\n-a\n+b"
+        );
+    }
+
+    #[test]
+    fn live_edit_resolves_location_and_keeps_preview_only_as_text() {
+        let update = live_edit_update(vec![], Some("sample"));
+        assert_eq!(update["locations"][0]["path"], "/workspace/f");
+        assert!(update["content"][0].get("patch").is_none());
+        assert_eq!(update["content"][1]["content"]["text"], "sample");
+        let empty = live_edit_update(vec![], None);
+        assert_eq!(empty["content"].as_array().unwrap().len(), 1);
+        assert!(empty["content"][0].get("patch").is_none());
+    }
+
     #[test]
     fn child_terminal_bound_covers_live_dto_and_json_snapshot() {
         use super::*;

@@ -6,9 +6,16 @@ mod commands;
 mod compact;
 mod handle;
 mod history_items;
+pub mod identity_batch;
 mod projection_identity;
 pub use history_items::{
     native_history_growth_bytes, HistoryReplacement, HistorySnapshot, OwnedHistory,
+};
+pub use identity_batch::{
+    batch_assistant_indices, format_v4_tool_display_id, CommittedSample, IdentityWatermark,
+    ReplayHistoryBundle, ToolBatchCallEntry, ToolBatchMode, ToolBatchRecord, ToolBatchRequest,
+    ToolResultBinding, ToolResultSource, IDENTITY_WATERMARK_VERSION, TOOL_BATCH_IDENTITY_VERSION,
+    TOOL_RESULT_BINDING_VERSION,
 };
 mod images;
 mod lease;
@@ -53,8 +60,9 @@ pub use persist::{
     append_route_item, ensure_private_session_dir, history_writer_scratch_bytes,
     remove_session_artifacts, rewind_history_path, session_artifact_paths, validate_jsonl_items,
 };
+pub use projection::fault as projection_fault;
 pub use projection::{
-    projection_path, projection_replay_bound, ProjectionAssociationLookup,
+    projection_path, projection_replay_bound, PreparedPublicAppend, ProjectionAssociationLookup,
     ProjectionAssociationSnapshot, ProjectionJournal, PACKED_TERMINAL_CODEC,
 };
 pub use protocol::UsageCompleteness;

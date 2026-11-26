@@ -178,6 +178,7 @@ pub(crate) struct SourceAdmissionFailure {
     pub(crate) error: BudgetExceeded,
     pub(crate) pending_growth: usize,
     pub(crate) pending_claims: usize,
+    pub(crate) retained_bytes: usize,
 }
 
 pub(crate) struct PresentationRoot {
@@ -193,6 +194,7 @@ enum PresentationRootState {
 }
 pub struct EventProcessingAdmission {
     budget: Arc<ContentBudget>,
+    output_capacity: tokio::sync::Notify,
     retained: Mutex<Retained>,
     estimate: Box<Estimate>,
     root: Mutex<PresentationRootState>,
@@ -207,6 +209,14 @@ impl std::fmt::Debug for EventProcessingAdmission {
     }
 }
 impl EventProcessingAdmission {
+    pub(crate) fn output_capacity(&self) -> &tokio::sync::Notify {
+        &self.output_capacity
+    }
+
+    pub(crate) fn notify_output_capacity(&self) {
+        self.output_capacity.notify_waiters();
+    }
+
     /// Number of source claims still owned by a queue or consumer.
     #[doc(hidden)]
     pub fn pending_claims_for_test(&self) -> usize {
@@ -260,6 +270,7 @@ impl EventProcessingAdmission {
         )?;
         Ok(Arc::new(Self {
             budget,
+            output_capacity: tokio::sync::Notify::new(),
             retained: Mutex::new(Retained::default()),
             estimate: Box::new(estimate),
             root: Mutex::new(PresentationRootState::Unbound),
@@ -530,12 +541,8 @@ impl EventProcessingAdmission {
         source: Option<&PresentationSource>,
     ) -> Result<Option<ProcessingClaim>, SourceAdmissionFailure> {
         let mut retained = self.retained.lock().unwrap_or_else(|e| e.into_inner());
-        let mut estimate = (self.estimate)(
-            event,
-            retained.live.saturating_add(retained.pending),
-            presentation.as_deref(),
-            source,
-        );
+        let retained_bytes = retained.live.saturating_add(retained.pending);
+        let mut estimate = (self.estimate)(event, retained_bytes, presentation.as_deref(), source);
         estimate.workspace_bytes = estimate.workspace_bytes.saturating_add(fanout_bytes);
         estimate.retained_growth = estimate.retained_growth.saturating_add(storage_growth);
         if estimate.workspace_bytes == 0 && estimate.retained_growth == 0 && presentation.is_none()
@@ -548,6 +555,7 @@ impl EventProcessingAdmission {
             error,
             pending_growth,
             pending_claims,
+            retained_bytes,
         };
         self.require_root_dependency().map_err(failed)?;
         let metadata = self

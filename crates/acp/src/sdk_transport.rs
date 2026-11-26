@@ -427,6 +427,8 @@ impl SdkTransportControl {
     pub async fn wait_receipt(&self, ticket: WriteTicket) -> WriteReceipt {
         loop {
             let notified = self.inner.flushed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_written(ticket) {
                 return WriteReceipt::Written;
             }
@@ -440,6 +442,8 @@ impl SdkTransportControl {
     pub async fn wait_termination(&self) -> TransportTermination {
         loop {
             let changed = self.inner.flushed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             if let Some(reason) = self.termination() {
                 return reason;
             }

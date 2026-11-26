@@ -1076,34 +1076,89 @@ async fn v1_bash_burst_drains_written_events_under_a_small_budget() {
         gateway.collect().await;
     };
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
-    let mut actual = String::new();
-    let mut chunks = 0;
-    for frame in &gateway.trace().frames {
-        let update = &frame["params"]["update"];
-        if update["sessionUpdate"] != "tool_call_update" {
-            continue;
-        }
-        for content in update["content"].as_array().into_iter().flatten() {
-            if let Some(text) = content["content"]["text"].as_str() {
-                if text.len() == 5
-                    && text.ends_with('\n')
-                    && text[..4].bytes().all(|b| b.is_ascii_digit())
-                {
-                    actual.push_str(text);
-                    chunks += 1;
-                }
-            }
-        }
-    }
     let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
-    assert_eq!(chunks, 300, "each line must reach the v1 client once");
-    assert_eq!(actual, expected);
+    assert_v1_strict_cumulative_bash_output(&gateway.trace().frames, &expected, 300);
     gateway
         .gateway()
         .lifecycle()
         .close(&session)
         .await
         .expect("close burst session");
+}
+
+fn assert_v1_strict_cumulative_bash_output(
+    frames: &[Value],
+    expected: &str,
+    expected_chunks: usize,
+) {
+    let call_id = frames
+        .iter()
+        .find_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "tool_call" && update["name"] == "bash")
+                .then(|| update["toolCallId"].as_str())
+                .flatten()
+        })
+        .expect("bash tool_call frame")
+        .to_owned();
+    let mut visible: Vec<Value> = Vec::new();
+    let mut prev_output = String::new();
+    let mut output_chunks = 0usize;
+    let mut completed_seen = false;
+    for frame in frames {
+        let update = &frame["params"]["update"];
+        if update["toolCallId"].as_str() != Some(call_id.as_str()) {
+            continue;
+        }
+        let kind = update["sessionUpdate"].as_str().unwrap_or("");
+        if !matches!(kind, "tool_call" | "tool_call_update") {
+            continue;
+        }
+        if let Some(content) = update["content"].as_array() {
+            visible = content.clone();
+        }
+        let status = update["status"].as_str();
+        if kind == "tool_call_update" && status.is_none() && update["content"].is_array() {
+            assert!(
+                !completed_seen,
+                "foreground output update arrived after completion frame"
+            );
+            let texts: Vec<&str> = visible
+                .iter()
+                .filter_map(|item| item["content"]["text"].as_str())
+                .collect();
+            assert_eq!(
+                texts.len(),
+                1,
+                "each v1 output update must carry the single cumulative text block: {visible:?}"
+            );
+            let cur = texts[0];
+            assert!(
+                cur.len() > prev_output.len()
+                    && cur.starts_with(&prev_output)
+                    && expected.starts_with(cur),
+                "output did not grow as a strict monotonic prefix of expected: prev={prev_output:?}, cur={cur:?}"
+            );
+            prev_output = cur.to_owned();
+            output_chunks += 1;
+        }
+        if matches!(status, Some("completed" | "failed")) {
+            assert_eq!(
+                output_chunks, expected_chunks,
+                "completion frame must follow all {expected_chunks} output updates"
+            );
+            completed_seen = true;
+        }
+    }
+    assert!(completed_seen, "missing completed tool_call_update");
+    assert_eq!(output_chunks, expected_chunks);
+    assert_eq!(prev_output, expected);
+    assert!(
+        visible
+            .iter()
+            .any(|item| item["content"]["text"].as_str() == Some(expected)),
+        "final visible client content must equal full expected text byte-for-byte: {visible:?}"
+    );
 }
 
 /// A following sample must not overtake a terminal output frame that the
@@ -1195,28 +1250,8 @@ async fn v1_next_sample_waits_for_bash_output_to_be_written() {
     let response = gateway.wait_id(&id).await;
     assert_eq!(response["result"]["stopReason"], "end_turn", "{response}");
     assert_eq!(scripts.submits(), 2);
-    let mut actual = String::new();
-    for frame in &gateway.trace().frames {
-        let update = &frame["params"]["update"];
-        if update["sessionUpdate"] != "tool_call_update" {
-            continue;
-        }
-        for content in update["content"].as_array().into_iter().flatten() {
-            if let Some(text) = content["content"]["text"].as_str() {
-                if text.len() == 5
-                    && text.ends_with('\n')
-                    && text[..4].bytes().all(|b| b.is_ascii_digit())
-                {
-                    actual.push_str(text);
-                }
-            }
-        }
-    }
     let expected: String = (0..300).map(|i| format!("{i:04}\n")).collect();
-    assert_eq!(
-        actual, expected,
-        "each output line must arrive once and in order"
-    );
+    assert_v1_strict_cumulative_bash_output(&gateway.trace().frames, &expected, 300);
     gateway
         .gateway()
         .lifecycle()
@@ -1370,26 +1405,24 @@ async fn v1_output_barrier_cancels_or_fails(fail: bool) {
     writer.waker.wake();
     let response = gateway.wait_id(&id).await;
     assert_eq!(response["result"]["stopReason"], "cancelled", "{response}");
-    let mut actual = String::new();
+    let expected = (0..4).map(|i| format!("{i:04}\n")).collect::<String>();
+    let mut visible: Vec<Value> = Vec::new();
     for frame in &gateway.trace().frames {
         let update = &frame["params"]["update"];
-        if update["sessionUpdate"] != "tool_call_update" {
-            continue;
-        }
-        for content in update["content"].as_array().into_iter().flatten() {
-            if let Some(text) = content["content"]["text"].as_str() {
-                if text.len() == 5
-                    && text.ends_with('\n')
-                    && text[..4].bytes().all(|b| b.is_ascii_digit())
-                {
-                    actual.push_str(text);
-                }
+        if matches!(
+            update["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) {
+            if let Some(content) = update["content"].as_array() {
+                visible = content.clone();
             }
         }
     }
-    assert_eq!(
-        actual,
-        (0..4).map(|i| format!("{i:04}\n")).collect::<String>()
+    assert!(
+        visible
+            .iter()
+            .any(|item| item["content"]["text"].as_str() == Some(expected.as_str())),
+        "cancelled barrier session must retain accumulated output: {visible:?}"
     );
     gateway
         .gateway()
@@ -1620,6 +1653,312 @@ async fn v1_get_task_output_waits_for_background_output_to_be_written() {
     assert_eq!(
         actual, "BG-BARRIER-WITNESS\n",
         "background bytes must arrive exactly once"
+    );
+    gateway
+        .gateway()
+        .lifecycle()
+        .close(&session)
+        .await
+        .expect("close session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_client_terminal_reference_survives_output_and_omits_after_release_gate() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    struct BudgetCaptureFactory {
+        inner: Arc<dyn SessionFactory>,
+        budgets: Arc<Mutex<Vec<Arc<protocol::ContentBudget>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionFactory for BudgetCaptureFactory {
+        fn storage(&self) -> Option<SessionStorageLayout> {
+            self.inner.storage()
+        }
+        fn input_capabilities(&self) -> acp::InputCapabilities {
+            self.inner.input_capabilities()
+        }
+        async fn prepare(
+            &self,
+            start: &acp::SessionStart,
+            bindings: &acp::SessionBindings,
+        ) -> acp::AcpResult<()> {
+            self.inner.prepare(start, bindings).await
+        }
+        async fn create(
+            &self,
+            start: acp::SessionStart,
+            bindings: acp::SessionBindings,
+        ) -> acp::AcpResult<acp::RuntimeSession> {
+            self.budgets
+                .lock()
+                .expect("budgets")
+                .push(bindings.content_budget.clone());
+            self.inner.create(start, bindings).await
+        }
+        async fn catalog(
+            &self,
+            context: &acp::FactoryContext,
+        ) -> acp::AcpResult<Vec<shell::RouteSnapshot>> {
+            self.inner.catalog(context).await
+        }
+    }
+
+    let scripts = Scripts::new(vec![vec![ScriptedResponse::HangUntilCancel, done_turn()]]);
+    let home = tempfile::tempdir().unwrap();
+    let budgets = Arc::new(Mutex::new(Vec::new()));
+    let factory = Arc::new(BudgetCaptureFactory {
+        inner: scripts.factory(home.path(), None),
+        budgets: budgets.clone(),
+    });
+    let writer = Arc::new(common::write_gate::FinalGate {
+        idle: false,
+        text: Some("CHUNK-1"),
+        update: Some("tool_call_update"),
+        blocked: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
+        entered: Notify::new(),
+        waker: futures::task::AtomicWaker::new(),
+    });
+    let mut gateway = AcpTestRig::start_with_write_gate(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        factory,
+        home,
+        "native",
+        Some(writer.clone()),
+    )
+    .await;
+    gateway.set_client_capabilities(json!({"terminal": true}));
+    assert!(gateway.initialize().await.get("result").is_some());
+    let session = open(&mut gateway).await;
+    let prompt_id = gateway
+        .begin_call(
+            "session/prompt",
+            prompt(&session, json!([text_block("gated terminal")])),
+        )
+        .await;
+    timeout(Duration::from_secs(5), async {
+        while scripts.submits() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn did not reach sampler");
+
+    let cell = gateway
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .expect("live session");
+    let sender = cell
+        .handle()
+        .frozen_event_sender_for_test()
+        .expect("frozen sender");
+    let budget = budgets
+        .lock()
+        .expect("budgets")
+        .last()
+        .expect("session budget")
+        .clone();
+    let hold = budget
+        .try_reserve(0, tools::terminal_presentation_metadata_bytes())
+        .expect("presentation metadata");
+    let (written, presentation) =
+        tools::TerminalPresentation::gated_channel(hold).expect("gated presentation");
+
+    let call_id = sender.alloc_tool_display_id("gated-call").unwrap();
+    sender
+        .send(shell::SessionEvent::ToolCallPrepared {
+            call_id: call_id.clone(),
+            name: "bash".into(),
+            summary: "echo gated".into(),
+            display: Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "echo gated".into(),
+                task_id: None,
+                terminal_id: None,
+            })),
+        })
+        .unwrap();
+    sender
+        .send(shell::SessionEvent::ToolTerminalAvailable {
+            call_id: call_id.clone(),
+            terminal_id: "term-gated".into(),
+            written,
+        })
+        .unwrap();
+
+    wait_until(&mut gateway, |trace| {
+        trace.frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "tool_call_update"
+                && update["toolCallId"] == call_id
+                && update["content"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["type"] == "terminal" && item["terminalId"] == "term-gated"
+                    })
+                })
+        })
+    })
+    .await;
+
+    writer.blocked.store(true, Ordering::SeqCst);
+    let entered = writer.entered.notified();
+    tokio::pin!(entered);
+    sender
+        .send(shell::SessionEvent::ToolOutputDelta {
+            call_id: call_id.clone(),
+            name: "bash".into(),
+            text: "CHUNK-1\n".into(),
+        })
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut entered => break,
+                _ = gateway.collect() => {},
+            }
+        }
+    })
+    .await
+    .expect("CHUNK-1 did not reach writer gate");
+
+    let settled_task = tokio::spawn(async move { presentation.close_and_settled().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !settled_task.is_finished(),
+        "close_and_settled must wait for the extra TerminalReferenceAck to be physically Written"
+    );
+
+    writer.blocked.store(false, Ordering::SeqCst);
+    writer.waker.wake();
+    let settled = timeout(Duration::from_secs(5), settled_task)
+        .await
+        .expect("settled_task timed out")
+        .expect("settled_task join");
+    assert_eq!(settled, Some(tools::TerminalPresentationStatus::Written));
+
+    wait_until(&mut gateway, |trace| {
+        trace.frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "tool_call_update"
+                && update["toolCallId"] == call_id
+                && update["content"].as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|item| item["content"]["text"] == "CHUNK-1\n")
+                })
+        })
+    })
+    .await;
+
+    // After close_admission(), subsequent output and completion must omit the released terminal.
+    sender
+        .send(shell::SessionEvent::ToolOutputDelta {
+            call_id: call_id.clone(),
+            name: "bash".into(),
+            text: "CHUNK-2\n".into(),
+        })
+        .unwrap();
+    sender
+        .send(shell::SessionEvent::tool_finished(
+            call_id.clone(),
+            "bash",
+            protocol::InvocationOutcome::Succeeded,
+            "exit: 0",
+            String::new(),
+            false,
+            Some(tools::ToolDisplayData::Execute(tools::ExecuteDisplay {
+                command: "echo gated".into(),
+                task_id: None,
+                terminal_id: None,
+            })),
+        ))
+        .unwrap();
+
+    wait_until(&mut gateway, |trace| {
+        trace.frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "tool_call_update"
+                && update["toolCallId"] == call_id
+                && update["status"] == "completed"
+        })
+    })
+    .await;
+
+    let tool_updates: Vec<_> = gateway
+        .trace()
+        .frames
+        .iter()
+        .filter_map(|frame| {
+            let update = &frame["params"]["update"];
+            (update["sessionUpdate"] == "tool_call_update" && update["toolCallId"] == call_id)
+                .then(|| update.clone())
+        })
+        .collect();
+    let chunk1_update = tool_updates
+        .iter()
+        .find(|u| {
+            u["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|i| i["content"]["text"] == "CHUNK-1\n"))
+        })
+        .expect("CHUNK-1 update");
+    assert!(
+        chunk1_update["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "terminal" && i["terminalId"] == "term-gated"),
+        "pre-release output update must keep terminal reference: {chunk1_update}"
+    );
+    let chunk2_update = tool_updates
+        .iter()
+        .find(|u| {
+            u["content"].as_array().is_some_and(|c| {
+                c.iter()
+                    .any(|i| i["content"]["text"] == "CHUNK-1\nCHUNK-2\n")
+            }) && u["status"].is_null()
+        })
+        .expect("CHUNK-2 cumulative update");
+    assert!(
+        !chunk2_update["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "terminal"),
+        "post-release output update must omit released terminal reference: {chunk2_update}"
+    );
+    let completed_update = tool_updates
+        .iter()
+        .find(|u| u["status"] == "completed")
+        .expect("completed update");
+    assert!(
+        !completed_update["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "terminal"),
+        "completed update must not reference released terminal: {completed_update}"
+    );
+    assert!(
+        completed_update["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["content"]["text"] == "CHUNK-1\nCHUNK-2\n"),
+        "completed update must preserve full accumulated text: {completed_update}"
+    );
+
+    gateway
+        .notify("session/cancel", json!({"sessionId": session}))
+        .await;
+    let cancelled = gateway.wait_id(&prompt_id).await;
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
     );
     gateway
         .gateway()

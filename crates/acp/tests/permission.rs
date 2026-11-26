@@ -958,7 +958,14 @@ async fn permission_contains_edit_preview(version: ProtocolFlavor) {
     }]);
     let (mut gateway, _) = start(version, Scripts::new(vec![vec![edit, done("edited")]])).await;
     let session = gateway.open_session().await;
-    let path = gateway.cwd().join("preview.txt");
+    let path = gateway
+        .gateway()
+        .lifecycle()
+        .session(&session)
+        .unwrap()
+        .handle()
+        .cwd()
+        .join("preview.txt");
     std::fs::write(&path, "before approval\n").unwrap();
     if version == ProtocolFlavor::V1 {
         gateway
@@ -979,22 +986,23 @@ async fn permission_contains_edit_preview(version: ProtocolFlavor) {
     let content = subject["content"]
         .as_array()
         .expect("permission must include actual edit content");
-    let diff = content
+    let patch = content
         .iter()
-        .find(|block| block["type"] == "diff")
-        .expect("permission must contain a structured diff");
-    let diff_text = serde_json::to_string(diff).unwrap();
-    assert!(diff_text.contains("before approval"), "{diff}");
-    assert!(diff_text.contains("after approval"), "{diff}");
-    let locations = subject["locations"]
-        .as_array()
-        .expect("permission edit locations");
-    assert!(
-        locations.iter().any(|location| location["path"]
-            .as_str()
-            .is_some_and(|value| value.ends_with("preview.txt"))),
-        "{subject}"
-    );
+        .filter_map(|block| block.pointer("/content/text")?.as_str())
+        .find(|text| text.starts_with("@@"))
+        .expect("observed hunk");
+    assert_eq!(patch, "@@ -1,1 +1,1 @@\n-before approval\n+after approval");
+    if version == ProtocolFlavor::V2 {
+        let changes = &content
+            .iter()
+            .find(|block| block["type"] == "diff")
+            .unwrap()["changes"];
+        assert_eq!(changes[0]["operation"], "modify");
+        assert_eq!(changes[0]["path"], path.to_str().unwrap());
+    } else {
+        assert!(content.iter().all(|block| block["type"] != "diff"));
+    }
+    assert_eq!(subject["locations"][0]["path"], path.to_str().unwrap());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "before approval\n");
     gateway
         .reply(

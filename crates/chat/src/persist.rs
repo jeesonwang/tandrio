@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use protocol::{ConversationItem, RouteItem};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::{ChatError, ChatResult};
 
-/// Highest JSONL header this binary accepts. Route rows require this version.
-pub(crate) const JSONL_SCHEMA_VERSION: u32 = 3;
+/// Highest JSONL header this binary accepts.
+pub(crate) const JSONL_SCHEMA_VERSION: u32 = 4;
+/// Route rows require at least schema version 3.
+pub(crate) const ROUTE_SCHEMA_VERSION: u32 = 3;
 /// Header emitted by route-free spawn and rewrite. Older route-free files stay here.
 pub(crate) const ROUTE_FREE_SCHEMA_VERSION: u32 = 2;
 /// Usage sidecar. Independent of the transcript header.
@@ -25,12 +27,14 @@ const UNIX_DIR_MODE: u32 = 0o700;
 
 /// On-disk JSONL layout. Append never writes a schema header. Route-free
 /// spawn and atomic rewrite emit `{"schema_version":2}`. A write whose items
-/// contain a route emits `{"schema_version":3}`.
+/// contain a route emits `{"schema_version":3}`. V4 identity batch histories emit
+/// `{"schema_version":4}` with a leading `identity_watermark` row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistenceFormat {
     LegacyV1,
     SchemaV2,
     SchemaV3,
+    SchemaV4,
 }
 
 impl PersistenceFormat {
@@ -39,21 +43,34 @@ impl PersistenceFormat {
             Self::LegacyV1
         } else if version == ROUTE_FREE_SCHEMA_VERSION {
             Self::SchemaV2
-        } else {
+        } else if version == ROUTE_SCHEMA_VERSION {
             Self::SchemaV3
+        } else {
+            Self::SchemaV4
         }
     }
 }
 
-pub(crate) fn jsonl_header_for_items(items: &[ConversationItem]) -> u32 {
-    if items
-        .iter()
-        .any(|item| matches!(item, ConversationItem::Route(_)))
-    {
+pub(crate) fn effective_header_version(
+    items: &[ConversationItem],
+    version_floor: u32,
+    has_v4_metadata: bool,
+) -> u32 {
+    if version_floor >= JSONL_SCHEMA_VERSION || has_v4_metadata {
         JSONL_SCHEMA_VERSION
+    } else if version_floor == ROUTE_SCHEMA_VERSION
+        || items
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Route(_)))
+    {
+        ROUTE_SCHEMA_VERSION
     } else {
         ROUTE_FREE_SCHEMA_VERSION
     }
+}
+
+pub(crate) fn jsonl_header_for_items(items: &[ConversationItem]) -> u32 {
+    effective_header_version(items, 0, false)
 }
 
 pub(crate) fn unsupported_schema(found: u32, supported: u32) -> ChatResult<()> {
@@ -96,6 +113,19 @@ pub(crate) fn load_rewind_history(session: &Path) -> Vec<ConversationItem> {
         Err(error) => {
             tracing::warn!(error = %error, "failed to load rewind history sidecar");
             Vec::new()
+        }
+    }
+}
+
+pub(crate) fn load_rewind_history_transcript(
+    session: &Path,
+) -> ChatResult<Option<JsonlTranscript>> {
+    match read_jsonl_transcript(&rewind_history_path(session)) {
+        Ok(transcript) => Ok(Some(transcript)),
+        Err(ChatError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            tracing::warn!(error = %error, "failed to load rewind history sidecar");
+            Ok(None)
         }
     }
 }
@@ -181,6 +211,13 @@ async fn remove_artifacts(
     }
     remove_changes_temps(session_path).await?;
     remove_image_dir(image_dir).await?;
+    let pending_path = crate::images::pending_images_path(session_path);
+    match tokio::fs::remove_file(&pending_path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    remove_pending_image_temps(&pending_path).await?;
     remove_client_dir(&crate::client_content::client_dir_for(session_path)).await?;
     match tokio::fs::remove_file(crate::projection::projection_path(session_path)).await {
         Ok(()) => Ok(()),
@@ -199,14 +236,13 @@ async fn remove_client_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn remove_changes_temps(session_path: &Path) -> io::Result<()> {
-    let Some(dir) = session_path.parent() else {
-        return Ok(());
-    };
+async fn remove_matching_files_in_dir(
+    dir: &Path,
+    matches: impl Fn(&str) -> bool,
+) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    let prefix = crate::changes::changes_temp_prefix(session_path);
     let mut entries = match tokio::fs::read_dir(dir).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -215,7 +251,7 @@ async fn remove_changes_temps(session_path: &Path) -> io::Result<()> {
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(&prefix) && name.ends_with(".tmp") {
+        if matches(&name) {
             match tokio::fs::remove_file(entry.path()).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -224,6 +260,31 @@ async fn remove_changes_temps(session_path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+async fn remove_changes_temps(session_path: &Path) -> io::Result<()> {
+    let Some(dir) = session_path.parent() else {
+        return Ok(());
+    };
+    let prefix = crate::changes::changes_temp_prefix(session_path);
+    remove_matching_files_in_dir(dir, |name| {
+        name.starts_with(&prefix) && name.ends_with(".tmp")
+    })
+    .await
+}
+
+async fn remove_pending_image_temps(pending_path: &Path) -> io::Result<()> {
+    let Some(dir) = pending_path.parent() else {
+        return Ok(());
+    };
+    let Some(file_name) = pending_path.file_name() else {
+        return Ok(());
+    };
+    if file_name.is_empty() {
+        return Ok(());
+    }
+    let prefix = format!("{}.tmp.", file_name.to_string_lossy());
+    remove_matching_files_in_dir(dir, |name| name.starts_with(&prefix)).await
 }
 
 fn subagent_dir_for(session_path: &Path) -> Option<PathBuf> {
@@ -1220,11 +1281,80 @@ pub(crate) struct JsonlTranscript {
     pub malformed_tail: Option<RawTailSpan>,
     pub version: u32,
     pub items: Vec<ConversationItem>,
+    pub watermark: Option<crate::IdentityWatermark>,
+    pub tool_batches: Vec<Option<crate::ToolBatchRecord>>,
+    pub tool_result_bindings: Vec<Option<crate::ToolResultBinding>>,
     ends_without_newline: bool,
     pub separate_next_record: bool,
     pub skipped_terminated_line: bool,
     /// Newline-terminated lines that failed to parse, including their delimiter.
     pub skipped_raw_lines: Vec<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+struct WatermarkLine<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    version: u32,
+    namespace: &'a str,
+    history_epoch: u64,
+    next_sequence: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatermarkLineOwned {
+    #[serde(rename = "type")]
+    ty: String,
+    version: u32,
+    namespace: String,
+    history_epoch: u64,
+    next_sequence: u64,
+}
+
+#[derive(Serialize)]
+struct ToolBatchLine<'a> {
+    #[serde(rename = "type")]
+    ty: &'static str,
+    version: u32,
+    batch_id: &'a str,
+    turn_id: &'a str,
+    executor_id: &'a str,
+    history_epoch: u64,
+    mode: crate::ToolBatchMode,
+    assistant_count: usize,
+    entries: &'a [crate::ToolBatchCallEntry],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolBatchLineOwned {
+    #[serde(rename = "type")]
+    ty: String,
+    version: u32,
+    batch_id: String,
+    turn_id: String,
+    executor_id: String,
+    history_epoch: u64,
+    mode: crate::ToolBatchMode,
+    assistant_count: usize,
+    entries: Vec<crate::ToolBatchCallEntry>,
+}
+
+pub(crate) struct V4WriteView<'a> {
+    pub(crate) version_floor: u32,
+    pub(crate) watermark: Option<&'a crate::IdentityWatermark>,
+    pub(crate) tool_batches: &'a [Option<crate::ToolBatchRecord>],
+    pub(crate) tool_result_bindings: &'a [Option<crate::ToolResultBinding>],
+}
+
+impl<'a> V4WriteView<'a> {
+    pub(crate) fn effective_version(&self, items: &[ConversationItem]) -> u32 {
+        let has_v4_metadata = self.watermark.is_some()
+            || self.tool_batches.iter().any(Option::is_some)
+            || self.tool_result_bindings.iter().any(Option::is_some);
+        effective_header_version(items, self.version_floor, has_v4_metadata)
+    }
 }
 
 pub(crate) fn read_jsonl(path: &Path) -> ChatResult<(u32, Vec<ConversationItem>)> {
@@ -1240,9 +1370,20 @@ pub(crate) fn read_history_transcript(
     path: &Path,
     track_tail: bool,
 ) -> ChatResult<JsonlTranscript> {
+    read_history_transcript_with_max(path, track_tail, JSONL_SCHEMA_VERSION)
+}
+
+pub(crate) fn read_history_transcript_with_max(
+    path: &Path,
+    track_tail: bool,
+    max_schema_version: u32,
+) -> ChatResult<JsonlTranscript> {
     let file = std::fs::File::open(path)?;
     let mut reader = std::io::BufReader::new(&file);
     let mut items = Vec::new();
+    let mut watermark: Option<crate::IdentityWatermark> = None;
+    let mut tool_batches: Vec<Option<crate::ToolBatchRecord>> = Vec::new();
+    let mut tool_result_bindings: Vec<Option<crate::ToolResultBinding>> = Vec::new();
     let mut buf = Vec::new();
     let mut line = 0u64;
     let mut version = 1u32;
@@ -1284,6 +1425,11 @@ pub(crate) fn read_history_transcript(
         let text = match std::str::from_utf8(content) {
             Ok(text) => text,
             Err(_) => {
+                if version == JSONL_SCHEMA_VERSION {
+                    return Err(ChatError::PersistenceFailed(format!(
+                        "invalid UTF-8 in v4 transcript at line {line}"
+                    )));
+                }
                 if has_newline {
                     skipped_terminated_line = true;
                     skipped_raw_lines.push(buf.clone());
@@ -1304,15 +1450,125 @@ pub(crate) fn read_history_transcript(
         if !seen_nonempty {
             seen_nonempty = true;
             if let Some(found) = parse_schema_header(trimmed) {
-                unsupported_schema(found, JSONL_SCHEMA_VERSION)?;
+                unsupported_schema(found, max_schema_version)?;
                 version = found;
                 separate_next_record = !has_newline;
                 continue;
             }
         }
+        if version == JSONL_SCHEMA_VERSION {
+            let mut value: serde_json::Value = serde_json::from_str(trimmed).map_err(|error| {
+                ChatError::PersistenceFailed(format!(
+                    "malformed JSON in v4 transcript at line {line}: {error}"
+                ))
+            })?;
+            let obj = value.as_object_mut().ok_or_else(|| {
+                ChatError::PersistenceFailed(format!(
+                    "non-object JSON record in v4 transcript at line {line}"
+                ))
+            })?;
+            let kind = obj.get("type").and_then(|v| v.as_str());
+            match kind {
+                Some("identity_watermark") => {
+                    if watermark.is_some() || !items.is_empty() {
+                        return Err(ChatError::PersistenceFailed(format!(
+                            "misplaced or duplicate identity_watermark at line {line}"
+                        )));
+                    }
+                    let parsed: WatermarkLineOwned =
+                        serde_json::from_value(value).map_err(|error| {
+                            ChatError::PersistenceFailed(format!(
+                                "invalid identity_watermark at line {line}: {error}"
+                            ))
+                        })?;
+                    debug_assert_eq!(parsed.ty, "identity_watermark");
+                    let wm = crate::IdentityWatermark {
+                        version: parsed.version,
+                        namespace: parsed.namespace,
+                        history_epoch: parsed.history_epoch,
+                        next_sequence: parsed.next_sequence,
+                    };
+                    crate::identity_batch::validate_watermark(&wm)?;
+                    watermark = Some(wm);
+                    separate_next_record = !has_newline;
+                }
+                Some("tool_batch_identity") => {
+                    if watermark.is_none() {
+                        return Err(ChatError::PersistenceFailed(format!(
+                            "tool_batch_identity before identity_watermark at line {line}"
+                        )));
+                    }
+                    if !matches!(items.last(), Some(ConversationItem::Assistant(_)))
+                        || tool_batches.last().is_none_or(Option::is_some)
+                    {
+                        return Err(ChatError::PersistenceFailed(format!(
+                            "orphaned or duplicate tool_batch_identity at line {line}"
+                        )));
+                    }
+                    let parsed: ToolBatchLineOwned =
+                        serde_json::from_value(value).map_err(|error| {
+                            ChatError::PersistenceFailed(format!(
+                                "invalid tool_batch_identity at line {line}: {error}"
+                            ))
+                        })?;
+                    debug_assert_eq!(parsed.ty, "tool_batch_identity");
+                    let record = crate::ToolBatchRecord {
+                        version: parsed.version,
+                        batch_id: parsed.batch_id,
+                        turn_id: parsed.turn_id,
+                        executor_id: parsed.executor_id,
+                        history_epoch: parsed.history_epoch,
+                        mode: parsed.mode,
+                        assistant_count: parsed.assistant_count,
+                        entries: parsed.entries,
+                    };
+                    *tool_batches.last_mut().expect("checked non-empty") = Some(record);
+                    separate_next_record = !has_newline;
+                }
+                _ => {
+                    if watermark.is_none() {
+                        return Err(ChatError::PersistenceFailed(format!(
+                            "v4 transcript item before identity_watermark at line {line}"
+                        )));
+                    }
+                    let is_tool_result = kind == Some("tool_result");
+                    let raw_binding = obj.remove("acp_identity");
+                    let binding = match raw_binding {
+                        Some(raw) => {
+                            if !is_tool_result {
+                                return Err(ChatError::PersistenceFailed(format!(
+                                    "acp_identity attached to non-tool_result at line {line}"
+                                )));
+                            }
+                            let parsed: crate::ToolResultBinding = serde_json::from_value(raw)
+                                .map_err(|error| {
+                                    ChatError::PersistenceFailed(format!(
+                                        "invalid acp_identity at line {line}: {error}"
+                                    ))
+                                })?;
+                            Some(parsed)
+                        }
+                        None => None,
+                    };
+                    let item: ConversationItem =
+                        serde_json::from_value(value).map_err(|error| {
+                            ChatError::PersistenceFailed(format!(
+                                "invalid conversation item in v4 transcript at line {line}: {error}"
+                            ))
+                        })?;
+                    items.push(item);
+                    tool_batches.push(None);
+                    tool_result_bindings.push(binding);
+                    separate_next_record = !has_newline;
+                }
+            }
+            continue;
+        }
         match serde_json::from_str(trimmed) {
             Ok(item) => {
                 items.push(item);
+                tool_batches.push(None);
+                tool_result_bindings.push(None);
                 separate_next_record = !has_newline;
             }
             Err(_) => {
@@ -1326,10 +1582,25 @@ pub(crate) fn read_history_transcript(
             }
         }
     }
+    if version == JSONL_SCHEMA_VERSION {
+        if watermark.is_none() {
+            return Err(ChatError::PersistenceFailed(
+                "v4 transcript missing identity_watermark".into(),
+            ));
+        }
+        crate::identity_batch::validate_history_identities(
+            &items,
+            &tool_batches,
+            &tool_result_bindings,
+        )?;
+    }
     Ok(JsonlTranscript {
         malformed_tail,
         version,
         items,
+        watermark,
+        tool_batches,
+        tool_result_bindings,
         ends_without_newline,
         separate_next_record,
         skipped_terminated_line,
@@ -1361,8 +1632,29 @@ pub(crate) fn apply_current_system(
     }
 }
 
-pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> usize {
-    let mut repairs = Vec::new();
+pub(crate) fn fill_missing_tool_results_with_identities(
+    items: &mut Vec<ConversationItem>,
+    tool_batches: &mut Vec<Option<crate::ToolBatchRecord>>,
+    tool_result_bindings: &mut Vec<Option<crate::ToolResultBinding>>,
+) -> usize {
+    let mut covered_by_later_batch = vec![false; items.len()];
+    for (idx, maybe_batch) in tool_batches.iter().enumerate() {
+        if let Some(batch) = maybe_batch {
+            if let Ok(window) = crate::identity_batch::batch_assistant_indices(
+                items,
+                |p| p < idx && tool_batches[p].is_some(),
+                idx,
+                batch.assistant_count,
+            ) {
+                for &pos in window.iter().take(window.len().saturating_sub(1)) {
+                    covered_by_later_batch[pos] = true;
+                }
+            }
+        }
+    }
+
+    type ToolRepairEntries = Vec<(ConversationItem, Option<crate::ToolResultBinding>)>;
+    let mut repairs: Vec<(usize, ToolRepairEntries)> = Vec::new();
     let mut index = 0;
 
     while index < items.len() {
@@ -1370,6 +1662,67 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
             index += 1;
             continue;
         };
+        if covered_by_later_batch[index] {
+            index += 1;
+            continue;
+        }
+        if let Some(batch) = tool_batches[index].as_ref() {
+            let mut occupied = std::collections::HashSet::new();
+            let mut insert_at = index + 1;
+            loop {
+                match items.get(insert_at) {
+                    Some(
+                        ConversationItem::Reasoning(_)
+                        | ConversationItem::BackendToolCall(_)
+                        | ConversationItem::SessionMeta(_)
+                        | ConversationItem::Route(_)
+                        | ConversationItem::SubagentNotice(_),
+                    ) => {
+                        insert_at += 1;
+                    }
+                    Some(ConversationItem::ToolResult(_)) => {
+                        if let Some(binding) = tool_result_bindings[insert_at].as_ref() {
+                            if binding.batch_id == batch.batch_id {
+                                occupied.insert((binding.assistant_offset, binding.raw_index));
+                            }
+                        }
+                        insert_at += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = batch
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.selected && !occupied.contains(&(entry.assistant_offset, entry.raw_index))
+                })
+                .filter_map(|entry| {
+                    let display_id = entry.display_id.clone()?;
+                    let binding = crate::ToolResultBinding {
+                        version: crate::identity_batch::TOOL_RESULT_BINDING_VERSION,
+                        batch_id: batch.batch_id.clone(),
+                        assistant_offset: entry.assistant_offset,
+                        raw_index: entry.raw_index,
+                        display_id,
+                        provider_call_id: entry.provider_call_id.clone(),
+                        source: crate::ToolResultSource::Synthetic,
+                    };
+                    Some((
+                        ConversationItem::tool_result(
+                            entry.provider_call_id.clone(),
+                            "interrupted",
+                        ),
+                        Some(binding),
+                    ))
+                })
+                .collect();
+            if !synthesized.is_empty() {
+                repairs.push((insert_at, synthesized));
+            }
+            index = insert_at;
+            continue;
+        }
         if assistant.tool_calls.is_empty() {
             index += 1;
             continue;
@@ -1400,10 +1753,10 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
                 _ => break,
             }
         }
-        let synthesized: Vec<ConversationItem> = call_ids
+        let synthesized: Vec<(ConversationItem, Option<crate::ToolResultBinding>)> = call_ids
             .into_iter()
             .filter(|id| !answered.contains(id))
-            .map(|id| ConversationItem::tool_result(id, "interrupted"))
+            .map(|id| (ConversationItem::tool_result(id, "interrupted"), None))
             .collect();
         if !synthesized.is_empty() {
             repairs.push((insert_at, synthesized));
@@ -1413,30 +1766,38 @@ pub(crate) fn fill_missing_tool_results(items: &mut Vec<ConversationItem>) -> us
 
     let repaired = repairs.iter().map(|(_, items)| items.len()).sum();
     for (insert_at, synthesized) in repairs.into_iter().rev() {
-        items.splice(insert_at..insert_at, synthesized);
+        let count = synthesized.len();
+        let mut new_items = Vec::with_capacity(count);
+        let mut new_bindings = Vec::with_capacity(count);
+        for (item, binding) in synthesized {
+            new_items.push(item);
+            new_bindings.push(binding);
+        }
+        items.splice(insert_at..insert_at, new_items);
+        tool_batches.splice(insert_at..insert_at, std::iter::repeat_n(None, count));
+        tool_result_bindings.splice(insert_at..insert_at, new_bindings);
     }
     repaired
 }
 
-// Count first so the original 16 MiB encoded-line error occurs before any
-// file write. On the owned IO lane, serde then borrows the actual std fd:
-// no independent heap JSON line or Tokio content buffer is constructed.
-fn jsonl_item_bytes(item: &ConversationItem) -> ChatResult<usize> {
-    struct Count(usize);
-    impl io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_add(bytes.len())
-                .ok_or_else(|| io::Error::other("JSONL length overflow"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+struct LineByteCount(usize);
+
+impl io::Write for LineByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("JSONL length overflow"))?;
+        Ok(bytes.len())
     }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, item)?;
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn jsonl_serializable_bytes<T: Serialize + ?Sized>(value: &T) -> ChatResult<usize> {
+    let mut count = LineByteCount(0);
+    serde_json::to_writer(&mut count, value)?;
     if count.0 > MAX_JSONL_LINE_BYTES {
         return Err(ChatError::OversizedJsonlItem {
             bytes: count.0,
@@ -1444,6 +1805,66 @@ fn jsonl_item_bytes(item: &ConversationItem) -> ChatResult<usize> {
         });
     }
     Ok(count.0)
+}
+
+#[derive(Serialize)]
+struct ToolResultWithBindingLine<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(flatten)]
+    item: &'a protocol::ToolResultItem,
+    acp_identity: &'a crate::ToolResultBinding,
+}
+
+fn tool_result_with_binding_line<'a>(
+    item: &'a ConversationItem,
+    binding: &'a crate::ToolResultBinding,
+) -> ChatResult<ToolResultWithBindingLine<'a>> {
+    match item {
+        ConversationItem::ToolResult(tool_result) => Ok(ToolResultWithBindingLine {
+            kind: "tool_result",
+            item: tool_result,
+            acp_identity: binding,
+        }),
+        _ => Err(ChatError::PersistenceFailed(
+            "acp_identity can only attach to tool_result".into(),
+        )),
+    }
+}
+
+// Count first so the original 16 MiB encoded-line error occurs before any
+// file write. On the owned IO lane, serde then borrows the actual std fd:
+// no independent heap JSON line or Tokio content buffer is constructed.
+fn jsonl_item_bytes(item: &ConversationItem) -> ChatResult<usize> {
+    jsonl_serializable_bytes(item)
+}
+
+pub(crate) fn jsonl_item_bytes_with_binding(
+    item: &ConversationItem,
+    binding: Option<&crate::ToolResultBinding>,
+) -> ChatResult<usize> {
+    match binding {
+        None => jsonl_item_bytes(item),
+        Some(binding) => {
+            let line = tool_result_with_binding_line(item, binding)?;
+            jsonl_serializable_bytes(&line)
+        }
+    }
+}
+
+pub(crate) fn validate_jsonl_batch_record(batch: &crate::ToolBatchRecord) -> ChatResult<()> {
+    let line = ToolBatchLine {
+        ty: "tool_batch_identity",
+        version: batch.version,
+        batch_id: &batch.batch_id,
+        turn_id: &batch.turn_id,
+        executor_id: &batch.executor_id,
+        history_epoch: batch.history_epoch,
+        mode: batch.mode,
+        assistant_count: batch.assistant_count,
+        entries: &batch.entries,
+    };
+    jsonl_serializable_bytes(&line).map(|_| ())
 }
 
 pub(crate) async fn write_file_header(writer: &mut PrivateFile, version: u32) -> ChatResult<()> {
@@ -1478,9 +1899,34 @@ pub(crate) async fn write_file_item(
     item: &ConversationItem,
     prepend_separator: bool,
 ) -> ChatResult<()> {
+    write_file_serializable(path, writer, item, prepend_separator).await
+}
+
+pub(crate) async fn write_file_item_with_binding(
+    path: &Path,
+    writer: &mut PrivateFile,
+    item: &ConversationItem,
+    binding: Option<&crate::ToolResultBinding>,
+    prepend_separator: bool,
+) -> ChatResult<()> {
+    match binding {
+        None => write_file_serializable(path, writer, item, prepend_separator).await,
+        Some(binding) => {
+            let line = tool_result_with_binding_line(item, binding)?;
+            write_file_serializable(path, writer, &line, prepend_separator).await
+        }
+    }
+}
+
+async fn write_file_serializable<T: Serialize + ?Sized>(
+    path: &Path,
+    writer: &mut PrivateFile,
+    value: &T,
+    prepend_separator: bool,
+) -> ChatResult<()> {
     if let PrivateFile::Direct { file, scratch, .. } = writer {
         use io::Write;
-        jsonl_item_bytes(item)?;
+        jsonl_serializable_bytes(value)?;
         // The actual fixed-layout heap block belongs to this File, including
         // after flush. No capacity/growth assumption or Drop write is needed.
         struct Stream<'a> {
@@ -1549,20 +1995,35 @@ pub(crate) async fn write_file_item(
         if prepend_separator {
             stream.write_all(b"\n")?;
         }
-        serde_json::to_writer(&mut stream, item).map_err(stream_json_error)?;
+        serde_json::to_writer(&mut stream, value).map_err(stream_json_error)?;
         stream.write_all(b"\n")?;
         stream.flush()?;
         // No Drop retry. The scratch allocation and claim remain on the real
         // File owner until its actual close, including errors/caller Drop.
         Ok(())
     } else {
-        write_item_after_separator(writer, item, prepend_separator).await
+        write_serializable_after_separator(writer, value, prepend_separator).await
     }
 }
 
-pub(crate) async fn write_file_short_item(
+pub(crate) async fn write_file_short_item_with_binding(
     writer: &mut PrivateFile,
     item: &ConversationItem,
+    binding: Option<&crate::ToolResultBinding>,
+    prepend_separator: bool,
+) -> ChatResult<()> {
+    match binding {
+        None => write_file_short_serializable(writer, item, prepend_separator).await,
+        Some(binding) => {
+            let line = tool_result_with_binding_line(item, binding)?;
+            write_file_short_serializable(writer, &line, prepend_separator).await
+        }
+    }
+}
+
+async fn write_file_short_serializable<T: Serialize + ?Sized>(
+    writer: &mut PrivateFile,
+    value: &T,
     prepend_separator: bool,
 ) -> ChatResult<()> {
     if let PrivateFile::Direct { file, .. } = writer {
@@ -1582,7 +2043,7 @@ pub(crate) async fn write_file_short_item(
                 self.file.flush()
             }
         }
-        let bytes = jsonl_item_bytes(item)?;
+        let bytes = jsonl_serializable_bytes(value)?;
         if prepend_separator {
             file.write_all(b"\n")?;
         }
@@ -1590,10 +2051,10 @@ pub(crate) async fn write_file_short_item(
             file,
             remaining: bytes.div_ceil(2).max(1),
         };
-        serde_json::to_writer(&mut prefix, item).map_err(stream_json_error)?;
+        serde_json::to_writer(&mut prefix, value).map_err(stream_json_error)?;
         prefix.flush()?;
     } else {
-        let mut bytes = serialize_jsonl_item(item)?;
+        let mut bytes = serialize_jsonl_serializable(value)?;
         bytes.push(b'\n');
         if prepend_separator {
             writer.write_all(b"\n").await?;
@@ -1611,12 +2072,38 @@ pub(crate) async fn write_item<W: AsyncWrite + Unpin + ?Sized>(
     write_item_after_separator(writer, item, false).await
 }
 
+pub(crate) async fn write_item_with_binding_after_separator<W: AsyncWrite + Unpin + ?Sized>(
+    writer: &mut W,
+    item: &ConversationItem,
+    binding: Option<&crate::ToolResultBinding>,
+    prepend_separator: bool,
+) -> ChatResult<()> {
+    match binding {
+        None => write_serializable_after_separator(writer, item, prepend_separator).await,
+        Some(binding) => {
+            let line = tool_result_with_binding_line(item, binding)?;
+            write_serializable_after_separator(writer, &line, prepend_separator).await
+        }
+    }
+}
+
 async fn write_item_after_separator<W: AsyncWrite + Unpin + ?Sized>(
     writer: &mut W,
     item: &ConversationItem,
     prepend_separator: bool,
 ) -> ChatResult<()> {
-    let mut line = serialize_jsonl_item(item)?;
+    write_serializable_after_separator(writer, item, prepend_separator).await
+}
+
+async fn write_serializable_after_separator<
+    W: AsyncWrite + Unpin + ?Sized,
+    T: Serialize + ?Sized,
+>(
+    writer: &mut W,
+    value: &T,
+    prepend_separator: bool,
+) -> ChatResult<()> {
+    let mut line = serialize_jsonl_serializable(value)?;
     line.push(b'\n');
     if prepend_separator {
         writer.write_all(b"\n").await?;
@@ -1631,11 +2118,25 @@ pub(crate) struct OwnedJsonlLine {
     _content: protocol::ContentReservation,
 }
 
-pub(crate) fn serialize_jsonl_item_owned(
+pub(crate) fn serialize_jsonl_item_with_binding_owned(
     item: &ConversationItem,
+    binding: Option<&crate::ToolResultBinding>,
     workspace: &std::sync::Arc<protocol::ContentWorkspace>,
 ) -> ChatResult<OwnedJsonlLine> {
-    let bytes = jsonl_item_bytes(item)?;
+    match binding {
+        None => serialize_jsonl_serializable_owned(item, workspace),
+        Some(binding) => {
+            let line = tool_result_with_binding_line(item, binding)?;
+            serialize_jsonl_serializable_owned(&line, workspace)
+        }
+    }
+}
+
+fn serialize_jsonl_serializable_owned<T: Serialize + ?Sized>(
+    value: &T,
+    workspace: &std::sync::Arc<protocol::ContentWorkspace>,
+) -> ChatResult<OwnedJsonlLine> {
+    let bytes = jsonl_serializable_bytes(value)?;
     // The original line limit excludes its newline; the actual allocation pays
     // that additional byte, before creating the Vec and before either await.
     let capacity = bytes
@@ -1652,7 +2153,7 @@ pub(crate) fn serialize_jsonl_item_owned(
     // Every byte was initialized above; Cursor borrows the actual allocation.
     let mut line = unsafe { allocation.assume_init() };
     let mut cursor = io::Cursor::new(&mut *line);
-    serde_json::to_writer(&mut cursor, item)?;
+    serde_json::to_writer(&mut cursor, value)?;
     io::Write::write_all(&mut cursor, b"\n")?;
     Ok(OwnedJsonlLine {
         line,
@@ -1660,8 +2161,8 @@ pub(crate) fn serialize_jsonl_item_owned(
     })
 }
 
-fn serialize_jsonl_item(item: &ConversationItem) -> ChatResult<Vec<u8>> {
-    let line = serde_json::to_vec(item)?;
+fn serialize_jsonl_serializable<T: Serialize + ?Sized>(value: &T) -> ChatResult<Vec<u8>> {
+    let line = serde_json::to_vec(value)?;
     if line.len() > MAX_JSONL_LINE_BYTES {
         return Err(ChatError::OversizedJsonlItem {
             bytes: line.len(),
@@ -1678,31 +2179,47 @@ pub fn validate_jsonl_items(items: &[ConversationItem]) -> ChatResult<()> {
     Ok(())
 }
 
-pub(crate) async fn rewrite_jsonl(
-    path: &Path,
+pub(crate) fn validate_jsonl_items_v4(
     items: &[ConversationItem],
-) -> ChatResult<PrivateFile> {
-    rewrite_jsonl_keeping_raw(path, items, &[]).await
+    tool_batches: &[Option<crate::ToolBatchRecord>],
+    tool_result_bindings: &[Option<crate::ToolResultBinding>],
+) -> ChatResult<()> {
+    for (idx, item) in items.iter().enumerate() {
+        let binding = tool_result_bindings.get(idx).and_then(Option::as_ref);
+        jsonl_item_bytes_with_binding(item, binding)?;
+        if let Some(batch) = tool_batches.get(idx).and_then(Option::as_ref) {
+            validate_jsonl_batch_record(batch)?;
+        }
+    }
+    Ok(())
 }
 
-/// Atomic rewrite that appends unparsed newline-terminated lines after the items.
-pub(crate) async fn rewrite_jsonl_keeping_raw(
+pub(crate) async fn rewrite_jsonl_v4(
+    path: &Path,
+    items: &[ConversationItem],
+    v4: V4WriteView<'_>,
+) -> ChatResult<PrivateFile> {
+    rewrite_jsonl_keeping_raw_v4(path, items, &[], v4).await
+}
+
+pub(crate) async fn rewrite_jsonl_keeping_raw_v4(
     path: &Path,
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
+    v4: V4WriteView<'_>,
 ) -> ChatResult<PrivateFile> {
-    write_jsonl_file_atomic_keeping_raw(path, items, raw_lines).await?;
+    write_jsonl_file_atomic_keeping_raw_v4(path, items, raw_lines, v4).await?;
     open_private_append(path).await
 }
 
 /// Upgrade a v1/v2 transcript by rewriting it with the new route under header 3.
-/// An existing v3 file appends one JSON line. A failed upgrade leaves the old bytes.
+/// An existing v3/v4 file appends one JSON line. A failed upgrade leaves the old bytes.
 /// An append error may leave a separator or a partial new record in the existing file.
 pub async fn append_route_item(path: &Path, item: RouteItem) -> ChatResult<()> {
     let mut transcript = read_jsonl_transcript(path)?;
-    let _upgrade_lease = if transcript.version < JSONL_SCHEMA_VERSION {
+    let _upgrade_lease = if transcript.version < ROUTE_SCHEMA_VERSION {
         // Replacing the canonical inode needs the same authority as a
-        // supervised rewrite. V3 appends keep their original direct path.
+        // supervised rewrite. V3/V4 appends keep their original direct path.
         drop(transcript);
         let lease = crate::SessionWriteLease::acquire(path)?;
         recover_history_stage(path)?;
@@ -1718,7 +2235,7 @@ pub async fn append_route_item(path: &Path, item: RouteItem) -> ChatResult<()> {
         ..
     } = transcript;
     let route = ConversationItem::Route(item);
-    if version >= JSONL_SCHEMA_VERSION {
+    if version >= ROUTE_SCHEMA_VERSION {
         let mut file = open_private_append(path).await?;
         write_item_after_separator(&mut file, &route, ends_without_newline).await?;
         file.sync_data().await?;
@@ -1746,6 +2263,26 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw(
     write_jsonl_file_atomic_keeping_raw_if(path, items, raw_lines, None, None, None)
         .await
         .map(|_| ())
+}
+
+pub(crate) async fn write_jsonl_file_atomic_keeping_raw_v4(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+    v4: V4WriteView<'_>,
+) -> ChatResult<()> {
+    write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
+        path,
+        items,
+        raw_lines,
+        None,
+        None,
+        None,
+        None,
+        Some(v4),
+    )
+    .await
+    .map(|_| ())
 }
 
 pub(crate) async fn write_jsonl_file_atomic_keeping_raw_if(
@@ -1779,6 +2316,30 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if(
     admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
     commit: Option<crate::commands::WaitingCommit>,
 ) -> ChatResult<(Option<PrivateFile>, Option<RawTailSpan>)> {
+    write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
+        path,
+        items,
+        raw_lines,
+        tail,
+        precondition,
+        admit,
+        commit,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+    tail: Option<(&PrivateFile, RawTailSpan)>,
+    precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    commit: Option<crate::commands::WaitingCommit>,
+    v4: Option<V4WriteView<'_>>,
+) -> ChatResult<(Option<PrivateFile>, Option<RawTailSpan>)> {
     // Retire a prior committed witness while the canonical name still
     // authenticates it. Sidecars and ordinary histories have no such stage.
     recover_history_stage(path)?;
@@ -1811,7 +2372,8 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if(
         if let Some(stage) = &mut stage {
             stage.own(output.direct_file()?)?;
         }
-        let rewritten_tail = write_jsonl_raw_into(&tmp, output, items, raw_lines, tail).await?;
+        let rewritten_tail =
+            write_jsonl_raw_into_v4(&tmp, output, items, raw_lines, tail, v4.as_ref()).await?;
         // A waiting-answer commit must not leave the question consumed if a
         // subsequent reopen fails. Open and fund the exact replacement inode
         // before admission and rename; the handle follows the atomic rename.
@@ -1897,10 +2459,12 @@ pub(crate) async fn write_jsonl_file_atomic_keeping_raw_and_tail_if(
     result
 }
 
+#[cfg(test)]
 pub(crate) async fn write_jsonl_file(path: &Path, items: &[ConversationItem]) -> ChatResult<()> {
     write_jsonl_file_keeping_raw(path, items, &[]).await
 }
 
+#[cfg(test)]
 pub(crate) async fn write_jsonl_file_keeping_raw(
     path: &Path,
     items: &[ConversationItem],
@@ -1933,34 +2497,81 @@ fn open_private_history_temp(path: &Path) -> ChatResult<PrivateFile> {
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn write_jsonl_file_keeping_raw_with_tail(
     path: &Path,
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
     tail: Option<(&PrivateFile, RawTailSpan)>,
 ) -> ChatResult<Option<RawTailSpan>> {
+    write_jsonl_file_keeping_raw_with_tail_v4(path, items, raw_lines, tail, None).await
+}
+
+pub(crate) async fn write_jsonl_file_keeping_raw_with_tail_v4(
+    path: &Path,
+    items: &[ConversationItem],
+    raw_lines: &[Vec<u8>],
+    tail: Option<(&PrivateFile, RawTailSpan)>,
+    v4: Option<&V4WriteView<'_>>,
+) -> ChatResult<Option<RawTailSpan>> {
     let file = if tail.is_some() {
         open_private_history_temp(path)?
     } else {
         open_private_create(path).await?
     };
-    let result = write_jsonl_raw_into(path, file, items, raw_lines, tail).await;
+    let result = write_jsonl_raw_into_v4(path, file, items, raw_lines, tail, v4).await;
     if tail.is_some() && result.is_err() {
         let _ = tokio::fs::remove_file(path).await;
     }
     result
 }
 
-async fn write_jsonl_raw_into(
+async fn write_jsonl_raw_into_v4(
     path: &Path,
     mut file: PrivateFile,
     items: &[ConversationItem],
     raw_lines: &[Vec<u8>],
     tail: Option<(&PrivateFile, RawTailSpan)>,
+    v4: Option<&V4WriteView<'_>>,
 ) -> ChatResult<Option<RawTailSpan>> {
-    write_file_header(&mut file, jsonl_header_for_items(items)).await?;
-    for item in items {
-        write_file_item(path, &mut file, item, false).await?;
+    let header_version = match v4 {
+        Some(v4) => v4.effective_version(items),
+        None => jsonl_header_for_items(items),
+    };
+    write_file_header(&mut file, header_version).await?;
+    if header_version == JSONL_SCHEMA_VERSION {
+        let Some(wm) = v4.and_then(|v| v.watermark) else {
+            return Err(ChatError::PersistenceFailed(
+                "v4 transcript write missing identity_watermark".into(),
+            ));
+        };
+        crate::identity_batch::validate_watermark(wm)?;
+        let wm_line = WatermarkLine {
+            ty: "identity_watermark",
+            version: wm.version,
+            namespace: &wm.namespace,
+            history_epoch: wm.history_epoch,
+            next_sequence: wm.next_sequence,
+        };
+        write_file_serializable(path, &mut file, &wm_line, false).await?;
+    }
+    for (idx, item) in items.iter().enumerate() {
+        let binding = v4.and_then(|v| v.tool_result_bindings.get(idx).and_then(Option::as_ref));
+        write_file_item_with_binding(path, &mut file, item, binding, false).await?;
+        if let Some(batch) = v4.and_then(|v| v.tool_batches.get(idx).and_then(Option::as_ref)) {
+            let batch_line = ToolBatchLine {
+                ty: "tool_batch_identity",
+                version: batch.version,
+                batch_id: &batch.batch_id,
+                turn_id: &batch.turn_id,
+                executor_id: &batch.executor_id,
+                history_epoch: batch.history_epoch,
+                mode: batch.mode,
+                assistant_count: batch.assistant_count,
+                entries: &batch.entries,
+            };
+            write_file_serializable(path, &mut file, &batch_line, false).await?;
+        }
     }
     for line in raw_lines {
         file.write_all(line).await?;
@@ -3539,5 +4150,315 @@ mod tests {
         assert!(items
             .iter()
             .any(|item| matches!(item, ConversationItem::Route(_))));
+    }
+
+    #[tokio::test]
+    async fn v4_schema_header_is_single_field_and_rejects_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4.jsonl");
+        let wm = crate::IdentityWatermark {
+            version: crate::IDENTITY_WATERMARK_VERSION,
+            namespace: "0123456789abcdef0123456789abcdef".into(),
+            history_epoch: 0,
+            next_sequence: 1,
+        };
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("hi"),
+        ];
+        let batches = vec![None, None];
+        let bindings = vec![None, None];
+        write_jsonl_file_atomic_keeping_raw_v4(
+            &path,
+            &items,
+            &[],
+            V4WriteView {
+                version_floor: JSONL_SCHEMA_VERSION,
+                watermark: Some(&wm),
+                tool_batches: &batches,
+                tool_result_bindings: &bindings,
+            },
+        )
+        .await
+        .unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let first_line = text.lines().next().unwrap();
+        assert_eq!(first_line, r#"{"schema_version":4}"#);
+        let header_val: serde_json::Value = serde_json::from_str(first_line).unwrap();
+        assert_eq!(header_val.as_object().unwrap().len(), 1);
+
+        let err = read_history_transcript_with_max(&path, false, ROUTE_SCHEMA_VERSION)
+            .err()
+            .expect("v3 reader must reject v4 schema");
+        assert!(
+            matches!(
+                err,
+                ChatError::UnsupportedSchema {
+                    found: 4,
+                    supported: 3
+                }
+            ),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_and_v3_append_route_item_keep_threshold_three() {
+        let dir = tempfile::tempdir().unwrap();
+        let v2_path = dir.path().join("v2.jsonl");
+        let sys = ConversationItem::system("sys");
+        write_jsonl_file(&v2_path, &[sys.clone()]).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&v2_path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+            r#"{"schema_version":2}"#
+        );
+        append_route_item(&v2_path, sample_route(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&v2_path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+            r#"{"schema_version":3}"#
+        );
+        // Second route on v3 stays at 3.
+        append_route_item(&v2_path, sample_route(Some(protocol::ThinkingLevel::Low)))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&v2_path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+            r#"{"schema_version":3}"#
+        );
+
+        // V4 stays at 4 on append_route_item (never downgraded to 3).
+        let v4_path = dir.path().join("v4.jsonl");
+        let wm = crate::IdentityWatermark {
+            version: crate::IDENTITY_WATERMARK_VERSION,
+            namespace: "fedcba9876543210fedcba9876543210".into(),
+            history_epoch: 0,
+            next_sequence: 1,
+        };
+        write_jsonl_file_atomic_keeping_raw_v4(
+            &v4_path,
+            &[sys],
+            &[],
+            V4WriteView {
+                version_floor: JSONL_SCHEMA_VERSION,
+                watermark: Some(&wm),
+                tool_batches: &[None],
+                tool_result_bindings: &[None],
+            },
+        )
+        .await
+        .unwrap();
+        append_route_item(&v4_path, sample_route(None))
+            .await
+            .unwrap();
+        let loaded = read_jsonl_transcript(&v4_path).unwrap();
+        assert_eq!(loaded.version, 4);
+        assert_eq!(loaded.watermark.as_ref().unwrap().namespace, wm.namespace);
+        assert!(loaded
+            .items
+            .iter()
+            .any(|i| matches!(i, ConversationItem::Route(_))));
+    }
+
+    #[tokio::test]
+    async fn v4_corrupt_or_truncated_transcript_fails_closed_without_touching_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let wm_line = r#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":1}"#;
+        let sys_line = serde_json::to_string(&ConversationItem::system("old-sys")).unwrap();
+
+        let cases: &[(&str, &[u8])] = &[
+            (
+                "missing-watermark",
+                format!("{{\"schema_version\":4}}\n{sys_line}\n").leak().as_bytes(),
+            ),
+            (
+                "corrupt-json",
+                format!("{{\"schema_version\":4}}\n{wm_line}\n{sys_line}\n{{\"broken\n")
+                    .leak()
+                    .as_bytes(),
+            ),
+            (
+                "orphaned-batch",
+                format!(
+                    "{{\"schema_version\":4}}\n{wm_line}\n{sys_line}\n{{\"type\":\"tool_batch_identity\",\"version\":1,\"batch_id\":\"b:0123456789abcdef0123456789abcdef:1\",\"turn_id\":\"t1\",\"executor_id\":\"e1\",\"history_epoch\":0,\"mode\":\"normal\",\"assistant_count\":1,\"entries\":[]}}\n"
+                )
+                .leak()
+                .as_bytes(),
+            ),
+            (
+                "bad-acp-identity",
+                format!(
+                    "{{\"schema_version\":4}}\n{wm_line}\n{sys_line}\n{{\"type\":\"tool_result\",\"tool_call_id\":\"c1\",\"content\":\"ok\",\"acp_identity\":123}}\n"
+                )
+                .leak()
+                .as_bytes(),
+            ),
+            (
+                "non-utf8",
+                b"{\"schema_version\":4}\n{\"type\":\"identity_watermark\",\"version\":1,\"namespace\":\"0123456789abcdef0123456789abcdef\",\"history_epoch\":0,\"next_sequence\":1}\n\xff\xfe\n",
+            ),
+        ];
+
+        for (name, bytes) in cases {
+            let path = dir.path().join(format!("{name}.jsonl"));
+            std::fs::write(&path, bytes).unwrap();
+            let err = crate::handle::ChatStateHandle::load(path.clone(), "new-sys".into())
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert!(
+                matches!(err, ChatError::PersistenceFailed(_)),
+                "{name}: unexpected error {err}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                *bytes,
+                "{name}: corrupt v4 load must preserve disk bytes untouched before system/env/sweep"
+            );
+        }
+    }
+
+    #[test]
+    fn v4_rejects_unknown_fields_in_batch_entries_and_acp_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let wm_line = r#"{"type":"identity_watermark","version":1,"namespace":"0123456789abcdef0123456789abcdef","history_epoch":0,"next_sequence":2}"#;
+        let sys_line = serde_json::to_string(&ConversationItem::system("sys")).unwrap();
+        let asst_line = serde_json::to_string(&ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .unwrap();
+
+        let bad_entry_path = dir.path().join("bad_entry.jsonl");
+        let bad_batch_line = r#"{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","turn_id":"t1","executor_id":"e1","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"c1","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1","sequence":1,"extra_entry_field":true}]}"#;
+        std::fs::write(
+            &bad_entry_path,
+            format!(
+                "{{\"schema_version\":4}}\n{wm_line}\n{sys_line}\n{asst_line}\n{bad_batch_line}\n"
+            ),
+        )
+        .unwrap();
+        let err = read_jsonl_transcript(&bad_entry_path)
+            .err()
+            .expect("must fail closed on unknown entry field");
+        assert!(matches!(err, ChatError::PersistenceFailed(_)), "{err}");
+
+        let bad_binding_path = dir.path().join("bad_binding.jsonl");
+        let ok_batch_line = r#"{"type":"tool_batch_identity","version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","turn_id":"t1","executor_id":"e1","history_epoch":0,"mode":"normal","assistant_count":1,"entries":[{"assistant_offset":0,"raw_index":0,"provider_call_id":"c1","selected":true,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1","sequence":1}]}"#;
+        let bad_result_line = r#"{"type":"tool_result","tool_call_id":"c1","content":"ok","acp_identity":{"version":1,"batch_id":"b:0123456789abcdef0123456789abcdef:1","assistant_offset":0,"raw_index":0,"display_id":"tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1","provider_call_id":"c1","source":"observed","unexpected":42}}"#;
+        std::fs::write(
+            &bad_binding_path,
+            format!("{{\"schema_version\":4}}\n{wm_line}\n{sys_line}\n{asst_line}\n{ok_batch_line}\n{bad_result_line}\n"),
+        )
+        .unwrap();
+        let err = read_jsonl_transcript(&bad_binding_path)
+            .err()
+            .expect("must fail closed on unknown acp_identity field");
+        assert!(matches!(err, ChatError::PersistenceFailed(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn v4_borrowed_tool_result_binding_serialization_matches_expected_json_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("borrowed_roundtrip.jsonl");
+        let wm = crate::IdentityWatermark {
+            version: crate::IDENTITY_WATERMARK_VERSION,
+            namespace: "0123456789abcdef0123456789abcdef".into(),
+            history_epoch: 0,
+            next_sequence: 2,
+        };
+        let asst = ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+        );
+        let batch = crate::ToolBatchRecord {
+            version: crate::TOOL_BATCH_IDENTITY_VERSION,
+            batch_id: "b:0123456789abcdef0123456789abcdef:1".into(),
+            turn_id: "t1".into(),
+            executor_id: "e1".into(),
+            history_epoch: 0,
+            mode: crate::ToolBatchMode::Normal,
+            assistant_count: 1,
+            entries: vec![crate::ToolBatchCallEntry {
+                assistant_offset: 0,
+                raw_index: 0,
+                provider_call_id: "c1".into(),
+                selected: true,
+                display_id: Some("tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1".into()),
+                sequence: Some(1),
+            }],
+        };
+        let tr = ConversationItem::ToolResult(protocol::ToolResultItem {
+            tool_call_id: "c1".into(),
+            content: "hello".into(),
+            images: vec![protocol::ImageRef::Url {
+                url: "https://example.com/a.png".into(),
+            }],
+            ok: Some(true),
+            display: Some(serde_json::json!({"summary": "done"})),
+            outcome: Some(protocol::InvocationOutcome::Succeeded),
+            control: None,
+        });
+        let binding = crate::ToolResultBinding {
+            version: crate::TOOL_RESULT_BINDING_VERSION,
+            batch_id: batch.batch_id.clone(),
+            assistant_offset: 0,
+            raw_index: 0,
+            display_id: "tool:v4:0123456789abcdef0123456789abcdef:2:e1:0:1".into(),
+            provider_call_id: "c1".into(),
+            source: crate::ToolResultSource::Observed,
+        };
+
+        let budget = protocol::ContentBudget::new(64, 1024 * 1024);
+        let workspace = protocol::ContentWorkspace::reserve(&budget, 64 * 1024).unwrap();
+        let owned =
+            serialize_jsonl_item_with_binding_owned(&tr, Some(&binding), &workspace).unwrap();
+        let mut expected_val = serde_json::to_value(&tr).unwrap();
+        expected_val.as_object_mut().unwrap().insert(
+            "acp_identity".into(),
+            serde_json::to_value(&binding).unwrap(),
+        );
+        let actual_val: serde_json::Value = serde_json::from_slice(&owned.line).unwrap();
+        assert_eq!(actual_val, expected_val);
+
+        let items = vec![ConversationItem::system("sys"), asst, tr.clone()];
+        write_jsonl_file_atomic_keeping_raw_v4(
+            &path,
+            &items,
+            &[],
+            V4WriteView {
+                version_floor: JSONL_SCHEMA_VERSION,
+                watermark: Some(&wm),
+                tool_batches: &[None, Some(batch), None],
+                tool_result_bindings: &[None, None, Some(binding.clone())],
+            },
+        )
+        .await
+        .unwrap();
+        let loaded = read_jsonl_transcript(&path).unwrap();
+        assert_eq!(loaded.items, items);
+        assert_eq!(loaded.tool_result_bindings[2].as_ref(), Some(&binding));
     }
 }

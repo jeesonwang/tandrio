@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use crate::common::runtime::AcpTestRig;
 use crate::method_executor::{
     await_response_written, AuthCase, AuthSnapshot, Dimension, Direction, EvidenceError,
-    ExecutionCoverage, LogoutInvalidControls, MethodKey, NotApplicable, Observed, RpcId, RpcLedger,
+    ExecutionCoverage, LockedNaContract, LogoutInvalidControls, MethodKey, NotApplicable, Observed,
+    RpcId, RpcLedger,
 };
 
 const TARGET: &str = "auth-fixture";
@@ -527,6 +528,16 @@ pub async fn record_v1_auth_successes(coverage: &mut ExecutionCoverage) {
         assert!(coverage.has_dimension(&key, Dimension::Success));
         assert!(coverage.has_dimension(&key, Dimension::ZeroResponse));
     }
+    coverage
+        .record_not_applicable(
+            NotApplicable::from_locked_contract(
+                MethodKey::new(1, "agent", "logout", "request"),
+                Dimension::UnknownResource,
+                Some(LockedNaContract::V1LogoutNoResource),
+            )
+            .unwrap(),
+        )
+        .unwrap();
     coverage.record(logout_invalid).unwrap();
 }
 
@@ -779,6 +790,16 @@ pub async fn record_v2_auth_successes(coverage: &mut ExecutionCoverage) {
         assert!(coverage.has_dimension(&key, Dimension::Success));
         assert!(coverage.has_dimension(&key, Dimension::ZeroResponse));
     }
+    coverage
+        .record_not_applicable(
+            NotApplicable::from_locked_contract(
+                MethodKey::new(2, "agent", "auth/logout", "request"),
+                Dimension::UnknownResource,
+                Some(LockedNaContract::V2LogoutNoResource),
+            )
+            .unwrap(),
+        )
+        .unwrap();
     coverage.record(logout_invalid).unwrap();
 }
 

@@ -319,12 +319,20 @@ async fn first_error_owner_case(flavor: ProtocolFlavor) {
     println!("first_error_owner_observation flavor={flavor:?} after_pressure_bytes={} target_source_allocation_bytes={target_bytes} held_items={} held_bytes={} final_items={} final_bytes={}", after_pressure.bytes, held.items, held.bytes, retired.items, retired.bytes);
     assert_eq!(
         (retired.items, retired.bytes),
-        (0, 0),
-        "all actual source owners retired"
+        (0, rig.writer_idle_bytes()),
+        "only the live writer's timer credit remains"
     );
     assert!(
         held.items >= 2 && held.bytes >= target_bytes,
         "the last actual original watch still held both original diagnostic source allocations before Drop"
+    );
+    rig.close_client().await;
+    rig.join_agent().await;
+    let closed = budget.snapshot();
+    assert_eq!(
+        (closed.items, closed.bytes),
+        (0, 0),
+        "all actual source owners retired"
     );
 }
 

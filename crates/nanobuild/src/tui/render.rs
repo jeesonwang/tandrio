@@ -2902,6 +2902,7 @@ mod tests {
         let data = ToolDisplayData::Edit(EditDisplay {
             path: "/workspace/progress.md".into(),
             kind: EditKind::Update,
+            prior_existence_unknown: false,
             hunks: vec![DiffHunk {
                 header: "@@ sample @@".into(),
                 lines: diff_lines,
@@ -5547,6 +5548,7 @@ diff --git a/script.sql b/script.sql
             ToolDisplayData::Edit(EditDisplay {
                 path: "src/write.rs".into(),
                 kind: EditKind::Create,
+                prior_existence_unknown: false,
                 hunks: Vec::new(),
                 additions: 0,
                 deletions: 0,

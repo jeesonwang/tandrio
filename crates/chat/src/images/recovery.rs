@@ -96,7 +96,7 @@ impl ActiveImages {
         &mut self,
         store: &Arc<SessionImageStore>,
         image: &FittedImage,
-    ) -> Result<std::path::PathBuf, &'static str> {
+    ) -> Result<(std::path::PathBuf, String), &'static str> {
         let dir = store.dir.lock().unwrap_or_else(|error| error.into_inner());
         let ext = protocol::extension_for_mime(image.mime).ok_or(UNAVAILABLE)?;
         // UUID text, longest temporary or final extension, and NUL.
@@ -105,15 +105,22 @@ impl ActiveImages {
             store,
             36 + ext.len().max(4) + 1,
         )?);
-        let result = store_locked(&dir, &store.path, image, |image| {
-            let slot = slot.take().expect("funded image recovery slot");
-            slot.with_image(Arc::clone(store), image).retain();
-        });
+        let result = store_locked(
+            &dir,
+            &store.path,
+            Some(&store.pending_path),
+            image,
+            |image| {
+                let slot = slot.take().expect("funded image recovery slot");
+                slot.with_image(Arc::clone(store), image).retain();
+            },
+        );
         match result {
             Ok((path, image)) => {
+                let final_name = image.name.to_str().map(str::to_string).unwrap_or_default();
                 let slot = slot.expect("funded image recovery slot");
                 push(&mut self.images, slot.with_image(Arc::clone(store), image));
-                Ok(path)
+                Ok((path, final_name))
             }
             Err(error) => {
                 if let Some(slot) = slot {
@@ -130,17 +137,21 @@ impl ActiveImages {
         }
     }
 
-    pub(super) fn reclaim(&mut self) -> Result<(), &'static str> {
+    pub(super) fn reclaim(&mut self) -> (Result<(), &'static str>, Vec<String>) {
         let mut result = Ok(());
+        let mut removed = Vec::new();
         while let Some(slot) = pop(&mut self.images) {
             let record = slot.record();
             if record.store.remove_staged(&record.image).is_ok() {
+                if let Ok(name) = record.image.name.to_str() {
+                    removed.push(name.to_string());
+                }
                 slot.retire();
             } else if slot.retain() {
                 result = Err(CLEANUP_UNCONFIRMED);
             }
         }
-        result
+        (result, removed)
     }
 }
 
@@ -422,7 +433,7 @@ mod tests {
         };
         let (_, image) = {
             let dir = store.dir.lock().unwrap();
-            store_locked(&dir, &store.path, &fixture, |_| {}).unwrap()
+            store_locked(&dir, &store.path, None, &fixture, |_| {}).unwrap()
         };
         let path = store.path.clone();
         (budget, path, slot.with_image(store, image))

@@ -118,6 +118,14 @@ impl PreparedContent {
         self.begin_append();
         self.reference.clone()
     }
+
+    pub(crate) fn confirm_committed(mut self) -> StoredContentRef {
+        self.begin_append();
+        if let Some(mut images) = self.images.take() {
+            images.confirm_committed();
+        }
+        self.reference.clone()
+    }
 }
 
 impl Drop for PreparedContent {
@@ -347,7 +355,7 @@ pub(crate) fn verify_and_sweep(
     store.sweep_orphans(&referenced)
 }
 
-fn transcript_tail_is_torn(session: &Path) -> ChatResult<bool> {
+pub(crate) fn transcript_tail_is_torn(session: &Path) -> ChatResult<bool> {
     let mut file = match File::open(session) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),

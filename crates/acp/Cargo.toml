@@ -35,6 +35,7 @@ futures = { workspace = true }
 mcp = { path = "../mcp" }
 piper = "0.2"
 protocol = { path = "../protocol" }
+ring = "=0.17.14"
 sampler = { path = "../sampler" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -56,4 +57,5 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true, features = ["compat"] }
+toml = { workspace = true }
 tracing = "0.1"

@@ -537,6 +537,7 @@ fn permission_edit_preview_is_visible_above_compact_card() {
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
             path: "src/main.rs".into(),
             kind: tools::EditKind::Update,
+            prior_existence_unknown: false,
             additions: 1,
             deletions: 1,
             line_count: None,
@@ -635,6 +636,7 @@ fn permission_transcript_viewport_shrinks_only_for_edit_preview() {
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
             path: "src/main.rs".into(),
             kind: tools::EditKind::Update,
+            prior_existence_unknown: false,
             additions: 1,
             deletions: 1,
             line_count: None,
@@ -709,6 +711,7 @@ fn permission_edit_preview_jk_scroll_transcript_not_options() {
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
             path: "src/main.rs".into(),
             kind: tools::EditKind::Update,
+            prior_existence_unknown: false,
             additions: 1,
             deletions: 1,
             line_count: None,

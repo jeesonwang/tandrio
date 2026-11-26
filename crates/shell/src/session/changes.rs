@@ -2906,15 +2906,29 @@ mod tests {
         assert_eq!(file(&open, "secret.txt").additions, None);
     }
 
-    #[tokio::test]
-    async fn session_changes_observes_workspace_root_file_through_var_alias() {
+    fn canonical_and_symlink_alias() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)
+    {
         let dir = tempfile::tempdir().unwrap();
         let canon = std::fs::canonicalize(dir.path()).unwrap();
         let canon_text = canon.to_string_lossy().into_owned();
-        let rest = canon_text.strip_prefix("/private").unwrap_or_else(|| {
-            panic!("this host did not canonicalize the workspace to /private/var: {canon_text}")
-        });
-        let alias = std::path::PathBuf::from(rest);
+        if let Some(rest) = canon_text.strip_prefix("/private") {
+            let alias = std::path::PathBuf::from(rest);
+            if alias.is_dir() && std::fs::canonicalize(&alias).ok().as_ref() == Some(&canon) {
+                return (dir, canon, alias);
+            }
+        }
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let real_canon = std::fs::canonicalize(&real).unwrap();
+        (dir, real_canon, alias)
+    }
+
+    #[tokio::test]
+    async fn session_changes_observes_workspace_root_file_through_var_alias() {
+        let (_dir, canon, alias) = canonical_and_symlink_alias();
         assert!(
             alias.is_dir(),
             "cwd is canonical {}, but {} is not a directory",
@@ -2932,7 +2946,7 @@ mod tests {
                 call("parent-var", "t1", "c1")
             )
             .await,
-            "workspace-root file addressed as /var must be observed when cwd is /private/var"
+            "workspace-root file addressed as alias must be observed when cwd is canonical"
         );
         let snap = settled(&ledger).await;
         let row = file(&snap, "root.txt");
@@ -2943,13 +2957,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_changes_observes_alias_path_before_parent_exists() {
-        let dir = tempfile::tempdir().unwrap();
-        let canon = std::fs::canonicalize(dir.path()).unwrap();
-        let canon_text = canon.to_string_lossy().into_owned();
-        let rest = canon_text.strip_prefix("/private").unwrap_or_else(|| {
-            panic!("this host did not canonicalize the workspace to /private/var: {canon_text}")
-        });
-        let alias = std::path::PathBuf::from(rest);
+        let (_dir, canon, alias) = canonical_and_symlink_alias();
         assert!(
             alias.is_dir(),
             "cwd is canonical {}, but {} is not a directory",

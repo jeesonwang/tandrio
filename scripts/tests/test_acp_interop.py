@@ -1,6 +1,7 @@
 """Independent child-process wire tests; these do not prove ACP agent interop."""
 
 import asyncio
+import os
 import json
 import sys
 import tempfile
@@ -270,6 +271,280 @@ class FullScenarioTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(owned), 1)
             self.assertFalse(owned[0].exists())
             self.assertFalse(output.exists())
+
+
+class OfflinePeerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.peer = self.root / "peer"
+        self.output = self.root / "report.json"
+        self.started = asyncio.Event()
+        self.clients = []
+        start = ProcessClient.start
+
+        async def track(command, **kwargs):
+            client = await start([sys.executable, "-IS", *command], **kwargs)
+            self.clients.append(client)
+            self.started.set()
+            return client
+
+        self.enterContext(patch("acp_interop.ProcessClient.start", side_effect=track))
+        self.chat = SimpleNamespace(port=1, chat=0, saw_disk=True, saw_unsaved=False, close=lambda: None)
+        self.enterContext(patch("acp_interop.LocalChat", return_value=self.chat))
+        self.addAsyncCleanup(self.reap)
+
+    async def reap(self):
+        for client in self.clients:
+            await asyncio.wait_for(client.close(), 3)
+
+    def write_peer(self, mode):
+        self.peer.write_text("mode = " + repr(mode) + "\n" + """
+import json, signal, sys, time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+resumed = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    result = {}
+    if method == "initialize":
+        if mode == "block":
+            time.sleep(6)
+        result = {"protocolVersion": 2}
+    if method == "session/new":
+        result = {"sessionId": "offline"}
+    if method == "session/prompt":
+        send(method="session/update", params={"update": {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"}})
+    if method == "session/resume":
+        resumed = True
+    if resumed and mode == "early_error":
+        from pathlib import Path
+        Path(__file__).with_name("replayed").touch()
+    if resumed and mode in {"fail", "cancel_finish", "early_error"}:
+        send(id=msg["id"], error={"code": -32000, "message": "offline"})
+        continue
+    send(id=msg["id"], result=result)
+print("acp_shutdown live_owned_resources=0", file=sys.stderr, flush=True)
+if resumed and mode == "late_replay":
+    from pathlib import Path
+    Path(__file__).with_name("replayed").touch()
+if resumed and mode in {"descendant", "stderr"}:
+    import subprocess
+    from pathlib import Path
+    # The descendant reports completion outside the scenario's transient state.
+    done = Path(__file__).with_name("done")
+    ready = done.with_name("ready")
+    child = "import time,sys; from pathlib import Path; Path(sys.argv[2]).touch(); time.sleep(1.5); Path(sys.argv[1]).touch()"
+    subprocess.Popen([sys.executable, "-IS", "-c", child, str(done), str(ready)],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=None if mode == "stderr" else subprocess.DEVNULL)
+    deadline = time.monotonic() + 2
+    while not ready.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert ready.exists()
+if mode in {"slow", "cancel_finish"} and resumed:
+    time.sleep(6)
+""")
+
+    async def report(self, mode):
+        self.write_peer(mode)
+        return await asyncio.wait_for(_full(self.peer, 2, self.output), 10)
+
+    async def test_cancelled_scenario_reaps_before_propagating(self):
+        task = asyncio.create_task(self.report("block"))
+        try:
+            await asyncio.wait_for(self.started.wait(), 2)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIsNotNone(self.clients[0].process.returncode)
+
+    async def test_cancel_during_failed_rpc_shutdown(self):
+        entered = asyncio.Event()
+        finish = ProcessClient.finish
+
+        async def observed_finish(client):
+            if client.last_error_code is not None:
+                entered.set()
+            return await finish(client)
+
+        with patch.object(ProcessClient, "finish", observed_finish):
+            task = asyncio.create_task(self.report("cancel_finish"))
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 2)
+        self.assertIsNotNone(self.clients[-1].process.returncode)
+
+    async def check_descendant(self, mode):
+        finish = ProcessClient.finish
+
+        async def after_leader_exit(client):
+            client.process.stdin.close()
+            async with asyncio.timeout(2):
+                while client.process.returncode is None:
+                    await asyncio.sleep(0.01)
+            return await finish(client)
+
+        try:
+            with patch("acp_interop._DRAIN_TIMEOUT", 0.2, create=True), patch.object(ProcessClient, "finish", after_leader_exit):
+                report = await self.report(mode)
+            self.assertTrue((self.root / "ready").exists())
+            if mode == "stderr":
+                self.assertFalse((self.root / "done").exists())
+                self.assertTrue(report.exit_timed_out)
+                self.assertEqual(report.status, "agent_fail")
+                self.assertGreater(report.unconfirmed_cleanup, 0)
+            else:
+                self.assertEqual(report.status, "agent_pass")
+                self.assertEqual(report.descendant_cleanup, "not_observed")
+        finally:
+            async with asyncio.timeout(5):
+                while not (self.root / "done").exists():
+                    await asyncio.sleep(0.02)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    async def test_descendant_with_closed_pipes(self):
+        await self.check_descendant("descendant")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    async def test_descendant_with_inherited_stderr(self):
+        await self.check_descendant("stderr")
+
+    async def check_peer_replay(self, mode):
+        marker = self.root / "replayed"
+
+        class Chat:
+            port = 1
+            saw_disk = True
+            saw_unsaved = False
+
+            @property
+            def chat(self):
+                return int(marker.exists())
+
+            def close(self):
+                pass
+
+        with patch("acp_interop.LocalChat", return_value=Chat()):
+            report = await self.report(mode)
+        self.assertTrue(marker.exists())
+        self.assertTrue(report.prompt_reexecuted_after_resume)
+        self.assertEqual(report.status, "agent_fail")
+        if mode == "early_error":
+            self.assertEqual(report.rpc_error, -32000)
+
+    async def test_replay_before_rpc_error(self):
+        await self.check_peer_replay("early_error")
+
+    async def test_replay_after_stdin_eof(self):
+        await self.check_peer_replay("late_replay")
+
+    async def test_cancel_with_pipe_error_reaps_and_exposes_error(self):
+        with patch.object(ProcessClient, "_close_pipes", side_effect=OSError("synthetic")):
+            self.write_peer("block")
+            task = asyncio.create_task(_full(self.peer, 2, self.output))
+            try:
+                await asyncio.wait_for(self.started.wait(), 2)
+            finally:
+                task.cancel()
+                async with asyncio.timeout(3):
+                    with self.assertRaises(asyncio.CancelledError) as caught:
+                        await task
+        self.assertIsNotNone(self.clients[0].process.returncode)
+        self.assertIsInstance(caught.exception.__cause__, WireError)
+
+    async def test_pipe_error_in_resume_finish_remains_unconfirmed(self):
+        close_pipes = ProcessClient._close_pipes
+
+        def fail_resume(client):
+            close_pipes(client)
+            if len(self.clients) == 2:
+                raise OSError("synthetic")
+
+        with patch.object(ProcessClient, "_close_pipes", fail_resume):
+            report = await self.report("normal")
+        self.assertEqual(report.status, "agent_fail")
+        self.assertGreater(report.unconfirmed_cleanup, 0)
+
+    async def test_handled_caller_cancellation_is_not_this_scenarios(self):
+        self.write_peer("normal")
+        try:
+            raise asyncio.CancelledError("caller handled")
+        except asyncio.CancelledError:
+            # Direct await in the same task deliberately preserves exception context.
+            async with asyncio.timeout(10):
+                report = await _full(self.peer, 2, self.output)
+        self.assertEqual(report.status, "agent_pass")
+        self.assertTrue(all(client.process.returncode == 0 for client in self.clients))
+
+    async def test_repeated_cancel_waits_for_owned_cleanup(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        close = ProcessClient.close
+
+        async def gated_close(client):
+            entered.set()
+            await release.wait()
+            await close(client)
+
+        self.write_peer("block")
+        with patch.object(ProcessClient, "close", gated_close):
+            task = asyncio.create_task(_full(self.peer, 2, self.output))
+            try:
+                await asyncio.wait_for(self.started.wait(), 3)
+                task.cancel()
+                await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+                await asyncio.sleep(0)
+                self.assertFalse(task.done())
+            finally:
+                release.set()
+                if not task.cancelling():
+                    task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+        self.assertIsNotNone(self.clients[0].process.returncode)
+
+    async def test_one_idle_notification_counts_once(self):
+        report = await self.report("normal")
+        self.assertFalse(report.prompt_reexecuted_after_resume)
+        self.assertEqual(report.notification_count, 1)
+
+    async def test_resume_failure_preserves_observations(self):
+        report = await self.report("fail")
+        self.assertEqual(report.status, "agent_fail")
+        self.assertEqual(report.request_count, 6)
+        self.assertEqual(report.notification_count, 1)
+        self.assertEqual(report.rpc_error, -32000)
+
+    async def test_enforced_exit_zero_is_a_failure(self):
+        real_wait = asyncio.wait_for
+
+        async def short_wait(awaitable, timeout):
+            return await real_wait(awaitable, 0.2 if timeout == 20 and getattr(awaitable, "__qualname__", "") == "Process.wait" else timeout)
+
+        request = ProcessClient.request
+
+        async def observe_request(client, method, *args, **kwargs):
+            reply = await request(client, method, *args, **kwargs)
+            if method == "session/resume":
+                self.chat.chat += 1
+            return reply
+
+        with patch("acp_interop.asyncio.wait_for", side_effect=short_wait), patch.object(ProcessClient, "request", observe_request):
+            report = await self.report("slow")
+        self.assertTrue(report.prompt_reexecuted_after_resume)
+        self.assertEqual(report.exit_code, 0)
+        self.assertEqual(report.status, "agent_fail")
+        self.assertGreater(report.unconfirmed_cleanup, 0)
+        self.assertTrue(report.exit_timed_out)
 
 
 class ShutdownReportTests(unittest.TestCase):

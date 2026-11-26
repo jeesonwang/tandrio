@@ -1,6 +1,6 @@
 //! Map one shell session event onto v1 session updates.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_client_protocol::schema::v1;
 use agent_client_protocol_schema::MaybeUndefined;
@@ -11,11 +11,50 @@ use crate::observability::{
     CompactionEffect, CompactionPhase, CompactionProjection, ErrorPatch, SessionObservability,
     SummaryPatch, UsagePair,
 };
-use tools::{
-    DiffHunk, DiffLineKind, EditKind, ListRow, TodoStatus, ToolDisplayData, ToolDisplayStatus,
-};
+use tools::{EditKind, ListRow, TodoStatus, ToolDisplayData, ToolDisplayStatus};
 
 use crate::error::AcpResult;
+
+#[derive(Default)]
+struct V1ToolOutput {
+    text: String,
+    terminal_id: Option<String>,
+    terminal_ack: Option<tools::TerminalPresentationAck>,
+}
+
+impl V1ToolOutput {
+    fn retained_bytes(&self) -> usize {
+        self.text
+            .capacity()
+            .saturating_add(self.terminal_id.as_ref().map_or(0, String::capacity))
+    }
+}
+
+pub(crate) fn v1_retained_growth(event: &SessionEvent) -> Option<usize> {
+    match event {
+        SessionEvent::ToolOutputDelta { call_id, text, .. }
+        | SessionEvent::ToolOutputBytes { call_id, text, .. } => Some(
+            (3 * 128usize)
+                .saturating_add(call_id.len())
+                .saturating_add(text.len().max(8).saturating_mul(2))
+                .saturating_add(std::mem::size_of::<V1ToolOutput>()),
+        ),
+        SessionEvent::ToolTerminalAvailable {
+            call_id,
+            terminal_id,
+            ..
+        } => Some(
+            (3 * 128usize)
+                .saturating_add(call_id.len())
+                .saturating_add(terminal_id.len())
+                .saturating_add(std::mem::size_of::<V1ToolOutput>()),
+        ),
+        SessionEvent::CompactionStarted { id, .. } | SessionEvent::CompactionSummary { id, .. } => {
+            Some(id.len().saturating_add(3 * 128))
+        }
+        _ => None,
+    }
+}
 
 /// Remembers the latest context count and window so a usage frame is
 /// `{ used, size: window }`. A window event must not publish `used: 0`.
@@ -24,11 +63,41 @@ pub(crate) struct V1Events {
     processing_retained: shell::EventRetainedOwner,
     usage: UsagePair,
     compaction: CompactionProjection,
+    tool_outputs: std::collections::HashMap<String, V1ToolOutput>,
 }
 
 impl V1Events {
     pub(crate) fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>().saturating_add(self.compaction.retained_bytes())
+        std::mem::size_of::<Self>()
+            .saturating_add(self.compaction.retained_bytes())
+            .saturating_add(crate::observability::hash_storage::<String, V1ToolOutput>(
+                self.tool_outputs.capacity(),
+            ))
+            .saturating_add(
+                self.tool_outputs
+                    .iter()
+                    .map(|(key, value)| key.capacity().saturating_add(value.retained_bytes()))
+                    .sum::<usize>(),
+            )
+    }
+
+    pub(crate) fn retained_output_bound(&self, event: &SessionEvent) -> usize {
+        match event {
+            SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolOutputBytes { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. }
+            | SessionEvent::ToolTerminalAvailable { call_id, .. } => {
+                self.tool_outputs.get(call_id).map_or(0, |entry| {
+                    crate::processing::retained_json_bound(entry.text.len()).saturating_add(
+                        entry
+                            .terminal_id
+                            .as_ref()
+                            .map_or(0, |id| crate::processing::retained_json_bound(id.len())),
+                    )
+                })
+            }
+            _ => 0,
+        }
     }
 
     pub(crate) fn bind_processing(
@@ -96,20 +165,11 @@ impl V1Events {
     }
 
     pub(crate) fn prepare_translation(&mut self, event: &SessionEvent) -> AcpResult<()> {
-        if matches!(
-            event,
-            SessionEvent::CompactionStarted { .. } | SessionEvent::CompactionSummary { .. }
-        ) {
-            let id = match event {
-                SessionEvent::CompactionStarted { id, .. }
-                | SessionEvent::CompactionSummary { id, .. } => id,
-                _ => unreachable!(),
-            };
+        if let Some(growth) = v1_retained_growth(event) {
             let bound = self
                 .retained_bytes()
                 .saturating_mul(2)
-                .saturating_add(id.len())
-                .saturating_add(3 * 128);
+                .saturating_add(growth);
             self.processing_retained
                 .prepare_storage(bound)
                 .map_err(|_| {
@@ -118,24 +178,42 @@ impl V1Events {
         }
         Ok(())
     }
-    pub(crate) fn translate(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
+    pub(crate) fn translate(
+        &mut self,
+        cwd: &Path,
+        event: &SessionEvent,
+    ) -> AcpResult<Vec<v1::SessionUpdate>> {
         self.prepare_translation(event)?;
-        self.translate_prepared(event)
+        self.translate_prepared(cwd, event)
     }
     /// The successful preflight above is the only fallible step before mutation.
     pub(crate) fn translate_prepared(
         &mut self,
+        cwd: &Path,
         event: &SessionEvent,
     ) -> AcpResult<Vec<v1::SessionUpdate>> {
-        let translated = self.translate_inner(event);
+        self.translate_prepared_with_refs(cwd, event)
+            .map(|(updates, _)| updates)
+    }
+    pub(crate) fn translate_prepared_with_refs(
+        &mut self,
+        cwd: &Path,
+        event: &SessionEvent,
+    ) -> AcpResult<(Vec<v1::SessionUpdate>, Vec<tools::TerminalReferenceAck>)> {
+        let translated = self.translate_inner(cwd, event);
         // Publish even on a partially applied translation error. The source
         // growth claim is retired only after this actual owner was updated.
         self.processing_retained.replace(self.retained_bytes());
         translated
     }
 
-    fn translate_inner(&mut self, event: &SessionEvent) -> AcpResult<Vec<v1::SessionUpdate>> {
-        Ok(match event {
+    fn translate_inner(
+        &mut self,
+        cwd: &Path,
+        event: &SessionEvent,
+    ) -> AcpResult<(Vec<v1::SessionUpdate>, Vec<tools::TerminalReferenceAck>)> {
+        let mut refs = Vec::new();
+        let updates = match event {
             SessionEvent::CommandsChanged { commands } => {
                 vec![v1::SessionUpdate::AvailableCommandsUpdate(
                     v1::AvailableCommandsUpdate::new(crate::commands::v1_catalog_commands(
@@ -157,20 +235,28 @@ impl V1Events {
                 name,
                 summary,
                 display,
-            } => vec![v1::SessionUpdate::ToolCall(tool_call(
-                call_id,
-                name,
-                summary,
-                display.as_ref(),
-                v1::ToolCallStatus::Pending,
-                None,
-            ))],
+            } => {
+                self.tool_outputs.remove(call_id);
+                if self.tool_outputs.is_empty() {
+                    self.tool_outputs = std::collections::HashMap::new();
+                }
+                vec![v1::SessionUpdate::ToolCall(tool_call(
+                    cwd,
+                    call_id,
+                    name,
+                    summary,
+                    display.as_ref(),
+                    v1::ToolCallStatus::Pending,
+                    None,
+                ))]
+            }
             SessionEvent::ToolStarted {
                 call_id,
                 name,
                 summary,
                 display,
             } => vec![v1::SessionUpdate::ToolCallUpdate(tool_update(
+                cwd,
                 call_id,
                 name,
                 summary,
@@ -181,13 +267,21 @@ impl V1Events {
             SessionEvent::ToolTerminalAvailable {
                 call_id,
                 terminal_id,
-                ..
+                written,
             } => {
+                let entry = self.tool_outputs.entry(call_id.clone()).or_default();
+                entry.terminal_id = Some(terminal_id.clone());
+                entry.terminal_ack = Some(written.clone());
+                let mut content = Vec::new();
+                if !entry.text.is_empty() {
+                    content.push(text_tool(&entry.text));
+                }
+                content.push(v1::ToolCallContent::Terminal(v1::Terminal::new(
+                    terminal_id.clone(),
+                )));
                 vec![v1::SessionUpdate::ToolCallUpdate(v1::ToolCallUpdate::new(
                     call_id.clone(),
-                    v1::ToolCallUpdateFields::new().content(vec![v1::ToolCallContent::Terminal(
-                        v1::Terminal::new(terminal_id.clone()),
-                    )]),
+                    v1::ToolCallUpdateFields::new().content(content),
                 ))]
             }
             SessionEvent::ToolPhaseChanged { call_id, phase } => {
@@ -198,11 +292,40 @@ impl V1Events {
             }
             SessionEvent::ToolOutputDelta { call_id, text, .. }
             | SessionEvent::ToolOutputBytes { call_id, text, .. } => {
+                let entry = self.tool_outputs.entry(call_id.clone()).or_default();
+                let mut terminal_ref = None;
+                if let (Some(terminal_id), Some(ack)) =
+                    (entry.terminal_id.as_ref(), entry.terminal_ack.as_ref())
+                {
+                    match ack.try_admit_reference() {
+                        Ok(ref_ack) => {
+                            terminal_ref = Some((terminal_id.clone(), ref_ack));
+                        }
+                        Err(tools::TerminalReferenceError::Closing) => {
+                            entry.terminal_id = None;
+                            entry.terminal_ack = None;
+                        }
+                        Err(tools::TerminalReferenceError::Unfunded) => {}
+                        Err(tools::TerminalReferenceError::Capacity) => {
+                            return Err(crate::ProtocolError::internal(
+                                "retained projection budget exhausted",
+                            ));
+                        }
+                    }
+                }
+                entry.text.push_str(text);
+                let mut content = vec![text_tool(&entry.text)];
+                if let Some((terminal_id, ref_ack)) = terminal_ref {
+                    content.push(v1::ToolCallContent::Terminal(v1::Terminal::new(
+                        terminal_id,
+                    )));
+                    refs.push(ref_ack);
+                }
                 vec![v1::SessionUpdate::ToolCallUpdate(v1::ToolCallUpdate::new(
                     call_id.clone(),
                     // The tool may have already returned a background task.
                     // Output alone does not change its last published status.
-                    v1::ToolCallUpdateFields::new().content(vec![text_tool(text)]),
+                    v1::ToolCallUpdateFields::new().content(content),
                 ))]
             }
             SessionEvent::ToolFinished {
@@ -214,20 +337,40 @@ impl V1Events {
                 display,
                 ..
             } => {
+                let is_background = matches!(
+                    display,
+                    Some(ToolDisplayData::Execute(execute)) if execute.task_id.is_some()
+                );
+                let accumulated = if is_background {
+                    self.tool_outputs.get(call_id).map(|e| e.text.clone())
+                } else {
+                    let removed = self.tool_outputs.remove(call_id).map(|e| e.text);
+                    if self.tool_outputs.is_empty() {
+                        self.tool_outputs = std::collections::HashMap::new();
+                    }
+                    removed
+                }
+                .filter(|text| !text.is_empty());
                 let reason = failure_reason(*outcome, summary, preview);
                 let status = if reason.is_some() {
                     v1::ToolCallStatus::Failed
                 } else {
                     v1::ToolCallStatus::Completed
                 };
-                vec![v1::SessionUpdate::ToolCallUpdate(tool_update(
+                let mut update = tool_update(
+                    cwd,
                     call_id,
                     name,
                     summary,
                     display.as_ref(),
                     status,
                     reason.as_deref(),
-                ))]
+                );
+                if let Some(text) = accumulated {
+                    let content = update.fields.content.get_or_insert_with(Vec::new);
+                    content.push(text_tool(&text));
+                }
+                vec![v1::SessionUpdate::ToolCallUpdate(update)]
             }
             SessionEvent::TodosUpdated { items, .. } => {
                 vec![v1::SessionUpdate::Plan(v1::Plan::new(
@@ -338,6 +481,7 @@ impl V1Events {
                     None => phase_status(phase.unwrap_or(InvocationPhase::Preparing)),
                 };
                 vec![v1::SessionUpdate::ToolCallUpdate(tool_update(
+                    cwd,
                     prompt_id,
                     &name,
                     error.as_deref().unwrap_or(&name),
@@ -406,7 +550,8 @@ impl V1Events {
             | SessionEvent::DisplayStarted { .. }
             | SessionEvent::InteractionOpened { .. }
             | SessionEvent::InteractionClosed { .. } => Vec::new(),
-        })
+        };
+        Ok((updates, refs))
     }
 
     fn usage_update(&mut self, used: u64) -> Vec<v1::SessionUpdate> {
@@ -545,6 +690,7 @@ fn first_text<'a>(parts: &[&'a str]) -> &'a str {
 }
 
 fn tool_call(
+    cwd: &Path,
     call_id: &str,
     name: &str,
     summary: &str,
@@ -552,7 +698,8 @@ fn tool_call(
     status: v1::ToolCallStatus,
     reason: Option<&str>,
 ) -> v1::ToolCall {
-    let (kind, locations, mut content) = display_parts(name, display);
+    let (kind, locations, mut content) =
+        display_parts(cwd, name, display, super::DisplayStage::Preview);
     if let Some(reason) = reason {
         content.insert(0, text_tool(reason));
     }
@@ -565,6 +712,7 @@ fn tool_call(
 }
 
 fn tool_update(
+    cwd: &Path,
     call_id: &str,
     name: &str,
     summary: &str,
@@ -572,7 +720,13 @@ fn tool_update(
     status: v1::ToolCallStatus,
     reason: Option<&str>,
 ) -> v1::ToolCallUpdate {
-    let (kind, locations, mut content) = display_parts(name, display);
+    let stage = match status {
+        v1::ToolCallStatus::Pending | v1::ToolCallStatus::InProgress => {
+            super::DisplayStage::Preview
+        }
+        _ => super::DisplayStage::Result,
+    };
+    let (kind, locations, mut content) = display_parts(cwd, name, display, stage);
     if let Some(reason) = reason {
         content.insert(0, text_tool(reason));
     }
@@ -603,8 +757,10 @@ fn text_tool(text: &str) -> v1::ToolCallContent {
 }
 
 pub(crate) fn display_parts(
+    cwd: &Path,
     name: &str,
     display: Option<&ToolDisplayData>,
+    stage: super::DisplayStage,
 ) -> (
     v1::ToolKind,
     Vec<v1::ToolCallLocation>,
@@ -628,20 +784,30 @@ pub(crate) fn display_parts(
             (v1::ToolKind::Execute, Vec::new(), content)
         }
         ToolDisplayData::Edit(edit) => {
-            let kind = match edit.kind {
-                EditKind::Delete => v1::ToolKind::Delete,
-                EditKind::Create | EditKind::Update => v1::ToolKind::Edit,
+            let (kind, operation) = match edit.kind {
+                _ if stage.unclassified_write(name, edit) => (v1::ToolKind::Edit, "Write"),
+                EditKind::Create => (v1::ToolKind::Edit, "Create"),
+                EditKind::Update => (v1::ToolKind::Edit, "Update"),
+                EditKind::Delete => (v1::ToolKind::Delete, "Delete"),
             };
-            let (old_text, new_text) = diff_texts(&edit.hunks, edit.preview.as_deref());
-            let mut diff = v1::Diff::new(PathBuf::from(&edit.path), new_text);
-            if !old_text.is_empty() {
-                diff = diff.old_text(old_text);
+            let path = cwd.join(&edit.path);
+            let mut summary = format!("{operation} {}", path.display());
+            if !edit.hunks.is_empty() || edit.additions != 0 || edit.deletions != 0 {
+                summary.push_str(&format!(" (+{}, -{})", edit.additions, edit.deletions));
+            } else if let Some(lines) = edit.line_count {
+                let unit = if lines == 1 { "line" } else { "lines" };
+                summary.push_str(&format!(" ({lines} {unit})"));
             }
-            (
-                kind,
-                vec![v1::ToolCallLocation::new(PathBuf::from(&edit.path))],
-                vec![v1::ToolCallContent::Diff(diff)],
-            )
+            let mut content = vec![text_tool(&summary)];
+            // Hunks can be capped and have no terminal-newline information.
+            let patch = super::v2::observed_diff(&edit.hunks);
+            if !patch.is_empty() {
+                content.push(text_tool(&patch));
+            }
+            if let Some(preview) = &edit.preview {
+                content.push(text_tool(preview));
+            }
+            (kind, vec![v1::ToolCallLocation::new(path)], content)
         }
         ToolDisplayData::Read(read) => (
             v1::ToolKind::Read,
@@ -736,38 +902,6 @@ fn location_line(path: &str, line: usize) -> v1::ToolCallLocation {
     v1::ToolCallLocation::new(PathBuf::from(path)).line(line)
 }
 
-fn diff_texts(hunks: &[DiffHunk], preview: Option<&str>) -> (String, String) {
-    let mut old_text = String::new();
-    let mut new_text = String::new();
-    for hunk in hunks {
-        for line in &hunk.lines {
-            match line.kind {
-                DiffLineKind::Context => {
-                    old_text.push_str(&line.text);
-                    old_text.push('\n');
-                    new_text.push_str(&line.text);
-                    new_text.push('\n');
-                }
-                DiffLineKind::Delete => {
-                    old_text.push_str(&line.text);
-                    old_text.push('\n');
-                }
-                DiffLineKind::Insert => {
-                    new_text.push_str(&line.text);
-                    new_text.push('\n');
-                }
-                DiffLineKind::Hunk => {}
-            }
-        }
-    }
-    if new_text.is_empty() {
-        if let Some(preview) = preview {
-            new_text = preview.to_string();
-        }
-    }
-    (old_text, new_text)
-}
-
 #[cfg(test)]
 mod child_usage_tests {
     use super::*;
@@ -776,35 +910,289 @@ mod child_usage_tests {
     fn child_usage_does_not_change_root_context() {
         let mut events = V1Events::default();
         assert!(events
-            .translate(&SessionEvent::Usage { used_tokens: 40 })
+            .translate(
+                Path::new("/workspace"),
+                &SessionEvent::Usage { used_tokens: 40 }
+            )
             .unwrap()
             .is_empty());
         let paired = events
-            .translate(&SessionEvent::ModelWindows {
-                context_window: 100,
-                max_completion_tokens: 8,
-            })
+            .translate(
+                Path::new("/workspace"),
+                &SessionEvent::ModelWindows {
+                    context_window: 100,
+                    max_completion_tokens: 8,
+                },
+            )
             .unwrap();
         let wire = serde_json::to_value(&paired[0]).unwrap();
         assert_eq!(wire["used"], 40);
         assert!(wire.get("cost").is_none());
         let child = events
-            .translate(&SessionEvent::SubagentTranscript {
-                written: None,
-                source: None,
-                generation: 1,
-                agent_id: "child".into(),
-                event: Box::new(SessionEvent::Usage {
-                    used_tokens: 9_000_000,
-                }),
-            })
+            .translate(
+                Path::new("/workspace"),
+                &SessionEvent::SubagentTranscript {
+                    written: None,
+                    source: None,
+                    generation: 1,
+                    agent_id: "child".into(),
+                    event: Box::new(SessionEvent::Usage {
+                        used_tokens: 9_000_000,
+                    }),
+                },
+            )
             .unwrap();
         assert!(child.is_empty(), "{child:?}");
         let again = events
-            .translate(&SessionEvent::Usage { used_tokens: 41 })
+            .translate(
+                Path::new("/workspace"),
+                &SessionEvent::Usage { used_tokens: 41 },
+            )
             .unwrap();
         let wire = serde_json::to_value(&again[0]).unwrap();
         assert_eq!(wire["used"], 41);
         assert_eq!(wire["size"], 100);
+    }
+
+    #[test]
+    fn v1_cumulative_output_replaces_and_retires_foreground_but_keeps_background() {
+        let mut events = V1Events::default();
+        let baseline = events.retained_bytes();
+        let cwd = Path::new("/workspace");
+
+        events
+            .translate(
+                cwd,
+                &SessionEvent::ToolCallPrepared {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    summary: "echo".into(),
+                    display: None,
+                },
+            )
+            .unwrap();
+
+        let u1 = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolOutputDelta {
+                        call_id: "c1".into(),
+                        name: "bash".into(),
+                        text: "hello ".into(),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        assert_eq!(u1["content"][0]["content"]["text"], "hello ");
+
+        let u2 = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolOutputBytes {
+                        call_id: "c1".into(),
+                        name: "bash".into(),
+                        text: "world\n".into(),
+                        bytes: b"world\n".to_vec(),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        assert_eq!(u2["content"][0]["content"]["text"], "hello world\n");
+        assert!(events.retained_bytes() > baseline);
+
+        let finished = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolFinished {
+                        call_id: "c1".into(),
+                        name: "bash".into(),
+                        ok: true,
+                        outcome: InvocationOutcome::Succeeded,
+                        summary: "exit: 0".into(),
+                        preview: String::new(),
+                        preview_truncated: false,
+                        display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
+                            command: "echo hello world".into(),
+                            task_id: None,
+                            terminal_id: None,
+                        })),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        let texts: Vec<_> = finished["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["content"]["text"].as_str())
+            .collect();
+        assert_eq!(texts, vec!["echo hello world", "hello world\n"]);
+        assert_eq!(events.retained_bytes(), baseline);
+
+        // Reusing the same call_id after ToolCallPrepared starts from a clean buffer.
+        events
+            .translate(
+                cwd,
+                &SessionEvent::ToolCallPrepared {
+                    call_id: "c1".into(),
+                    name: "bash".into(),
+                    summary: "again".into(),
+                    display: None,
+                },
+            )
+            .unwrap();
+        let u3 = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolOutputDelta {
+                        call_id: "c1".into(),
+                        name: "bash".into(),
+                        text: "fresh".into(),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        assert_eq!(u3["content"][0]["content"]["text"], "fresh");
+
+        // Background task keeps accumulated text across ToolFinished for later chunks.
+        events
+            .translate(
+                cwd,
+                &SessionEvent::ToolCallPrepared {
+                    call_id: "bg1".into(),
+                    name: "bash".into(),
+                    summary: "bg".into(),
+                    display: None,
+                },
+            )
+            .unwrap();
+        events
+            .translate(
+                cwd,
+                &SessionEvent::ToolOutputDelta {
+                    call_id: "bg1".into(),
+                    name: "bash".into(),
+                    text: "part1-".into(),
+                },
+            )
+            .unwrap();
+        let bg_fin = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolFinished {
+                        call_id: "bg1".into(),
+                        name: "bash".into(),
+                        ok: true,
+                        outcome: InvocationOutcome::Succeeded,
+                        summary: "running".into(),
+                        preview: String::new(),
+                        preview_truncated: false,
+                        display: Some(ToolDisplayData::Execute(tools::ExecuteDisplay {
+                            command: "sleep 1".into(),
+                            task_id: Some("task-1".into()),
+                            terminal_id: None,
+                        })),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        assert!(bg_fin["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["content"]["text"] == "part1-"));
+        let bg_cont = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolOutputDelta {
+                        call_id: "bg1".into(),
+                        name: "bash".into(),
+                        text: "part2".into(),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        assert_eq!(bg_cont["content"][0]["content"]["text"], "part1-part2");
+    }
+
+    #[test]
+    fn v1_gated_terminal_reference_survives_output_and_clears_on_closing() {
+        let budget = protocol::ContentBudget::new(16, 1024 * 1024);
+        let hold = budget
+            .try_reserve(0, tools::terminal_presentation_metadata_bytes())
+            .unwrap();
+        let (written, presentation) = tools::TerminalPresentation::gated_channel(hold).unwrap();
+        let mut events = V1Events::default();
+        let cwd = Path::new("/workspace");
+
+        let avail = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolTerminalAvailable {
+                        call_id: "term-call".into(),
+                        terminal_id: "term-1".into(),
+                        written: written.clone(),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        assert!(avail["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "terminal" && item["terminalId"] == "term-1"));
+
+        let out1 = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolOutputDelta {
+                        call_id: "term-call".into(),
+                        name: "bash".into(),
+                        text: "alpha ".into(),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        let items1 = out1["content"].as_array().unwrap();
+        assert_eq!(items1[0]["content"]["text"], "alpha ");
+        assert!(items1
+            .iter()
+            .any(|item| item["type"] == "terminal" && item["terminalId"] == "term-1"));
+
+        presentation.close_admission();
+
+        let out2 = serde_json::to_value(
+            &events
+                .translate(
+                    cwd,
+                    &SessionEvent::ToolOutputDelta {
+                        call_id: "term-call".into(),
+                        name: "bash".into(),
+                        text: "beta".into(),
+                    },
+                )
+                .unwrap()[0],
+        )
+        .unwrap();
+        let items2 = out2["content"].as_array().unwrap();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0]["content"]["text"], "alpha beta");
+        assert!(!items2.iter().any(|item| item["type"] == "terminal"));
     }
 }

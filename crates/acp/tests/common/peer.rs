@@ -10,37 +10,66 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::trace::Trace;
 
 pub struct Peer {
-    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    writer: Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync>,
+    write_in_progress: bool,
+    write_abandoned: bool,
     incoming: mpsc::UnboundedReceiver<PeerEvent>,
     buffer: VecDeque<Value>,
     trace: Trace,
+    complete_frame_times: Vec<Option<Instant>>,
     next_id: u64,
     sent_count: usize,
     first_sent: Option<Vec<u8>>,
     sent_provenance: Option<Vec<Vec<u8>>>,
+    sent_at_dispatch: Option<Vec<usize>>,
+    shutdown_succeeded: bool,
     clean_eof: bool,
     complete_frames: bool,
     reader_complete: Arc<AtomicBool>,
+    strict_reader_complete: Arc<AtomicBool>,
     pub crlf: bool,
 }
 
+/// A single resumable test-client response. A cancelled poll retains the
+/// exact byte offset accepted by the duplex stream.
+pub struct PendingReply(std::io::Cursor<Vec<u8>>);
+
+impl PendingReply {
+    async fn write_to(
+        &mut self,
+        writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> std::io::Result<()> {
+        writer.write_all_buf(&mut self.0).await?;
+        writer.flush().await
+    }
+}
+
 enum PeerEvent {
-    Frame { value: Value, complete: bool },
-    Closed { clean_eof: bool },
+    Frame {
+        value: Value,
+        complete: bool,
+        received: Instant,
+    },
+    Closed {
+        clean_eof: bool,
+    },
 }
 
 impl Peer {
     pub fn spawn(
         reader: tokio::io::ReadHalf<tokio::io::DuplexStream>,
-        writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        writer: impl tokio::io::AsyncWrite + Unpin + Send + Sync + 'static,
     ) -> Self {
         let (tx, incoming) = mpsc::unbounded_channel();
         let reader_complete = Arc::new(AtomicBool::new(true));
         let observed_complete = reader_complete.clone();
+        let strict_reader_complete = Arc::new(AtomicBool::new(true));
+        let strict_complete = strict_reader_complete.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(reader);
             let mut line = String::new();
@@ -55,8 +84,12 @@ impl Peer {
                         break;
                     }
                     Ok(_) => {
+                        let received = Instant::now();
                         let terminated = line.ends_with('\n');
                         delimited &= terminated;
+                        if single_line_payload(line.as_bytes()).is_none() {
+                            strict_complete.store(false, Ordering::Release);
+                        }
                         if !terminated {
                             observed_complete.store(false, Ordering::Release);
                         }
@@ -73,6 +106,7 @@ impl Peer {
                                     .send(PeerEvent::Frame {
                                         value,
                                         complete: terminated,
+                                        received,
                                     })
                                     .is_err()
                                 {
@@ -86,6 +120,7 @@ impl Peer {
                                         "error": {"code": -32700, "message": "client failed to parse a frame"}
                                     }),
                                     complete: false,
+                                    received,
                                 });
                             }
                         }
@@ -99,17 +134,23 @@ impl Peer {
             }
         });
         Self {
-            writer,
+            writer: Box::new(writer),
+            write_in_progress: false,
+            write_abandoned: false,
             incoming,
             buffer: VecDeque::new(),
             trace: Trace::default(),
+            complete_frame_times: Vec::new(),
             next_id: 1,
             sent_count: 0,
             first_sent: None,
             sent_provenance: None,
+            sent_at_dispatch: None,
+            shutdown_succeeded: false,
             clean_eof: false,
             complete_frames: true,
             reader_complete,
+            strict_reader_complete,
             crlf: false,
         }
     }
@@ -139,6 +180,7 @@ impl Peer {
             "capture must begin before the first write"
         );
         self.sent_provenance = Some(Vec::new());
+        self.sent_at_dispatch = self.trace.frames.is_empty().then(Vec::new);
     }
 
     pub fn captured_sent_frames(&self) -> Option<Vec<Value>> {
@@ -149,12 +191,40 @@ impl Peer {
         frames
             .iter()
             .map(|frame| {
-                if !frame.ends_with(b"\n") {
-                    return None;
-                }
+                frame.strip_suffix(b"\n")?;
                 serde_json::from_slice(frame).ok()
             })
             .collect()
+    }
+
+    pub fn strict_sent_frames(&self) -> Option<Vec<Value>> {
+        if self.write_in_progress || self.write_abandoned {
+            return None;
+        }
+        let frames = self.sent_provenance.as_ref()?;
+        if frames.len() != self.sent_count {
+            return None;
+        }
+        frames
+            .iter()
+            .map(|frame| serde_json::from_slice(single_line_payload(frame)?).ok())
+            .collect()
+    }
+
+    pub fn sealed_dispatch_counts(&self) -> Option<&[usize]> {
+        if !self.shutdown_succeeded
+            || !self.observed_clean_eof()
+            || !self.observed_complete_frames()
+            || !self.strict_reader_complete.load(Ordering::Acquire)
+            || self.write_in_progress
+            || self.write_abandoned
+            || self.sent_provenance.is_none()
+        {
+            return None;
+        }
+        self.sent_at_dispatch
+            .as_deref()
+            .filter(|counts| counts.len() == self.trace.frames.len())
     }
 
     pub fn observed_clean_eof(&self) -> bool {
@@ -165,7 +235,13 @@ impl Peer {
         self.complete_frames && self.reader_complete.load(Ordering::Acquire)
     }
 
+    fn begin_write(&mut self) {
+        self.write_abandoned |= self.write_in_progress;
+        self.write_in_progress = true;
+    }
+
     fn remember_sent(&mut self, bytes: &[u8]) {
+        self.write_in_progress = false;
         self.sent_count = self.sent_count.saturating_add(1);
         if let Some(frames) = self.sent_provenance.as_mut() {
             let total = frames.iter().map(Vec::len).sum::<usize>();
@@ -228,11 +304,44 @@ impl Peer {
         .await;
     }
 
+    pub fn begin_resumable_reply(&mut self, id: &str, result: Value) -> PendingReply {
+        let mut bytes = serde_json::to_vec(&json!({"jsonrpc":"2.0", "id":id, "result":result}))
+            .expect("serialize reply");
+        bytes.extend_from_slice(if self.crlf { b"\r\n" } else { b"\n" });
+        self.begin_write();
+        PendingReply(std::io::Cursor::new(bytes))
+    }
+
+    /// Give the reply one write opportunity before dispatching more input.
+    /// write_all_buf advances the cursor even when the read branch wins.
+    pub async fn drive_reply(&mut self, reply: &mut PendingReply, trace_ready: bool) -> bool {
+        tokio::select! {
+            biased;
+            result = reply.write_to(&mut self.writer) => {
+                result.expect("write and flush reply");
+                self.remember_sent(reply.0.get_ref());
+                true
+            }
+            () = std::future::ready(()), if trace_ready => false,
+            event = self.incoming.recv() => {
+                self.dispatch_event(event);
+                false
+            }
+        }
+    }
+
+    pub async fn finish_reply(&mut self, mut reply: PendingReply) -> std::io::Result<()> {
+        reply.write_to(&mut self.writer).await?;
+        self.remember_sent(reply.0.get_ref());
+        Ok(())
+    }
+
     pub async fn send_value(&mut self, value: Value) {
         self.write_value(&value).await;
     }
 
     pub async fn write_raw(&mut self, bytes: &[u8]) {
+        self.begin_write();
         self.writer.write_all(bytes).await.expect("write raw frame");
         self.writer.flush().await.expect("flush raw frame");
         self.remember_sent(bytes);
@@ -240,7 +349,9 @@ impl Peer {
 
     /// Test-only: report whether the client write half actually shut down.
     pub async fn try_shutdown(&mut self) -> std::io::Result<()> {
-        self.writer.shutdown().await
+        let closed = self.writer.shutdown().await;
+        self.shutdown_succeeded = closed.is_ok();
+        closed
     }
 
     /// Close the client write half so the agent observes incoming EOF.
@@ -270,7 +381,11 @@ impl Peer {
                 return None;
             }
             match tokio::time::timeout(remaining, self.incoming.recv()).await {
-                Ok(Some(PeerEvent::Frame { value, complete })) => self.push_frame(value, complete),
+                Ok(Some(PeerEvent::Frame {
+                    value,
+                    complete,
+                    received,
+                })) => self.push_frame(value, complete, received),
                 Ok(Some(PeerEvent::Closed { clean_eof })) => {
                     self.trace.closed = true;
                     self.clean_eof = clean_eof;
@@ -294,24 +409,49 @@ impl Peer {
     pub async fn collect(&mut self) -> Vec<Value> {
         let start = self.trace.frames.len();
         let idle = Duration::from_millis(200);
-        loop {
-            match tokio::time::timeout(idle, self.incoming.recv()).await {
-                Ok(Some(PeerEvent::Frame { value, complete })) => self.push_frame(value, complete),
-                Ok(Some(PeerEvent::Closed { clean_eof })) => {
-                    self.trace.closed = true;
-                    self.clean_eof = clean_eof;
-                    self.complete_frames &= clean_eof;
-                    break;
-                }
-                Ok(None) => {
-                    self.trace.closed = true;
-                    self.complete_frames = false;
-                    break;
-                }
-                Err(_) => break,
+        while matches!(
+            tokio::time::timeout(idle, self.receive_one()).await,
+            Ok(true)
+        ) {}
+        self.trace.frames[start..].to_vec()
+    }
+
+    /// Dispatch one physical frame through the normal trace and response buffer.
+    pub async fn receive_one(&mut self) -> bool {
+        let event = self.incoming.recv().await;
+        self.dispatch_event(event)
+    }
+
+    pub fn receive_ready(&mut self) -> bool {
+        match self.incoming.try_recv() {
+            Ok(event) => self.dispatch_event(Some(event)),
+            Err(mpsc::error::TryRecvError::Empty) => false,
+            Err(mpsc::error::TryRecvError::Disconnected) => self.dispatch_event(None),
+        }
+    }
+
+    fn dispatch_event(&mut self, event: Option<PeerEvent>) -> bool {
+        match event {
+            Some(PeerEvent::Frame {
+                value,
+                complete,
+                received,
+            }) => {
+                self.push_frame(value, complete, received);
+                true
+            }
+            Some(PeerEvent::Closed { clean_eof }) => {
+                self.trace.closed = true;
+                self.clean_eof = clean_eof;
+                self.complete_frames &= clean_eof;
+                false
+            }
+            None => {
+                self.trace.closed = true;
+                self.complete_frames = false;
+                false
             }
         }
-        self.trace.frames[start..].to_vec()
     }
 
     pub async fn wait_update(&mut self, kind: &str) -> Value {
@@ -320,10 +460,11 @@ impl Peer {
                 Ok(Some(PeerEvent::Frame {
                     value: frame,
                     complete,
+                    received,
                 })) => {
                     let matched = frame["method"] == "session/update"
                         && frame["params"]["update"]["sessionUpdate"] == kind;
-                    self.push_frame(frame.clone(), complete);
+                    self.push_frame(frame.clone(), complete, received);
                     if matched {
                         return frame;
                     }
@@ -342,8 +483,26 @@ impl Peer {
         Some(extract_id(&frame, id).unwrap_or(frame))
     }
 
-    fn push_frame(&mut self, frame: Value, complete: bool) {
+    pub fn complete_frame_received(&self, index: usize) -> Option<Instant> {
+        self.complete_frame_times[index]
+    }
+
+    pub fn write_interrupted(&self) -> bool {
+        self.write_in_progress || self.write_abandoned
+    }
+
+    fn push_frame(&mut self, frame: Value, complete: bool, received: Instant) {
+        self.complete_frame_times.push(complete.then_some(received));
         self.complete_frames &= complete;
+        if let Some(counts) = &mut self.sent_at_dispatch {
+            if counts.len() >= 1024 {
+                self.sent_at_dispatch = None;
+            } else {
+                // Both this dispatch and every client write take exclusive access
+                // to Peer. A response sent before dispatch can never be credited.
+                counts.push(self.sent_count);
+            }
+        }
         self.trace.frames.push(frame.clone());
         if let Some(entries) = frame.as_array() {
             for entry in entries {
@@ -362,6 +521,7 @@ impl Peer {
             bytes.push(b'\n');
         }
         let mid = (bytes.len() / 2).max(1).min(bytes.len());
+        self.begin_write();
         self.writer
             .write_all(&bytes[..mid])
             .await
@@ -378,6 +538,19 @@ impl Peer {
     fn trace_text(&self) -> String {
         serde_json::to_string(&self.trace.frames).unwrap_or_default()
     }
+}
+
+// Keep malformed JSON available to raw-envelope tests, but never attest a
+// write containing multiple physical records as a single frame.
+fn single_line_payload(frame: &[u8]) -> Option<&[u8]> {
+    let line = frame.strip_suffix(b"\n")?;
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+        || line.iter().all(u8::is_ascii_whitespace)
+    {
+        return None;
+    }
+    Some(line)
 }
 
 fn is_response(frame: &Value) -> bool {

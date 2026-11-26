@@ -602,6 +602,7 @@ async fn durable_permission_and_threshold_restore_on_new_actor() {
         .unwrap();
     let path = kit.handle.session_path().to_path_buf();
     kit.handle.shutdown().await.unwrap();
+    kit.handle.shutdown_history().await.unwrap();
     let Kit {
         handle, _dir: dir, ..
     } = kit;

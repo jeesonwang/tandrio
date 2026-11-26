@@ -93,6 +93,7 @@ fn view_edit_display(path: &str, inserted: &str) -> tools::ToolDisplayData {
     tools::ToolDisplayData::Edit(tools::EditDisplay {
         path: path.into(),
         kind: tools::EditKind::Update,
+        prior_existence_unknown: false,
         hunks: vec![tools::DiffHunk {
             header: "@@ -1 +1 @@".into(),
             lines: vec![
@@ -460,6 +461,7 @@ fn edit_permission_preview(path: &str) -> tools::PermissionPreview {
         display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
             path: path.into(),
             kind: tools::EditKind::Update,
+            prior_existence_unknown: false,
             additions: 1,
             deletions: 1,
             line_count: None,

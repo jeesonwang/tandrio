@@ -67,6 +67,8 @@ v2 不使用 v1 的 `fs/*` 与 `terminal/*`。对真实 `nanobuild --acp` 的检
 
 仅支持 schema 1 的旧版会拒绝读取已升级的日志。需要用旧版读取历史时，请使用升级前保存的会话目录备份。
 
+正常生成的根会话工具调用 ID 与子会话持久 ID 通常不会冲突。如果历史中这两种 ID 完全相同，未启用原生子会话的 ACP v1 客户端调用 `session/load` 时会在发送回放更新前收到错误，避免在同一会话中出现重复的工具调用 ID。遇到此冲突时，请在发起失败的 `session/load` 请求的连接上，对同一根会话调用 `session/close`。收到关闭成功的响应后，用启用了原生子会话的 ACP v1 客户端调用 `session/load`，或用 ACP v2 客户端调用 `session/resume`，并在 v2 请求中传入 `"replayFrom": {"type": "start"}` 以从头回放历史。
+
 ## 默认预算
 
 `ServerLimits::default()`：

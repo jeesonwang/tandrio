@@ -50,7 +50,7 @@ use tools::{
 };
 
 use crate::error::{AcpResult, ProtocolError};
-use crate::gateway::ClientPeer;
+use crate::gateway::{ClientPeer, PeerDispatchError};
 use crate::resources::{ResourceCleanupError, ResourceId, ResourceLease, ResourceRegistry};
 use crate::session::SessionPermit;
 use crate::transport::{ClientMethod, ResourceOwner};
@@ -432,11 +432,46 @@ struct Shared {
     kill_sent: AtomicBool,
     kill_unconfirmed: AtomicBool,
     release_sent: AtomicBool,
+    release_capacity_rejected: AtomicBool,
+    gate: Mutex<TerminalGate>,
+    gate_changed: watch::Sender<u64>,
     terminal_rpc_lock: Arc<tokio::sync::Mutex<()>>,
     release_task: tokio::sync::Mutex<Option<watch::Receiver<Option<BackendResult<()>>>>>,
     presentation: Mutex<Option<tools::TerminalPresentation>>,
     unconfirmed: AtomicBool,
     client_cleanups: Arc<AtomicUsize>,
+}
+
+#[derive(Default)]
+struct TerminalGate {
+    closing: bool,
+    in_flight: usize,
+    seq: u64,
+}
+
+struct InFlightGuard {
+    shared: Arc<Shared>,
+}
+
+impl InFlightGuard {
+    fn clone_guard(&self) -> Self {
+        let mut gate = self.shared.gate.lock().expect("terminal gate");
+        gate.in_flight = gate.in_flight.saturating_add(1);
+        gate.seq = gate.seq.wrapping_add(1);
+        self.shared.gate_changed.send_replace(gate.seq);
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut gate = self.shared.gate.lock().expect("terminal gate");
+        gate.in_flight = gate.in_flight.saturating_sub(1);
+        gate.seq = gate.seq.wrapping_add(1);
+        self.shared.gate_changed.send_replace(gate.seq);
+    }
 }
 
 #[derive(Default)]
@@ -551,6 +586,7 @@ struct TerminalResource {
 impl crate::resources::OwnedResource for TerminalResource {
     async fn cleanup(&mut self) -> Result<(), ResourceCleanupError> {
         self.shared.client_cleanups.fetch_add(1, Ordering::SeqCst);
+        self.shared.close_admission();
         let creating = {
             let mut start = self.shared.start.lock().expect("terminal start");
             start.stopping = true;
@@ -576,13 +612,19 @@ impl crate::resources::OwnedResource for TerminalResource {
             if let Err(error) = self.shared.finish_remote().await {
                 // Local lease cleanup remains possible after a lost client RPC.
                 // A remote helper job, however, stays owned until its client
-                // terminal has actually settled.
-                if self.shared.helper.is_none() {
+                // terminal has actually settled. Capacity rejections and
+                // unsettled in-flight operations also retain the local lease.
+                if self.shared.helper.is_none()
+                    && !self.shared.release_capacity_rejected.load(Ordering::SeqCst)
+                    && !self.shared.has_unsettled_in_flight()
+                {
                     self.shared.remove_local_lease();
                 }
-                if self.shared.unconfirmed.load(Ordering::SeqCst)
+                if self.shared.release_capacity_rejected.load(Ordering::SeqCst)
+                    || self.shared.unconfirmed.load(Ordering::SeqCst)
                     || self.shared.kill_unconfirmed.load(Ordering::SeqCst)
                     || self.shared.id.lock().expect("id").is_none()
+                    || self.shared.has_unsettled_in_flight()
                 {
                     return Err(ResourceCleanupError::unconfirmed(
                         "terminal cleanup was not confirmed",
@@ -667,6 +709,7 @@ impl CommandBackend for ClientTerminalBackend {
             .unwrap_or_else(|| spec.owner.session_id.clone());
         let resource_owner = ResourceOwner::new(peer.connection_id(), resource_session);
         let (prepared, _) = watch::channel(None);
+        let (gate_changed, _) = watch::channel(0);
         let shared = Arc::new(Shared {
             peer: peer.clone(),
             session_id: session_id.clone(),
@@ -694,6 +737,9 @@ impl CommandBackend for ClientTerminalBackend {
             kill_sent: AtomicBool::new(false),
             kill_unconfirmed: AtomicBool::new(false),
             release_sent: AtomicBool::new(false),
+            release_capacity_rejected: AtomicBool::new(false),
+            gate: Mutex::new(TerminalGate::default()),
+            gate_changed,
             terminal_rpc_lock: Arc::new(tokio::sync::Mutex::new(())),
             release_task: tokio::sync::Mutex::new(None),
             presentation: Mutex::new(None),
@@ -868,6 +914,7 @@ async fn finish_late(
         if let Some(id) = terminal_id_of(value) {
             let _ = pending.transfer(id.clone());
             shared.remember_id(id);
+            shared.close_admission();
             let _ = shared.send_kill().await;
             if shared.send_release().await.is_ok() {
                 // A late create still owns its helper job after the caller has
@@ -937,18 +984,20 @@ impl CommandHandle for ClientHandle {
     }
 
     async fn output(&self, cursor: Option<OutputCursor>) -> BackendResult<CommandOutput> {
-        if let Some(output) = self.shared.helper_output(cursor).await? {
+        let guard = self
+            .shared
+            .try_admit_in_flight()
+            .ok_or_else(|| BackendError::io("terminal is closing"))?;
+        if let Some(output) = self.shared.helper_output(cursor, &guard).await? {
             return Ok(output);
         }
         if let Some(job) = &self.shared.job {
             return Ok(output_from_logs(job, cursor));
         }
+        let params = output_params(&self.shared).map_err(BackendError::io)?;
         let value = self
             .shared
-            .rpc(
-                ClientMethod::TerminalOutput,
-                output_params(&self.shared).map_err(BackendError::io)?,
-            )
+            .owned_rpc(ClientMethod::TerminalOutput, params, &guard)
             .await?;
         let response: v1::TerminalOutputResponse = serde_json::from_value(value)
             .map_err(|_| BackendError::io("terminal output response is invalid"))?;
@@ -967,7 +1016,12 @@ impl CommandHandle for ClientHandle {
         {
             return Ok(exit);
         }
+        let guard = self
+            .shared
+            .try_admit_in_flight()
+            .ok_or_else(|| BackendError::io("terminal is closing"))?;
         let deadline = *self.shared.deadline.lock().expect("terminal deadline");
+        let params = id_params(&self.shared).map_err(BackendError::io)?;
         let outcome = tokio::select! {
             biased;
             _ = self.shared.kill.cancelled() => WaitStop::Killed,
@@ -979,7 +1033,7 @@ impl CommandHandle for ClientHandle {
                     std::future::pending::<()>().await;
                 }
             } => WaitStop::Timeout,
-            result = self.shared.rpc_unbounded(ClientMethod::WaitForTerminalExit, id_params(&self.shared).map_err(BackendError::io)?) => {
+            result = self.shared.owned_rpc_unbounded(ClientMethod::WaitForTerminalExit, params, &guard) => {
                 WaitStop::Rpc(result)
             }
         };
@@ -994,13 +1048,13 @@ impl CommandHandle for ClientHandle {
                 if let Some(exit) = self.shared.start_stop(cause) {
                     return Ok(exit);
                 }
-                self.shared.stop_and_confirm_exit().await?
+                self.shared.stop_and_confirm_exit(&guard).await?
             }
             WaitStop::Rpc(result) => {
                 exit_from_response(&self.shared, result?).map_err(BackendError::io)?
             }
         };
-        if let Some(shell) = self.shared.helper_shell().await? {
+        if let Some(shell) = self.shared.helper_shell(&guard).await? {
             exit.shell = Some(shell);
         }
         {
@@ -1034,6 +1088,7 @@ impl CommandHandle for ClientHandle {
     }
 
     async fn release(&self) -> BackendResult<()> {
+        self.shared.close_admission();
         self.shared.send_release().await?;
         self.shared.release_helper_job().await?;
         self.shared.remove_local_lease();
@@ -1058,13 +1113,40 @@ impl Shared {
         None
     }
 
-    async fn stop_and_confirm_exit(self: &Arc<Self>) -> BackendResult<CommandExit> {
+    fn try_admit_in_flight(self: &Arc<Self>) -> Option<InFlightGuard> {
+        let mut gate = self.gate.lock().expect("terminal gate");
+        if gate.closing {
+            return None;
+        }
+        gate.in_flight = gate.in_flight.saturating_add(1);
+        gate.seq = gate.seq.wrapping_add(1);
+        self.gate_changed.send_replace(gate.seq);
+        Some(InFlightGuard {
+            shared: Arc::clone(self),
+        })
+    }
+
+    fn close_admission(&self) {
+        let mut gate = self.gate.lock().expect("terminal gate");
+        if !gate.closing {
+            gate.closing = true;
+            gate.seq = gate.seq.wrapping_add(1);
+            self.gate_changed.send_replace(gate.seq);
+        }
+    }
+
+    fn has_unsettled_in_flight(&self) -> bool {
+        self.gate.lock().expect("terminal gate").in_flight > 0
+    }
+
+    async fn stop_and_confirm_exit(
+        self: &Arc<Self>,
+        guard: &InFlightGuard,
+    ) -> BackendResult<CommandExit> {
         self.send_kill().await?;
+        let params = id_params(self).map_err(BackendError::io)?;
         let response = self
-            .rpc(
-                ClientMethod::WaitForTerminalExit,
-                id_params(self).map_err(BackendError::io)?,
-            )
+            .owned_rpc(ClientMethod::WaitForTerminalExit, params, guard)
             .await?;
         exit_from_response(self, response).map_err(BackendError::io)
     }
@@ -1095,10 +1177,11 @@ impl Shared {
     }
 
     async fn helper_output(
-        &self,
+        self: &Arc<Self>,
         cursor: Option<OutputCursor>,
+        guard: &InFlightGuard,
     ) -> BackendResult<Option<CommandOutput>> {
-        let Some(helper) = &self.helper else {
+        let Some(helper) = self.helper.clone() else {
             return Ok(None);
         };
         let Some(job) = self.helper_job.lock().expect("job").clone() else {
@@ -1108,23 +1191,43 @@ impl Shared {
             stdout: 0,
             stderr: 0,
         });
-        let got = helper.output(&job, requested).await?;
+        let task_guard = guard.clone_guard();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = task_guard;
+            let result = helper.output(&job, requested).await;
+            let _ = tx.send(result);
+        });
+        let got = rx
+            .await
+            .unwrap_or_else(|_| Err(BackendError::io("terminal helper output stopped")))?;
         output_from_helper(got, cursor)
             .map(Some)
             .map_err(BackendError::io)
     }
 
-    async fn helper_shell(&self) -> BackendResult<Option<ShellStateSnapshot>> {
+    async fn helper_shell(
+        self: &Arc<Self>,
+        guard: &InFlightGuard,
+    ) -> BackendResult<Option<ShellStateSnapshot>> {
         if !self.capture {
             return Ok(None);
         }
-        let Some(helper) = &self.helper else {
+        let Some(helper) = self.helper.clone() else {
             return Ok(None);
         };
         let Some(job) = self.helper_job.lock().expect("job").clone() else {
             return Ok(None);
         };
-        helper.state(&job).await.map(Some)
+        let task_guard = guard.clone_guard();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = task_guard;
+            let result = helper.state(&job).await.map(Some);
+            let _ = tx.send(result);
+        });
+        rx.await
+            .unwrap_or_else(|_| Err(BackendError::io("terminal helper state stopped")))
     }
 
     async fn wait_prepared(&self) -> BackendResult<Option<PreparedShellJob>> {
@@ -1219,10 +1322,15 @@ impl Shared {
             return Ok(());
         }
         self.kill_unconfirmed.store(true, Ordering::SeqCst);
+        let params = id_params(self).map_err(BackendError::io)?;
+        let cancel = CancellationToken::new();
         match self
-            .rpc_unbounded(
+            .peer
+            .request_for_owned_terminal(
                 ClientMethod::KillTerminal,
-                id_params(self).map_err(BackendError::io)?,
+                params,
+                self.resource_owner.clone(),
+                cancel,
             )
             .await
         {
@@ -1231,9 +1339,17 @@ impl Shared {
                 self.kill_unconfirmed.store(false, Ordering::SeqCst);
                 Ok(())
             }
-            Err(error) => {
+            Err(PeerDispatchError::PossiblySent(error)) => {
+                if missing_receipt(&error) {
+                    self.unconfirmed.store(true, Ordering::SeqCst);
+                }
                 self.kill_unconfirmed.store(true, Ordering::SeqCst);
-                Err(error)
+                Err(terminal_rpc_error(ClientMethod::KillTerminal, &error))
+            }
+            Err(PeerDispatchError::BeforeSend(error))
+            | Err(PeerDispatchError::ReverseRpcCapacity(error)) => {
+                self.kill_unconfirmed.store(true, Ordering::SeqCst);
+                Err(terminal_rpc_error(ClientMethod::KillTerminal, &error))
             }
         }
     }
@@ -1305,8 +1421,11 @@ impl Shared {
             }
         }
         if let Some(presentation) = presentation {
+            // Close before selecting: an already terminated transport can win
+            // without polling the receipt waiter at all.
+            presentation.close_admission();
             let settled = tokio::select! {
-                status = presentation.settled() => status,
+                status = presentation.close_and_settled() => status,
                 _ = self.peer.wait_transport_termination() => None,
             };
             if settled.is_none() {
@@ -1320,12 +1439,48 @@ impl Shared {
                 ));
             }
         }
+        // Drain already-admitted output/wait/helper operations before sending
+        // terminal/release. If transport ends while operations remain in
+        // flight, mark unconfirmed and never send terminal/release.
+        let mut gate_rx = self.gate_changed.subscribe();
+        loop {
+            let _ = gate_rx.borrow_and_update();
+            if !self.has_unsettled_in_flight() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = gate_rx.changed() => {
+                    if changed.is_err() {
+                        self.unconfirmed.store(true, Ordering::SeqCst);
+                        return Err(BackendError::io(
+                            "terminal operations did not settle",
+                        ));
+                    }
+                }
+                _ = self.peer.wait_transport_termination() => {
+                    if self.has_unsettled_in_flight() {
+                        self.unconfirmed.store(true, Ordering::SeqCst);
+                        return Err(BackendError::io(
+                            "terminal operations did not settle before transport termination",
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        if self.unconfirmed.load(Ordering::SeqCst) {
+            return Err(BackendError::io("terminal operations were not confirmed"));
+        }
         // Waiting for the visible reference must not block cancellation. Only
         // serialize the actual RPC after that wait, so an in-flight kill is
         // confirmed before a release can make the terminal ID unavailable.
         let _rpc = self.terminal_rpc_lock.lock().await;
         if self.kill_unconfirmed.load(Ordering::SeqCst) {
             return Err(BackendError::io("terminal kill was not confirmed"));
+        }
+        if self.unconfirmed.load(Ordering::SeqCst) {
+            return Err(BackendError::io("terminal release was not confirmed"));
         }
         if self.release_sent.swap(true, Ordering::SeqCst) {
             return if self.unconfirmed.load(Ordering::SeqCst) {
@@ -1334,16 +1489,38 @@ impl Shared {
                 Ok(())
             };
         }
-        let result = self
-            .rpc_unbounded(
+        self.release_capacity_rejected
+            .store(false, Ordering::SeqCst);
+        let params = match id_params(self) {
+            Ok(params) => params,
+            Err(error) => {
+                self.unconfirmed.store(true, Ordering::SeqCst);
+                return Err(BackendError::io(error));
+            }
+        };
+        let cancel = CancellationToken::new();
+        match self
+            .peer
+            .request_for_owned_terminal(
                 ClientMethod::ReleaseTerminal,
-                id_params(self).map_err(BackendError::io)?,
+                params,
+                self.resource_owner.clone(),
+                cancel,
             )
-            .await;
-        if result.is_err() {
-            self.unconfirmed.store(true, Ordering::SeqCst);
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(PeerDispatchError::ReverseRpcCapacity(error)) => {
+                self.release_sent.store(false, Ordering::SeqCst);
+                self.release_capacity_rejected.store(true, Ordering::SeqCst);
+                Err(terminal_rpc_error(ClientMethod::ReleaseTerminal, &error))
+            }
+            Err(PeerDispatchError::BeforeSend(error))
+            | Err(PeerDispatchError::PossiblySent(error)) => {
+                self.unconfirmed.store(true, Ordering::SeqCst);
+                Err(terminal_rpc_error(ClientMethod::ReleaseTerminal, &error))
+            }
         }
-        result.map(|_| ())
     }
 
     fn remove_local_lease(&self) {
@@ -1355,33 +1532,56 @@ impl Shared {
         }
     }
 
-    async fn rpc(
-        &self,
+    async fn owned_rpc(
+        self: &Arc<Self>,
         method: ClientMethod,
         params: serde_json::Value,
+        guard: &InFlightGuard,
     ) -> BackendResult<serde_json::Value> {
-        tokio::time::timeout(self.timeout, self.rpc_unbounded(method, params))
-            .await
-            .unwrap_or_else(|_| Err(BackendError::io("terminal rpc timed out")))
+        tokio::time::timeout(
+            self.timeout,
+            self.owned_rpc_unbounded(method, params, guard),
+        )
+        .await
+        .unwrap_or_else(|_| Err(BackendError::io("terminal rpc timed out")))
     }
 
-    async fn rpc_unbounded(
-        &self,
+    async fn owned_rpc_unbounded(
+        self: &Arc<Self>,
         method: ClientMethod,
         params: serde_json::Value,
+        guard: &InFlightGuard,
     ) -> BackendResult<serde_json::Value> {
-        let cancel = CancellationToken::new();
-        match self
-            .peer
-            .request(method, params, self.resource_owner.clone(), cancel)
-            .await
-        {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                if missing_receipt(&error) {
-                    self.unconfirmed.store(true, Ordering::SeqCst);
+        let shared = Arc::clone(self);
+        let task_guard = guard.clone_guard();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _guard = task_guard;
+            let cancel = CancellationToken::new();
+            let result = match shared
+                .peer
+                .request_for_owned_terminal(method, params, shared.resource_owner.clone(), cancel)
+                .await
+            {
+                Ok(value) => Ok(value),
+                Err(PeerDispatchError::PossiblySent(error)) => {
+                    if missing_receipt(&error) {
+                        shared.unconfirmed.store(true, Ordering::SeqCst);
+                    }
+                    Err(terminal_rpc_error(method, &error))
                 }
-                Err(terminal_rpc_error(method, &error))
+                Err(PeerDispatchError::BeforeSend(error))
+                | Err(PeerDispatchError::ReverseRpcCapacity(error)) => {
+                    Err(terminal_rpc_error(method, &error))
+                }
+            };
+            let _ = tx.send(result);
+        });
+        match rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                self.unconfirmed.store(true, Ordering::SeqCst);
+                Err(BackendError::io("terminal rpc reply was dropped"))
             }
         }
     }

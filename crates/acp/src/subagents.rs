@@ -317,6 +317,7 @@ struct ChildTransaction {
     association_done: bool,
     association: Option<crate::projection::PreparedRow>,
     updates: Option<Vec<Value>>,
+    terminal_refs: Vec<tools::TerminalReferenceAck>,
     translation_error: Option<ProtocolError>,
     next: usize,
     tickets: Vec<WriteTicket>,
@@ -324,10 +325,19 @@ struct ChildTransaction {
     _hold: protocol::ContentReservation,
 }
 
+impl Drop for ChildTransaction {
+    fn drop(&mut self) {
+        for r in self.terminal_refs.drain(..) {
+            r.confirm(tools::TerminalPresentationStatus::Discarded);
+        }
+    }
+}
+
 struct ChildReceipt {
     _hold: protocol::ContentReservation,
     token: EventWriteToken,
     receipts: Vec<shell::SubagentWriteReceipt>,
+    terminal_refs: Vec<tools::TerminalReferenceAck>,
     tickets: Option<Vec<WriteTicket>>,
     emitted: bool,
 }
@@ -336,6 +346,98 @@ struct ChildReceipt {
 struct ReplayPending {
     tickets: Vec<WriteTicket>,
     content: Vec<protocol::ContentReservation>,
+}
+
+// Flattening child tools into the root tool namespace can make two independent
+// owners claim the same ID. Budget each distinct borrowed index entry before
+// insertion; repeated transcript chunks do not grow either map.
+struct GenericToolIds<'a> {
+    root: &'a HashMap<String, protocol::ContentReservation>,
+    owners: HashMap<&'a str, (Option<&'a str>, protocol::ContentReservation)>,
+    aliases: HashMap<(&'a str, &'a str), (String, protocol::ContentReservation)>,
+    next: usize,
+}
+
+impl<'a> GenericToolIds<'a> {
+    fn from_history(
+        root: &'a HashMap<String, protocol::ContentReservation>,
+        rows: &'a [protocol::DisplayRecord],
+        children: &'a HashMap<String, Child>,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> AcpResult<Self> {
+        let mut ids = Self {
+            root,
+            owners: HashMap::new(),
+            aliases: HashMap::new(),
+            next: 0,
+        };
+        // Root calls and declared child identities take precedence over ordinary
+        // child tools. Within the latter, journal order breaks ties.
+        let scoped_calls = rows
+            .iter()
+            .filter(|r| r.payload["acpChild"] == 1)
+            .filter_map(|r| {
+                let owner = r.payload["childSessionId"].as_str()?;
+                let id = r.payload["update"]["toolCallId"].as_str()?;
+                (owner != id).then_some((id, Some(owner)))
+            });
+        for (id, owner) in children
+            .values()
+            .map(|c| c.wire.as_str())
+            .map(|id| (id, None))
+            .chain(scoped_calls)
+        {
+            if ids.owners.contains_key(id) {
+                continue;
+            }
+            // Allow for spare hash buckets and growth while the old table lives.
+            let bytes =
+                4 * std::mem::size_of::<(&str, Option<&str>, protocol::ContentReservation)>();
+            let hold = budget.try_reserve(0, bytes).map_err(|_| failure())?;
+            ids.owners.insert(id, (owner, hold));
+        }
+        Ok(ids)
+    }
+
+    fn resolve(
+        &mut self,
+        owner: &'a str,
+        id: &'a str,
+        budget: &Arc<protocol::ContentBudget>,
+    ) -> AcpResult<Option<&str>> {
+        if id == owner
+            || (!self.root.contains_key(id)
+                && self
+                    .owners
+                    .get(id)
+                    .is_none_or(|(original, _)| *original == Some(owner)))
+        {
+            return Ok(None);
+        }
+        let key = (owner, id);
+        if !self.aliases.contains_key(&key) {
+            let bytes = 4
+                * std::mem::size_of::<((&str, &str), String, protocol::ContentReservation)>()
+                + 64;
+            let hold = budget.try_reserve(0, bytes).map_err(|_| failure())?;
+            let alias = self.next_alias()?;
+            self.aliases.insert(key, (alias, hold));
+        }
+        Ok(self.aliases.get(&key).map(|(alias, _)| alias.as_str()))
+    }
+    fn occupied(&self, id: &str) -> bool {
+        self.root.contains_key(id) || self.owners.contains_key(id)
+    }
+
+    fn next_alias(&mut self) -> AcpResult<String> {
+        loop {
+            let candidate = format!("acp-replay-tool-{}", self.next);
+            self.next = self.next.checked_add(1).ok_or_else(failure)?;
+            if !self.occupied(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
 }
 
 /// One registry is shared by the event consumer and permission routing.
@@ -1064,15 +1166,28 @@ impl SubagentProjection {
                 }
             }
             // Preflight all retained translation/candidate allocations before cloning.
+            let terminal_ref_bytes = if self.flavor == ProtocolFlavor::V1
+                && matches!(
+                    inner,
+                    Some(
+                        SessionEvent::ToolOutputDelta { .. } | SessionEvent::ToolOutputBytes { .. }
+                    )
+                ) {
+                tools::terminal_reference_metadata_bytes()
+            } else {
+                0
+            };
             let hold = self
                 .budget
                 .try_reserve(
                     1,
                     event_allocation_bound(envelope, self.budget.snapshot().max_bytes)
                         .saturating_mul(2)
-                        .saturating_add(
-                            inner.map_or(0, |event| child.v2.retained_output_bound(event)),
-                        )
+                        .saturating_add(inner.map_or(0, |event| match self.flavor {
+                            ProtocolFlavor::V1 => child.v1.retained_output_bound(event),
+                            ProtocolFlavor::V2 => child.v2.retained_output_bound(event),
+                        }))
+                        .saturating_add(terminal_ref_bytes)
                         .saturating_add(
                             if matches!(
                                 inner,
@@ -1188,7 +1303,17 @@ impl SubagentProjection {
             if let Some(SessionEvent::PromptStarted { prompt_id, .. }) = inner {
                 turn = Some(prompt_id.clone());
             }
-            let receipt_hold = self.receipt_hold(event, 0)?;
+            let ref_slots = usize::from(
+                self.flavor == ProtocolFlavor::V1
+                    && matches!(
+                        inner,
+                        Some(
+                            SessionEvent::ToolOutputDelta { .. }
+                                | SessionEvent::ToolOutputBytes { .. }
+                        )
+                    ),
+            );
+            let receipt_hold = self.receipt_hold(event, 0, ref_slots)?;
             child.transaction = Some(ChildTransaction {
                 token,
                 source,
@@ -1200,6 +1325,7 @@ impl SubagentProjection {
                 association_done: false,
                 association: None,
                 updates: None,
+                terminal_refs: Vec::new(),
                 translation_error: None,
                 next: 0,
                 tickets: vec![],
@@ -1221,6 +1347,7 @@ impl SubagentProjection {
                     _hold: receipt_hold,
                     token,
                     receipts,
+                    terminal_refs: Vec::new(),
                     tickets: None,
                     emitted: false,
                 });
@@ -1282,6 +1409,7 @@ impl SubagentProjection {
                     // state and its owner are left intact.
                     let translated = if direct_native || root.processing_admission().is_some() {
                         self.translate_child(
+                            &root.cwd(),
                             child,
                             if txn.background_turn.is_some() {
                                 &txn.background_turn
@@ -1295,18 +1423,29 @@ impl SubagentProjection {
                             .v1
                             .retained_bytes()
                             .saturating_add(child.v2.retained_bytes());
+                        let output_bound = match self.flavor {
+                            ProtocolFlavor::V1 => child.v1.retained_output_bound(event),
+                            ProtocolFlavor::V2 => child.v2.retained_output_bound(event),
+                        };
                         let state_hold = self
                             .budget
                             .try_reserve(
                                 1,
-                                retained.saturating_mul(4).saturating_add(
-                                    event_allocation_bound(event, self.budget.snapshot().max_bytes)
+                                retained
+                                    .saturating_mul(4)
+                                    .saturating_add(output_bound)
+                                    .saturating_add(
+                                        event_allocation_bound(
+                                            event,
+                                            self.budget.snapshot().max_bytes,
+                                        )
                                         .saturating_mul(4),
-                                ),
+                                    ),
                             )
                             .map_err(|_| failure())?;
                         child.translator_hold = Some(state_hold);
                         let translated = self.translate_child(
+                            &root.cwd(),
                             child,
                             if txn.background_turn.is_some() {
                                 &txn.background_turn
@@ -1327,6 +1466,11 @@ impl SubagentProjection {
                         {
                             Ok(retained) => child.translator_hold = Some(retained),
                             Err(_) => {
+                                if let Ok((_, refs)) = translated {
+                                    for r in refs {
+                                        r.confirm(tools::TerminalPresentationStatus::Discarded);
+                                    }
+                                }
                                 let error = failure();
                                 txn.translation_error = Some(error.clone());
                                 return Err(error);
@@ -1335,7 +1479,10 @@ impl SubagentProjection {
                         translated
                     };
                     match translated {
-                        Ok(updates) => txn.updates = Some(updates),
+                        Ok((updates, refs)) => {
+                            txn.updates = Some(updates);
+                            txn.terminal_refs.extend(refs);
+                        }
                         Err(error) => {
                             txn.translation_error = Some(error.clone());
                             return Err(error);
@@ -1400,6 +1547,7 @@ impl SubagentProjection {
             {
                 receipt.tickets = Some(txn.tickets.clone());
                 receipt.emitted = !txn.tickets.is_empty();
+                receipt.terminal_refs = std::mem::take(&mut txn.terminal_refs);
             }
             Ok(Some(txn.tickets.clone()))
         })();
@@ -1410,46 +1558,62 @@ impl SubagentProjection {
 
     fn translate_child(
         &self,
+        cwd: &std::path::Path,
         child: &mut Child,
         turn: &Option<String>,
         event: &SessionEvent,
-    ) -> AcpResult<Vec<Value>> {
+    ) -> AcpResult<(Vec<Value>, Vec<tools::TerminalReferenceAck>)> {
         if let SessionEvent::SubagentStatusChanged { patch } = event {
-            return Ok(vec![status_update(
-                &child.wire,
-                patch,
-                self.native,
-                child.announced,
-            )]);
+            return Ok((
+                vec![status_update(
+                    &child.wire,
+                    patch,
+                    self.native,
+                    child.announced,
+                )],
+                Vec::new(),
+            ));
         }
         if turn.is_none() && !matches!(event, SessionEvent::DisplayStarted { .. }) {
-            return Ok(vec![]);
+            return Ok((vec![], Vec::new()));
         }
         if self.native {
             return match event {
                 SessionEvent::PromptStarted {
                     prompt_id, text, ..
-                } => Ok(vec![
-                    json!({"sessionUpdate":"session_message","messageId":format!("{}-{prompt_id}-input",child.wire),"senderSessionId":child.parent_wire,"recipientSessionId":child.wire,"content":[{"type":"text","text":text}]}),
-                ]),
-                SessionEvent::TextDelta { text } => Ok(vec![
-                    json!({"sessionUpdate":"session_message_chunk","messageId":format!("{}-{}-output",child.wire,turn.as_deref().unwrap_or("")),"senderSessionId":child.wire,"recipientSessionId":child.parent_wire,"content":{"type":"text","text":text}}),
-                ]),
+                } => Ok((
+                    vec![
+                        json!({"sessionUpdate":"session_message","messageId":format!("{}-{prompt_id}-input",child.wire),"senderSessionId":child.parent_wire,"recipientSessionId":child.wire,"content":[{"type":"text","text":text}]}),
+                    ],
+                    Vec::new(),
+                )),
+                SessionEvent::TextDelta { text } => Ok((
+                    vec![
+                        json!({"sessionUpdate":"session_message_chunk","messageId":format!("{}-{}-output",child.wire,turn.as_deref().unwrap_or("")),"senderSessionId":child.wire,"recipientSessionId":child.parent_wire,"content":{"type":"text","text":text}}),
+                    ],
+                    Vec::new(),
+                )),
                 _ => match self.flavor {
-                    ProtocolFlavor::V1 => child
-                        .v1
-                        .translate(event)?
-                        .into_iter()
-                        .map(serde_json::to_value)
-                        .collect::<Result<_, _>>()
-                        .map_err(|_| failure()),
-                    ProtocolFlavor::V2 => child
-                        .v2
-                        .translate(event)?
-                        .into_iter()
-                        .map(serde_json::to_value)
-                        .collect::<Result<_, _>>()
-                        .map_err(|_| failure()),
+                    ProtocolFlavor::V1 => {
+                        child.v1.prepare_translation(event)?;
+                        let (updates, refs) = child.v1.translate_prepared_with_refs(cwd, event)?;
+                        let updates = updates
+                            .into_iter()
+                            .map(serde_json::to_value)
+                            .collect::<Result<_, _>>()
+                            .map_err(|_| failure())?;
+                        Ok((updates, refs))
+                    }
+                    ProtocolFlavor::V2 => Ok((
+                        child
+                            .v2
+                            .translate(event)?
+                            .into_iter()
+                            .map(serde_json::to_value)
+                            .collect::<Result<_, _>>()
+                            .map_err(|_| failure())?,
+                        Vec::new(),
+                    )),
                 },
             };
         }
@@ -1473,25 +1637,39 @@ impl SubagentProjection {
                 child.text = rendered;
                 child.text_reservations.clear();
                 child.text_reservations.push(hold);
-                Ok(vec![update])
+                Ok((vec![update], Vec::new()))
             }
-            SessionEvent::TurnEnded { outcome, .. } => Ok(vec![
-                json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":if matches!(outcome,shell::TurnOutcome::Completed{..}){"completed"}else{"failed"}}),
-            ]),
-            _ => Ok(child
-                .v1
-                .translate(event)?
-                .into_iter()
-                .map(serde_json::to_value)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| failure())?
-                .into_iter()
-                .filter(|u| {
-                    u["sessionUpdate"]
-                        .as_str()
-                        .is_some_and(|k| k.starts_with("tool_call"))
-                })
-                .collect()),
+            SessionEvent::TurnEnded { outcome, .. } => Ok((
+                vec![
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":if matches!(outcome,shell::TurnOutcome::Completed{..}){"completed"}else{"failed"}}),
+                ],
+                Vec::new(),
+            )),
+            _ => {
+                child.v1.prepare_translation(event)?;
+                let (updates, refs) = child.v1.translate_prepared_with_refs(cwd, event)?;
+                let updates = updates
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| failure())?
+                    .into_iter()
+                    .filter(|u| {
+                        u["sessionUpdate"]
+                            .as_str()
+                            .is_some_and(|k| k.starts_with("tool_call"))
+                    })
+                    .collect::<Vec<_>>();
+                let refs = if updates.is_empty() {
+                    for r in refs {
+                        r.confirm(tools::TerminalPresentationStatus::Discarded);
+                    }
+                    Vec::new()
+                } else {
+                    refs
+                };
+                Ok((updates, refs))
+            }
         }
     }
 
@@ -1499,6 +1677,7 @@ impl SubagentProjection {
         &self,
         event: &SessionEvent,
         tickets: usize,
+        terminal_refs: usize,
     ) -> AcpResult<protocol::ContentReservation> {
         let mut depth = 0usize;
         let mut inner = event;
@@ -1522,6 +1701,9 @@ impl SubagentProjection {
                             .saturating_mul(2 * std::mem::size_of::<shell::SubagentWriteReceipt>()),
                     )
                     .saturating_add(
+                        terminal_refs.saturating_mul(tools::terminal_reference_metadata_bytes()),
+                    )
+                    .saturating_add(
                         tickets
                             .max(updates)
                             .saturating_mul(2 * std::mem::size_of::<WriteTicket>()),
@@ -1543,7 +1725,7 @@ impl SubagentProjection {
         if pending.iter().any(|r| r.token == token) {
             return Ok(());
         }
-        let hold = self.receipt_hold(event, tickets.len())?;
+        let hold = self.receipt_hold(event, tickets.len(), 0)?;
         let mut receipts = Vec::new();
         let mut envelope = event;
         while let SessionEvent::SubagentTranscript { written, event, .. } = envelope {
@@ -1556,6 +1738,7 @@ impl SubagentProjection {
             _hold: hold,
             token,
             receipts,
+            terminal_refs: Vec::new(),
             tickets: Some(tickets.to_vec()),
             emitted: !tickets.is_empty(),
         });
@@ -1589,6 +1772,13 @@ impl SubagentProjection {
                     shell::SubagentWriteStatus::Discarded
                 });
             }
+            for r in receipt.terminal_refs {
+                r.confirm(if receipt.emitted {
+                    tools::TerminalPresentationStatus::Written
+                } else {
+                    tools::TerminalPresentationStatus::Discarded
+                });
+            }
         }
     }
 
@@ -1619,6 +1809,13 @@ impl SubagentProjection {
                     shell::SubagentWriteStatus::Written
                 } else {
                     shell::SubagentWriteStatus::Discarded
+                });
+            }
+            for r in receipt.terminal_refs {
+                r.confirm(if written {
+                    tools::TerminalPresentationStatus::Written
+                } else {
+                    tools::TerminalPresentationStatus::Discarded
                 });
             }
         }
@@ -1665,11 +1862,60 @@ impl SubagentProjection {
         Ok(())
     }
 
-    pub(crate) async fn replay(&self) -> AcpResult<usize> {
-        let root = self.root()?;
+    pub(crate) fn root_tool_ids(
+        &self,
+        updates: &[Value],
+    ) -> AcpResult<HashMap<String, protocol::ContentReservation>> {
+        let mut ids = HashMap::new();
+        if !self.native {
+            for id in updates.iter().filter_map(|u| u["toolCallId"].as_str()) {
+                if ids.contains_key(id) {
+                    continue;
+                }
+                let bytes = id.len().saturating_add(
+                    4 * std::mem::size_of::<(String, protocol::ContentReservation)>(),
+                );
+                let hold = self.budget.try_reserve(0, bytes).map_err(|_| failure())?;
+                ids.insert(id.to_owned(), hold);
+            }
+        }
+        Ok(ids)
+    }
+
+    async fn replay_tree(
+        &self,
+        root: &SessionHandle,
+    ) -> AcpResult<tokio::sync::MutexGuard<'_, HashMap<String, Child>>> {
         let mut children = self.children.lock().await;
         self.flush_replay().await?;
-        self.refresh(&root, &mut children).await?;
+        self.refresh(root, &mut children).await?;
+        Ok(children)
+    }
+
+    pub(crate) async fn replay(
+        &self,
+        root_tools: &HashMap<String, protocol::ContentReservation>,
+        send_root: impl std::future::Future<Output = AcpResult<()>>,
+    ) -> AcpResult<usize> {
+        let root = self.root()?;
+        let mut children = if root_tools.is_empty() {
+            send_root.await?;
+            self.replay_tree(&root).await?
+        } else {
+            // Both identities are durable. Validate the exact tree we will emit
+            // before writing any root frames into their shared generic namespace.
+            let tree = self.replay_tree(&root).await?;
+            if tree
+                .values()
+                .any(|child| root_tools.contains_key(&child.wire))
+            {
+                return Err(ProtocolError::invalid_request(
+                    "generic replay cannot represent a shared root tool and child session ID",
+                ));
+            }
+            send_root.await?;
+            tree
+        };
         let (rows, guard) =
             chat::ProjectionJournal::snapshot_reserved(&root.session_path(), &self.budget)
                 .map_err(|_| failure())?;
@@ -1687,12 +1933,49 @@ impl SubagentProjection {
                 .components()
                 .count()
         });
+        // Lift the first generic declaration into the ordered tree preamble.
+        // Native status rows are partial patches; retain the latest description
+        // while declaring the restored (idle) tree.
+        let mut generic_declarations = HashMap::new();
+        let mut descriptions = HashMap::new();
+        for (index, row) in rows.iter().enumerate() {
+            if row.payload["acpChild"] != 1 {
+                continue;
+            }
+            let update = &row.payload["update"];
+            match update["sessionUpdate"].as_str() {
+                Some("tool_call") if !self.native => {
+                    if let Some(id) = row.payload["childSessionId"]
+                        .as_str()
+                        .filter(|id| update["toolCallId"] == *id)
+                    {
+                        generic_declarations.entry(id).or_insert(index);
+                    }
+                }
+                Some("subagent_update") if self.native => {
+                    if let (Some(id), Some(description)) =
+                        (update["sessionId"].as_str(), update.get("description"))
+                    {
+                        descriptions.insert(id, description);
+                    }
+                }
+                _ => {}
+            }
+        }
         // Legacy native histories may have no ACP public journal. Announce the
         // complete typed tree in direct-parent order before projecting any body.
+        let mut recorded = std::collections::HashSet::new();
         for key in &order {
             let child = children.get_mut(key).expect("tree child");
             let update = if self.native {
-                json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":child.association.snapshot.task_line,"capabilities":null,"state":{"state":"idle"}})
+                let mut update = json!({"sessionUpdate":"subagent_update","sessionId":child.wire,"title":child.association.snapshot.task_line,"capabilities":null,"state":{"state":"idle"}});
+                if let Some(description) = descriptions.get(child.wire.as_str()) {
+                    update["description"] = (*description).clone();
+                }
+                update
+            } else if let Some(&index) = generic_declarations.get(child.wire.as_str()) {
+                let first = &rows[index].payload["update"];
+                json!({"sessionUpdate":"tool_call","toolCallId":child.wire,"title":first["title"],"kind":first["kind"]})
             } else {
                 json!({"sessionUpdate":"tool_call","toolCallId":child.wire,"title":child.association.snapshot.task_line.clone().unwrap_or_else(||"Subagent".into()),"kind":"other","status":"completed"})
             };
@@ -1700,10 +1983,19 @@ impl SubagentProjection {
             count += 1;
             child.announced = true;
         }
-        let mut recorded = std::collections::HashSet::new();
         let mut converters = HashMap::new();
         let mut generic_text: HashMap<String, String> = HashMap::new();
-        for row in rows {
+        let mut generic_ids = if self.native {
+            None
+        } else {
+            Some(GenericToolIds::from_history(
+                root_tools,
+                &rows,
+                &children,
+                &self.budget,
+            )?)
+        };
+        for row in &rows {
             if row.payload["acpChild"] != 1 {
                 continue;
             }
@@ -1712,14 +2004,17 @@ impl SubagentProjection {
             if kind == "subagent_update" {
                 continue;
             }
-            let session = row.payload["childSessionId"]
-                .as_str()
+            let owner = row.payload["childSessionId"].as_str();
+            let session = owner
                 .or_else(|| row.payload["sessionId"].as_str())
                 .ok_or_else(failure)?;
             // Generic clients persisted child text as replacement tool content.
             // Recover its child identity before changing protocol/capability mode.
             if self.native {
-                if let Some(child) = children.values().find(|c| update["toolCallId"] == c.wire) {
+                if let Some(child) = children
+                    .values()
+                    .find(|c| update["toolCallId"] == c.wire && owner.is_none_or(|id| id == c.wire))
+                {
                     recorded.insert(child.wire.clone());
                     let blocks: Vec<Value> = update["content"]
                         .as_array()
@@ -1740,9 +2035,25 @@ impl SubagentProjection {
             }
             if let Some(child) = children
                 .values()
-                .find(|c| c.wire == session || update["toolCallId"] == c.wire)
+                .find(|c| c.wire == session || (owner.is_none() && update["toolCallId"] == c.wire))
             {
                 recorded.insert(child.wire.clone());
+                if !self.native
+                    && kind == "tool_call"
+                    && owner == Some(child.wire.as_str())
+                    && update["toolCallId"] == child.wire
+                {
+                    update["sessionUpdate"] = json!("tool_call_update");
+                }
+            }
+            if let (Some(ids), Some(owner), Some(id)) = (
+                &mut generic_ids,
+                owner,
+                row.payload["update"]["toolCallId"].as_str(),
+            ) {
+                if let Some(alias) = ids.resolve(owner, id, &self.budget)? {
+                    update["toolCallId"] = json!(alias);
+                }
             }
             if !self.native && matches!(kind.as_str(), "session_message" | "session_message_chunk")
             {
@@ -1806,15 +2117,29 @@ impl SubagentProjection {
                             updates.push(if self.native{json!({"sessionUpdate":"session_message","messageId":format!("{}-history-{index}",child.wire),"senderSessionId":child.wire,"recipientSessionId":child.parent_wire,"content":[{"type":"text","text":assistant.content}]})}else{json!({"sessionUpdate":"tool_call_update","toolCallId":child.wire,"status":"completed","content":[{"type":"content","content":{"type":"text","text":assistant.content}}]})});
                         }
                         for call in &assistant.tool_calls {
-                            let id = format!("{}-history-tool-{tool_ordinal}", child.wire);
+                            // Keep the same funded projected ID for the declaration and result.
+                            let bytes = child.wire.len().saturating_add(
+                                128 + 4 * std::mem::size_of::<(
+                                    &str,
+                                    String,
+                                    protocol::ContentReservation,
+                                )>(),
+                            );
+                            let hold = self.budget.try_reserve(0, bytes).map_err(|_| failure())?;
+                            let mut id = format!("{}-history-tool-{tool_ordinal}", child.wire);
                             tool_ordinal += 1;
-                            calls.insert(call.id.clone(), id.clone());
+                            if let Some(ids) = &mut generic_ids {
+                                if ids.occupied(&id) {
+                                    id = ids.next_alias()?;
+                                }
+                            }
                             let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or_else(|_|Value::String(call.arguments.clone()))});
                             updates.extend(converter.convert(&update, self.flavor, &id)?);
+                            calls.insert(call.id.as_str(), (id, hold));
                         }
                     }
                     protocol::ConversationItem::ToolResult(result) => {
-                        if let Some(id) = calls.get(&result.tool_call_id) {
+                        if let Some((id, _)) = calls.get(result.tool_call_id.as_str()) {
                             let update = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"status":if result.ok==Some(false){"failed"}else{"completed"},"content":[{"type":"content","content":{"type":"text","text":result.content}}]});
                             updates.extend(converter.convert(&update, self.flavor, id)?);
                         }
@@ -2355,6 +2680,56 @@ fn message_text(update: &Value) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn flattened_tool_ids_share_one_paid_alias_per_colliding_owner() {
+        let rows: Vec<_> = [
+            (None, "acp-replay-tool-0"),
+            (Some("child-a"), "shared"),
+            (Some("child-b"), "shared"),
+            (Some("child-c"), "shared"),
+        ].into_iter().enumerate().map(|(n, (owner, id))| protocol::DisplayRecord {
+            id: format!("row-{n}"),
+            kind: protocol::DisplayKind::Tool,
+            source: protocol::DisplaySource {
+                owner: crate::factory::execution_owner("root"),
+                history_epoch: 0,
+            },
+            payload: json!({"acpChild":u8::from(owner.is_some()),"childSessionId":owner,"update":{"sessionUpdate":"tool_call","toolCallId":id}}),
+        }).collect();
+        let children = HashMap::new();
+        let budget = protocol::ContentBudget::new(10, 8192);
+        let root = HashMap::from([(
+            "acp-replay-tool-0".into(),
+            budget.try_reserve(0, 0).unwrap(),
+        )]);
+        let mut ids = GenericToolIds::from_history(&root, &rows, &children, &budget).unwrap();
+        let index_bytes = budget.snapshot().bytes;
+        assert!(index_bytes > 0);
+        assert_eq!(ids.resolve("child-a", "shared", &budget).unwrap(), None);
+        let tight = budget.try_reserve(0, 8192 - index_bytes).unwrap();
+        assert!(ids.resolve("child-b", "shared", &budget).is_err());
+        drop(tight);
+        assert_eq!(
+            ids.resolve("child-b", "shared", &budget).unwrap(),
+            Some("acp-replay-tool-1")
+        );
+        let charged = budget.snapshot().bytes;
+        assert!(charged > index_bytes);
+        for _ in 0..128 {
+            assert_eq!(
+                ids.resolve("child-b", "shared", &budget).unwrap(),
+                Some("acp-replay-tool-1")
+            );
+        }
+        assert_eq!(budget.snapshot().bytes, charged);
+        assert_eq!(
+            ids.resolve("child-c", "shared", &budget).unwrap(),
+            Some("acp-replay-tool-2")
+        );
+        drop(ids);
+        assert_eq!(budget.snapshot().bytes, 0);
+    }
 
     fn association_fixture(
         budget: Arc<protocol::ContentBudget>,
@@ -3570,7 +3945,9 @@ mod tests {
         for event in events {
             let bound = event_allocation_bound(&event, usize::MAX);
             let wire_bound = event_wire_bound(&event, usize::MAX);
-            let one = v1.translate(&event).unwrap();
+            let one = v1
+                .translate(std::path::Path::new("/workspace"), &event)
+                .unwrap();
             let two = v2.translate(&event).unwrap();
             for (name, updates) in [
                 ("v1", serde_json::to_value(one).unwrap()),

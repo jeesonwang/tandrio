@@ -350,6 +350,8 @@ impl ChatStateHandle {
                             format: persist::PersistenceFormat::from_schema_version(
                                 persist::ROUTE_FREE_SCHEMA_VERSION,
                             ),
+                            version_floor: persist::ROUTE_FREE_SCHEMA_VERSION,
+                            watermark: None,
                             prepend_record_separator: false,
                             skipped_raw_lines: Vec::new(),
                         };
@@ -358,6 +360,8 @@ impl ChatStateHandle {
                             Some(path),
                             persistence,
                             items,
+                            Vec::new(),
+                            Vec::new(),
                             TokenLedger::default(),
                             1,
                             0,
@@ -414,35 +418,96 @@ impl ChatStateHandle {
                         crate::images::retry_rejected_images(&path)?;
                         let transcript = persist::read_history_transcript(&path, true)?;
                         let mut items = transcript.items;
+                        let mut watermark = transcript.watermark;
+                        let mut tool_batches = transcript.tool_batches;
+                        let mut tool_result_bindings = transcript.tool_result_bindings;
                         let version = transcript.version;
+                        let version_floor = version.max(persist::ROUTE_FREE_SCHEMA_VERSION);
+                        if version == persist::JSONL_SCHEMA_VERSION
+                            && (transcript.skipped_terminated_line
+                                || transcript.malformed_tail.is_some())
+                        {
+                            return Err(ChatError::PersistenceFailed(
+                                "v4 transcript failed integrity check".into(),
+                            ));
+                        }
                         crate::client_content::verify_and_sweep(
                             &path,
                             &items,
                             transcript.skipped_terminated_line
                                 || transcript.malformed_tail.is_some(),
                         )?;
+                        #[cfg(unix)]
+                        crate::images::recover_staged_images(
+                            &path,
+                            &items,
+                            transcript.skipped_terminated_line
+                                || transcript.malformed_tail.is_some(),
+                        )?;
+                        let had_system = items
+                            .iter()
+                            .any(|item| matches!(item, ConversationItem::System(_)));
                         let system_changed =
                             persist::apply_current_system(&mut items, current_system);
+                        if system_changed && !had_system {
+                            tool_batches.insert(0, None);
+                            tool_result_bindings.insert(0, None);
+                        }
                         let env_changed = match environment {
                             Some(environment) => {
-                                protocol::apply_environment_context(&mut items, environment)
+                                let old_env = items
+                                    .iter()
+                                    .position(ConversationItem::is_environment_context);
+                                let changed =
+                                    protocol::apply_environment_context(&mut items, environment);
+                                if changed {
+                                    if let Some(old_idx) = old_env {
+                                        tool_batches.remove(old_idx);
+                                        tool_result_bindings.remove(old_idx);
+                                    }
+                                    if let Some(new_idx) = items
+                                        .iter()
+                                        .position(ConversationItem::is_environment_context)
+                                    {
+                                        tool_batches.insert(new_idx, None);
+                                        tool_result_bindings.insert(new_idx, None);
+                                    }
+                                }
+                                changed
                             }
                             None => false,
                         };
-                        let repaired = persist::fill_missing_tool_results(&mut items);
+                        let repaired = persist::fill_missing_tool_results_with_identities(
+                            &mut items,
+                            &mut tool_batches,
+                            &mut tool_result_bindings,
+                        );
+                        let (ledger, meta_next, mut history_epoch, notices) =
+                            load_validated_ledger(&path, &items);
+                        if let Some(wm) = watermark.as_mut() {
+                            history_epoch = history_epoch.max(wm.history_epoch);
+                            wm.history_epoch = history_epoch;
+                        }
                         // A skipped terminated line may be the only copy of a content reference.
                         // Keep those raw bytes across a repair rewrite; without them, do not rewrite.
                         let keep_skipped = transcript.skipped_terminated_line;
                         let rewrite_items = (system_changed || env_changed || repaired > 0)
                             && (!keep_skipped || !transcript.skipped_raw_lines.is_empty());
                         let source_tail = transcript.malformed_tail;
+                        let v4_view = persist::V4WriteView {
+                            version_floor,
+                            watermark: watermark.as_ref(),
+                            tool_batches: &tool_batches,
+                            tool_result_bindings: &tool_result_bindings,
+                        };
+                        let effective_version = v4_view.effective_version(&items);
                         let (file, format) = if rewrite_items {
                             let rewritten = if let Some(span) = source_tail {
                                 let source =
                                     persist::open_private_append_with_tail(&path, Some(span))
                                         .await?;
                                 let (opened, span) =
-                                    persist::write_jsonl_file_atomic_keeping_raw_and_tail_if(
+                                    persist::write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
                                         &path,
                                         &items,
                                         &transcript.skipped_raw_lines,
@@ -450,6 +515,7 @@ impl ChatStateHandle {
                                         None,
                                         None,
                                         None,
+                                        Some(v4_view),
                                     )
                                     .await?;
                                 match opened {
@@ -459,20 +525,19 @@ impl ChatStateHandle {
                                     }
                                 }
                             } else if keep_skipped {
-                                persist::rewrite_jsonl_keeping_raw(
+                                persist::rewrite_jsonl_keeping_raw_v4(
                                     &path,
                                     &items,
                                     &transcript.skipped_raw_lines,
+                                    v4_view,
                                 )
                                 .await?
                             } else {
-                                persist::rewrite_jsonl(&path, &items).await?
+                                persist::rewrite_jsonl_v4(&path, &items, v4_view).await?
                             };
                             (
                                 rewritten,
-                                persist::PersistenceFormat::from_schema_version(
-                                    persist::jsonl_header_for_items(&items),
-                                ),
+                                persist::PersistenceFormat::from_schema_version(effective_version),
                             )
                         } else {
                             (
@@ -480,8 +545,6 @@ impl ChatStateHandle {
                                 persist::PersistenceFormat::from_schema_version(version),
                             )
                         };
-                        let (ledger, meta_next, history_epoch, notices) =
-                            load_validated_ledger(&path, &items);
                         let next_prompt_index = reconcile_prompt_index(
                             &path,
                             &items,
@@ -500,6 +563,8 @@ impl ChatStateHandle {
                             path: path.clone(),
                             writer: file,
                             format,
+                            version_floor,
+                            watermark,
                             prepend_record_separator: !rewrite_items
                                 && (transcript.separate_next_record || source_tail.is_some()),
                             skipped_raw_lines: transcript.skipped_raw_lines,
@@ -509,6 +574,8 @@ impl ChatStateHandle {
                             Some(path),
                             persistence,
                             items,
+                            tool_batches,
+                            tool_result_bindings,
                             ledger,
                             next_prompt_index,
                             history_epoch,
@@ -541,6 +608,8 @@ impl ChatStateHandle {
             None,
             actor::ChatPersistence::Injected(Box::new(writer)),
             vec![system],
+            Vec::new(),
+            Vec::new(),
             TokenLedger::default(),
             1,
             0,
@@ -557,6 +626,8 @@ impl ChatStateHandle {
         persistent_path: Option<PathBuf>,
         persistence: actor::ChatPersistence,
         items: Vec<ConversationItem>,
+        tool_batches: Vec<Option<crate::ToolBatchRecord>>,
+        tool_result_bindings: Vec<Option<crate::ToolResultBinding>>,
         ledger: TokenLedger,
         next_prompt_index: u64,
         history_epoch: u64,
@@ -580,12 +651,24 @@ impl ChatStateHandle {
             .unwrap_or_else(|| Arc::new(Mutex::new(budget.clone())));
         // Initial DTO and sidecar decode allocations precede this admission;
         // decoder preflight remains a separate explicitly tracked boundary.
-        let items = crate::history_items::HistoryItems::adopt(items, budget.as_ref())?;
+        let items = crate::history_items::HistoryItems::adopt_with_identities(
+            items,
+            tool_batches,
+            tool_result_bindings,
+            budget.as_ref(),
+        )?;
         let rewind = persistent_path
             .as_deref()
-            .map(persist::load_rewind_history)
-            .unwrap_or_default();
-        let rewind_history = crate::history_items::HistoryItems::adopt(rewind, budget.as_ref())?;
+            .and_then(|p| persist::load_rewind_history_transcript(p).ok().flatten());
+        let rewind_history = match rewind {
+            Some(r) => crate::history_items::HistoryItems::adopt_with_identities(
+                r.items,
+                r.tool_batches,
+                r.tool_result_bindings,
+                budget.as_ref(),
+            )?,
+            None => crate::history_items::HistoryItems::adopt(Vec::new(), budget.as_ref())?,
+        };
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let state = actor::WriterInitialState {
             items,
@@ -756,7 +839,23 @@ impl ChatStateHandle {
     }
 
     pub async fn push_tool_result(&self, item: ToolResultItem) -> ChatResult<()> {
-        self.push(ConversationItem::ToolResult(item)).await
+        self.push_tool_result_with_binding(item, None).await
+    }
+
+    pub async fn push_tool_result_with_binding(
+        &self,
+        item: ToolResultItem,
+        binding: Option<crate::ToolResultBinding>,
+    ) -> ChatResult<()> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::PushToolResultWithBinding {
+                item,
+                binding,
+                reply,
+            })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
     pub async fn associate_prompt_id(&self, prompt_id: &str, prompt_index: u64) -> ChatResult<()> {
@@ -992,6 +1091,14 @@ impl ChatStateHandle {
         rx.await.map_err(|_| ChatError::ActorClosed)?
     }
 
+    pub async fn replay_history_bundle(&self) -> ChatResult<crate::ReplayHistoryBundle> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatCommand::ReplayHistoryBundle { reply })
+            .map_err(|_| ChatError::ActorClosed)?;
+        rx.await.map_err(|_| ChatError::ActorClosed)?
+    }
+
     pub async fn capture_rewind_history(&self, live: &[ConversationItem]) -> ChatResult<()> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
@@ -1114,7 +1221,7 @@ impl ChatStateHandle {
         usage: TokenUsage,
         extension_context: &str,
     ) -> ChatResult<()> {
-        self.commit_sample_display(anchor, response_items, usage, extension_context, None)
+        self.commit_sample_with_batch(anchor, response_items, usage, extension_context, None, None)
             .await
             .map(|_| ())
     }
@@ -1127,6 +1234,27 @@ impl ChatStateHandle {
         extension_context: &str,
         display_content: Option<protocol::ContentReservation>,
     ) -> ChatResult<u64> {
+        self.commit_sample_with_batch(
+            anchor,
+            response_items,
+            usage,
+            extension_context,
+            display_content,
+            None,
+        )
+        .await
+        .map(|committed| committed.next_assistant_ordinal)
+    }
+
+    pub async fn commit_sample_with_batch(
+        &self,
+        anchor: RequestAnchor,
+        response_items: Vec<ConversationItem>,
+        usage: TokenUsage,
+        extension_context: &str,
+        display_content: Option<protocol::ContentReservation>,
+        tool_batch_request: Option<crate::ToolBatchRequest>,
+    ) -> ChatResult<crate::CommittedSample> {
         if let Some(content) = &display_content {
             self.bind_native_budget(content.budget())?;
         }
@@ -1138,6 +1266,7 @@ impl ChatStateHandle {
                 response_items,
                 usage,
                 extension_context: extension_context.to_string(),
+                tool_batch_request,
                 reply,
             })
             .map_err(|_| ChatError::ActorClosed)?;

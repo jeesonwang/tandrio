@@ -1427,3 +1427,142 @@ fn providers_list_locked_na_rejects_other_contract_coordinates() {
         }
     }
 }
+
+#[test]
+fn logout_unknown_resource_is_scoped_to_the_locked_agent_request() {
+    use method_executor::{LockedNaContract, NotApplicable};
+
+    for (version, method, contract, schema_type) in [
+        (
+            1,
+            "logout",
+            LockedNaContract::V1LogoutNoResource,
+            "LogoutRequest",
+        ),
+        (
+            2,
+            "auth/logout",
+            LockedNaContract::V2LogoutNoResource,
+            "LogoutAuthRequest",
+        ),
+    ] {
+        let key = MethodKey::new(version, "agent", method, "request");
+        for invalid in [
+            MethodKey::new(3 - version, "agent", method, "request"),
+            MethodKey::new(version, "client", method, "request"),
+            MethodKey::new(version, "agent", method, "notification"),
+            MethodKey::new(version, "agent", "initialize", "request"),
+        ] {
+            assert!(NotApplicable::from_locked_contract(
+                invalid,
+                Dimension::UnknownResource,
+                Some(contract.clone())
+            )
+            .is_err());
+        }
+        assert!(NotApplicable::from_locked_contract(
+            key.clone(),
+            Dimension::IllegalState,
+            Some(contract.clone())
+        )
+        .is_err());
+        let mut coverage = ExecutionCoverage::from_manifest(&manifest());
+        coverage.register(key.clone());
+        coverage
+            .record_not_applicable(
+                NotApplicable::from_locked_contract(
+                    key,
+                    Dimension::UnknownResource,
+                    Some(contract),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let report = coverage.report().unwrap();
+        let row = report["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["method"] == method && r["version"] == version)
+            .unwrap();
+        let dim = row["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["dimension"] == "UnknownResource")
+            .unwrap();
+        let evidence = &dim["evidence"][0];
+        assert_eq!(evidence["status"], "N/A");
+        assert!(evidence["probe"].is_null());
+        assert!(evidence["contract"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("src/v{version}/agent.rs::{schema_type}")));
+        assert!(coverage.observed_methods().is_empty());
+    }
+}
+
+#[test]
+fn schema_lock_requires_one_unambiguous_matching_package() {
+    use method_executor::has_locked_schema;
+    let current = include_str!("../../../Cargo.lock");
+    assert!(has_locked_schema(current));
+    let package = current
+        .split("[[package]]\n")
+        .find(|body| body.starts_with("name = \"agent-client-protocol-schema\"\n"))
+        .unwrap();
+    let old = format!("[[package]]\n{package}");
+    let new = old.replace("1.11.0", "1.12.0");
+    for (case, candidate) in [
+        ("duplicate", format!("{current}\n{old}")),
+        (
+            "newer version beside retained lock",
+            format!("{current}\n{new}"),
+        ),
+        ("wrong version", current.replace(&old, &new)),
+        (
+            "wrong registry",
+            current.replace(&old, &old.replace("crates.io-index", "different-index")),
+        ),
+        (
+            "wrong checksum",
+            current.replace(&old, &old.replace("3d9a84a7", "0d9a84a7")),
+        ),
+        (
+            "old block outside a package",
+            format!("{}\n{package}", current.replace(&old, &new)),
+        ),
+        (
+            "noncanonical duplicate header",
+            format!("{current}\n{}", new.replace("[[package]]", "[[ package ]]")),
+        ),
+    ] {
+        assert!(!has_locked_schema(&candidate), "{case}");
+    }
+}
+
+#[test]
+fn schema_lock_rejects_duplicate_identity_fields() {
+    let lock = include_str!("../../../Cargo.lock");
+    let checksum =
+        "checksum = \"3d9a84a76a4f44721e0d8dabcd85b219893c43d6171a4a033d84844d85880823\"";
+    for key in ["version", "source", "checksum"] {
+        let duplicate = lock.replace(checksum, &format!("{checksum}\n{key} = \"other\""));
+        assert!(!method_executor::has_locked_schema(&duplicate), "{key}");
+    }
+}
+
+#[test]
+fn schema_lock_ignores_package_text_inside_toml_strings() {
+    let lock = include_str!("../../../Cargo.lock");
+    let body = lock
+        .split("[[package]]\n")
+        .find(|body| body.starts_with("name = \"agent-client-protocol-schema\"\n"))
+        .unwrap();
+    let fake = format!("version = 4\nnote = \"\"\"\n[[package]]\n{body}\"\"\"\n[[package]]\nname = \"other\"\nversion = \"1.0.0\"\n");
+    let parsed = fake.parse::<toml::Table>().unwrap();
+    let packages = parsed["package"].as_array().unwrap();
+    assert_eq!(packages.len(), 1);
+    assert_eq!(packages[0]["name"].as_str(), Some("other"));
+    assert!(!method_executor::has_locked_schema(&fake));
+}

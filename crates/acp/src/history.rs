@@ -242,10 +242,91 @@ impl HistoryProjector {
         budget: &std::sync::Arc<protocol::ContentBudget>,
         projection_cap: u64,
     ) -> AcpResult<(Vec<Value>, Vec<protocol::ContentReservation>)> {
-        let items = handle
-            .rewind_history()
+        let bundle = handle
+            .replay_history_bundle()
             .await
             .map_err(ProtocolError::internal)?;
+        let items = bundle.items;
+        let batch_by_end: std::collections::HashMap<usize, &chat::ToolBatchRecord> = bundle
+            .tool_batches
+            .iter()
+            .map(|(idx, batch)| (*idx, batch))
+            .collect();
+        let mut assistant_batch_slots: Vec<Option<(&chat::ToolBatchRecord, usize)>> =
+            vec![None; items.len()];
+        let mut batch_windows: std::collections::HashMap<
+            &str,
+            (usize, Vec<usize>, &chat::ToolBatchRecord),
+        > = std::collections::HashMap::new();
+        for &(end_idx, ref batch) in &bundle.tool_batches {
+            let window = chat::batch_assistant_indices(
+                &items,
+                |p| batch_by_end.contains_key(&p),
+                end_idx,
+                batch.assistant_count,
+            )
+            .map_err(|e| ProtocolError::internal(e.to_string()))?;
+            for (offset, &pos) in window.iter().enumerate() {
+                if assistant_batch_slots[pos].is_some() {
+                    return Err(ProtocolError::internal("overlapping v4 tool batch window"));
+                }
+                assistant_batch_slots[pos] = Some((batch, offset));
+            }
+            if batch_windows
+                .insert(batch.batch_id.as_str(), (end_idx, window, batch))
+                .is_some()
+            {
+                return Err(ProtocolError::internal("duplicate v4 tool batch_id"));
+            }
+        }
+        let mut binding_by_index: std::collections::HashMap<usize, &chat::ToolResultBinding> =
+            std::collections::HashMap::new();
+        for &(idx, ref binding) in &bundle.tool_result_bindings {
+            if !matches!(items.get(idx), Some(ConversationItem::ToolResult(_))) {
+                return Err(ProtocolError::internal(
+                    "v4 tool result binding attached to non-tool_result",
+                ));
+            }
+            let Some((_end_idx, window, batch)) = batch_windows.get(binding.batch_id.as_str())
+            else {
+                return Err(ProtocolError::internal(
+                    "v4 tool result binding references unknown batch_id",
+                ));
+            };
+            let Some(&asst_pos) = window.get(binding.assistant_offset) else {
+                return Err(ProtocolError::internal(
+                    "v4 tool result binding assistant_offset out of range",
+                ));
+            };
+            let ConversationItem::Assistant(asst) = &items[asst_pos] else {
+                return Err(ProtocolError::internal(
+                    "v4 tool result binding assistant slot invalid",
+                ));
+            };
+            let Some(call) = asst.tool_calls.get(binding.raw_index) else {
+                return Err(ProtocolError::internal(
+                    "v4 tool result binding raw_index out of range",
+                ));
+            };
+            if call.id != binding.provider_call_id {
+                return Err(ProtocolError::internal(
+                    "v4 tool result binding provider_call_id mismatch",
+                ));
+            }
+            let valid_entry = batch.entries.iter().any(|e| {
+                e.assistant_offset == binding.assistant_offset
+                    && e.raw_index == binding.raw_index
+                    && e.selected
+                    && e.display_id.as_deref() == Some(binding.display_id.as_str())
+                    && e.provider_call_id == binding.provider_call_id
+            });
+            if !valid_entry {
+                return Err(ProtocolError::internal(
+                    "v4 tool result binding does not match batch entry",
+                ));
+            }
+            binding_by_index.insert(idx, binding);
+        }
         let store = chat::ClientContentStore::open(&handle.session_path())
             .map_err(|_| ProtocolError::internal("history content unavailable"))?;
         let epoch = handle
@@ -392,14 +473,30 @@ impl HistoryProjector {
                         verified_assistants.insert((bound_turn.clone(), bound_assistant), index);
                     }
                     bound_assistant += 1;
-                    for _ in &assistant.tool_calls {
-                        if let Some(id) = native_bindings
-                            .get(&(bound_turn.clone(), "tool".into(), bound_tool))
-                            .and_then(|binding| binding["displayId"].as_str())
-                        {
-                            native_positions.insert(id.to_string(), index);
+                    if let Some((batch, assistant_offset)) = assistant_batch_slots[index] {
+                        for (raw_index, _call) in assistant.tool_calls.iter().enumerate() {
+                            if let Some(entry) = batch.entries.iter().find(|entry| {
+                                entry.assistant_offset == assistant_offset
+                                    && entry.raw_index == raw_index
+                            }) {
+                                if entry.selected {
+                                    if let Some(id) = entry.display_id.as_deref() {
+                                        native_positions.insert(id.to_string(), index);
+                                    }
+                                    bound_tool += 1;
+                                }
+                            }
                         }
-                        bound_tool += 1;
+                    } else {
+                        for _ in &assistant.tool_calls {
+                            if let Some(id) = native_bindings
+                                .get(&(bound_turn.clone(), "tool".into(), bound_tool))
+                                .and_then(|binding| binding["displayId"].as_str())
+                            {
+                                native_positions.insert(id.to_string(), index);
+                            }
+                            bound_tool += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -613,29 +710,101 @@ impl HistoryProjector {
                             ));
                         }
                     }
-                    for (ordinal, call) in assistant.tool_calls.iter().enumerate() {
-                        let bound = native_bindings
-                            .get(&(current_turn.clone(), "tool".into(), tool_ordinal))
-                            .and_then(|binding| binding["displayId"].as_str());
-                        tool_ordinal += 1;
-                        if bound.is_some() {
-                            flush_public(&mut pending_public, &mut updates, bound, false);
-                        }
-                        if let Some(id) = bound {
-                            if covered_tools.iter().any(|item| item["toolCallId"] == id) {
-                                tool_ids.insert(call.id.clone(), id.to_string());
-                                tool_names.insert(call.id.clone(), call.name.clone());
+                    if let Some((batch, assistant_offset)) = assistant_batch_slots[index] {
+                        for (ordinal, call) in assistant.tool_calls.iter().enumerate() {
+                            let entry = batch
+                                .entries
+                                .iter()
+                                .find(|e| {
+                                    e.assistant_offset == assistant_offset && e.raw_index == ordinal
+                                })
+                                .ok_or_else(|| {
+                                    ProtocolError::internal("missing v4 tool batch entry")
+                                })?;
+                            if !entry.selected {
                                 continue;
                             }
+                            tool_ordinal += 1;
+                            let id = entry.display_id.as_deref().ok_or_else(|| {
+                                ProtocolError::internal("selected v4 entry missing display_id")
+                            })?;
+                            flush_public(&mut pending_public, &mut updates, Some(id), false);
+                            if covered_tools.iter().any(|item| item["toolCallId"] == id) {
+                                continue;
+                            }
+                            let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"name":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments.clone()))});
+                            if flavor == ProtocolFlavor::V2 {
+                                updates.extend(cross.convert(&update, flavor, id)?);
+                            } else {
+                                updates.push(update);
+                            }
                         }
-                        let id = if let Some(id) = bound {
-                            id.to_string()
+                    } else {
+                        for (ordinal, call) in assistant.tool_calls.iter().enumerate() {
+                            let bound = native_bindings
+                                .get(&(current_turn.clone(), "tool".into(), tool_ordinal))
+                                .and_then(|binding| binding["displayId"].as_str());
+                            tool_ordinal += 1;
+                            if bound.is_some() {
+                                flush_public(&mut pending_public, &mut updates, bound, false);
+                            }
+                            if let Some(id) = bound {
+                                if covered_tools.iter().any(|item| item["toolCallId"] == id) {
+                                    tool_ids.insert(call.id.clone(), id.to_string());
+                                    tool_names.insert(call.id.clone(), call.name.clone());
+                                    continue;
+                                }
+                            }
+                            let id = if let Some(id) = bound {
+                                id.to_string()
+                            } else {
+                                legacy_id(
+                                    &journal,
+                                    item,
+                                    index,
+                                    &format!("tool-{ordinal}"),
+                                    protocol::DisplayKind::Tool,
+                                    &source,
+                                    HistoryIdentityBudget {
+                                        budget,
+                                        reservations: &mut reservations,
+                                    },
+                                )?
+                            };
+                            tool_ids.insert(call.id.clone(), id.clone());
+                            tool_names.insert(call.id.clone(), call.name.clone());
+                            let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"name":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments.clone()))});
+                            if flavor == ProtocolFlavor::V2 {
+                                updates.extend(cross.convert(&update, flavor, &id)?);
+                            } else {
+                                updates.push(update);
+                            }
+                        }
+                    }
+                }
+                ConversationItem::ToolResult(result) => {
+                    let (id, resolved_name) = if let Some(binding) = binding_by_index.get(&index) {
+                        let (_end_idx, window, _batch) = batch_windows
+                            .get(binding.batch_id.as_str())
+                            .expect("validated batch window");
+                        let ConversationItem::Assistant(asst) =
+                            &items[window[binding.assistant_offset]]
+                        else {
+                            unreachable!("validated assistant slot");
+                        };
+                        (
+                            binding.display_id.clone(),
+                            Some(asst.tool_calls[binding.raw_index].name.clone()),
+                        )
+                    } else {
+                        let id = if let Some(id) = tool_ids.get(&result.tool_call_id) {
+                            id.clone()
                         } else {
                             legacy_id(
                                 &journal,
                                 item,
                                 index,
-                                &format!("tool-{ordinal}"),
+                                "orphan-tool",
                                 protocol::DisplayKind::Tool,
                                 &source,
                                 HistoryIdentityBudget {
@@ -644,32 +813,7 @@ impl HistoryProjector {
                                 },
                             )?
                         };
-                        tool_ids.insert(call.id.clone(), id.clone());
-                        tool_names.insert(call.id.clone(), call.name.clone());
-                        let update = json!({"sessionUpdate":"tool_call","toolCallId":id,"title":call.name,"name":call.name,"kind":"other","status":"pending","rawInput":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::String(call.arguments.clone()))});
-                        if flavor == ProtocolFlavor::V2 {
-                            updates.extend(cross.convert(&update, flavor, &id)?);
-                        } else {
-                            updates.push(update);
-                        }
-                    }
-                }
-                ConversationItem::ToolResult(result) => {
-                    let id = if let Some(id) = tool_ids.get(&result.tool_call_id) {
-                        id.clone()
-                    } else {
-                        legacy_id(
-                            &journal,
-                            item,
-                            index,
-                            "orphan-tool",
-                            protocol::DisplayKind::Tool,
-                            &source,
-                            HistoryIdentityBudget {
-                                budget,
-                                reservations: &mut reservations,
-                            },
-                        )?
+                        (id, tool_names.get(&result.tool_call_id).cloned())
                     };
                     flush_public_native(
                         &mut pending_public,
@@ -690,19 +834,34 @@ impl HistoryProjector {
                     let display = result.display.clone().and_then(|value| {
                         serde_json::from_value::<tools::ToolDisplayData>(value).ok()
                     });
-                    let (kind, locations, mut contents) = crate::events::v1_display_parts(
-                        tool_names
-                            .get(&result.tool_call_id)
-                            .map(String::as_str)
-                            .unwrap_or(""),
-                        display.as_ref(),
-                    );
-                    contents.push(agent_client_protocol::schema::v1::ToolCallContent::from(
-                        agent_client_protocol::schema::v1::ContentBlock::Text(
-                            agent_client_protocol::schema::v1::TextContent::new(&result.content),
-                        ),
-                    ));
-                    let update = json!({"sessionUpdate":"tool_call_update","toolCallId":id,"kind":kind,"locations":locations,"status":if result.ok==Some(false){"failed"}else{"completed"},"content":contents});
+                    let name = resolved_name.as_deref().unwrap_or("");
+                    let cwd = handle.cwd();
+                    let status = if result.ok == Some(false) {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    let mut update = if flavor == ProtocolFlavor::V2
+                        && matches!(display, Some(tools::ToolDisplayData::Edit(_)))
+                    {
+                        let (kind, locations, contents) = crate::events::v2_display_parts(
+                            &cwd,
+                            &id,
+                            name,
+                            display.as_ref(),
+                            crate::events::DisplayStage::Result,
+                        );
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"kind":kind,"locations":locations,"status":status,"content":contents})
+                    } else {
+                        let (kind, locations, contents) = crate::events::v1_display_parts(
+                            &cwd,
+                            name,
+                            display.as_ref(),
+                            crate::events::DisplayStage::Result,
+                        );
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":id,"kind":kind,"locations":locations,"status":status,"content":contents})
+                    };
+                    update["content"].as_array_mut().expect("typed tool content").push(json!({"type":"content","content":{"type":"text","text":result.content}}));
                     if flavor == ProtocolFlavor::V2 {
                         updates.extend(cross.convert(&update, flavor, &id)?);
                     } else {

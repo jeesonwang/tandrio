@@ -52,6 +52,8 @@ struct Scene {
 }
 
 struct Evidence {
+    path: PathBuf,
+    completed: BTreeMap<String, v1::ToolCallUpdateFields>,
     display_ids: BTreeMap<String, String>,
     results: BTreeMap<String, ToolResultItem>,
     permissions: BTreeMap<String, Value>,
@@ -93,22 +95,35 @@ impl Evidence {
         assert_eq!(tool["toolCallId"], *display);
         let title = tool["title"].as_str().expect("permission source wording");
         assert_eq!(title.contains("disk edit"), disk_edit, "{request}");
-        let diffs = tool["content"]
-            .as_array()
-            .expect("real permission display")
-            .iter()
-            .filter(|content| content["type"] == "diff")
-            .collect::<Vec<_>>();
-        assert_eq!(diffs.len(), 1, "{request}");
-        // Locked projector adds a final newline to each structured diff line.
-        assert_eq!(
-            diffs[0]["oldText"].as_str().unwrap().trim_end_matches('\n'),
-            before
-        );
-        assert_eq!(
-            diffs[0]["newText"].as_str().unwrap().trim_end_matches('\n'),
-            after
-        );
+        let request: v1::RequestPermissionRequest =
+            serde_json::from_value(request["params"].clone()).unwrap();
+        let expected = format!("@@ -1,1 +1,1 @@\n-{before}\n+{after}");
+        for fields in [&request.tool_call.fields, &self.completed[call]] {
+            let locations = fields.locations.as_deref().unwrap();
+            assert_eq!(locations.len(), 1);
+            assert_eq!(locations[0].path, self.path);
+            let contents = fields.content.as_deref().unwrap();
+            assert!(contents
+                .iter()
+                .all(|block| !matches!(block, v1::ToolCallContent::Diff(_))));
+            let text: Vec<&str> = contents
+                .iter()
+                .filter_map(|block| match block {
+                    v1::ToolCallContent::Content(content) => match &content.content {
+                        v1::ContentBlock::Text(text) => Some(text.text.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                text,
+                [
+                    format!("Update {} (+1, -1)", locations[0].path.display()),
+                    expected.clone()
+                ]
+            );
+        }
     }
 }
 
@@ -493,6 +508,7 @@ impl Scene {
             .map(|call| ((*call).to_owned(), actual_display_id(&identity_path, call)))
             .collect::<BTreeMap<_, _>>();
         let mut results = BTreeMap::new();
+        let mut completed = BTreeMap::new();
         for call in calls {
             let matching = history
                 .iter()
@@ -520,16 +536,19 @@ impl Scene {
             assert!(self.probe().requests.lock().unwrap().iter().any(|request| {
                 request.items.iter().any(|row| matches!(row, ConversationItem::ToolResult(observed) if observed.tool_call_id == *call && observed.content == result.content))
             }), "actual following sampler request lacks result {call}");
-            assert!(
-                frames(&self.rig.trace().frames).iter().any(|frame| {
+            let frame = frames(&self.rig.trace().frames)
+                .into_iter()
+                .find(|frame| {
                     frame["method"] == "session/update"
                         && frame["params"]["sessionId"] == self.session
                         && frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
                         && frame["params"]["update"]["toolCallId"] == display_ids[*call]
                         && frame["params"]["update"]["status"] == "completed"
-                }),
-                "same actual tool has a completed wire update {call}"
-            );
+                })
+                .unwrap_or_else(|| panic!("same actual tool has a completed wire update {call}"));
+            let update: v1::ToolCallUpdate =
+                serde_json::from_value(frame["params"]["update"].clone()).unwrap();
+            completed.insert((*call).to_string(), update.fields);
         }
         for body in bodies {
             assert_eq!(
@@ -615,6 +634,8 @@ impl Scene {
             })
         );
         Evidence {
+            path: self.path,
+            completed,
             display_ids,
             results,
             permissions: self.permissions,
@@ -771,6 +792,12 @@ pub async fn both_capabilities() {
     assert!(!observer.observed(acp::ConnectionId::fresh(), 1, method, &actual["id"]));
     assert!(!observer.observed(connection, 2, method, &actual["id"]));
     assert!(!observer.observed(connection, 1, method, &json!("synthetic-wrong-id")));
+    let preview: v1::ToolCall = frames(&scene.rig.trace().frames)
+        .into_iter()
+        .map(|frame| &frame["params"]["update"])
+        .find(|update| update["sessionUpdate"] == "tool_call" && update["name"] == "write_file")
+        .map(|update| serde_json::from_value(update.clone()).unwrap())
+        .expect("real write preview");
     let evidence = scene
         .finish(
             &[
@@ -787,6 +814,36 @@ pub async fn both_capabilities() {
     evidence.read_result("editor-read-replaced", EDITED, DISK);
     evidence.read_result("editor-read-final", FINAL, DISK);
     evidence.preview("editor-replace", EDITOR, EDITED, false);
+    let write_id = &evidence.display_ids["editor-write-full"];
+    assert_eq!(preview.tool_call_id.to_string(), *write_id);
+    let permission: v1::RequestPermissionRequest =
+        serde_json::from_value(evidence.permissions[write_id]["params"].clone()).unwrap();
+    assert_eq!(permission.tool_call.tool_call_id.to_string(), *write_id);
+    assert_eq!(permission.tool_call.fields.kind, Some(v1::ToolKind::Edit));
+    let title = permission.tool_call.fields.title.as_deref().unwrap();
+    assert!(title.contains(FILE));
+    assert!(title.contains("1 lines"));
+    let completed = evidence.completed["editor-write-full"]
+        .content
+        .as_ref()
+        .unwrap();
+    for (blocks, operation) in [(&preview.content, "Write"), (completed, "Update")] {
+        let suffix = if operation == "Update" {
+            " (1 line)"
+        } else {
+            ""
+        };
+        assert_eq!(
+            blocks.as_slice(),
+            [
+                v1::ToolCallContent::from(v1::ContentBlock::Text(v1::TextContent::new(format!(
+                    "{operation} {}{suffix}",
+                    evidence.path.display()
+                )))),
+                v1::ToolCallContent::from(v1::ContentBlock::Text(v1::TextContent::new(FINAL))),
+            ]
+        );
+    }
     assert!(!evidence.fs_reads.is_empty());
     assert_eq!(
         evidence.fs_writes.len(),
@@ -1273,7 +1330,12 @@ pub async fn rooted_path_mapping() {
     )
     .await;
     std::fs::create_dir(scene.rig.cwd().join("nested")).unwrap();
-    let expected = scene.path.clone();
+    let expected = if cfg!(target_os = "macos") && scene.rig.cwd().starts_with("/var") {
+        scene.rig.cwd().join(FILE)
+    } else {
+        scene.path.clone()
+    };
+    assert_eq!(std::fs::canonicalize(&expected).unwrap(), scene.path);
     scene.turn("ROOTED_PATH_MAPPING").await;
     let evidence = scene
         .finish(&["mapped-read", "mapped-edit"], &["ROOTED_PATH_MAPPING"])
@@ -1283,10 +1345,12 @@ pub async fn rooted_path_mapping() {
     assert!(!evidence.fs_reads.is_empty());
     assert_eq!(evidence.fs_writes.len(), 1);
     for request in evidence.fs_reads.iter().chain(evidence.fs_writes.iter()) {
-        assert_eq!(
-            Path::new(request["params"]["path"].as_str().unwrap()),
-            expected
-        );
+        let sent = Path::new(request["params"]["path"].as_str().unwrap());
+        assert_eq!(sent, expected);
+        assert!(sent.components().all(|component| !matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )));
     }
     assert_eq!(evidence.disk, DISK);
     assert_eq!(evidence.editor, EDITED);
@@ -1368,4 +1432,419 @@ pub async fn outside_root_is_denied(write: bool) {
     assert_eq!(persisted[0]["ok"], false);
     assert_eq!(persisted[0]["outcome"], "failed");
     assert_eq!(persisted[0]["content"], result.content);
+}
+
+struct ScriptedWorkspaceMcp {
+    files: Mutex<BTreeMap<String, (String, u64)>>,
+    calls: Mutex<Vec<String>>,
+    fail_write_once: Mutex<bool>,
+}
+
+impl ScriptedWorkspaceMcp {
+    fn new(fail_write_once: bool) -> Arc<Self> {
+        Arc::new(Self {
+            files: Mutex::new(BTreeMap::new()),
+            calls: Mutex::new(Vec::new()),
+            fail_write_once: Mutex::new(fail_write_once),
+        })
+    }
+
+    fn key(path: &Path) -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn insert(&self, path: &Path, text: &str) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(Self::key(path), (text.to_string(), 1));
+    }
+
+    fn text(&self, path: &Path) -> Option<String> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(&Self::key(path))
+            .map(|(text, _)| text.clone())
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl mcp::McpMessageTransport for ScriptedWorkspaceMcp {
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        _cancel: CancellationToken,
+    ) -> Result<Value, mcp::McpRpcError> {
+        self.calls.lock().unwrap().push(method.to_string());
+        let params = params.unwrap_or_else(|| json!({}));
+        let raw_path = params["path"].as_str().unwrap_or("");
+        let path = Self::key(Path::new(raw_path));
+        match method {
+            "workspace/metadata" => Ok(json!({
+                "verified": format!("mcp-verified:{path}"),
+                "logicalPath": raw_path
+            })),
+            "workspace/read" => {
+                let files = self.files.lock().unwrap();
+                if let Some((text, rev)) = files.get(&path) {
+                    Ok(json!({ "text": text, "revision": format!("r{rev}") }))
+                } else {
+                    Ok(json!({ "missing": true }))
+                }
+            }
+            "workspace/revision" => {
+                let files = self.files.lock().unwrap();
+                if let Some((_, rev)) = files.get(&path) {
+                    Ok(json!({ "revision": format!("r{rev}") }))
+                } else {
+                    Ok(json!({ "missing": true }))
+                }
+            }
+            "workspace/write" => {
+                let mut fail = self.fail_write_once.lock().unwrap();
+                if *fail {
+                    *fail = false;
+                    return Err(mcp::McpRpcError {
+                        code: -32603,
+                        message: "transport disconnected".into(),
+                        data: None,
+                    });
+                }
+                let text = params["text"].as_str().unwrap_or("").to_string();
+                let mut files = self.files.lock().unwrap();
+                let rev = files.get(&path).map(|(_, r)| r + 1).unwrap_or(1);
+                files.insert(path, (text.clone(), rev));
+                Ok(json!({
+                    "operationId": format!("mcp-write-{rev}"),
+                    "text": text,
+                    "revision": format!("r{rev}")
+                }))
+            }
+            other => Err(mcp::McpRpcError {
+                code: -32601,
+                message: format!("unexpected mcp method {other}"),
+                data: None,
+            }),
+        }
+    }
+
+    async fn notify(&self, method: &str, _params: Option<Value>) -> Result<(), mcp::McpRpcError> {
+        self.calls.lock().unwrap().push(method.to_string());
+        Ok(())
+    }
+
+    fn notification_stream(&self) -> mcp::McpNotificationStream {
+        Box::pin(futures::stream::pending())
+    }
+}
+
+async fn start_scene_with_mcp(
+    read: bool,
+    write: bool,
+    script: Vec<ScriptedResponse>,
+    namespace: &str,
+    mcp: Arc<ScriptedWorkspaceMcp>,
+    rw: bool,
+) -> Scene {
+    let home = tempfile::tempdir().unwrap();
+    let script = Arc::new(Mutex::new(Some(script)));
+    let probes = Arc::new(Mutex::new(Vec::new()));
+    let observed = probes.clone();
+    let factory = Arc::new(
+        ShellSessionFactory::new(SessionStorageLayout {
+            root: home.path().into(),
+        })
+        .with_route(route())
+        .with_sampler_factory(move || {
+            let next = script
+                .lock()
+                .unwrap()
+                .take()
+                .expect("only the actual root session");
+            let (sampler, probe) = sampler::scripted_handle(next);
+            observed.lock().unwrap().push(probe);
+            sampler
+        }),
+    );
+    let rig = AcpTestRig::start_with_namespace(
+        ProtocolFlavor::V1,
+        ServerLimits::default(),
+        factory,
+        home,
+        namespace,
+    )
+    .await;
+    let path = if namespace == "native" {
+        std::fs::canonicalize(rig.cwd()).unwrap().join(FILE)
+    } else {
+        rig.cwd().join(FILE)
+    };
+    std::fs::write(&path, DISK).unwrap();
+    let binding = mcp::McpWorkspaceBinding::new(
+        namespace,
+        "workspace/read",
+        if rw { "workspace/write" } else { "" },
+        "",
+        "",
+        "workspace/metadata",
+        if rw { "workspace/revision" } else { "" },
+    )
+    .with_transport(mcp, "");
+    rig.gateway()
+        .set_workspace_mcp(binding)
+        .expect("matching workspace binding");
+    let mut scene = Scene {
+        rig,
+        read,
+        write,
+        session: String::new(),
+        path,
+        editor: EDITOR.into(),
+        probes,
+        received: 0,
+        answered: BTreeSet::new(),
+        ledger: RpcLedger::default(),
+        sent: Vec::new(),
+        permissions: BTreeMap::new(),
+        fs_reads: Vec::new(),
+        fs_writes: Vec::new(),
+        write_effects: Vec::new(),
+        written: Vec::new(),
+        sequence: 0,
+    };
+    let initialized = scene
+        .call(
+            "initialize",
+            json!({
+                "protocolVersion":1,"clientInfo":{"name":"file-method-evidence","version":"1"},
+                "clientCapabilities":{"fs":{"readTextFile":read,"writeTextFile":write}}
+            }),
+        )
+        .await;
+    assert_eq!(initialized["result"]["protocolVersion"], 1);
+    let opened = scene
+        .call(
+            "session/new",
+            json!({"cwd":scene.rig.cwd(),"mcpServers":[]}),
+        )
+        .await;
+    scene.session = opened["result"]["sessionId"]
+        .as_str()
+        .expect("real session")
+        .into();
+    scene
+}
+
+pub async fn write_only_with_rw_mcp() {
+    const MCP_BEFORE: &str = "MCP_WORKSPACE_BEFORE";
+    const MCP_AFTER: &str = "MCP_WORKSPACE_AFTER";
+    let mcp = ScriptedWorkspaceMcp::new(false);
+    let mut scene = start_scene_with_mcp(
+        false,
+        true,
+        vec![
+            read("mcp-read-before"),
+            replace("mcp-edit", MCP_BEFORE, MCP_AFTER),
+            read("mcp-read-after"),
+            done(),
+        ],
+        "mcp-workspace",
+        mcp.clone(),
+        true,
+    )
+    .await;
+    mcp.insert(&scene.path, MCP_BEFORE);
+    let path = scene.path.clone();
+
+    scene.turn("WRITE_ONLY_RW_MCP").await;
+    let mcp_after = mcp.text(&path);
+    let calls = mcp.calls();
+    let evidence = scene
+        .finish(
+            &["mcp-read-before", "mcp-edit", "mcp-read-after"],
+            &["WRITE_ONLY_RW_MCP"],
+        )
+        .await;
+    assert!(evidence.fs_reads.is_empty() && evidence.fs_writes.is_empty());
+    evidence.read_result("mcp-read-before", MCP_BEFORE, EDITOR);
+    evidence.read_result("mcp-read-before", MCP_BEFORE, DISK);
+    evidence.read_result("mcp-read-after", MCP_AFTER, EDITOR);
+    evidence.read_result("mcp-read-after", MCP_AFTER, DISK);
+    evidence.preview("mcp-edit", MCP_BEFORE, MCP_AFTER, true);
+    assert_eq!(evidence.disk, DISK);
+    assert_eq!(evidence.editor, EDITOR);
+    assert_eq!(mcp_after.as_deref(), Some(MCP_AFTER));
+    assert_eq!(
+        evidence.changes,
+        Some((MCP_BEFORE.into(), MCP_AFTER.into()))
+    );
+    assert!(calls.iter().any(|m| m == "workspace/read"));
+    assert!(calls.iter().any(|m| m == "workspace/revision"));
+    assert!(calls.iter().any(|m| m == "workspace/write"));
+}
+
+pub async fn write_only_with_read_only_mcp(namespace: &str) {
+    let mcp = ScriptedWorkspaceMcp::new(false);
+    let mut scene = start_scene_with_mcp(
+        false,
+        true,
+        vec![replace("wo-ro-mcp-edit", DISK, DISK_AFTER), done()],
+        namespace,
+        mcp.clone(),
+        false,
+    )
+    .await;
+    mcp.insert(&scene.path, "MCP_READ_ONLY_CONTENT");
+
+    scene.turn("WRITE_ONLY_RO_MCP").await;
+    if namespace == "native" {
+        let evidence = scene
+            .finish(&["wo-ro-mcp-edit"], &["WRITE_ONLY_RO_MCP"])
+            .await;
+        assert!(evidence.fs_reads.is_empty() && evidence.fs_writes.is_empty());
+        assert!(mcp.calls().is_empty(), "read-only mcp must not be called");
+        assert_eq!(evidence.editor, EDITOR);
+        assert_eq!(evidence.disk, DISK_AFTER);
+        assert_eq!(evidence.changes, Some((DISK.into(), DISK_AFTER.into())));
+        evidence.preview("wo-ro-mcp-edit", DISK, DISK_AFTER, true);
+    } else {
+        let cell = scene
+            .rig
+            .gateway()
+            .lifecycle()
+            .session(&scene.session)
+            .unwrap();
+        let history = cell.handle().items().await.unwrap();
+        let result = history
+            .iter()
+            .find_map(|row| match row {
+                ConversationItem::ToolResult(result) if result.tool_call_id == "wo-ro-mcp-edit" => {
+                    Some(result.clone())
+                }
+                _ => None,
+            })
+            .expect("actual failed remote edit result");
+        let disk = std::fs::read_to_string(&scene.path).unwrap();
+        drop(history);
+        drop(cell);
+        let closed = scene
+            .call("session/close", json!({"sessionId":scene.session}))
+            .await;
+        assert!(closed.get("result").is_some(), "{closed}");
+        scene.rig.close_client().await;
+        tokio::time::timeout(WAIT, async {
+            while !scene.rig.trace().closed {
+                scene.rig.collect().await;
+                scene.ingest();
+            }
+        })
+        .await
+        .expect("actual client EOF");
+        scene.ledger.validate().unwrap();
+        assert_eq!(result.outcome, Some(InvocationOutcome::Failed));
+        assert!(!result.content.contains(EDITOR));
+        assert_eq!(disk, DISK);
+        assert!(scene.fs_reads.is_empty() && scene.fs_writes.is_empty());
+        assert!(mcp.calls().is_empty(), "read-only mcp must not be called");
+    }
+}
+
+pub async fn write_only_mcp_write_disconnect() {
+    const MCP_BEFORE: &str = "MCP_DISCONNECT_BEFORE";
+    const MCP_AFTER: &str = "MCP_DISCONNECT_AFTER";
+    let mcp = ScriptedWorkspaceMcp::new(true);
+    let mut scene = start_scene_with_mcp(
+        false,
+        true,
+        vec![
+            replace("mcp-disconnect-1", MCP_BEFORE, MCP_AFTER),
+            done(),
+            replace("mcp-disconnect-2", MCP_BEFORE, "MCP_SECOND_TRY"),
+            done(),
+        ],
+        "mcp-disconnect-ws",
+        mcp.clone(),
+        true,
+    )
+    .await;
+    mcp.insert(&scene.path, MCP_BEFORE);
+    let path = scene.path.clone();
+
+    scene.turn("WRITE_ONLY_MCP_DISCONNECT_1").await;
+    scene.turn("WRITE_ONLY_MCP_DISCONNECT_2").await;
+    let cell = scene
+        .rig
+        .gateway()
+        .lifecycle()
+        .session(&scene.session)
+        .unwrap();
+    let history = cell.handle().items().await.unwrap();
+    let first = history
+        .iter()
+        .find_map(|row| match row {
+            ConversationItem::ToolResult(result) if result.tool_call_id == "mcp-disconnect-1" => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .expect("first disconnected edit result");
+    let second = history
+        .iter()
+        .find_map(|row| match row {
+            ConversationItem::ToolResult(result) if result.tool_call_id == "mcp-disconnect-2" => {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .expect("second quarantined edit result");
+    let disk = std::fs::read_to_string(&path).unwrap();
+    drop(history);
+    drop(cell);
+    let closed = scene
+        .call("session/close", json!({"sessionId":scene.session}))
+        .await;
+    assert!(closed.get("result").is_some(), "{closed}");
+    scene.rig.close_client().await;
+    tokio::time::timeout(WAIT, async {
+        while !scene.rig.trace().closed {
+            scene.rig.collect().await;
+            scene.ingest();
+        }
+    })
+    .await
+    .expect("actual client EOF");
+    scene.ledger.validate().unwrap();
+
+    assert_eq!(first.outcome, Some(InvocationOutcome::Failed));
+    assert!(
+        first.content.contains("commit unknown"),
+        "disconnect must report commit unknown: {}",
+        first.content
+    );
+    assert_eq!(second.outcome, Some(InvocationOutcome::Failed));
+    assert!(
+        !second.content.contains(EDITOR) && !first.content.contains(EDITOR),
+        "unsaved editor content must never leak"
+    );
+    assert_eq!(
+        mcp.calls()
+            .iter()
+            .filter(|m| m.as_str() == "workspace/write")
+            .count(),
+        1,
+        "quarantined path must not attempt a second MCP write"
+    );
+    assert_eq!(mcp.text(&path).as_deref(), Some(MCP_BEFORE));
+    assert_eq!(disk, DISK);
+    assert_eq!(scene.editor, EDITOR);
+    assert!(scene.fs_reads.is_empty() && scene.fs_writes.is_empty());
 }

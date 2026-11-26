@@ -249,7 +249,25 @@ async fn fork_load_preserves_child_identity_and_never_reexecutes() {
         .unwrap();
         f.release.notify_one();
         r.wait_id(&prompt).await;
-        let _ = r.collect().await;
+        let cell = r.gateway().lifecycle().session(&root).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let _ = r.collect().await;
+                let idle_seen = flavor != ProtocolFlavor::V2
+                    || r.trace().frames.iter().any(|frame| {
+                        frame["method"] == "session/update"
+                            && frame["params"]["sessionId"] == root
+                            && frame["params"]["update"]["sessionUpdate"] == "state_update"
+                            && frame["params"]["update"]["state"] == "idle"
+                    });
+                if idle_seen && !cell.is_busy() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("root turn must finish before session/fork");
         let source_child = r
             .trace()
             .frames
@@ -435,6 +453,265 @@ async fn permission_frame(r: &mut AcpTestRig) -> serde_json::Value {
     })
     .await
     .unwrap()
+}
+
+async fn wait_for_file_tool_completed(rig: &mut AcpTestRig, call: &str) {
+    loop {
+        rig.collect().await;
+        if rig.trace().frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["toolCallId"] == call
+                && update["sessionUpdate"] == "tool_call_update"
+                && update["status"] == "completed"
+        }) {
+            return;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_live_file_edits_preserve_paths_and_observed_hunks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use tokio_util::sync::CancellationToken;
+
+    for (flavor, native) in [
+        (ProtocolFlavor::V1, true),
+        (ProtocolFlavor::V1, false),
+        (ProtocolFlavor::V2, true),
+        (ProtocolFlavor::V2, false),
+    ] {
+        for write in [false, true] {
+            let relative = if write {
+                "child-write.txt"
+            } else {
+                "child-edit.txt"
+            };
+            let original = (0..20).map(|i| format!("line-{i}\n")).collect::<String>();
+            let (name, args) = if write {
+                (
+                    "write_file",
+                    json!({"path":relative,"content":"child-write-content\n"}),
+                )
+            } else {
+                (
+                    "search_replace",
+                    json!({"file_path":relative,"old_string":"line-10","new_string":"replaced-child"}),
+                )
+            };
+            let started = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let tool = sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "child-file-operation".into(),
+                        name: name.into(),
+                        arguments: args.to_string(),
+                    }],
+                ),
+            };
+            let done = sampler::SamplingEvent::Completed {
+                request_id: String::new(),
+                response: protocol::ConversationResponse::assistant("child done", vec![]),
+            };
+            // Exercise the observer with an actual delayed completed frame in
+            // one case; the remaining cases run without an artificial gate.
+            let gate = (flavor == ProtocolFlavor::V1 && native && !write).then(|| {
+                Arc::new(common::write_gate::FinalGate {
+                    idle: false,
+                    text: Some("\"status\":\"completed\""),
+                    update: Some("tool_call_update"),
+                    blocked: AtomicBool::new(true),
+                    failed: AtomicBool::new(false),
+                    entered: tokio::sync::Notify::new(),
+                    waker: futures::task::AtomicWaker::new(),
+                })
+            });
+            let (mut rig, factory) = rig_scripts_with_gate(
+                flavor,
+                native,
+                vec![vec![
+                    sampler::ScriptedResponse::Gated {
+                        started: started.clone(),
+                        release: release.clone(),
+                        events: vec![tool],
+                    },
+                    sampler::ScriptedResponse::Events(vec![done]),
+                ]],
+                gate.clone(),
+            )
+            .await;
+            let path = std::fs::canonicalize(rig.cwd()).unwrap().join(relative);
+            if !write {
+                std::fs::write(&path, &original).unwrap();
+            }
+            let root = rig.open_session().await;
+            let prompt = rig
+                .begin_call(
+                    "session/prompt",
+                    json!({"sessionId":root,"prompt":[{"type":"text","text":"parent"}]}),
+                )
+                .await;
+            timeout(Duration::from_secs(10), factory.started.notified())
+                .await
+                .expect("root start");
+            let handle = factory.handles.lock().unwrap()[0].clone();
+            let control = handle.subagent_control().unwrap();
+            let child = control
+                .spawn("child file operation".into(), &CancellationToken::new())
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(10), started.notified())
+                .await
+                .expect("child start");
+            release.notify_one();
+            let permission = permission_frame(&mut rig).await;
+            let subject = if flavor == ProtocolFlavor::V1 {
+                &permission["params"]["toolCall"]
+            } else {
+                &permission["params"]["subject"]["toolCall"]
+            };
+            let permission_call = subject["toolCallId"]
+                .as_str()
+                .expect("permission has a tool call ID")
+                .to_owned();
+            if !write {
+                assert_eq!(
+                    subject["locations"][0]["path"],
+                    path.to_str().unwrap(),
+                    "permission path {flavor:?} native={native}"
+                );
+                let observed = subject["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|c| c.pointer("/content/text").and_then(|v| v.as_str()))
+                    .find(|s| s.starts_with("@@"))
+                    .expect("observed edit hunk");
+                assert!(observed.contains("-line-10\n+replaced-child"));
+                assert!(
+                    !observed.contains("line-0\n"),
+                    "partial hunk must remain partial"
+                );
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            } else {
+                assert!(!path.exists());
+            }
+            rig.reply(
+                permission["id"].as_str().unwrap(),
+                json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+            )
+            .await;
+            timeout(Duration::from_secs(20), async {
+                if let Some(gate) = &gate {
+                    gate.entered.notified().await;
+                    assert!(
+                        timeout(
+                            Duration::from_millis(300),
+                            wait_for_file_tool_completed(&mut rig, &permission_call)
+                        )
+                        .await
+                        .is_err(),
+                        "a held completed frame must not be observed"
+                    );
+                    gate.blocked.store(false, Ordering::SeqCst);
+                    gate.waker.wake();
+                }
+                wait_for_file_tool_completed(&mut rig, &permission_call).await;
+                loop {
+                    if control.snapshots().await.unwrap().iter().any(|s| {
+                        s.agent_id == child.agent_id && s.status == tools::SubagentStatus::Completed
+                    }) {
+                        break;
+                    }
+                    rig.collect().await;
+                }
+            })
+            .await
+            .expect("child completion and completed frame");
+            let expected = if write {
+                "child-write-content\n".to_string()
+            } else {
+                original.replace("line-10", "replaced-child")
+            };
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+            let updates: Vec<_> = rig
+                .trace()
+                .frames
+                .iter()
+                .filter_map(|frame| {
+                    let update = &frame["params"]["update"];
+                    (update["name"] == name
+                        && matches!(
+                            update["sessionUpdate"].as_str(),
+                            Some("tool_call" | "tool_call_update")
+                        ))
+                    .then_some(update)
+                })
+                .collect();
+            let first = updates.first().expect("child file tool declaration");
+            let call = first["toolCallId"].as_str().expect("child tool id");
+            assert_eq!(call, permission_call);
+            assert_eq!(
+                first["sessionUpdate"],
+                if flavor == ProtocolFlavor::V1 {
+                    "tool_call"
+                } else {
+                    "tool_call_update"
+                }
+            );
+            assert_eq!(first["locations"][0]["path"], path.to_str().unwrap());
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| u["toolCallId"] == call && u["status"] == "completed"),
+                "child file tool completed"
+            );
+            if !write {
+                let content: Vec<_> = updates
+                    .iter()
+                    .filter(|u| u["toolCallId"] == call)
+                    .filter_map(|u| u["content"].as_array())
+                    .flatten()
+                    .collect();
+                assert!(
+                    content.iter().any(|c| c
+                        .pointer("/content/text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("-line-10\n+replaced-child"))),
+                    "partial hunk observed"
+                );
+                if flavor == ProtocolFlavor::V2 {
+                    let diff = content
+                        .iter()
+                        .find(|c| c["type"] == "diff")
+                        .expect("v2 structured diff");
+                    assert_eq!(diff["changes"][0]["path"], path.to_str().unwrap());
+                    assert_eq!(diff["changes"][0]["operation"], "modify");
+                    assert!(diff.get("gitPatch").is_none() && diff.get("git_patch").is_none());
+                } else {
+                    assert!(content.iter().all(|c| c["type"] != "diff"));
+                    assert!(
+                        content.iter().all(|c| {
+                            c.pointer("/content/text")
+                                .and_then(|v| v.as_str())
+                                .is_none_or(|s| !s.contains(&original) && !s.contains(&expected))
+                        }),
+                        "v1 must not fabricate complete old/new file content"
+                    );
+                }
+            }
+            factory.release.notify_one();
+            timeout(Duration::from_secs(20), rig.wait_id(&prompt))
+                .await
+                .expect("root completes");
+            handle.shutdown_subagents().await.unwrap();
+            rig.gateway().lifecycle().close(&root).await.unwrap();
+        }
+    }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parent_idle_child_permission_has_same_display_id_and_cancel_is_targeted() {
@@ -1624,11 +1901,13 @@ async fn default_sixteen_resident_slots_count_actual_roots_and_completed_child()
     r.wait_id(&prompt).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn generic_child_history_reopens_as_native_child_without_root_text() {
+async fn completed_child_history(
+    flavor: ProtocolFlavor,
+    native: bool,
+) -> (AcpTestRig, Arc<Factory>, String, std::path::PathBuf) {
     let (mut origin, f) = rig_scripts(
-        ProtocolFlavor::V1,
-        false,
+        flavor,
+        native,
         vec![vec![sampler::ScriptedResponse::Events(vec![
             sampler::SamplingEvent::TextDelta {
                 request_id: String::new(),
@@ -1687,6 +1966,450 @@ async fn generic_child_history_reopens_as_native_child_without_root_text() {
         .await
         .get("result")
         .is_some());
+    (origin, f, root, cwd)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generic_child_load_preserves_single_declaration() {
+    let (origin, factory, root, cwd) = completed_child_history(ProtocolFlavor::V1, false).await;
+    let original = origin
+        .trace()
+        .frames
+        .iter()
+        .map(|v| &v["params"]["update"])
+        .find(|u| {
+            u["sessionUpdate"] == "tool_call_update"
+                && u["content"]
+                    .to_string()
+                    .contains("child first child second")
+        })
+        .unwrap()
+        .clone();
+    let mut restored = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory,
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    restored.set_client_capabilities(json!({}));
+    restored.initialize().await;
+    let result = restored
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(result.get("result").is_some());
+    let updates: Vec<_> = restored
+        .trace()
+        .frames
+        .iter()
+        .map(|v| &v["params"]["update"])
+        .filter(|u| u["toolCallId"] == original["toolCallId"])
+        .collect();
+    let declarations: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .collect();
+    assert_eq!(declarations.len(), 1);
+    let original_title = origin
+        .trace()
+        .frames
+        .iter()
+        .map(|v| &v["params"]["update"])
+        .rev()
+        .filter(|u| u["toolCallId"] == original["toolCallId"])
+        .find_map(|u| u["title"].as_str())
+        .unwrap();
+    assert_eq!(
+        updates.iter().rev().find_map(|u| u["title"].as_str()),
+        Some(original_title)
+    );
+    assert!(updates.iter().any(|u| u["content"]
+        .to_string()
+        .contains("child first child second")));
+    assert_eq!(
+        updates.iter().rev().find_map(|u| u["status"].as_str()),
+        Some("completed")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_child_history_declares_tree_before_body_and_preserves_later_patches() {
+    check_mixed_child_history(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generic_load_rejects_shared_root_and_child_id_before_replay() {
+    check_mixed_child_history(true).await;
+}
+
+async fn check_mixed_child_history(shared_id: bool) {
+    let (mut origin, factory, root, cwd) = completed_child_history(ProtocolFlavor::V1, true).await;
+    let history = factory.handles.lock().unwrap()[0].session_path();
+    let root_store = shell::SubagentStore::open(&history).unwrap();
+    let meta = std::fs::read_dir(root_store.directory())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.to_string_lossy().ends_with(".meta.json")
+                && !p.to_string_lossy().ends_with(".jsonl.meta.json")
+        })
+        .unwrap();
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(meta).unwrap()).unwrap();
+    let parent_path =
+        std::path::PathBuf::from(record["snapshot"]["session_path"].as_str().unwrap());
+    let leaf_store = shell::SubagentStore::open(&parent_path).unwrap();
+    let (_, leaf_path) = chat::create_session_file(leaf_store.directory()).unwrap();
+    let leaf_chat = chat::ChatStateHandle::spawn(leaf_path.clone(), "leaf history".into())
+        .await
+        .unwrap();
+    leaf_chat
+        .push_user_message("leaf input".into())
+        .await
+        .unwrap();
+    async fn append_history_tool(chat: &chat::ChatStateHandle, name: &str) {
+        chat.push_item(protocol::ConversationItem::assistant(
+            "",
+            vec![protocol::ToolCall {
+                id: format!("{name}-call"),
+                name: name.into(),
+                arguments: "{}".into(),
+            }],
+        ))
+        .await
+        .unwrap();
+        chat.push_item(protocol::ConversationItem::tool_result(
+            format!("{name}-call"),
+            format!("{name}-result"),
+        ))
+        .await
+        .unwrap();
+    }
+    append_history_tool(&leaf_chat, "leaf history tool").await;
+    leaf_chat.shutdown_history().await.unwrap();
+    let leaf_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    record["parent_session_id"] = json!(parent_path.file_stem().unwrap().to_str().unwrap());
+    record["depth"] = json!(2);
+    record["history_only"] = json!(true);
+    record["resident"] = json!(false);
+    record["reloadable"] = json!(false);
+    record["snapshot"]["agent_id"] = json!(leaf_id);
+    record["snapshot"]["session_path"] = json!(leaf_path);
+    record["snapshot"]["task_line"] = json!("history-only leaf");
+    record["snapshot"]["resident"] = json!(false);
+    record["snapshot"]["reloadable"] = json!(false);
+    std::fs::write(
+        leaf_store.directory().join(format!("{leaf_id}.meta.json")),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+
+    // An ordinary tool inside the parent may reuse a wire ID from another child.
+    let load = origin
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    assert!(load.get("result").is_some());
+    let leaf_wire = origin
+        .trace()
+        .frames
+        .iter()
+        .map(|f| &f["params"]["update"])
+        .find(|u| u["sessionUpdate"] == "subagent_update" && u["title"] == "history-only leaf")
+        .unwrap()["sessionId"]
+        .clone();
+    assert!(origin
+        .call("session/close", json!({"sessionId":root}))
+        .await
+        .get("result")
+        .is_some());
+
+    // Model a generic writer reopening the native history. Keep its real owner
+    // and wire identity, and append through the same durable journal API.
+    let budget = protocol::ContentBudget::new(10000, 512 * 1024 * 1024);
+    let (rows, _guard) = chat::ProjectionJournal::snapshot_reserved(&history, &budget).unwrap();
+    let native = rows
+        .iter()
+        .find(|r| {
+            r.payload["acpChild"] == 1 && r.payload["update"]["sessionUpdate"] == "subagent_update"
+        })
+        .unwrap();
+    let child = &native.payload["childSessionId"];
+    let journal = chat::ProjectionJournal::open(&history).unwrap();
+    let first = json!({"sessionUpdate":"tool_call","toolCallId":child,"title":"first declaration","kind":"other","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"first body"}}]});
+    let ordinary = json!({"sessionUpdate":"tool_call","toolCallId":leaf_wire,"title":"ordinary tool","kind":"read","status":"completed"});
+    let later = json!({"sessionUpdate":"tool_call","toolCallId":child,"title":"updated title","kind":"other","status":"completed","content":[{"type":"content","content":{"type":"text","text":"last body"}}]});
+    let ordinary_update = json!({"sessionUpdate":"tool_call_update","toolCallId":leaf_wire,"status":"completed","title":"ordinary result"});
+    // The root's tool has an ordinal binding, with no public tool_call row.
+    let root_chat = chat::ChatStateHandle::load(history.clone(), "root".into())
+        .await
+        .unwrap();
+    let items = root_chat.items().await.unwrap();
+    let turn = items
+        .iter()
+        .find_map(|item| match item {
+            protocol::ConversationItem::User(user) => {
+                user.client_message.as_ref().map(|m| m.message_id.clone())
+            }
+            _ => None,
+        })
+        .expect("the original ACP prompt has a durable client identity");
+    append_history_tool(&root_chat, "root native tool").await;
+    root_chat.shutdown_history().await.unwrap();
+    let mut source = native.source.clone();
+    source.owner.turn_id = Some(turn);
+    let bound_id = if shared_id {
+        leaf_wire.as_str().unwrap()
+    } else {
+        "root-native-bound-id"
+    };
+    journal
+        .append_public(
+            protocol::DisplayKind::Tool,
+            source,
+            json!({"nativeProjection":{"kind":"tool","ordinal":0,"displayId":bound_id}}),
+        )
+        .unwrap();
+    let leaf_history_id = format!("{}-history-tool-0", leaf_wire.as_str().unwrap());
+    let journal_at_root_id = json!({"sessionUpdate":"tool_call","toolCallId":bound_id,"title":"journal at root ID","kind":"other","status":"completed"});
+    let journal_at_leaf_id = json!({"sessionUpdate":"tool_call","toolCallId":leaf_history_id,"title":"journal at leaf ID","kind":"other","status":"completed"});
+    for update in [
+        &first,
+        &ordinary,
+        &ordinary_update,
+        &later,
+        &journal_at_root_id,
+        &journal_at_leaf_id,
+    ] {
+        let mut payload = native.payload.clone();
+        payload["update"] = update.clone();
+        journal
+            .append_public(
+                protocol::DisplayKind::ChildSession,
+                native.source.clone(),
+                payload,
+            )
+            .unwrap();
+    }
+    let mut restored = AcpTestRig::start_with_factory(
+        ProtocolFlavor::V1,
+        acp::ServerLimits::default(),
+        factory.clone(),
+        tempfile::tempdir().unwrap(),
+    )
+    .await;
+    restored.set_client_capabilities(json!({}));
+    restored.initialize().await;
+    let result = restored
+        .call(
+            "session/load",
+            json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+        )
+        .await;
+    if shared_id {
+        assert!(
+            result["error"].to_string().contains(
+                "generic replay cannot represent a shared root tool and child session ID"
+            ),
+            "{result}"
+        );
+        assert!(restored
+            .trace()
+            .frames
+            .iter()
+            .all(|frame| frame["method"] != "session/update"));
+        // An unsuccessful history replay follows the existing load lifecycle:
+        // the restored session remains closeable and holds its history writer.
+        let close = restored
+            .call("session/close", json!({"sessionId":root}))
+            .await;
+        assert!(close.get("result").is_some(), "{close}");
+        let mut v2 = AcpTestRig::start_with_factory(
+            ProtocolFlavor::V2,
+            acp::ServerLimits::default(),
+            factory,
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        v2.set_client_capabilities(json!({}));
+        v2.initialize().await;
+        let resumed = v2
+            .call(
+                "session/resume",
+                json!({"sessionId":root,"cwd":cwd,"mcpServers":[],"replayFrom":{"type":"start"}}),
+            )
+            .await;
+        // V2 has native subagent sessions even with empty client capabilities.
+        assert!(resumed.get("result").is_some());
+        let frames = &v2.trace().frames;
+        assert!(frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            frame["params"]["sessionId"] == *child
+                && update["sessionUpdate"] == "subagent_update"
+                && update["sessionId"] == leaf_wire
+        }));
+        assert!(frames.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            frame["params"]["sessionId"] == root
+                && update["toolCallId"] == bound_id
+                && update["title"] == "root native tool"
+        }));
+        let close = v2.call("session/close", json!({"sessionId":root})).await;
+        assert!(close.get("result").is_some(), "{close}");
+        let native = origin
+            .call(
+                "session/load",
+                json!({"sessionId":root,"cwd":cwd,"mcpServers":[]}),
+            )
+            .await;
+        assert!(native.get("result").is_some(), "{native}");
+        return;
+    }
+    assert!(
+        result.get("result").is_some(),
+        "load error: {:?}",
+        result.get("error")
+    );
+    let updates: Vec<_> = restored
+        .trace()
+        .frames
+        .iter()
+        .map(|f| &f["params"]["update"])
+        .collect();
+    let parent = updates
+        .iter()
+        .position(|u| u["toolCallId"] == *child && u["sessionUpdate"] == "tool_call")
+        .unwrap();
+    let leaf = updates
+        .iter()
+        .position(|u| u["title"] == "history-only leaf")
+        .unwrap();
+    let body = updates
+        .iter()
+        .position(|u| u["toolCallId"] == *child && u["content"].to_string().contains("child first"))
+        .unwrap();
+    let count = updates
+        .iter()
+        .filter(|u| u["toolCallId"] == *child && u["sessionUpdate"] == "tool_call")
+        .count();
+    assert_eq!((parent < leaf, leaf < body, count), (true, true, 1));
+    let mut first_patch = first;
+    first_patch["sessionUpdate"] = json!("tool_call_update");
+    let first_position = updates.iter().position(|u| **u == first_patch);
+    let ids: Vec<_> = updates
+        .iter()
+        .filter(|u| u["sessionUpdate"] == "tool_call")
+        .map(|u| u["toolCallId"].as_str().unwrap())
+        .collect();
+    let tool_id = |title| {
+        updates
+            .iter()
+            .find(|u| u["sessionUpdate"] == "tool_call" && u["title"] == title)
+            .expect("expected projected tool declaration")["toolCallId"]
+            .clone()
+    };
+    let root_tool = tool_id("root native tool");
+    let leaf_tool = tool_id("leaf history tool");
+    assert_eq!(root_tool, bound_id);
+    assert_eq!(
+        (
+            root_tool != tool_id("journal at root ID"),
+            leaf_tool != tool_id("journal at leaf ID")
+        ),
+        (true, true)
+    );
+    for (id, text) in [
+        (root_tool, "root native tool-result"),
+        (leaf_tool, "leaf history tool-result"),
+    ] {
+        assert!(updates.iter().any(|u| u["toolCallId"] == id
+            && u["sessionUpdate"] == "tool_call_update"
+            && u["content"].to_string().contains(text)));
+    }
+    let unique = ids.iter().collect::<std::collections::HashSet<_>>().len() == ids.len();
+    assert_eq!(
+        (first_position.is_some_and(|p| body < p), unique),
+        (true, true)
+    );
+    assert!(updates[parent].get("content").is_none() && updates[parent].get("status").is_none());
+    let regular = updates
+        .iter()
+        .position(|u| u["title"] == "ordinary tool")
+        .unwrap();
+    let alias = updates[regular]["toolCallId"].clone();
+    assert_ne!(alias, leaf_wire);
+    let mut expected_ordinary = ordinary;
+    expected_ordinary["toolCallId"] = alias.clone();
+    assert_eq!(*updates[regular], expected_ordinary);
+    let mut expected_result = ordinary_update;
+    expected_result["toolCallId"] = alias;
+    let result_position = updates.iter().position(|u| **u == expected_result).unwrap();
+    let mut expected_patch = later;
+    expected_patch["sessionUpdate"] = json!("tool_call_update");
+    let patch = updates.iter().position(|u| **u == expected_patch).unwrap();
+    assert!(
+        first_position.unwrap() < regular && regular < result_position && result_position < patch
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_child_replay_preserves_terminal_description() {
+    for flavor in [ProtocolFlavor::V1, ProtocolFlavor::V2] {
+        let (origin, factory, root, cwd) = completed_child_history(flavor, true).await;
+        let final_patch = origin
+            .trace()
+            .frames
+            .iter()
+            .map(|v| &v["params"]["update"])
+            .rev()
+            .find(|u| {
+                u["sessionUpdate"] == "subagent_update"
+                    && u["description"] == "child first child second"
+            })
+            .expect("live terminal description")
+            .clone();
+        let mut restored = AcpTestRig::start_with_factory(
+            flavor,
+            acp::ServerLimits::default(),
+            factory,
+            tempfile::tempdir().unwrap(),
+        )
+        .await;
+        restored.set_client_capabilities(json!({"subagents":{}}));
+        restored.initialize().await;
+        let mut params = json!({"sessionId":root,"cwd":cwd,"mcpServers":[]});
+        let method = if flavor == ProtocolFlavor::V2 {
+            params["replayFrom"] = json!({"type":"start"});
+            "session/resume"
+        } else {
+            "session/load"
+        };
+        assert!(restored.call(method, params).await.get("result").is_some());
+        let replay = restored
+            .trace()
+            .frames
+            .iter()
+            .map(|v| &v["params"])
+            .rev()
+            .find(|p| {
+                p["sessionId"] == root
+                    && p["update"]["sessionId"] == final_patch["sessionId"]
+                    && p["update"]["sessionUpdate"] == "subagent_update"
+            })
+            .unwrap();
+        assert_eq!(replay["update"]["state"]["state"], "idle");
+        assert_eq!(replay["update"]["description"], final_patch["description"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generic_child_history_reopens_as_native_child_without_root_text() {
+    let (_origin, f, root, cwd) = completed_child_history(ProtocolFlavor::V1, false).await;
     let mut restored = AcpTestRig::start_with_factory(
         ProtocolFlavor::V2,
         acp::ServerLimits::default(),
@@ -1804,17 +2527,60 @@ async fn fix1_generic_history(
                     .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "content"))
         })
         .count();
-    for n in 1..=chunks {
-        let mut payload = row.payload.clone();
-        payload["update"]["content"] =
-            json!([{"type":"content","content":{"type":"text","text":"x".repeat(n)}}]);
-        journal
-            .append_public(
-                protocol::DisplayKind::ChildSession,
-                row.source.clone(),
+    let synth_budget = Arc::new(protocol::ContentBudget::new(10000, 512 * 1024 * 1024));
+    let mut workspace = None;
+    let mut n = 1usize;
+    while n <= chunks {
+        let end = if n == 1 { 1 } else { (n + 31).min(chunks) };
+        let mut items = Vec::with_capacity(end - n + 1);
+        for k in n..=end {
+            let id = format!("acp-public-synth-{k}");
+            let mut payload = row.payload.clone();
+            payload["update"]["content"] =
+                json!([{"type":"content","content":{"type":"text","text":"x".repeat(k)}}]);
+            workspace = Some(
+                journal
+                    .prepare_public_append(
+                        &id,
+                        protocol::DisplayKind::ChildSession,
+                        &row.source,
+                        &payload,
+                        &synth_budget,
+                        workspace,
+                    )
+                    .unwrap(),
+            );
+            items.push((id, payload));
+        }
+        let ws = workspace.as_ref().unwrap();
+        let batch: Vec<_> = items
+            .iter()
+            .map(|(id, payload)| chat::PreparedPublicAppend {
+                id,
+                kind: protocol::DisplayKind::ChildSession,
+                source: &row.source,
                 payload,
-            )
-            .unwrap();
+                packed: false,
+            })
+            .collect();
+        if !journal
+            .try_append_public_batch_prepared(&batch, ws)
+            .unwrap()
+        {
+            for (id, payload) in &items {
+                journal
+                    .append_public_once_prepared(
+                        id,
+                        protocol::DisplayKind::ChildSession,
+                        &row.source,
+                        payload,
+                        ws,
+                    )
+                    .unwrap();
+            }
+        }
+        n = end + 1;
+        tokio::task::yield_now().await;
     }
     (origin, f, root, cwd, original_replacements)
 }
@@ -2369,6 +3135,8 @@ async fn fix1_v1_unread_root_survives_failure_exit() {
         history_epoch: row.payload["historyEpoch"].as_u64().unwrap(),
     };
     let generation = row.payload["generation"].as_u64().unwrap();
+    let wire_id = row.payload["wireId"].as_str().unwrap();
+    settle_live_native_child(&mut r, &h, &source, generation, &child.agent_id, wire_id).await;
     let usage_started = Arc::new(tokio::sync::Notify::new());
     let usage_release = Arc::new(tokio::sync::Notify::new());
     h.set_inject_test_pause(Some(shell::InjectTestPause {
@@ -4928,9 +5696,16 @@ async fn task3b_child_translator_retains_terminal_bytes_in_shared_budget() {
         )
         .await
         .unwrap();
-    let (source, generation, _) = child_turn_source(&handle, &child.agent_id).await;
-    pump_checkpoint(&handle).await;
-    rig.collect().await;
+    let (source, generation, wire_id) = child_turn_source(&handle, &child.agent_id).await;
+    settle_live_native_child(
+        &mut rig,
+        &handle,
+        &source,
+        generation,
+        &child.agent_id,
+        &wire_id,
+    )
+    .await;
     let before = rig.content_bytes();
     for _ in 0..8 {
         let (receipt, rx) = shell::SubagentWriteReceipt::channel();
@@ -6057,22 +6832,44 @@ async fn child_next_sample_waits_for_actual_outer_bash_output() {
         .expect("child completes after written output");
         rig.collect().await;
         if flavor == ProtocolFlavor::V1 {
-            let count = rig
+            let streaming_count = rig
                 .trace()
                 .frames
                 .iter()
                 .filter(|frame| {
-                    frame["params"]["update"]["sessionUpdate"] == "tool_call_update"
-                        && frame["params"]["update"]["content"]
-                            .as_array()
-                            .is_some_and(|items| {
-                                items
-                                    .iter()
-                                    .any(|item| item["content"]["text"] == "CHILD_BARRIER\n")
-                            })
+                    let update = &frame["params"]["update"];
+                    update["sessionUpdate"] == "tool_call_update"
+                        && update["status"].is_null()
+                        && update["content"].as_array().is_some_and(|items| {
+                            items
+                                .iter()
+                                .any(|item| item["content"]["text"] == "CHILD_BARRIER\n")
+                        })
                 })
                 .count();
-            assert_eq!(count, 1, "child output must be delivered once");
+            assert_eq!(
+                streaming_count, 1,
+                "child streaming output must be delivered once"
+            );
+            let completed_count = rig
+                .trace()
+                .frames
+                .iter()
+                .filter(|frame| {
+                    let update = &frame["params"]["update"];
+                    update["sessionUpdate"] == "tool_call_update"
+                        && update["status"] == "completed"
+                        && update["content"].as_array().is_some_and(|items| {
+                            items
+                                .iter()
+                                .any(|item| item["content"]["text"] == "CHILD_BARRIER\n")
+                        })
+                })
+                .count();
+            assert_eq!(
+                completed_count, 1,
+                "child completed frame must retain accumulated output once"
+            );
         } else {
             let bytes: Vec<u8> = rig
                 .trace()
@@ -6962,7 +7759,31 @@ async fn v1_written_root_barrier_progresses_while_later_child_write_is_blocked()
     .expect("child completes");
     rig.collect().await;
     assert_eq!(count_wire(&rig.trace().frames, "V1-CHILD-WITNESS"), 1);
-    assert_eq!(count_wire(&rig.trace().frames, "V1-ROOT-BARRIER"), 1);
+    let streaming_root_count = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "tool_call_update"
+                && update["status"].is_null()
+                && frame.to_string().contains("V1-ROOT-BARRIER")
+        })
+        .count();
+    let completed_root_count = rig
+        .trace()
+        .frames
+        .iter()
+        .filter(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "tool_call_update"
+                && update["status"] == "completed"
+                && frame.to_string().contains("V1-ROOT-BARRIER")
+        })
+        .count();
+    assert_eq!(streaming_root_count, 1);
+    assert_eq!(completed_root_count, 1);
+    assert_eq!(count_wire(&rig.trace().frames, "V1-ROOT-BARRIER"), 2);
     handle.shutdown_subagents().await.unwrap();
     rig.gateway().lifecycle().close(&root).await.unwrap();
 }

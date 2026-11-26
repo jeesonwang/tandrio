@@ -686,6 +686,8 @@ impl SessionCell {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let notified = pump.idle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if pump.idle.load(Ordering::SeqCst) {
                 return;
             }
@@ -834,6 +836,8 @@ impl SessionCell {
         if self.inner.pump.lock().expect("event pump").is_some() {
             loop {
                 let done = self.inner.pump_done.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
                 if self.inner.pump_finished.load(Ordering::SeqCst) {
                     break;
                 }
@@ -860,7 +864,8 @@ impl SessionCell {
         let mut failed = self.inner.failed_consumer.lock().await;
         if let Some((rx, _, held)) = failed.as_mut() {
             if let Some(held) = held {
-                for item in held.drain(..) {
+                for mut item in held.drain(..) {
+                    confirm_packet_terminal_writes(&mut item, false);
                     confirm_child_write(item.event, false);
                 }
             }
@@ -933,6 +938,8 @@ impl SessionCell {
         let wait = async {
             loop {
                 let changed = self.inner.close_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 {
                     let state = self.inner.close_state.lock().expect("close state");
                     if let Some((completed, result)) = &state.result {
@@ -1087,6 +1094,7 @@ impl SessionCell {
             .expect("history displays") = (None, None);
         self.inner.history_turn.lock().expect("history turn").take();
         *self.inner.root_cursor.lock().expect("root source cursor") = RootSourceCursor::default();
+        *self.inner.usage.lock().expect("usage") = V1Events::default();
         *self.inner.usage_v2.lock().expect("v2 usage") = V2Events::default();
         Ok(crate::CleanupReport {
             confirmed: 1,
@@ -1141,27 +1149,38 @@ impl SessionCell {
             tickets: Vec::new(),
             content: Some(content),
         };
-        for update in updates {
-            match (self.inner.links.notify)(
-                "session/update",
-                serde_json::json!({"sessionId":self.inner.handle.session_id(),"update":update}),
-            ) {
-                Ok(ticket) => replay.tickets.push(ticket),
-                Err(error) => return Err(error),
-            }
-            if replay.tickets.len() >= 16 {
-                self.inner.links.outbox.barrier(&replay.tickets).await?;
-                replay.tickets.clear();
-            }
-        }
         let projection = self
             .inner
             .subagents
             .lock()
             .expect("subagent projection")
             .clone();
+        let root_tool_ids = projection
+            .as_ref()
+            .map(|p| p.root_tool_ids(&updates))
+            .transpose()?
+            .unwrap_or_default();
+        let send_root = async {
+            for update in updates {
+                match (self.inner.links.notify)(
+                    "session/update",
+                    serde_json::json!({"sessionId":self.inner.handle.session_id(),"update":update}),
+                ) {
+                    Ok(ticket) => replay.tickets.push(ticket),
+                    Err(error) => return Err(error),
+                }
+                if replay.tickets.len() >= 16 {
+                    self.inner.links.outbox.barrier(&replay.tickets).await?;
+                    replay.tickets.clear();
+                }
+            }
+            Ok(())
+        };
         if let Some(projection) = projection {
-            replay.update_count += projection.replay().await?;
+            let child_updates = projection.replay(&root_tool_ids, send_root).await?;
+            replay.update_count += child_updates;
+        } else {
+            send_root.await?;
         }
         Ok(replay)
     }
@@ -1884,10 +1903,20 @@ impl SessionCell {
             let mut deferred_command = None;
             loop {
                 let ready = inner.live_notify.notified();
+                tokio::pin!(ready);
+                ready.as_mut().enable();
                 if inner.live_ready.load(Ordering::SeqCst) {
                     break;
                 }
-                tokio::select! {_ = ready=>{},_ = inner.pump_stop.cancelled()=>{drop(rx);inner.pump_finished.store(true,Ordering::SeqCst);inner.pump_done.notify_waiters();return;}}
+                tokio::select! {
+                    _ = &mut ready => {},
+                    _ = inner.pump_stop.cancelled() => {
+                        drop(rx);
+                        inner.pump_finished.store(true, Ordering::SeqCst);
+                        inner.pump_done.notify_waiters();
+                        return;
+                    }
+                }
             }
             loop {
                 #[cfg(test)]
@@ -2118,7 +2147,7 @@ impl SessionCell {
                         let probe = inner.v1_discard_terminal_once.lock().unwrap().take();
                         if let Some(probe) = probe {
                             let ids = (call_id.clone(), terminal_id.clone());
-                            confirm_terminal_write(&packet.event, false);
+                            confirm_packet_terminal_writes(&mut packet, false);
                             finish_token(&mut rx, token);
                             let _ = probe.send(ids);
                             return false;
@@ -2207,10 +2236,8 @@ impl SessionCell {
                         returned.push_front(packet);
                         return true;
                     }
-                    confirm_terminal_write(
-                        &packet.event,
-                        !packet.root_rejected && !packet.writes.is_empty(),
-                    );
+                    let emitted = !packet.root_rejected && !packet.writes.is_empty();
+                    confirm_packet_terminal_writes(&mut packet, emitted);
                     finish_token(&mut rx, token);
                     if packet.root_rejected {
                         return false;
@@ -2296,6 +2323,8 @@ impl SessionCell {
         if !created {
             loop {
                 let notified = pump.ready_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if pump.ready.load(Ordering::SeqCst) {
                     return;
                 }
@@ -2330,10 +2359,20 @@ impl SessionCell {
             ready.ready_notify.notify_waiters();
             loop {
                 let ready = inner.live_notify.notified();
+                tokio::pin!(ready);
+                ready.as_mut().enable();
                 if inner.live_ready.load(Ordering::SeqCst) {
                     break;
                 }
-                tokio::select! {_ = ready=>{},_ = inner.pump_stop.cancelled()=>{drop(rx);inner.pump_finished.store(true,Ordering::SeqCst);inner.pump_done.notify_waiters();return;}}
+                tokio::select! {
+                    _ = &mut ready => {},
+                    _ = inner.pump_stop.cancelled() => {
+                        drop(rx);
+                        inner.pump_finished.store(true, Ordering::SeqCst);
+                        inner.pump_done.notify_waiters();
+                        return;
+                    }
+                }
             }
             let mut tickets = Vec::new();
             let mut reads = Vec::new();
@@ -2523,7 +2562,12 @@ impl SessionCell {
                                 child_unconfirmed = Some(std::mem::take(&mut tickets));
                                 break 'event true;
                             }
-                            if matches!(&packet.event, SessionEvent::ToolTerminalAvailable { .. }) {
+                            if matches!(&packet.event, SessionEvent::ToolTerminalAvailable { .. })
+                                || packet
+                                    .root_updates
+                                    .as_ref()
+                                    .is_some_and(|u| !u.terminal_refs.is_empty())
+                            {
                                 if !packet.root_rejected && !packet.writes.is_empty() {
                                     if let Err(error) =
                                         inner.links.outbox.barrier(&packet.writes).await
@@ -2534,10 +2578,8 @@ impl SessionCell {
                                         break 'event true;
                                     }
                                 }
-                                confirm_terminal_write(
-                                    &packet.event,
-                                    !packet.root_rejected && !packet.writes.is_empty(),
-                                );
+                                let emitted = !packet.root_rejected && !packet.writes.is_empty();
+                                confirm_packet_terminal_writes(&mut packet, emitted);
                             }
                             if packet.root_rejected {
                                 reads.retain(|read| Some(*read) != token);
@@ -2742,6 +2784,8 @@ impl SessionCell {
         });
         loop {
             let notified = pump.ready_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if pump.ready.load(Ordering::SeqCst) {
                 break;
             }
@@ -2916,14 +2960,20 @@ impl SessionCell {
                         consumer_fault_for_event(&self.inner, error.clone(), &packet.event);
                         return self.finish(rpc, Err(error), Some(events), tickets).await;
                     }
-                    if matches!(&packet.event, SessionEvent::ToolTerminalAvailable { .. }) {
+                    if matches!(&packet.event, SessionEvent::ToolTerminalAvailable { .. })
+                        || packet
+                            .root_updates
+                            .as_ref()
+                            .is_some_and(|u| !u.terminal_refs.is_empty())
+                    {
                         if !packet.root_rejected && !packet.writes.is_empty() {
                             if let Err(error) = self.inner.links.outbox.barrier(&packet.writes).await {
                                 consumer_fault(&self.inner, error.clone());
                                 return self.finish(rpc, Err(error), Some(events), tickets).await;
                             }
                         }
-                        confirm_terminal_write(&packet.event, !packet.root_rejected && !packet.writes.is_empty());
+                        let emitted = !packet.root_rejected && !packet.writes.is_empty();
+                        confirm_packet_terminal_writes(packet, emitted);
                     }
                     if written_window_due(&self.inner, tickets.len()) {
                         if let Err(error) = self.inner.links.outbox.barrier(&tickets).await {
@@ -4311,6 +4361,11 @@ enum RouteUsageKind {
     PreparedUsageV2,
 }
 
+struct RootPrepared {
+    rows: VecDeque<RootUpdate>,
+    terminal_refs: Vec<tools::TerminalReferenceAck>,
+}
+
 struct DequeuedEvent {
     event: SessionEvent,
     route_usage_kind: RouteUsageKind,
@@ -4330,7 +4385,7 @@ struct DequeuedEvent {
     root_neutral_prepared: bool,
     root_checked: bool,
     root_rejected: bool,
-    root_updates: Option<PaidBuffer<VecDeque<RootUpdate>>>,
+    root_updates: Option<PaidBuffer<Box<RootPrepared>>>,
     root_translation_error: Option<ProtocolError>,
     background_registration: Option<Box<BackgroundOutputSource>>,
     root_idle: bool,
@@ -4970,7 +5025,8 @@ async fn admit_held_batch(
             projection.confirm_receipt(token).await;
         }
         // No suspension between acknowledging the actual write and retiring its token.
-        confirm_terminal_write(&item.event, !item.root_rejected && !item.writes.is_empty());
+        let emitted = !item.root_rejected && !item.writes.is_empty();
+        confirm_packet_terminal_writes(item, emitted);
         drop(held.pop_front());
         finish_token(rx, token);
     }
@@ -5221,7 +5277,7 @@ async fn admit_root_envelope(
                 .usage
                 .lock()
                 .expect("usage")
-                .translate(&packet.event)?;
+                .translate(&inner.handle.cwd(), &packet.event)?;
             debug_assert!(updates.is_empty());
         }
         inner
@@ -5277,10 +5333,15 @@ async fn admit_root_envelope(
                 } else {
                     usage.retained_output_bound(&packet.event)
                 }
-            } else if matches!(&packet.event, SessionEvent::CompactionFinished { .. }) {
-                inner.usage.lock().expect("usage").retained_bytes()
             } else {
-                0
+                let usage = inner.usage.lock().expect("usage");
+                let compaction = if matches!(&packet.event, SessionEvent::CompactionFinished { .. })
+                {
+                    usage.retained_bytes()
+                } else {
+                    0
+                };
+                compaction.saturating_add(usage.retained_output_bound(&packet.event))
             };
             let display_bytes = if !v2 {
                 let displays = inner.history_displays.lock().expect("history displays");
@@ -5341,30 +5402,41 @@ async fn admit_root_envelope(
                             .map_err(|error| ProtocolError::internal(error.to_string()))
                         })
                         .collect::<AcpResult<Vec<_>>>()
+                        .map(|rows| (rows, Vec::new()))
                 })
             } else {
                 let mut translator = inner.usage.lock().expect("usage");
                 translator.prepare_translation(&packet.event)?;
-                let updates = if let Some(origin) = packet.usage_origin() {
-                    translator.prepare_route_usage(&packet.event, origin)
+                let (updates, refs) = if let Some(origin) = packet.usage_origin() {
+                    (
+                        translator.prepare_route_usage(&packet.event, origin)?,
+                        Vec::new(),
+                    )
                 } else {
-                    translator.translate_prepared(&packet.event)
+                    translator.translate_prepared_with_refs(&inner.handle.cwd(), &packet.event)?
                 };
-                updates.and_then(|updates| {
-                    updates
-                        .into_iter()
-                        .map(|update| {
-                            serde_json::to_value(v1::SessionNotification::new(
-                                v1::SessionId::new(inner.handle.session_id()),
-                                update,
-                            ))
-                            .map_err(|error| ProtocolError::internal(error.to_string()))
-                        })
-                        .collect::<AcpResult<Vec<_>>>()
-                })
+                match updates
+                    .into_iter()
+                    .map(|update| {
+                        serde_json::to_value(v1::SessionNotification::new(
+                            v1::SessionId::new(inner.handle.session_id()),
+                            update,
+                        ))
+                        .map_err(|error| ProtocolError::internal(error.to_string()))
+                    })
+                    .collect::<AcpResult<Vec<_>>>()
+                {
+                    Ok(rows) => Ok((rows, refs)),
+                    Err(error) => {
+                        for r in refs {
+                            r.confirm(tools::TerminalPresentationStatus::Discarded);
+                        }
+                        Err(error)
+                    }
+                }
             };
-            let updates = match translated {
-                Ok(updates) => updates,
+            let (updates, terminal_refs) = match translated {
+                Ok(translated) => translated,
                 Err(error) => {
                     packet.root_translation_error = Some(error.clone());
                     return Err(error);
@@ -5399,15 +5471,29 @@ async fn admit_root_envelope(
                     journal: None,
                 });
             }
-            let bytes = rows
-                .capacity()
-                .saturating_mul(std::mem::size_of::<RootUpdate>())
+            let bytes = std::mem::size_of::<RootPrepared>()
+                .saturating_add(
+                    rows.capacity()
+                        .saturating_mul(std::mem::size_of::<RootUpdate>()),
+                )
                 .saturating_add(
                     rows.iter()
                         .map(|row| json_storage(&row.params))
                         .sum::<usize>(),
+                )
+                .saturating_add(
+                    terminal_refs
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<tools::TerminalReferenceAck>()),
                 );
-            let prepared = root_buffer(rows, owner, bytes);
+            let prepared = root_buffer(
+                Box::new(RootPrepared {
+                    rows,
+                    terminal_refs,
+                }),
+                owner,
+                bytes,
+            );
             if packet.usage_origin().is_some() {
                 packet.mark_route_usage_prepared(v2);
             }
@@ -5416,7 +5502,7 @@ async fn admit_root_envelope(
         let before_assistant =
             (!packet.route_usage_is_sample()).then_some(packet.root_before_assistant);
         let updates = packet.root_updates.as_mut().expect("prepared root updates");
-        while let Some(update) = updates.value.front_mut() {
+        while let Some(update) = updates.value.rows.front_mut() {
             if update.journal.is_none() {
                 let epoch = packet.source.as_ref().map_or_else(
                     || inner.history_epoch.load(Ordering::SeqCst),
@@ -5502,17 +5588,29 @@ async fn admit_root_envelope(
                 .take()
                 .expect("prepared root journal")
                 .commit(inner);
-            updates.value.pop_front();
-            let bytes = updates
-                .value
-                .capacity()
-                .saturating_mul(std::mem::size_of::<RootUpdate>())
+            updates.value.rows.pop_front();
+            let bytes = std::mem::size_of::<RootPrepared>()
                 .saturating_add(
                     updates
                         .value
+                        .rows
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RootUpdate>()),
+                )
+                .saturating_add(
+                    updates
+                        .value
+                        .rows
                         .iter()
                         .map(|row| json_storage(&row.params))
                         .sum::<usize>(),
+                )
+                .saturating_add(
+                    updates
+                        .value
+                        .terminal_refs
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<tools::TerminalReferenceAck>()),
                 );
             updates._owner.retained.replace(bytes);
         }
@@ -6542,6 +6640,20 @@ fn confirm_terminal_write(event: &SessionEvent, emitted: bool) {
         } else {
             tools::TerminalPresentationStatus::Discarded
         });
+    }
+}
+
+fn confirm_packet_terminal_writes(packet: &mut DequeuedEvent, emitted: bool) {
+    confirm_terminal_write(&packet.event, emitted);
+    if let Some(prepared) = packet.root_updates.as_mut() {
+        let status = if emitted {
+            tools::TerminalPresentationStatus::Written
+        } else {
+            tools::TerminalPresentationStatus::Discarded
+        };
+        for ack in prepared.value.terminal_refs.drain(..) {
+            ack.confirm(status);
+        }
     }
 }
 

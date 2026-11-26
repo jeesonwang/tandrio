@@ -135,12 +135,8 @@ pub(crate) fn estimate_with_source(
         }
     } else if flavor == ProtocolFlavor::V2 {
         crate::events::retained_growth(leaf).unwrap_or(0)
-    } else if let SessionEvent::CompactionStarted { id, .. }
-    | SessionEvent::CompactionSummary { id, .. } = leaf
-    {
-        id.len().saturating_add(3 * 128)
     } else {
-        0
+        crate::events::v1_retained_growth(leaf).unwrap_or(0)
     };
     let mut field = event_allocation_bound(event, limit);
     let mut wire_field = crate::subagents::event_wire_bound(event, limit);
@@ -233,6 +229,14 @@ pub(crate) fn estimate_with_source(
         retained.saturating_mul(2).saturating_add(4)
     } else if generic_text
         || terminal_snapshot
+        || (flavor == ProtocolFlavor::V1
+            && matches!(
+                leaf,
+                SessionEvent::ToolOutputDelta { .. }
+                    | SessionEvent::ToolOutputBytes { .. }
+                    | SessionEvent::ToolFinished { .. }
+                    | SessionEvent::ToolTerminalAvailable { .. }
+            ))
         || (!child
             && matches!(
                 leaf,
@@ -415,6 +419,15 @@ pub(crate) fn estimate_with_source(
     } else {
         0
     }) + usize::from(background_source != 0);
+    let terminal_reference = if flavor == ProtocolFlavor::V1
+        && matches!(
+            leaf,
+            SessionEvent::ToolOutputDelta { .. } | SessionEvent::ToolOutputBytes { .. }
+        ) {
+        tools::terminal_reference_metadata_bytes()
+    } else {
+        0
+    };
     EventProcessingEstimate {
         workspace_items,
         workspace_bytes: [
@@ -432,6 +445,7 @@ pub(crate) fn estimate_with_source(
             native_fallback,
             pending_fallback,
             fallback_translation,
+            terminal_reference,
         ]
         .into_iter()
         .fold(0usize, usize::saturating_add),

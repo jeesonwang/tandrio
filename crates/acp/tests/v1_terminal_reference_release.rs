@@ -115,6 +115,16 @@ async fn call(
 
 #[tokio::test]
 async fn foreground_v1_completed_update_does_not_reference_released_terminal() {
+    foreground_v1_terminal(false).await;
+}
+
+#[tokio::test]
+async fn foreground_v1_failed_output_snapshot_fails_call_after_release() {
+    foreground_v1_terminal(true).await;
+}
+
+async fn foreground_v1_terminal(fail_output: bool) {
+    let expected_status = if fail_output { "failed" } else { "completed" };
     let stages = Arc::new(AtomicU64::new(0));
     let observed = stages.clone();
     let result = tokio::time::timeout(Duration::from_secs(15), async {
@@ -190,6 +200,7 @@ async fn foreground_v1_completed_update_does_not_reference_released_terminal() {
         let mut created = false;
         let mut first_reference = false;
         let mut pending_wait: Option<Value> = None;
+        let mut output_requested = false;
         let mut released = false;
         let mut post_release_reference = false;
         let mut completed = false;
@@ -256,12 +267,15 @@ async fn foreground_v1_completed_update_does_not_reference_released_terminal() {
                         frame["params"]["terminalId"].as_str() == Some("fixture-terminal"),
                         "output terminal mismatch"
                     );
-                    send(
-                        &mut client_write,
+                    output_requested = true;
+                    let reply = if fail_output {
                         json!({"jsonrpc":"2.0","id":id,
-                        "result":{"output":"","truncated":false}}),
-                    )
-                    .await;
+                            "error":{"code":-32603,"message":"fixture output unavailable"}})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":id,
+                            "result":{"output":"","truncated":false}})
+                    };
+                    send(&mut client_write, reply).await;
                 }
                 "terminal/release" => {
                     assert!(
@@ -315,7 +329,7 @@ async fn foreground_v1_completed_update_does_not_reference_released_terminal() {
                         })
                     });
                     if is_call && reference {
-                        if released && update["status"] == "completed" {
+                        if released && update["status"] == expected_status {
                             post_release_reference = true;
                         }
                         if !released {
@@ -323,7 +337,16 @@ async fn foreground_v1_completed_update_does_not_reference_released_terminal() {
                             mark(&stages, 7);
                         }
                     }
-                    if is_call && update["status"] == "completed" {
+                    if is_call && matches!(update["status"].as_str(), Some("failed" | "completed"))
+                    {
+                        assert_eq!(update["status"], expected_status);
+                        if fail_output {
+                            assert!(update["content"].as_array().unwrap().iter().any(|item| {
+                                item["content"]["text"].as_str().is_some_and(|text| {
+                                    text.contains("command output snapshot unavailable")
+                                })
+                            }));
+                        }
                         assert!(released, "completed update preceded release response");
                         completed = true;
                         mark(&stages, 12);
@@ -346,7 +369,7 @@ async fn foreground_v1_completed_update_does_not_reference_released_terminal() {
             }
         }
         assert!(
-            first_reference && released && completed,
+            first_reference && output_requested && released && completed,
             "fixture did not reach successful foreground release and completion"
         );
         assert!(

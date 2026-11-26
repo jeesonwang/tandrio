@@ -276,11 +276,128 @@ enum QuarantineKind {
     Tracked { ticket: u64, phase: TrackedPhase },
 }
 
+/// Pins an open descriptor to a regular local file so recycled inodes cannot
+/// alias a deleted quarantined file.
+#[derive(Clone)]
+pub struct LocalFilePin {
+    device: u64,
+    inode: u64,
+    #[cfg(unix)]
+    file: Option<Arc<std::fs::File>>,
+}
+
+impl LocalFilePin {
+    pub fn device(&self) -> u64 {
+        self.device
+    }
+
+    pub fn inode(&self) -> u64 {
+        self.inode
+    }
+
+    pub fn same_file(&self, other: &Self) -> bool {
+        self.device == other.device && self.inode == other.inode
+    }
+
+    #[cfg(unix)]
+    pub fn capture(path: &Path) -> std::io::Result<Option<Self>> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let meta = match std::fs::metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !meta.file_type().is_file() {
+            return Ok(Some(Self {
+                device: meta.dev(),
+                inode: meta.ino(),
+                file: None,
+            }));
+        }
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => {
+                let opened_meta = file.metadata()?;
+                if opened_meta.file_type().is_file() {
+                    Ok(Some(Self {
+                        device: opened_meta.dev(),
+                        inode: opened_meta.ino(),
+                        file: Some(Arc::new(file)),
+                    }))
+                } else {
+                    Ok(Some(Self {
+                        device: opened_meta.dev(),
+                        inode: opened_meta.ino(),
+                        file: None,
+                    }))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(Some(Self {
+                    device: meta.dev(),
+                    inode: meta.ino(),
+                    file: None,
+                }))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn capture(_path: &Path) -> std::io::Result<Option<Self>> {
+        Ok(None)
+    }
+
+    #[cfg(unix)]
+    fn is_unlinked(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        self.file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .is_some_and(|meta| meta.nlink() == 0)
+    }
+
+    #[cfg(not(unix))]
+    fn is_unlinked(&self) -> bool {
+        false
+    }
+}
+
 struct QuarantineEntry {
     operation_id: String,
     #[allow(dead_code)]
     owner: ExecutionOwner,
     kind: QuarantineKind,
+    local_file_pin: Option<LocalFilePin>,
+}
+
+impl QuarantineEntry {
+    fn is_evictable_unlinked_local_file(&self) -> bool {
+        // Only evict settled-unknown or legacy entries; active preflight/sent
+        // admissions must remain intact so TrackedWorkspaceWrite::confirm can find them.
+        matches!(
+            self.kind,
+            QuarantineKind::Legacy
+                | QuarantineKind::Tracked {
+                    phase: TrackedPhase::Unknown,
+                    ..
+                }
+        ) && self
+            .local_file_pin
+            .as_ref()
+            .is_some_and(LocalFilePin::is_unlinked)
+    }
 }
 
 // Local file IDs have their own variant and can never collide with an
@@ -295,6 +412,16 @@ enum QuarantineKey {
     },
 }
 type QuarantineMap = HashMap<QuarantineKey, Vec<QuarantineEntry>>;
+
+fn prune_unlinked_local_files(quarantine: &mut QuarantineMap) {
+    quarantine.retain(|key, entries| {
+        if !matches!(key, QuarantineKey::LocalFile { .. }) {
+            return true;
+        }
+        entries.retain(|entry| !entry.is_evictable_unlinked_local_file());
+        !entries.is_empty()
+    });
+}
 
 /// Owns a single local write admission until its receipt is confirmed.
 /// Dropping before the send releases the admission; dropping after the send
@@ -362,6 +489,9 @@ impl Drop for TrackedWorkspaceWrite {
                 phase: TrackedPhase::Unknown,
             };
         }
+        if matches!(self.key, QuarantineKey::LocalFile { .. }) {
+            prune_unlinked_local_files(&mut quarantine);
+        }
     }
 }
 
@@ -415,7 +545,7 @@ impl WorkspaceMutationCoordinator {
         operation_id: &str,
         owner: &ExecutionOwner,
     ) -> Option<TrackedWorkspaceWrite> {
-        self.try_begin_tracked_key(quarantine_key(authority, path), operation_id, owner)
+        self.try_begin_tracked_key(quarantine_key(authority, path), operation_id, owner, None)
     }
 
     /// Reserve a verified local file identity independently of path spellings.
@@ -431,6 +561,24 @@ impl WorkspaceMutationCoordinator {
             local_file_key(authority, device, inode),
             operation_id,
             owner,
+            None,
+        )
+    }
+
+    /// Reserve a local file identity pinned to an open descriptor so unlinked
+    /// inodes can be evicted before the OS reuses them.
+    pub fn try_begin_tracked_local_file_pinned(
+        &self,
+        authority: &BackendAuthorityId,
+        pin: &LocalFilePin,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+    ) -> Option<TrackedWorkspaceWrite> {
+        self.try_begin_tracked_key(
+            local_file_key(authority, pin.device(), pin.inode()),
+            operation_id,
+            owner,
+            Some(pin.clone()),
         )
     }
 
@@ -439,11 +587,15 @@ impl WorkspaceMutationCoordinator {
         key: QuarantineKey,
         operation_id: &str,
         owner: &ExecutionOwner,
+        local_file_pin: Option<LocalFilePin>,
     ) -> Option<TrackedWorkspaceWrite> {
         let mut quarantine = self
             .quarantine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(key, QuarantineKey::LocalFile { .. }) {
+            prune_unlinked_local_files(&mut quarantine);
+        }
         if quarantine.contains_key(&key) {
             return None;
         }
@@ -462,6 +614,7 @@ impl WorkspaceMutationCoordinator {
                     ticket,
                     phase: TrackedPhase::Preflight,
                 },
+                local_file_pin,
             }],
         );
         Some(TrackedWorkspaceWrite {
@@ -480,7 +633,7 @@ impl WorkspaceMutationCoordinator {
         operation_id: &str,
         owner: &ExecutionOwner,
     ) {
-        self.note_unconfirmed_key(quarantine_key(authority, path), operation_id, owner);
+        self.note_unconfirmed_key(quarantine_key(authority, path), operation_id, owner, None);
     }
 
     pub fn note_unconfirmed_local_file(
@@ -495,20 +648,45 @@ impl WorkspaceMutationCoordinator {
             local_file_key(authority, device, inode),
             operation_id,
             owner,
+            None,
         );
     }
 
-    fn note_unconfirmed_key(&self, key: QuarantineKey, operation_id: &str, owner: &ExecutionOwner) {
-        self.quarantine
+    pub fn note_unconfirmed_local_file_pinned(
+        &self,
+        authority: &BackendAuthorityId,
+        pin: &LocalFilePin,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+    ) {
+        self.note_unconfirmed_key(
+            local_file_key(authority, pin.device(), pin.inode()),
+            operation_id,
+            owner,
+            Some(pin.clone()),
+        );
+    }
+
+    fn note_unconfirmed_key(
+        &self,
+        key: QuarantineKey,
+        operation_id: &str,
+        owner: &ExecutionOwner,
+        local_file_pin: Option<LocalFilePin>,
+    ) {
+        let mut quarantine = self
+            .quarantine
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entry(key)
-            .or_default()
-            .push(QuarantineEntry {
-                operation_id: operation_id.to_string(),
-                owner: owner.clone(),
-                kind: QuarantineKind::Legacy,
-            });
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(key, QuarantineKey::LocalFile { .. }) {
+            prune_unlinked_local_files(&mut quarantine);
+        }
+        quarantine.entry(key).or_default().push(QuarantineEntry {
+            operation_id: operation_id.to_string(),
+            owner: owner.clone(),
+            kind: QuarantineKind::Legacy,
+            local_file_pin,
+        });
     }
 
     // A legacy string ID without an owner is proof for at most one legacy
@@ -597,10 +775,12 @@ impl WorkspaceMutationCoordinator {
         device: u64,
         inode: u64,
     ) -> bool {
-        self.quarantine
+        let mut quarantine = self
+            .quarantine
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(&local_file_key(authority, device, inode))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_unlinked_local_files(&mut quarantine);
+        quarantine.contains_key(&local_file_key(authority, device, inode))
     }
 }
 
@@ -761,5 +941,80 @@ mod tests {
         )
         .await
         .expect("aborted waiter must not leave a phantom path lock");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_local_file_quarantine_evicts_after_last_link_removed_but_preserves_hardlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "hello").expect("write a");
+        std::fs::hard_link(&a, &b).expect("hardlink b");
+
+        let coordinator = WorkspaceMutationCoordinator::new();
+        let authority = "client".to_string();
+        let owner = ExecutionOwner {
+            session_id: "pinned-evict".into(),
+            executor_id: None,
+            turn_id: None,
+        };
+        let pin = LocalFilePin::capture(&a)
+            .expect("capture")
+            .expect("some pin");
+        let mut local_ticket = coordinator
+            .try_begin_tracked_local_file_pinned(&authority, &pin, "op-local", &owner)
+            .expect("begin pinned local file");
+        assert!(local_ticket.mark_sent());
+        drop(local_ticket);
+
+        let mut path_ticket = coordinator
+            .try_begin_tracked_write(&authority, &a, "op-path", &owner)
+            .expect("begin path write");
+        assert!(path_ticket.mark_sent());
+        drop(path_ticket);
+
+        assert!(coordinator.is_local_file_quarantined(&authority, pin.device(), pin.inode()));
+        assert!(coordinator.is_quarantined(&authority, &a));
+
+        // Removing one hardlink leaves nlink == 1: local file quarantine must stay.
+        std::fs::remove_file(&a).expect("remove a");
+        assert!(coordinator.is_local_file_quarantined(&authority, pin.device(), pin.inode()));
+
+        // Removing the last link brings nlink == 0: local file quarantine evicts, path quarantine remains.
+        std::fs::remove_file(&b).expect("remove b");
+        assert!(!coordinator.is_local_file_quarantined(&authority, pin.device(), pin.inode()));
+        assert!(coordinator.is_quarantined(&authority, &a));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_pinned_local_file_admission_confirms_even_if_unlinked_in_flight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("inflight.txt");
+        std::fs::write(&path, "hello").expect("write inflight");
+
+        let coordinator = WorkspaceMutationCoordinator::new();
+        let authority = "client".to_string();
+        let owner = ExecutionOwner {
+            session_id: "pinned-inflight".into(),
+            executor_id: None,
+            turn_id: None,
+        };
+        let pin = LocalFilePin::capture(&path)
+            .expect("capture")
+            .expect("some pin");
+        let mut ticket = coordinator
+            .try_begin_tracked_local_file_pinned(&authority, &pin, "op-inflight", &owner)
+            .expect("begin pinned local file");
+        assert!(ticket.mark_sent());
+
+        std::fs::remove_file(&path).expect("unlink inflight");
+        assert!(
+            coordinator.is_local_file_quarantined(&authority, pin.device(), pin.inode()),
+            "in-flight PotentiallySent admission must not be evicted before confirm"
+        );
+        assert!(ticket.confirm());
+        assert!(!coordinator.is_local_file_quarantined(&authority, pin.device(), pin.inode()));
     }
 }

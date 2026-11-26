@@ -259,7 +259,8 @@ impl SessionSendError {
 }
 
 struct OutputBudgetCheck<'a> {
-    pinned: &'a ContentReservation,
+    pinned: Option<&'a ContentReservation>,
+    own_sent_bytes: usize,
     cannot_fit: bool,
 }
 
@@ -1260,6 +1261,16 @@ fn session_event_channel_with_limit(
 }
 
 impl SessionEventSender {
+    pub(crate) fn processing_admission(&self) -> Option<Arc<super::EventProcessingAdmission>> {
+        match &*self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()) {
+            EventDeliveryPolicy::ReliablePrepared(_, admission) => Some(admission.clone()),
+            EventDeliveryPolicy::ReliableCompletion(_, admission) => {
+                Some(admission.processing_admission())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn send_local_turn_ended(
         &self,
         prompt_id: &str,
@@ -1860,15 +1871,81 @@ impl SessionEventSender {
             .set_turn(turn_id);
     }
 
+    fn check_tool_identity_scope(
+        &self,
+        identity: &super::event_identity::EventIdentity,
+    ) -> Result<(), String> {
+        if self.invalid_scope
+            || self.source.as_ref().is_some_and(|source| {
+                let owner = &source.source.owner;
+                source.generation != self.shared.generation.load(Ordering::SeqCst)
+                    || source.source.history_epoch > identity.history_epoch()
+                    || owner.session_id != identity.session_id()
+                    || owner.executor_id.as_deref() != Some(identity.executor_id())
+                    || owner.turn_id.as_deref() != Some(identity.active_turn())
+            })
+        {
+            return Err("tool display identity scope is stale".into());
+        }
+        Ok(())
+    }
+
+    pub fn tool_batch_request(
+        &self,
+        mode: chat::ToolBatchMode,
+    ) -> Result<Option<chat::ToolBatchRequest>, String> {
+        if !self.is_reliable() {
+            return Ok(None);
+        }
+        let identity = self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.check_tool_identity_scope(&identity)?;
+        Ok(Some(chat::ToolBatchRequest {
+            mode,
+            turn_id: identity.active_turn().to_owned(),
+            executor_id: identity.executor_id().to_owned(),
+            session_id: identity.session_id().to_owned(),
+        }))
+    }
+
+    pub fn finalize_reserved_tool_display_id(
+        &self,
+        display_id: &str,
+        provider_call_id: &str,
+        batch_id: &str,
+        raw_index: usize,
+    ) -> Result<String, String> {
+        if !self.is_reliable() {
+            return Ok(display_id.to_string());
+        }
+        let mut identity = self
+            .shared
+            .identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.check_tool_identity_scope(&identity)?;
+        identity.finalize_reserved_tool_display_id(
+            display_id,
+            provider_call_id,
+            batch_id,
+            raw_index,
+        )
+    }
+
     pub fn alloc_tool_display_id(&self, provider_call_id: &str) -> Result<String, String> {
         if !self.is_reliable() {
             return Ok(provider_call_id.to_string());
         }
-        self.shared
+        let mut identity = self
+            .shared
             .identity
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .alloc_tool_display_id(provider_call_id)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.check_tool_identity_scope(&identity)?;
+        identity.alloc_tool_display_id(provider_call_id)
     }
 
     /// Return an independent event DTO only after its source strings have a
@@ -2349,13 +2426,43 @@ impl SessionEventSender {
         &self,
         event: SessionEvent,
         pinned: Option<&ContentReservation>,
+        own_sent_bytes: usize,
     ) -> (Result<(), SessionSendError>, bool) {
         let policy = self.delivery_policy();
         let Some(pinned) = pinned.filter(|_| !matches!(policy, EventDeliveryPolicy::Native)) else {
             return (self.send_with_policy(event, None, &policy), false);
         };
         let mut check = OutputBudgetCheck {
-            pinned,
+            pinned: Some(pinned),
+            own_sent_bytes,
+            cannot_fit: false,
+        };
+        let mut failure = None;
+        let result = self
+            .prepare_reliable_with_output_check(
+                event,
+                Vec::new(),
+                None,
+                None,
+                (false, Some(&policy)),
+                (Some(&mut check), &mut failure),
+            )
+            .and_then(|prepared| prepared.send(&mut failure))
+            .map_err(|_| failure.expect("failed event"));
+        (result, check.cannot_fit)
+    }
+
+    pub(crate) fn send_reliable_tool_finished(
+        &self,
+        event: SessionEvent,
+    ) -> (Result<(), SessionSendError>, bool) {
+        let policy = self.delivery_policy();
+        if !matches!(policy, EventDeliveryPolicy::ReliablePrepared(_, _)) {
+            return (self.send_with_policy(event, None, &policy), false);
+        }
+        let mut check = OutputBudgetCheck {
+            pinned: None,
+            own_sent_bytes: 0,
             cannot_fit: false,
         };
         let mut failure = None;
@@ -2892,13 +2999,28 @@ impl SessionEventSender {
                                 // when their predicted growth is zero. Wait
                                 // for all of them before classifying this
                                 // observer's own unavoidable reservation.
-                                check.cannot_fit =
-                                    admission_failure.pending_growth == 0
-                                        && admission_failure.pending_claims == 0
-                                        && check.pinned.belongs_to(budget)
-                                        && check.pinned.bytes().saturating_add(
-                                            admission_failure.error.requested_bytes,
-                                        ) > admission_failure.error.max_bytes;
+                                let (own_bytes, own_items, belongs) = match check.pinned {
+                                    Some(pinned) => {
+                                        let own_retained = check
+                                            .own_sent_bytes
+                                            .min(admission_failure.retained_bytes);
+                                        (
+                                            pinned.bytes().saturating_add(own_retained),
+                                            pinned.items(),
+                                            pinned.belongs_to(budget),
+                                        )
+                                    }
+                                    None => (0, 0, true),
+                                };
+                                check.cannot_fit = admission_failure.pending_growth == 0
+                                    && admission_failure.pending_claims == 0
+                                    && belongs
+                                    && (own_bytes
+                                        .saturating_add(admission_failure.error.requested_bytes)
+                                        > admission_failure.error.max_bytes
+                                        || own_items.saturating_add(
+                                            admission_failure.error.requested_items,
+                                        ) > admission_failure.error.max_items);
                             }
                             return Err(SessionSendError::Budget(event).store(failure));
                         }
@@ -3405,7 +3527,10 @@ impl SessionEventReceiver {
     /// Native/child consumers retain this API. Consumers that acknowledge out of
     /// dequeue order must use `finish_write_token` instead.
     pub fn finish_write(&mut self) {
-        if let Some((token, _, _, _)) = self.pending_content.pop_front() {
+        if let Some(entry) = self.pending_content.pop_front() {
+            let token = entry.0;
+            let admission = entry.2.as_ref().and_then(|claim| claim.admission.clone());
+            drop(entry);
             if self.last_write_token == Some(token)
                 && matches!(
                     *self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()),
@@ -3414,6 +3539,9 @@ impl SessionEventReceiver {
                 )
             {
                 self.last_source = None;
+            }
+            if let Some(admission) = admission {
+                admission.notify_output_capacity();
             }
         }
     }
@@ -3476,7 +3604,9 @@ impl SessionEventReceiver {
             .iter()
             .position(|entry| entry.0 == token)
         {
-            self.pending_content.remove(index);
+            let entry = self.pending_content.remove(index).expect("matched token");
+            let admission = entry.2.as_ref().and_then(|claim| claim.admission.clone());
+            drop(entry);
             if self.last_write_token == Some(token)
                 && matches!(
                     *self.shared.policy.lock().unwrap_or_else(|e| e.into_inner()),
@@ -3485,6 +3615,9 @@ impl SessionEventReceiver {
                 )
             {
                 self.last_source = None;
+            }
+            if let Some(admission) = admission {
+                admission.notify_output_capacity();
             }
         }
     }
@@ -4123,6 +4256,151 @@ pub enum SubscribeError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_scoped_tool_identity_cannot_change_the_new_turn() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.jsonl");
+        let (sender, _receiver) = session_event_channel();
+        let sender =
+            sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(64, 65536)));
+        sender.bind_identity("session", "executor", &session, 0);
+        assert!(sender.set_turn_generation("old", 1));
+        let old = sender.scoped_turn("old", 1);
+        assert!(sender.set_turn_generation("new", 2));
+        let new = sender.scoped_turn("new", 2);
+        let identity_path = super::super::event_identity::identity_path(&session);
+        assert!(!identity_path.exists());
+        assert!(old.alloc_tool_display_id("stale-call").is_err());
+        assert!(!identity_path.exists());
+        let id = new.alloc_tool_display_id("new-call").unwrap();
+        assert_eq!(id, "tool:session:executor:new:0");
+        let persisted = std::fs::read_to_string(identity_path).unwrap();
+        assert!(!persisted.contains("stale-call"));
+        assert!(persisted.contains("new-call"));
+    }
+
+    #[test]
+    fn same_turn_epoch_advance_allows_subsequent_tool_batch_and_finalize_while_stale_fails() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("session.jsonl");
+        let (sender, _receiver) = session_event_channel();
+        let sender =
+            sender.with_policy(EventDeliveryPolicy::Reliable(ContentBudget::new(64, 65536)));
+        sender.bind_identity("session", "executor", &session, 0);
+        assert!(sender.set_turn_generation("turn-1", 1));
+        let scoped = sender.scoped_turn("turn-1", 1);
+
+        // Capture a pre-compaction DisplayAllocation carrying history_epoch == 0.
+        let before_compaction = scoped.display_id(DisplayKind::Assistant).unwrap();
+        assert_eq!(before_compaction.source.history_epoch, 0);
+
+        // Advance history_epoch within the same turn (simulating hard compaction).
+        sender.set_history_epoch(1);
+
+        let batch_req = scoped
+            .tool_batch_request(chat::ToolBatchMode::Normal)
+            .unwrap()
+            .expect("reliable policy produces tool batch request");
+        assert_eq!(batch_req.turn_id, "turn-1");
+        assert!(before_compaction
+            .sender
+            .tool_batch_request(chat::ToolBatchMode::Normal)
+            .unwrap()
+            .is_some());
+
+        let reserved_1 = "tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:1";
+        let reserved_2 = "tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:2";
+        let batch_id = "b:0123456789abcdef0123456789abcdef:1";
+
+        assert_eq!(
+            scoped
+                .finalize_reserved_tool_display_id(reserved_1, "call-1", batch_id, 0)
+                .unwrap(),
+            reserved_1
+        );
+        assert_eq!(
+            before_compaction
+                .sender
+                .finalize_reserved_tool_display_id(reserved_2, "call-2", batch_id, 1)
+                .unwrap(),
+            reserved_2
+        );
+
+        let projection_contents = std::fs::read_to_string(chat::projection_path(&session)).unwrap();
+        let rows: Vec<serde_json::Value> = projection_contents
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect();
+        assert!(
+            rows.iter().any(|row| {
+                row.get("type").and_then(serde_json::Value::as_str) == Some("reserve")
+                    && row.get("id").and_then(serde_json::Value::as_str) == Some(reserved_1)
+                    && row
+                        .pointer("/source/history_epoch")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(1)
+            }),
+            "expected Reserve row for {reserved_1} with history_epoch=1 in {projection_contents}"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row.pointer("/payload/nativeProjection/displayId")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(reserved_1)
+                    && row
+                        .pointer("/source/history_epoch")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(1)
+            }),
+            "expected nativeProjection row for {reserved_1} with history_epoch=1 in {projection_contents}"
+        );
+        assert!(
+            rows.iter().any(|row| {
+                row.pointer("/payload/nativeProjection/displayId")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(reserved_2)
+                    && row
+                        .pointer("/source/history_epoch")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(1)
+            }),
+            "expected nativeProjection row for {reserved_2} with history_epoch=1 in {projection_contents}"
+        );
+
+        // Stale case 1: source carries a higher history_epoch than identity (e.g. rewind/rollback).
+        sender.set_history_epoch(2);
+        let future_epoch = sender.scoped_turn("turn-1", 1);
+        sender.set_history_epoch(1);
+        assert!(future_epoch
+            .tool_batch_request(chat::ToolBatchMode::Normal)
+            .is_err());
+        assert!(future_epoch
+            .finalize_reserved_tool_display_id(
+                "tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:3",
+                "call-future",
+                batch_id,
+                2,
+            )
+            .is_err());
+
+        // Stale case 2: turn/generation advanced past scoped handle.
+        let old = sender.scoped_turn("turn-1", 1);
+        assert!(sender.set_turn_generation("turn-2", 2));
+        assert!(old.tool_batch_request(chat::ToolBatchMode::Normal).is_err());
+        assert!(old
+            .finalize_reserved_tool_display_id(
+                "tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:4",
+                "call-old",
+                batch_id,
+                3,
+            )
+            .is_err());
+    }
+
     #[test]
     fn route_refresh_pair_admits_exact_values_and_preserves_individual_tokens() {
         use super::*;
@@ -5003,6 +5281,7 @@ mod tests {
                 text,
             },
             Some(&pinned),
+            0,
         );
         assert!(cannot_fit);
         let SessionSendError::Budget(SessionEvent::ToolOutputDelta { text, .. }) =

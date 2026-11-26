@@ -213,6 +213,8 @@ impl SessionLifecycleService {
             async move {
                 loop {
                     let changed = changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
                     let Some((tickets, written)) = service
                         .upgrade()
                         .and_then(|service| service.receipt_progress(id))
@@ -222,7 +224,7 @@ impl SessionLifecycleService {
                     if written {
                         tokio::select! {
                             _ = stop.cancelled() => return,
-                            _ = changed => continue,
+                            _ = &mut changed => continue,
                             _ = control.wait_termination() => {
                                 if let Some(service) = service.upgrade() {
                                     if let Some(cell) = service.receipt_cell(id) {
@@ -250,7 +252,7 @@ impl SessionLifecycleService {
                     };
                     tokio::select! {
                         _ = stop.cancelled() => return,
-                        _ = changed => continue,
+                        _ = &mut changed => continue,
                         receipt = completion => {
                             if let Some(service) = service.upgrade() {
                                 match receipt {
@@ -648,6 +650,8 @@ impl SessionLifecycleService {
         for entry in entries {
             loop {
                 let changed = entry.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 let (tickets, active, same_batch) = {
                     let state = entry.state.lock().expect("receipt");
                     (
@@ -680,7 +684,7 @@ impl SessionLifecycleService {
                     break;
                 }
                 tokio::select! {
-                    _ = changed => {},
+                    _ = &mut changed => {},
                     _ = control.wait_termination() => return,
                 }
             }

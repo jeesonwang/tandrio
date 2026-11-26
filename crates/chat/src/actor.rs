@@ -13,7 +13,6 @@ use crate::client_content::{
     self, fault as client_fault, PreparedContent, PromptAccepted, PromptInsertError,
 };
 use crate::commands::{ChatCommand, ChatRequest, RewindPrepareInfo};
-use crate::compact::merge_rewind_history;
 use crate::history_items::HistoryItems;
 use crate::lease::SessionWriteLease;
 use crate::persist;
@@ -297,6 +296,8 @@ pub(crate) enum ChatPersistence {
         path: PathBuf,
         writer: persist::PrivateFile,
         format: persist::PersistenceFormat,
+        version_floor: u32,
+        watermark: Option<crate::IdentityWatermark>,
         prepend_record_separator: bool,
         /// Newline-terminated lines `read_jsonl` could not parse. Not items.
         skipped_raw_lines: Vec<Vec<u8>>,
@@ -315,6 +316,68 @@ struct RewindPause {
 }
 
 impl ChatPersistence {
+    fn is_v4(&self) -> bool {
+        match self {
+            Self::File {
+                version_floor,
+                format,
+                watermark,
+                ..
+            } => {
+                *version_floor >= persist::JSONL_SCHEMA_VERSION
+                    || *format == persist::PersistenceFormat::SchemaV4
+                    || watermark.is_some()
+            }
+            Self::Injected(_) => false,
+        }
+    }
+
+    fn version_floor(&self) -> u32 {
+        match self {
+            Self::File { version_floor, .. } => *version_floor,
+            Self::Injected(_) => 0,
+        }
+    }
+
+    fn watermark(&self) -> Option<&crate::IdentityWatermark> {
+        match self {
+            Self::File { watermark, .. } => watermark.as_ref(),
+            Self::Injected(_) => None,
+        }
+    }
+
+    fn advance_watermark(&mut self, candidate: crate::IdentityWatermark) {
+        if let Self::File {
+            version_floor,
+            watermark,
+            format,
+            ..
+        } = self
+        {
+            *version_floor = (*version_floor).max(persist::JSONL_SCHEMA_VERSION);
+            *format = persist::PersistenceFormat::SchemaV4;
+            match watermark {
+                Some(existing) => {
+                    existing.next_sequence = existing.next_sequence.max(candidate.next_sequence);
+                    existing.history_epoch = existing.history_epoch.max(candidate.history_epoch);
+                }
+                None => {
+                    *watermark = Some(candidate);
+                }
+            }
+        }
+    }
+
+    fn sync_watermark_epoch(&mut self, epoch: u64) {
+        if let Self::File {
+            watermark: Some(wm),
+            ..
+        } = self
+        {
+            wm.history_epoch = epoch;
+        }
+    }
+
     fn verify_first_raw_append(&mut self) -> ChatResult<()> {
         if let Self::File {
             path,
@@ -343,10 +406,11 @@ impl ChatPersistence {
     async fn append_owned(
         &mut self,
         item: &ConversationItem,
+        binding: Option<&crate::ToolResultBinding>,
         workspace: &Arc<protocol::ContentWorkspace>,
     ) -> ChatResult<()> {
         use tokio::io::AsyncWriteExt;
-        let encoded = persist::serialize_jsonl_item_owned(item, workspace)?;
+        let encoded = persist::serialize_jsonl_item_with_binding_owned(item, binding, workspace)?;
         self.verify_first_raw_append()?;
         match self {
             Self::File {
@@ -383,11 +447,23 @@ impl ChatPersistence {
     }
 
     async fn append(&mut self, item: &ConversationItem) -> ChatResult<()> {
-        self.verify_first_raw_append()?;
-        self.append_after_tail_validation(item).await
+        self.append_with_binding(item, None).await
     }
 
-    async fn append_after_tail_validation(&mut self, item: &ConversationItem) -> ChatResult<()> {
+    async fn append_with_binding(
+        &mut self,
+        item: &ConversationItem,
+        binding: Option<&crate::ToolResultBinding>,
+    ) -> ChatResult<()> {
+        self.verify_first_raw_append()?;
+        self.append_after_tail_validation(item, binding).await
+    }
+
+    async fn append_after_tail_validation(
+        &mut self,
+        item: &ConversationItem,
+        binding: Option<&crate::ToolResultBinding>,
+    ) -> ChatResult<()> {
         match self {
             Self::File {
                 path,
@@ -396,25 +472,58 @@ impl ChatPersistence {
                 ..
             } => {
                 if persist::fault::take_short_append(path) {
-                    return persist::write_file_short_item(writer, item, *prepend_record_separator)
-                        .await;
+                    return persist::write_file_short_item_with_binding(
+                        writer,
+                        item,
+                        binding,
+                        *prepend_record_separator,
+                    )
+                    .await;
                 }
-                persist::write_file_item(path, writer, item, *prepend_record_separator).await?;
+                persist::write_file_item_with_binding(
+                    path,
+                    writer,
+                    item,
+                    binding,
+                    *prepend_record_separator,
+                )
+                .await?;
                 *prepend_record_separator = false;
                 writer.mark_raw_tail_sealed();
                 Ok(())
             }
-            Self::Injected(writer) => persist::write_item(writer.as_mut(), item).await,
+            Self::Injected(writer) => {
+                persist::write_item_with_binding_after_separator(
+                    writer.as_mut(),
+                    item,
+                    binding,
+                    false,
+                )
+                .await
+            }
         }
     }
 
-    async fn rewrite(&mut self, items: &[ConversationItem]) -> Result<(), BatchRewriteError> {
+    async fn rewrite(&mut self, items: &HistoryItems) -> Result<(), BatchRewriteError> {
         self.rewrite_guarded(items, None, None, None).await
     }
 
     async fn rewrite_guarded(
         &mut self,
-        items: &[ConversationItem],
+        items: &HistoryItems,
+        precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
+        commit: Option<crate::commands::WaitingCommit>,
+    ) -> Result<(), BatchRewriteError> {
+        self.rewrite_guarded_v4(items, None, None, precondition, admit, commit)
+            .await
+    }
+
+    async fn rewrite_guarded_v4(
+        &mut self,
+        items: &HistoryItems,
+        version_floor_override: Option<u32>,
+        watermark_override: Option<&crate::IdentityWatermark>,
         precondition: Option<&(dyn Fn() -> bool + Send + Sync)>,
         admit: Option<&(dyn Fn() -> bool + Send + Sync)>,
         commit: Option<crate::commands::WaitingCommit>,
@@ -424,14 +533,27 @@ impl ChatPersistence {
                 path,
                 writer,
                 format,
+                version_floor,
+                watermark,
                 prepend_record_separator,
                 skipped_raw_lines,
             } => {
+                let effective_floor = version_floor_override.unwrap_or(*version_floor);
+                let effective_wm = watermark_override.or(watermark.as_ref());
+                let tool_batches = items.tool_batches_vec();
+                let tool_result_bindings = items.tool_result_bindings_vec();
+                let v4_view = persist::V4WriteView {
+                    version_floor: effective_floor,
+                    watermark: effective_wm,
+                    tool_batches: &tool_batches,
+                    tool_result_bindings: &tool_result_bindings,
+                };
+                let effective_version = v4_view.effective_version(items);
                 // Compact, rewind, and the first sample commit replace items.
                 // These lines are not items, so keep them instead of guessing
                 // that they belonged to the dropped prefix.
                 let (replacement, rewritten_tail) =
-                    persist::write_jsonl_file_atomic_keeping_raw_and_tail_if(
+                    persist::write_jsonl_file_atomic_keeping_raw_and_tail_if_v4(
                         path,
                         items,
                         skipped_raw_lines,
@@ -439,12 +561,11 @@ impl ChatPersistence {
                         precondition,
                         admit,
                         commit,
+                        Some(v4_view),
                     )
                     .await
                     .map_err(BatchRewriteError::Uncommitted)?;
-                *format = persist::PersistenceFormat::from_schema_version(
-                    persist::jsonl_header_for_items(items),
-                );
+                *format = persist::PersistenceFormat::from_schema_version(effective_version);
                 *prepend_record_separator = false;
                 if let Some(replacement) = replacement {
                     *writer = replacement;
@@ -605,8 +726,21 @@ pub(crate) async fn run(
                 let _ = reply.send(result);
             }
             ChatCommand::ReplayAllocationBound { limit, reply } => {
-                let bound =
-                    crate::projection::allocation_bound(&(&items[..], &rewind_history[..]), limit);
+                let items_batches = items.tool_batches_vec();
+                let items_bindings = items.tool_result_bindings_vec();
+                let rewind_batches = rewind_history.tool_batches_vec();
+                let rewind_bindings = rewind_history.tool_result_bindings_vec();
+                let bound = crate::projection::allocation_bound(
+                    &(
+                        &items[..],
+                        &rewind_history[..],
+                        &items_batches,
+                        &items_bindings,
+                        &rewind_batches,
+                        &rewind_bindings,
+                    ),
+                    limit,
+                );
                 let _ = reply.send(bound);
             }
             ChatCommand::ClientSequence { reply } => {
@@ -832,6 +966,8 @@ pub(crate) async fn run(
                     )
                     .await;
                 }
+                drop(original);
+                drop(request);
                 let _ = reply.send(result);
             }
             ChatCommand::Push { item, reply } => {
@@ -843,6 +979,24 @@ pub(crate) async fn run(
                         &mut failed,
                         &rewind_pause,
                         item,
+                    )
+                    .await,
+                );
+            }
+            ChatCommand::PushToolResultWithBinding {
+                item,
+                binding,
+                reply,
+            } => {
+                let _ = reply.send(
+                    push_tool_result_with_binding(
+                        &mut persistence,
+                        &mut items,
+                        &mut ledger,
+                        &mut failed,
+                        &rewind_pause,
+                        item,
+                        binding,
                     )
                     .await,
                 );
@@ -1070,6 +1224,12 @@ pub(crate) async fn run(
                     snapshot(&failed, || ()).and_then(|()| rewind_history.merged_snapshot(&items));
                 let _ = reply.send(result);
             }
+            ChatCommand::ReplayHistoryBundle { reply } => {
+                let result = snapshot(&failed, || ()).and_then(|()| {
+                    rewind_history.merged_replay_bundle(&items, persistence.is_v4())
+                });
+                let _ = reply.send(result);
+            }
             ChatCommand::CaptureRewindHistory { live, reply } => {
                 let history_path = persistence.session_path().map(persist::rewind_history_path);
                 let admission = match items.budget() {
@@ -1082,6 +1242,9 @@ pub(crate) async fn run(
                         capture_rewind_history(
                             history_path,
                             &mut rewind_history,
+                            &items,
+                            persistence.version_floor(),
+                            persistence.watermark(),
                             &mut failed,
                             &rewind_pause,
                             live,
@@ -1309,6 +1472,7 @@ pub(crate) async fn run(
                     prepare_rewind(
                         &mut persistence,
                         &items,
+                        &rewind_history,
                         &ledger,
                         next_prompt_index,
                         &mut failed,
@@ -1417,6 +1581,7 @@ pub(crate) async fn run(
                 usage,
                 extension_context: context,
                 display_content,
+                tool_batch_request,
                 reply,
             } => {
                 extension_context = match RequestExtension::copy(&context, items.budget()) {
@@ -1448,6 +1613,7 @@ pub(crate) async fn run(
                             response_items,
                             usage,
                             &context,
+                            tool_batch_request,
                         )
                         .await
                     }
@@ -1463,28 +1629,44 @@ pub(crate) async fn run(
 
 async fn persist_rewind_history_sidecar(
     path: Option<PathBuf>,
-    items: &[ConversationItem],
+    items: &HistoryItems,
+    version_floor: u32,
+    watermark: Option<&crate::IdentityWatermark>,
 ) -> ChatResult<()> {
     let Some(path) = path else {
         return Ok(());
     };
-    persist::write_jsonl_file_atomic(&path, items).await
+    let tool_batches = items.tool_batches_vec();
+    let tool_result_bindings = items.tool_result_bindings_vec();
+    let v4 = persist::V4WriteView {
+        version_floor,
+        watermark,
+        tool_batches: &tool_batches,
+        tool_result_bindings: &tool_result_bindings,
+    };
+    persist::write_jsonl_file_atomic_keeping_raw_v4(&path, items, &[], v4).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_rewind_history(
     history_path: Option<PathBuf>,
     rewind_history: &mut HistoryItems,
+    live_items: &HistoryItems,
+    version_floor: u32,
+    watermark: Option<&crate::IdentityWatermark>,
     failed: &mut Option<String>,
     rewind_pause: &Option<RewindPause>,
     live: Vec<ConversationItem>,
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
-    let merged = HistoryItems::adopt(
-        merge_rewind_history(rewind_history, &live),
-        rewind_history.budget(),
-    )?;
-    persist_rewind_history_sidecar(history_path, &merged).await?;
+    let merged = if live[..] == live_items[..] {
+        rewind_history.merged(live_items, false)?
+    } else {
+        let live_adopted = HistoryItems::adopt(live, rewind_history.budget())?;
+        rewind_history.merged(&live_adopted, false)?
+    };
+    persist_rewind_history_sidecar(history_path, &merged, version_floor, watermark).await?;
     *rewind_history = merged;
     Ok(())
 }
@@ -1656,12 +1838,13 @@ async fn append_route(
         }
         Err(err @ ChatError::OversizedJsonlItem { .. }) => Err(err),
         Err(err) => {
-            // A short write on an existing v3 file can leave a partial line.
+            // A short write on an existing v3/v4 file can leave a partial line.
             // The v1/v2 upgrade rewrites atomically and does not use this path.
             if matches!(
                 persistence,
                 ChatPersistence::File {
-                    format: persist::PersistenceFormat::SchemaV3,
+                    format: persist::PersistenceFormat::SchemaV3
+                        | persist::PersistenceFormat::SchemaV4,
                     ..
                 }
             ) {
@@ -1786,7 +1969,7 @@ async fn append_client_user(
     }
     prepared.begin_append();
     if let Err(error) = persistence
-        .append_after_tail_validation(stored_prepared.item())
+        .append_after_tail_validation(stored_prepared.item(), None)
         .await
     {
         if matches!(error, ChatError::OversizedJsonlItem { .. }) {
@@ -1821,7 +2004,7 @@ async fn append_client_user(
         return Err(PromptInsertError::CommitUnknown);
     }
     client_fault::pause_after_prefix(&session_path).await;
-    let _ = prepared.disarm();
+    let _ = prepared.confirm_committed();
     Ok(PromptAccepted {
         message_id: message_id.clone(),
         prompt_id: message_id,
@@ -1858,6 +2041,92 @@ async fn push(
     append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
 }
 
+async fn push_tool_result_with_binding(
+    persistence: &mut ChatPersistence,
+    items: &mut HistoryItems,
+    ledger: &mut TokenLedger,
+    failed: &mut Option<String>,
+    rewind_pause: &Option<RewindPause>,
+    item: protocol::ToolResultItem,
+    binding: Option<crate::ToolResultBinding>,
+) -> ChatResult<()> {
+    rewind_blocked(rewind_pause)?;
+    if let Some(msg) = failed.as_ref() {
+        return Err(ChatError::PersistenceFailed(msg.clone()));
+    }
+    if let Some(binding) = &binding {
+        if binding.version != crate::identity_batch::TOOL_RESULT_BINDING_VERSION {
+            return Err(ChatError::PersistenceFailed(
+                "unsupported tool result binding version".into(),
+            ));
+        }
+        if binding.provider_call_id != item.tool_call_id {
+            return Err(ChatError::PersistenceFailed(
+                "tool result binding provider_call_id mismatch".into(),
+            ));
+        }
+        let batch_pos = items
+            .iter()
+            .rposition(|existing| {
+                matches!(
+                    existing,
+                    ConversationItem::User(_) | ConversationItem::Assistant(_)
+                )
+            })
+            .filter(|idx| matches!(items[*idx], ConversationItem::Assistant(_)))
+            .ok_or_else(|| {
+                ChatError::PersistenceFailed(
+                    "tool result binding requires an active trailing assistant batch".into(),
+                )
+            })?;
+        let Some(batch) = items.tool_batch(batch_pos) else {
+            return Err(ChatError::PersistenceFailed(
+                "active assistant has no tool_batch_identity".into(),
+            ));
+        };
+        if batch.batch_id != binding.batch_id {
+            return Err(ChatError::PersistenceFailed(
+                "tool result binding batch_id does not match active batch".into(),
+            ));
+        }
+        let Some(entry) = batch.entries.iter().find(|e| {
+            e.assistant_offset == binding.assistant_offset && e.raw_index == binding.raw_index
+        }) else {
+            return Err(ChatError::PersistenceFailed(
+                "tool result binding coordinates missing from batch".into(),
+            ));
+        };
+        if !entry.selected
+            || entry.display_id.as_deref() != Some(binding.display_id.as_str())
+            || entry.provider_call_id != binding.provider_call_id
+        {
+            return Err(ChatError::PersistenceFailed(
+                "tool result binding does not match selected batch entry".into(),
+            ));
+        }
+        let already_occupied = (batch_pos + 1..items.len()).any(|idx| {
+            items.tool_result_binding(idx).is_some_and(|existing| {
+                existing.batch_id == binding.batch_id
+                    && existing.assistant_offset == binding.assistant_offset
+                    && existing.raw_index == binding.raw_index
+            })
+        });
+        if already_occupied {
+            return Err(ChatError::PersistenceFailed(
+                "tool result binding slot already occupied".into(),
+            ));
+        }
+        if matches!(persistence, ChatPersistence::File { .. }) && !persistence.is_v4() {
+            return Err(ChatError::PersistenceFailed(
+                "tool result binding requires v4 transcript".into(),
+            ));
+        }
+    }
+    let prepared_item =
+        items.prepare_item_with_binding(ConversationItem::ToolResult(item), binding, true)?;
+    append_prepared_item(persistence, items, ledger, failed, prepared_item, None).await
+}
+
 async fn append_prepared_item(
     persistence: &mut ChatPersistence,
     items: &mut HistoryItems,
@@ -1869,10 +2138,18 @@ async fn append_prepared_item(
     let result = match workspace {
         Some(workspace) => {
             persistence
-                .append_owned(prepared_item.item(), workspace)
+                .append_owned(
+                    prepared_item.item(),
+                    prepared_item.tool_result_binding(),
+                    workspace,
+                )
                 .await
         }
-        None => persistence.append(prepared_item.item()).await,
+        None => {
+            persistence
+                .append_with_binding(prepared_item.item(), prepared_item.tool_result_binding())
+                .await
+        }
     };
     match result {
         Ok(()) => {
@@ -1915,13 +2192,19 @@ async fn replace(
 ) -> ChatResult<()> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    let next_epoch = history_epoch.saturating_add(1);
+    let wm_next = persistence.watermark().cloned().map(|mut wm| {
+        wm.history_epoch = next_epoch;
+        wm
+    });
     let rewrite = persistence
-        .rewrite_guarded(&next, precondition, admit, commit)
+        .rewrite_guarded_v4(&next, None, wm_next.as_ref(), precondition, admit, commit)
         .await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
             *items = next;
-            *history_epoch = history_epoch.saturating_add(1);
+            *history_epoch = next_epoch;
+            persistence.sync_watermark_epoch(next_epoch);
             let _ = persist_meta(
                 persistence,
                 items,
@@ -2010,6 +2293,11 @@ async fn repair_and_build(
 ) -> ChatResult<ChatRequest> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
+    if persistence.is_v4() || items.has_v4_metadata() {
+        let batches = items.tool_batches_vec();
+        let bindings = items.tool_result_bindings_vec();
+        crate::identity_batch::validate_history_identities(items, &batches, &bindings)?;
+    }
     let repaired = items.repair(0)?;
     if repaired > 0 {
         let rewrite = persistence.rewrite(items).await;
@@ -2174,10 +2462,69 @@ fn reserve_prompt_index(
     }
 }
 
+fn attach_prefix_identities(source: &HistoryItems, dest: &mut HistoryItems) -> ChatResult<()> {
+    let limit = dest.len().min(source.len());
+    let mut matched = 0usize;
+    while matched < limit && dest[matched] == source[matched] {
+        matched += 1;
+    }
+    for idx in 0..matched {
+        let batch = source.tool_batch(idx).cloned();
+        let binding = source.tool_result_binding(idx).cloned();
+        if batch.is_some() || binding.is_some() {
+            dest.set_identities_at(idx, batch, binding)?;
+        }
+    }
+    let mut src_start = matched;
+    while src_start < source.len()
+        && crate::identity_batch::is_leading_envelope_item(&source[src_start])
+    {
+        src_start += 1;
+    }
+    let mut dst_start = matched;
+    while dst_start < dest.len()
+        && crate::identity_batch::is_leading_envelope_item(&dest[dst_start])
+    {
+        dst_start += 1;
+    }
+    if src_start != matched || dst_start != matched {
+        let mut offset = 0usize;
+        while src_start + offset < source.len()
+            && dst_start + offset < dest.len()
+            && source[src_start + offset] == dest[dst_start + offset]
+        {
+            let s_idx = src_start + offset;
+            let d_idx = dst_start + offset;
+            let batch = source.tool_batch(s_idx).cloned();
+            let binding = source.tool_result_binding(s_idx).cloned();
+            if batch.is_some() || binding.is_some() {
+                dest.set_identities_at(d_idx, batch, binding)?;
+            }
+            offset += 1;
+        }
+    }
+    sanitize_identities(dest)
+}
+
+fn sanitize_identities(dest: &mut HistoryItems) -> ChatResult<()> {
+    let mut batches = dest.tool_batches_vec();
+    let mut bindings = dest.tool_result_bindings_vec();
+    crate::identity_batch::sanitize_history_identities(dest, &mut batches, &mut bindings)?;
+    for idx in 0..dest.len() {
+        if batches[idx].is_none() && dest.tool_batch(idx).is_some()
+            || bindings[idx].is_none() && dest.tool_result_binding(idx).is_some()
+        {
+            dest.set_identities_at(idx, batches[idx].clone(), bindings[idx].clone())?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare_rewind(
     persistence: &mut ChatPersistence,
     items: &HistoryItems,
+    rewind_history: &HistoryItems,
     ledger: &TokenLedger,
     next_prompt_index: u64,
     failed: &mut Option<String>,
@@ -2195,24 +2542,48 @@ async fn prepare_rewind(
             "cannot rewind an injected append-only writer".into(),
         ));
     };
-    let new_items = HistoryItems::adopt(new_items, items.budget())?;
+    let mut new_items = HistoryItems::adopt(new_items, items.budget())?;
+    if items.has_v4_metadata() || rewind_history.has_v4_metadata() {
+        let merged = rewind_history.merged(items, true)?;
+        if new_items.len() <= items.len() && new_items[..] == items[..new_items.len()] {
+            attach_prefix_identities(items, &mut new_items)?;
+        } else {
+            attach_prefix_identities(&merged, &mut new_items)?;
+        }
+    }
     crate::lease::pause_if_armed(&path, crate::lease::WriterPause::Rewind).await;
     persistence.flush_sync().await?;
-    let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
+    let next_epoch = history_epoch.saturating_add(1);
     let ChatPersistence::File {
         writer,
+        version_floor,
+        watermark,
         skipped_raw_lines,
         ..
     } = persistence
     else {
         unreachable!("validated file-backed rewind");
     };
+    let wm_next = watermark.clone().map(|mut wm| {
+        wm.history_epoch = next_epoch;
+        wm
+    });
+    let tool_batches = new_items.tool_batches_vec();
+    let tool_result_bindings = new_items.tool_result_bindings_vec();
+    let v4_view = persist::V4WriteView {
+        version_floor: *version_floor,
+        watermark: wm_next.as_ref(),
+        tool_batches: &tool_batches,
+        tool_result_bindings: &tool_result_bindings,
+    };
+    let conversation_tmp = sidecar_suffix(&path, &format!(".rewind-{txn_id}.tmp"));
     writer.verify_raw_tail(&path, writer.raw_tail())?;
-    let rewritten_tail = persist::write_jsonl_file_keeping_raw_with_tail(
+    let rewritten_tail = persist::write_jsonl_file_keeping_raw_with_tail_v4(
         &conversation_tmp,
         &new_items,
         skipped_raw_lines,
         writer.raw_tail().map(|span| (&*writer, span)),
+        Some(&v4_view),
     )
     .await?;
     let meta_tmp = sidecar_suffix(
@@ -2224,17 +2595,20 @@ async fn prepare_rewind(
         new_items.len() as u64,
         new_ledger.clone(),
     )
-    .with_notice_state(
-        history_epoch.saturating_add(1),
-        notices.high_water,
-        notices.receipts.clone(),
-    );
+    .with_notice_state(next_epoch, notices.high_water, notices.receipts.clone());
     crate::usage::write_meta_file(&meta_tmp, &meta).map_err(ChatError::from)?;
     let history_tmp = sidecar_suffix(
         &persist::rewind_history_path(&path),
         &format!(".rewind-{txn_id}.tmp"),
     );
-    persist::write_jsonl_file(&history_tmp, &new_items).await?;
+    persist::write_jsonl_file_keeping_raw_with_tail_v4(
+        &history_tmp,
+        &new_items,
+        &[],
+        None,
+        Some(&v4_view),
+    )
+    .await?;
     *rewind_pause = Some(RewindPause {
         txn_id,
         conversation_tmp: conversation_tmp.clone(),
@@ -2292,6 +2666,8 @@ async fn commit_rewind(
         path,
         writer,
         format,
+        version_floor,
+        watermark,
         prepend_record_separator,
         ..
     } = persistence
@@ -2326,9 +2702,12 @@ async fn commit_rewind(
         Ok(new_writer) => {
             *writer = new_writer;
             *prepend_record_separator = false;
-            *format = persist::PersistenceFormat::from_schema_version(
-                persist::jsonl_header_for_items(&pause.new_items),
+            let effective_version = persist::effective_header_version(
+                &pause.new_items,
+                *version_floor,
+                watermark.is_some() || pause.new_items.has_v4_metadata(),
             );
+            *format = persist::PersistenceFormat::from_schema_version(effective_version);
         }
         Err(error) => {
             *failed = Some(error.to_string());
@@ -2375,6 +2754,7 @@ async fn commit_rewind(
     *items = pause.new_items;
     *ledger = pause.new_ledger;
     *history_epoch = history_epoch.saturating_add(1);
+    persistence.sync_watermark_epoch(*history_epoch);
     *rewind_history = archive;
     Ok(())
 }
@@ -2408,7 +2788,12 @@ async fn restore_after_rewind_rollback(
             return Err(error);
         }
     };
-    let loaded = match HistoryItems::adopt(transcript.items, items.budget()) {
+    let loaded = match HistoryItems::adopt_with_identities(
+        transcript.items,
+        transcript.tool_batches,
+        transcript.tool_result_bindings,
+        items.budget(),
+    ) {
         Ok(loaded) => loaded,
         Err(error) => {
             *failed = Some("rewind rollback restore failed".into());
@@ -2424,6 +2809,8 @@ async fn restore_after_rewind_rollback(
     }
     let ChatPersistence::File {
         format,
+        version_floor,
+        watermark,
         prepend_record_separator,
         skipped_raw_lines,
         ..
@@ -2431,7 +2818,21 @@ async fn restore_after_rewind_rollback(
     else {
         unreachable!("the restored writer is file-backed");
     };
-    *format = persist::PersistenceFormat::from_schema_version(transcript.version);
+    *version_floor = (*version_floor)
+        .max(transcript.version)
+        .max(persist::ROUTE_FREE_SCHEMA_VERSION);
+    *format =
+        persist::PersistenceFormat::from_schema_version(transcript.version.max(*version_floor));
+    match (watermark.as_mut(), transcript.watermark) {
+        (Some(mem), Some(disk)) => {
+            mem.next_sequence = mem.next_sequence.max(disk.next_sequence);
+            mem.history_epoch = mem.history_epoch.max(disk.history_epoch);
+        }
+        (None, Some(disk)) => {
+            *watermark = Some(disk);
+        }
+        (Some(_), None) | (None, None) => {}
+    }
     *prepend_record_separator =
         transcript.separate_next_record || transcript.malformed_tail.is_some();
     *skipped_raw_lines = transcript.skipped_raw_lines;
@@ -2446,6 +2847,7 @@ async fn restore_after_rewind_rollback(
             ledger.authoritative_notice_seq = 0;
         }
     }
+    persistence.sync_watermark_epoch(*history_epoch);
     let jsonl_next = crate::rewind::next_index_from_items(items);
     *next_prompt_index = (*next_prompt_index).max(jsonl_next).max(1);
     *failed = None;
@@ -2830,7 +3232,8 @@ async fn commit_sample(
     response_items: Vec<ConversationItem>,
     usage: TokenUsage,
     extension_context: &str,
-) -> ChatResult<u64> {
+    tool_batch_request: Option<crate::ToolBatchRequest>,
+) -> ChatResult<crate::CommittedSample> {
     rewind_blocked(rewind_pause)?;
     snapshot(failed, || ())?;
     if !anchor_matches(items, &anchor, history_epoch) {
@@ -2856,20 +3259,72 @@ async fn commit_sample(
         .chain(response_items.iter())
         .filter(|item| matches!(item, ConversationItem::Assistant(_)))
         .count() as u64;
+
+    let (planned_batch, candidate_watermark) = match tool_batch_request {
+        Some(request) if !response_items.is_empty() => {
+            let existing_batches = items.tool_batches_vec();
+            let existing_bindings = items.tool_result_bindings_vec();
+            let (maybe_batch, wm) = crate::identity_batch::plan_tool_batch(
+                items,
+                &existing_batches,
+                &existing_bindings,
+                &response_items,
+                &request,
+                history_epoch,
+                persistence.watermark(),
+                persistence.session_path(),
+                items.budget(),
+            )?;
+            if maybe_batch.is_some() {
+                (maybe_batch, Some(wm))
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
+    };
+    let committed_batch = planned_batch.as_ref().map(|(record, _)| record.clone());
+
     let previous_items = items.try_clone()?;
     let previous_ledger = ledger.clone();
     let mut filtered_copy = None;
     if !response_items.is_empty() {
-        let batch = HistoryItems::adopt_stamped(response_items, items.budget())?;
-        if let Err(error) = persist::validate_jsonl_items(&batch) {
+        let batch =
+            HistoryItems::adopt_stamped_with_batch(response_items, planned_batch, items.budget())?;
+        let batch_batches = batch.tool_batches_vec();
+        let batch_bindings = batch.tool_result_bindings_vec();
+        if let Err(error) =
+            persist::validate_jsonl_items_v4(&batch, &batch_batches, &batch_bindings)
+        {
             return Err(commit_persistence_error(error));
         }
         let mut next = items.try_clone()?;
         next.try_extend(&batch)?;
         filtered_copy = Some(next.prepare_readonly_clone()?);
-        let rewrite = persistence.rewrite(&next).await;
+        let rewrite = match candidate_watermark.as_ref() {
+            Some(wm) => {
+                persistence
+                    .rewrite_guarded_v4(
+                        &next,
+                        Some(persist::JSONL_SCHEMA_VERSION),
+                        Some(wm),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+            }
+            None => persistence.rewrite(&next).await,
+        };
         match recover_committed_rewrite(persistence, rewrite, failed).await {
             Ok(true) => {
+                if let Some(wm) = candidate_watermark {
+                    persistence.advance_watermark(wm);
+                }
+                if let Some(msg) = failed.as_ref() {
+                    *items = next;
+                    return Err(ChatError::PersistenceFailed(msg.clone()));
+                }
                 for item in &batch {
                     if !is_provider_output_item(item) {
                         ledger.estimated_since_model = ledger
@@ -2879,7 +3334,14 @@ async fn commit_sample(
                 }
                 *items = next;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                if let Some(wm) = candidate_watermark {
+                    persistence.advance_watermark(wm);
+                }
+                if let Some(msg) = failed.as_ref() {
+                    return Err(ChatError::PersistenceFailed(msg.clone()));
+                }
+            }
             Err(error) => {
                 // The rewrite did not commit. Drop poison from this attempt so a
                 // receipted notice stays readable and the same anchor can retry.
@@ -2920,9 +3382,6 @@ async fn commit_sample(
                     Ok(true) => {
                         *items = previous_items;
                         *ledger = previous_ledger;
-                        if failed.is_none() {
-                            *failed = None;
-                        }
                     }
                     Ok(false) => {
                         *ledger = previous_ledger;
@@ -2940,16 +3399,97 @@ async fn commit_sample(
             return Err(ChatError::PersistenceFailed(error.to_string()));
         }
     }
-    Ok(next_ordinal)
+    Ok(crate::CommittedSample {
+        next_assistant_ordinal: next_ordinal,
+        tool_batch: committed_batch,
+    })
 }
 
-fn compaction_receipt(epoch: u64, items: crate::HistorySnapshot) -> CommittedCompaction {
-    let retained_summary = retained_compaction_summary(&items);
-    CommittedCompaction {
-        epoch,
-        retained_summary,
-        items,
+fn attach_compact_identities(
+    snapshot_items: &HistoryItems,
+    next: &mut HistoryItems,
+) -> ChatResult<()> {
+    if !snapshot_items.has_v4_metadata() {
+        return Ok(());
     }
+    let src_tail_start = crate::compact::last_user_index(snapshot_items).map_or(0, |i| i + 1);
+    let dst_tail_start = crate::compact::last_user_index(next).map_or(0, |i| i + 1);
+    let mut matched_src: Vec<Option<usize>> = vec![None; next.len()];
+    let mut src_cursor = snapshot_items.len();
+    for dst_idx in (dst_tail_start..next.len()).rev() {
+        if !matches!(
+            next[dst_idx],
+            ConversationItem::Assistant(_) | ConversationItem::ToolResult(_)
+        ) {
+            continue;
+        }
+        if let Some(rel) = snapshot_items[src_tail_start..src_cursor]
+            .iter()
+            .rposition(|item| *item == next[dst_idx])
+        {
+            let src_idx = src_tail_start + rel;
+            matched_src[dst_idx] = Some(src_idx);
+            src_cursor = src_idx;
+        }
+    }
+
+    let mut surviving_batches = std::collections::HashMap::<String, usize>::new();
+    for (dst_idx, maybe_src) in matched_src.iter().enumerate() {
+        let Some(src_idx) = *maybe_src else {
+            continue;
+        };
+        let Some(batch) = snapshot_items.tool_batch(src_idx) else {
+            continue;
+        };
+        let dst_window = crate::identity_batch::batch_assistant_indices(
+            next,
+            |p| p < dst_idx && next.tool_batch(p).is_some(),
+            dst_idx,
+            batch.assistant_count,
+        );
+        let src_window = crate::identity_batch::batch_assistant_indices(
+            snapshot_items,
+            |p| p < src_idx && snapshot_items.tool_batch(p).is_some(),
+            src_idx,
+            batch.assistant_count,
+        );
+        let intact_window = match (dst_window, src_window) {
+            (Ok(dw), Ok(sw)) => dw
+                .into_iter()
+                .zip(sw)
+                .all(|(d, s)| matched_src[d] == Some(s)),
+            _ => false,
+        };
+        if intact_window {
+            next.set_identities_at(dst_idx, Some(batch.clone()), None)?;
+            surviving_batches.insert(batch.batch_id.clone(), dst_idx);
+        }
+    }
+
+    for (dst_idx, maybe_src) in matched_src.iter().enumerate() {
+        let Some(src_idx) = *maybe_src else {
+            continue;
+        };
+        let Some(binding) = snapshot_items.tool_result_binding(src_idx) else {
+            continue;
+        };
+        let enclosed = surviving_batches
+            .get(&binding.batch_id)
+            .is_some_and(|&batch_dst_idx| {
+                batch_dst_idx < dst_idx
+                    && !next[batch_dst_idx + 1..dst_idx].iter().any(|item| {
+                        matches!(
+                            item,
+                            ConversationItem::User(_) | ConversationItem::Assistant(_)
+                        )
+                    })
+            });
+        if enclosed {
+            next.set_identities_at(dst_idx, None, Some(binding.clone()))?;
+        }
+    }
+
+    sanitize_identities(next)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2979,16 +3519,34 @@ async fn commit_compact(
     if (budget.estimate)(&merged) > budget.context_window {
         return Err(ChatError::SizeExceeded);
     }
-    let next = HistoryItems::copy_slice(&merged, items.budget())?;
+    let mut next = HistoryItems::copy_slice(&merged, items.budget())?;
+    let snapshot_history = snapshot_value.items.try_to_mutable()?;
+    attach_compact_identities(&snapshot_history.0, &mut next)?;
+    let next_epoch = history_epoch.saturating_add(1);
+    let wm_next = persistence.watermark().cloned().map(|mut wm| {
+        wm.history_epoch = next_epoch;
+        wm
+    });
     // Both possible return allocations and their claims are admitted before
     // the first rewrite. The confirmed branch only moves its prepared result.
-    let committed_receipt = compaction_receipt(history_epoch.saturating_add(1), next.snapshot()?);
-    let unchanged_receipt = compaction_receipt(*history_epoch, items.snapshot()?);
-    let rewrite = persistence.rewrite(&merged).await;
+    let committed_receipt = CommittedCompaction {
+        epoch: next_epoch,
+        items: next.snapshot()?,
+        retained_summary: retained_compaction_summary(&next),
+    };
+    let unchanged_receipt = CommittedCompaction {
+        epoch: *history_epoch,
+        items: items.snapshot()?,
+        retained_summary: retained_compaction_summary(items),
+    };
+    let rewrite = persistence
+        .rewrite_guarded_v4(&next, None, wm_next.as_ref(), None, None, None)
+        .await;
     match recover_committed_rewrite(persistence, rewrite, failed).await {
         Ok(true) => {
             *items = next;
-            *history_epoch = history_epoch.saturating_add(1);
+            *history_epoch = next_epoch;
+            persistence.sync_watermark_epoch(next_epoch);
             ledger.reseed_after_compaction(
                 estimate_items_tokens_with_extension_context(&merged, extension_context),
                 merged.len() as u64,
@@ -3250,5 +3808,470 @@ mod idle_native_display_identity_tests {
             7,
             &items
         ));
+    }
+
+    #[tokio::test]
+    async fn v4_watermark_remains_monotonic_across_rewind_compact_replace_and_rollbacks() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wm.jsonl");
+        let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::user("u1")).await.unwrap();
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let anchor = crate::RequestAnchor {
+            history_epoch: snap.history_epoch,
+            item_count: snap.items.len() as u64,
+            notice_seq: snap.notice_seq,
+        };
+        let committed = chat
+            .commit_sample_with_batch(
+                anchor,
+                vec![ConversationItem::assistant(
+                    "",
+                    vec![
+                        protocol::ToolCall {
+                            id: "a".into(),
+                            name: "t1".into(),
+                            arguments: "{}".into(),
+                        },
+                        protocol::ToolCall {
+                            id: "b".into(),
+                            name: "t2".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                )],
+                protocol::TokenUsage::default(),
+                "",
+                None,
+                Some(crate::ToolBatchRequest {
+                    mode: crate::ToolBatchMode::Normal,
+                    turn_id: "p1".into(),
+                    executor_id: "exec".into(),
+                    session_id: "sess".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let batch = committed.tool_batch.unwrap();
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            chat.push_tool_result_with_binding(
+                protocol::ToolResultItem {
+                    ok: Some(true),
+                    tool_call_id: (*id).into(),
+                    content: "ok".into(),
+                    images: vec![],
+                    display: None,
+                    outcome: None,
+                    control: None,
+                },
+                Some(crate::ToolResultBinding {
+                    version: crate::TOOL_RESULT_BINDING_VERSION,
+                    batch_id: batch.batch_id.clone(),
+                    assistant_offset: 0,
+                    raw_index: i,
+                    display_id: batch.entries[i].display_id.clone().unwrap(),
+                    provider_call_id: (*id).into(),
+                    source: crate::ToolResultSource::Observed,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let wm_after_sample = crate::persist::read_jsonl_transcript(&path)
+            .unwrap()
+            .watermark
+            .unwrap();
+        assert_eq!(wm_after_sample.next_sequence, 3);
+
+        // Prepare rewind + abort + rollback must keep watermark >= 3.
+        let rewind_items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u1"),
+        ];
+        let prep = chat
+            .prepare_rewind(
+                rewind_items.clone(),
+                crate::usage::TokenLedger::default(),
+                "txn-1".into(),
+            )
+            .await
+            .unwrap();
+        prep.abort().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+        assert_eq!(
+            crate::persist::read_jsonl_transcript(&path)
+                .unwrap()
+                .watermark
+                .unwrap()
+                .next_sequence,
+            3
+        );
+
+        // Actual rewind to before the batch drops the batch items, but watermark must NOT regress.
+        let prep2 = chat
+            .prepare_rewind(
+                rewind_items,
+                crate::usage::TokenLedger::default(),
+                "txn-2".into(),
+            )
+            .await
+            .unwrap();
+        let mut txn2 = crate::rewind_txn::prepare_rewind_transaction(
+            &path,
+            dir.path(),
+            "txn-2".into(),
+            1,
+            &[],
+            &[],
+            prep2.conversation_tmp().to_path_buf(),
+            prep2.meta_tmp().to_path_buf(),
+            prep2.history_tmp().to_path_buf(),
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        txn2.set_phase(crate::rewind::RewindPhase::Applying)
+            .await
+            .unwrap();
+        prep2.commit().await.unwrap();
+        let wm_after_rewind = crate::persist::read_jsonl_transcript(&path)
+            .unwrap()
+            .watermark
+            .unwrap();
+        assert!(wm_after_rewind.next_sequence >= 3, "{wm_after_rewind:?}");
+        assert_eq!(wm_after_rewind.namespace, wm_after_sample.namespace);
+
+        // Compact commit keeps watermark monotonic and increments epoch.
+        let c_snap = chat.snapshot_for_compact().await.unwrap();
+        chat.commit_compact(
+            c_snap,
+            vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("u1"),
+            ],
+            crate::CompactCommitBudget {
+                context_window: 100_000,
+                estimate: std::sync::Arc::new(|_| 100),
+            },
+        )
+        .await
+        .unwrap();
+        let wm_after_compact = crate::persist::read_jsonl_transcript(&path)
+            .unwrap()
+            .watermark
+            .unwrap();
+        assert!(wm_after_compact.next_sequence >= 3, "{wm_after_compact:?}");
+
+        // Replace items keeps watermark monotonic and v4 header intact.
+        chat.replace_items(vec![ConversationItem::system("sys")])
+            .await
+            .unwrap();
+        let wm_after_replace = crate::persist::read_jsonl_transcript(&path)
+            .unwrap()
+            .watermark
+            .unwrap();
+        assert!(wm_after_replace.next_sequence >= 3, "{wm_after_replace:?}");
+
+        // Commit sample failure on persist_fault preserves previous watermark & does not corrupt disk.
+        chat.push_item(ConversationItem::user("u2")).await.unwrap();
+        let snap2 = chat.snapshot_for_compact().await.unwrap();
+        let anchor2 = crate::RequestAnchor {
+            history_epoch: snap2.history_epoch,
+            item_count: snap2.items.len() as u64,
+            notice_seq: snap2.notice_seq,
+        };
+        crate::persist_fault::fail_atomic_replace_for(path.clone());
+        let err = chat
+            .commit_sample_with_batch(
+                anchor2,
+                vec![ConversationItem::assistant(
+                    "",
+                    vec![protocol::ToolCall {
+                        id: "c".into(),
+                        name: "t3".into(),
+                        arguments: "{}".into(),
+                    }],
+                )],
+                protocol::TokenUsage::default(),
+                "",
+                None,
+                Some(crate::ToolBatchRequest {
+                    mode: crate::ToolBatchMode::Normal,
+                    turn_id: "p2".into(),
+                    executor_id: "exec".into(),
+                    session_id: "sess".into(),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+        let wm_after_fail = crate::persist::read_jsonl_transcript(&path)
+            .unwrap()
+            .watermark
+            .unwrap();
+        assert!(wm_after_fail.next_sequence >= 3, "{wm_after_fail:?}");
+        chat.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_sequence_exhaustion_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exhausted.jsonl");
+        let wm = crate::IdentityWatermark {
+            version: crate::IDENTITY_WATERMARK_VERSION,
+            namespace: "0123456789abcdef0123456789abcdef".into(),
+            history_epoch: 0,
+            next_sequence: u64::MAX,
+        };
+        let items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("u1"),
+        ];
+        crate::persist::write_jsonl_file_atomic_keeping_raw_v4(
+            &path,
+            &items,
+            &[],
+            crate::persist::V4WriteView {
+                version_floor: crate::persist::JSONL_SCHEMA_VERSION,
+                watermark: Some(&wm),
+                tool_batches: &[None, None],
+                tool_result_bindings: &[None, None],
+            },
+        )
+        .await
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let chat = crate::handle::ChatStateHandle::load(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let anchor = crate::RequestAnchor {
+            history_epoch: snap.history_epoch,
+            item_count: snap.items.len() as u64,
+            notice_seq: snap.notice_seq,
+        };
+        let err = chat
+            .commit_sample_with_batch(
+                anchor,
+                vec![ConversationItem::assistant(
+                    "",
+                    vec![
+                        protocol::ToolCall {
+                            id: "a".into(),
+                            name: "t1".into(),
+                            arguments: "{}".into(),
+                        },
+                        protocol::ToolCall {
+                            id: "b".into(),
+                            name: "t2".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                )],
+                protocol::TokenUsage::default(),
+                "",
+                None,
+                Some(crate::ToolBatchRequest {
+                    mode: crate::ToolBatchMode::Normal,
+                    turn_id: "p1".into(),
+                    executor_id: "exec".into(),
+                    session_id: "sess".into(),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        chat.shutdown_history().await.unwrap();
+        drop(chat);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn v4_prepare_rewind_preserves_identities_when_env_or_session_meta_changes() {
+        let _fault = crate::rewind_txn::txn_fault::lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rewind_env.jsonl");
+        let chat = crate::handle::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        chat.push_item(ConversationItem::user(format!(
+            "{}\ncwd=/old\n{}",
+            protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+            protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG,
+        )))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::SessionMeta(protocol::SessionMetaItem {
+            title: Some("old-title".into()),
+            manual: true,
+        }))
+        .await
+        .unwrap();
+        chat.push_item(ConversationItem::indexed_user("u1", 1))
+            .await
+            .unwrap();
+        let snap = chat.snapshot_for_compact().await.unwrap();
+        let committed = chat
+            .commit_sample_with_batch(
+                crate::RequestAnchor {
+                    history_epoch: snap.history_epoch,
+                    item_count: snap.items.len() as u64,
+                    notice_seq: snap.notice_seq,
+                },
+                vec![ConversationItem::assistant(
+                    "",
+                    vec![
+                        protocol::ToolCall {
+                            id: "".into(),
+                            name: "t_empty".into(),
+                            arguments: "{}".into(),
+                        },
+                        protocol::ToolCall {
+                            id: "dup".into(),
+                            name: "t_dup1".into(),
+                            arguments: "{}".into(),
+                        },
+                        protocol::ToolCall {
+                            id: "dup".into(),
+                            name: "t_dup2".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                )],
+                protocol::TokenUsage::default(),
+                "",
+                None,
+                Some(crate::ToolBatchRequest {
+                    mode: crate::ToolBatchMode::Normal,
+                    turn_id: "p1".into(),
+                    executor_id: "exec".into(),
+                    session_id: "sess".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let batch = committed.tool_batch.unwrap();
+        for (raw_idx, id) in [(0usize, ""), (1usize, "dup")] {
+            chat.push_tool_result_with_binding(
+                protocol::ToolResultItem {
+                    ok: Some(true),
+                    tool_call_id: id.into(),
+                    content: format!("ok-{raw_idx}"),
+                    images: vec![],
+                    display: None,
+                    outcome: None,
+                    control: None,
+                },
+                Some(crate::ToolResultBinding {
+                    version: crate::TOOL_RESULT_BINDING_VERSION,
+                    batch_id: batch.batch_id.clone(),
+                    assistant_offset: 0,
+                    raw_index: raw_idx,
+                    display_id: batch.entries[raw_idx].display_id.clone().unwrap(),
+                    provider_call_id: id.into(),
+                    source: crate::ToolResultSource::Observed,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        let snap_turn1 = chat.snapshot_for_compact().await.unwrap();
+        chat.push_item(ConversationItem::indexed_user("u2", 2))
+            .await
+            .unwrap();
+
+        // System("sys") matches index 0 (matched >= 1), while EnvironmentContext & SessionMeta changed.
+        let mut rewind_items = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user(format!(
+                "{}\ncwd=/new\n{}",
+                protocol::ENVIRONMENT_CONTEXT_OPEN_TAG,
+                protocol::ENVIRONMENT_CONTEXT_CLOSE_TAG,
+            )),
+            ConversationItem::SessionMeta(protocol::SessionMetaItem {
+                title: Some("new-title".into()),
+                manual: true,
+            }),
+        ];
+        rewind_items.extend(snap_turn1.items[3..].iter().cloned());
+        let prep = chat
+            .prepare_rewind(
+                rewind_items,
+                crate::usage::TokenLedger::default(),
+                "txn-env".into(),
+            )
+            .await
+            .unwrap();
+        let staged = crate::persist::read_jsonl_transcript(prep.conversation_tmp()).unwrap();
+        assert_eq!(
+            staged.tool_batches.iter().flatten().count(),
+            1,
+            "v4 batch identity must be preserved across env/session_meta changes"
+        );
+        assert_eq!(
+            staged.tool_result_bindings.iter().flatten().count(),
+            2,
+            "v4 tool result bindings (including empty/dup) must be preserved across env/session_meta changes"
+        );
+        prep.abort().await.unwrap();
+        chat.restore_after_rewind_rollback().await.unwrap();
+        chat.shutdown_history().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v4_append_prepared_item_with_workspace_preserves_tool_result_binding() {
+        use tokio::io::AsyncReadExt;
+
+        let (mut reader, writer) = tokio::io::duplex(8192);
+        let mut persistence = super::ChatPersistence::Injected(Box::new(writer));
+        let budget = protocol::ContentBudget::new(64, 1024 * 1024);
+        let workspace = protocol::ContentWorkspace::reserve(&budget, 64 * 1024).unwrap();
+        let mut items = crate::history_items::HistoryItems::adopt(
+            vec![ConversationItem::system("sys")],
+            Some(&budget),
+        )
+        .unwrap();
+        let mut ledger = crate::usage::TokenLedger::default();
+        let mut failed = None;
+        let binding = crate::ToolResultBinding {
+            version: crate::TOOL_RESULT_BINDING_VERSION,
+            batch_id: "b:0123456789abcdef0123456789abcdef:1".into(),
+            assistant_offset: 0,
+            raw_index: 0,
+            display_id: "tool:v4:0123456789abcdef0123456789abcdef:4:exec:0:1".into(),
+            provider_call_id: "c1".into(),
+            source: crate::ToolResultSource::Observed,
+        };
+        let prepared = items
+            .prepare_item_with_binding(
+                ConversationItem::tool_result("c1", "ok"),
+                Some(binding.clone()),
+                true,
+            )
+            .unwrap();
+        super::append_prepared_item(
+            &mut persistence,
+            &mut items,
+            &mut ledger,
+            &mut failed,
+            prepared,
+            Some(&workspace),
+        )
+        .await
+        .unwrap();
+        drop(persistence);
+        let mut out = String::new();
+        reader.read_to_string(&mut out).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(
+            parsed.get("acp_identity"),
+            Some(&serde_json::to_value(&binding).unwrap()),
+            "append_owned via workspace must persist acp_identity: {out}"
+        );
     }
 }

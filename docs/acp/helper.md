@@ -40,6 +40,8 @@ v1 客户端声明终端且配置了远端 helper 时，客户端必须在 helpe
 
 ## 2026-11-06 Task 9A：待用户终端验证
 
+MAIN 和 Task 9A 的证据索引只存在于生成它们的本地工作树中，不随 Git 提交。新的检出可能缺少这些历史索引。最终验收须在冻结版本上重新采集证据。
+
 上文保留 helper 的合同及原历史描述；本次只做离线 interop 驱动修复，没有部署 helper、打开远端 terminal、访问 Docker daemon 或证明 Linux/共享命名空间可用。terminal-only、remote helper 的分流输出/私有状态、真实退出和租约失联清理仍须在冻结源码对应环境中逐项观察；进程存在、客户端能力或本地 fixture 不能代替这些回执。
 
 准备清单及当前源码身份见 [Task 9A](../../evidence/acp-acceptance-20261105/task-9A/index.md)。MAIN 保持 `verified_revision=UNSET`、全部 24 组 **OPEN / NOT_RUN**；此前固定的用户终端路线/pins 为 **STALE / ON HOLD**，需要另行刷新及审核后再执行。

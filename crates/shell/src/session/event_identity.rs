@@ -170,8 +170,80 @@ impl EventIdentity {
         let turn = self.active_turn().to_owned();
         let ordinal = self.next_ordinal.entry(turn).or_insert(0);
         let occurrence = *ordinal;
-        *ordinal = occurrence.saturating_add(1);
+        *ordinal = occurrence
+            .checked_add(1)
+            .ok_or_else(|| "tool display identity ordinal exhausted".to_string())?;
         self.tool_display_id(occurrence, provider_call_id)
+    }
+
+    /// Finalize a tool display id already committed in a v4 `ToolBatchRecord`.
+    pub fn finalize_reserved_tool_display_id(
+        &mut self,
+        display_id: &str,
+        provider_call_id: &str,
+        batch_id: &str,
+        raw_index: usize,
+    ) -> Result<String, String> {
+        if display_id.is_empty() || batch_id.is_empty() {
+            return Err("invalid v4 tool batch reservation".to_string());
+        }
+        if self
+            .tools
+            .values()
+            .any(|stored| stored.display_id == display_id)
+        {
+            return Err(format!("duplicate tool display identity `{display_id}`"));
+        }
+        let turn = self.active_turn().to_owned();
+        let occurrence = *self.next_ordinal.get(&turn).unwrap_or(&0);
+        let next_occurrence = occurrence
+            .checked_add(1)
+            .ok_or_else(|| "tool display identity ordinal exhausted".to_string())?;
+        let native_key = (self.history_epoch, turn.clone());
+        let native_index = *self.native_tools.get(&native_key).unwrap_or(&0);
+        let next_native = native_index
+            .checked_add(1)
+            .ok_or_else(|| "native tool ordinal exhausted".to_string())?;
+        if let Some(path) = &self.path {
+            ProjectionJournal::open(&session_path_from_identity(path))
+                .and_then(|journal| {
+                    journal.reserve_and_append_native_tool_verified(
+                        display_id,
+                        DisplayKind::Tool,
+                        self.source(),
+                        serde_json::json!({
+                            "nativeProjection": {
+                                "kind": "tool",
+                                "ordinal": native_index,
+                                "displayId": display_id,
+                            }
+                        }),
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        self.persist_line(&serde_json::json!({
+            "kind": "tool",
+            "turn_id": turn,
+            "ordinal": occurrence,
+            "provider_call_id": provider_call_id,
+            "display_id": display_id,
+            "batch_id": batch_id,
+            "raw_index": raw_index,
+        }))?;
+        self.next_ordinal.insert(turn.clone(), next_occurrence);
+        self.native_tools.insert(native_key, next_native);
+        self.tools.insert(
+            ToolKey {
+                turn_id: turn,
+                ordinal: occurrence,
+            },
+            StoredTool {
+                display_id: display_id.to_string(),
+                provider_call_id: provider_call_id.to_string(),
+            },
+        );
+        Ok(display_id.to_string())
     }
 
     /// Assign a tool display id before the first visible event for this occurrence.
@@ -364,6 +436,32 @@ fn session_path_from_identity(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod native_projection_tests {
     use super::*;
+    #[test]
+    fn exhausted_tool_ordinal_never_reuses_a_display_identity() {
+        let mut identity = EventIdentity::new("session", "executor");
+        identity.set_turn("turn");
+        identity.next_ordinal.insert("turn".to_string(), u64::MAX);
+        assert!(identity.alloc_tool_display_id("first").is_err());
+        assert!(identity.alloc_tool_display_id("second").is_err());
+        assert!(identity.tools.is_empty());
+        assert_eq!(identity.next_ordinal.get("turn"), Some(&u64::MAX));
+    }
+
+    #[test]
+    fn restored_exhausted_tool_ordinal_cannot_reuse_the_last_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("history.jsonl");
+        let line = serde_json::json!({
+            "kind": "tool", "turn_id": "turn", "ordinal": u64::MAX,
+            "provider_call_id": "old", "display_id": "old-display"
+        });
+        std::fs::write(identity_path(&session), format!("{line}\n")).unwrap();
+        let mut identity = EventIdentity::new("session", "executor");
+        identity.bind_session(&session, 0);
+        identity.set_turn("turn");
+        assert!(identity.alloc_tool_display_id("new").is_err());
+        assert_eq!(identity.next_ordinal.get("turn"), Some(&u64::MAX));
+    }
     #[tokio::test]
     async fn native_claims_preserve_source_without_persisting_speculative_ordinal_bindings() {
         let home = tempfile::tempdir().unwrap();
@@ -387,6 +485,30 @@ mod native_projection_tests {
             rows.iter()
                 .all(|row| row.payload.get("nativeProjection").is_none()),
             "an uncommitted native claim may reserve an ID, never bind an occurrence"
+        );
+    }
+
+    #[test]
+    fn finalize_reserved_tool_display_id_writes_projection_before_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("history.jsonl");
+        let mut identity = EventIdentity::new("session", "executor");
+        identity.bind_session(&session, 0);
+        identity.set_turn("turn-1");
+
+        chat::projection_fault::fail_reserve_verified_after(&session, 0);
+        let err = identity
+            .finalize_reserved_tool_display_id(
+                "tool:v4:0123456789abcdef0123456789abcdef:8:executor:0:1",
+                "c1",
+                "b:0123456789abcdef0123456789abcdef:1",
+                0,
+            )
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert!(
+            !identity_path(&session).exists(),
+            "projection failure must not leave an unreserved line in .identity"
         );
     }
 }

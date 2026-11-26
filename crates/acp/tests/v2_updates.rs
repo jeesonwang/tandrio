@@ -982,7 +982,7 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
     use tokio::io::AsyncReadExt;
 
     const CHILD: &str = "ACP_V2_RETAINED_OUTPUT_TEST_CHILD";
-    const STDERR_LIMIT: usize = 16 * 1024;
+
     if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new("1")) {
         retained_bash_output_in_this_process().await;
         return;
@@ -1011,7 +1011,7 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
     let capture = async move {
         let mut bytes = Vec::new();
         stderr
-            .take((STDERR_LIMIT + 1) as u64)
+            .take((PRESSURE_STDERR_LIMIT + 1) as u64)
             .read_to_end(&mut bytes)
             .await?;
         Ok::<_, std::io::Error>(bytes)
@@ -1032,13 +1032,16 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
             panic!("isolated v2 retained-output fixture exceeded its outer deadline");
         }
     };
-    assert!(
-        status.is_ok_and(|status| status.success()),
-        "isolated v2 retained-output fixture failed"
-    );
+    let child_ok = status.is_ok_and(|status| status.success());
+    if !child_ok {
+        panic!(
+            "{}",
+            pressure_child_failure(captured.as_deref().unwrap_or_default())
+        );
+    }
     let captured = captured.unwrap_or_else(|_| panic!("read isolated fixture diagnostics failed"));
     assert!(
-        captured.len() <= STDERR_LIMIT,
+        captured.len() <= PRESSURE_STDERR_LIMIT,
         "isolated fixture diagnostics exceeded their size limit"
     );
 
@@ -1079,6 +1082,477 @@ async fn v2_retained_bash_output_finishes_or_reports_budget_error() {
 }
 
 #[cfg(unix)]
+const PRESSURE_STDERR_LIMIT: usize = 16 * 1024;
+
+#[cfg(unix)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PressureMetrics {
+    idle: bool,
+    chunks: usize,
+    bytes: usize,
+    elapsed_ms: u64,
+    deadline: bool,
+    close_ok: bool,
+}
+
+#[cfg(unix)]
+fn pressure_child_failure(captured: &[u8]) -> String {
+    // Only accept a newline-terminated record wholly inside the capture limit.
+    // Panic messages and other stderr bytes must never reach the parent log.
+    let captured = &captured[..captured.len().min(PRESSURE_STDERR_LIMIT)];
+    for line in captured.split_inclusive(|&byte| byte == b'\n') {
+        let Some(record) = line
+            .strip_suffix(b"\n")
+            .and_then(|l| l.strip_prefix(b"v2 pressure metrics "))
+        else {
+            continue;
+        };
+        // Serde also accepts positional arrays for structs. The child emits a JSON object.
+        if !record.trim_ascii_start().starts_with(b"{") {
+            continue;
+        }
+        if let Ok(PressureMetrics {
+            idle,
+            chunks,
+            bytes,
+            elapsed_ms,
+            deadline,
+            close_ok,
+        }) = serde_json::from_slice(record)
+        {
+            return format!("isolated v2 retained-output fixture failed (idle={idle} chunks={chunks} bytes={bytes} elapsed_ms={elapsed_ms} deadline={deadline} close_ok={close_ok})");
+        }
+    }
+    "isolated v2 retained-output fixture failed (metrics unavailable)".to_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn pressure_child_failure_reports_only_validated_metrics() {
+    let valid = r#"v2 pressure metrics {"idle":false,"chunks":89,"bytes":445,"elapsed_ms":60002,"deadline":true,"close_ok":true}"#;
+    const CHILD: &str = "ACP_TEST_SHORT_PRESSURE_FAILURE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        eprintln!("private-prefix\n{valid}");
+        panic!("private-suffix");
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            stringify!(pressure_child_failure_reports_only_validated_metrics),
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(!child.status.success());
+    let message = pressure_child_failure(&child.stderr);
+    assert!(message
+        .contains("idle=false chunks=89 bytes=445 elapsed_ms=60002 deadline=true close_ok=true"));
+    assert!(!message.contains("private"));
+    for invalid in [
+        format!("{valid} private-suffix\n"),
+        valid.replace("89", r#""private""#) + "\n",
+        valid.replace("}", r#","private":0}"#) + "\n",
+        valid.to_owned(),
+        valid.replace(",", ",\n") + "\n",
+        format!(
+            "{}\n{valid}\n",
+            "x".repeat(PRESSURE_STDERR_LIMIT - valid.len() - 1)
+        ),
+        "v2 pressure metrics [false,89,445,60002,true,true]\n".to_owned(),
+    ] {
+        assert_eq!(
+            pressure_child_failure(invalid.as_bytes()),
+            "isolated v2 retained-output fixture failed (metrics unavailable)"
+        );
+    }
+}
+
+const PRESSURE_LIMIT: Duration = Duration::from_secs(60);
+
+async fn observe_pressure(
+    peer: &mut common::peer::Peer,
+    started: Instant,
+    session: &str,
+    mut cursor: usize,
+) -> (Option<Value>, usize, Instant) {
+    let deadline = started + PRESSURE_LIMIT;
+    let mut last_progress = started;
+    let mut seen = 0;
+    let mut answered = std::collections::HashSet::new();
+    let mut reply_cursor = cursor;
+    let mut pending = None;
+    loop {
+        let cutoff = if seen == 0 {
+            deadline
+        } else {
+            deadline.min(last_progress + Duration::from_secs(35))
+        };
+        if Instant::now() >= deadline {
+            break;
+        }
+        if Instant::now() < cutoff && !peer.trace().closed {
+            // The existing trace retains requests encountered during a blocked
+            // write. Only one serialized reply is in flight at any time.
+            if pending.is_none() && reply_cursor < cursor {
+                let frame = &peer.trace().frames[reply_cursor];
+                reply_cursor += 1;
+                if frame["params"]["sessionId"] == session
+                    && frame["method"] == "session/request_permission"
+                {
+                    if let Some(id) = frame["id"].as_str() {
+                        if answered.insert(id.to_owned()) {
+                            let id = id.to_owned();
+                            pending = Some(peer.begin_resumable_reply(
+                                &id,
+                                json!({"outcome":{"outcome":"selected","optionId":"allow-once"}}),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(reply) = &mut pending {
+                let trace_ready = cursor < peer.trace().frames.len();
+                if let Ok(true) =
+                    tokio::time::timeout_at(cutoff, peer.drive_reply(reply, trace_ready)).await
+                {
+                    pending = None;
+                } else {
+                    // A full duplex pipe may need its reader to run even while
+                    // buffered input keeps every observation turn ready.
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(frame) = peer.trace().frames.get(cursor) {
+            let Some(received) = peer.complete_frame_received(cursor) else {
+                break;
+            };
+            if received >= cutoff {
+                break;
+            }
+            cursor += 1;
+            if frame["params"]["sessionId"] != session {
+                continue;
+            }
+            if frame["method"] == "session/update" {
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == "terminal_output_chunk" {
+                    seen += 1;
+                    // The post-acceptance interval begins after the prompt response.
+                    last_progress = received.max(started);
+                } else if update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+                    let idle = update.clone();
+                    if let Some(reply) = pending {
+                        // Preserve the received idle while bringing the outgoing
+                        // record to a definite end within the pressure budget.
+                        let finish_by = cutoff.min(Instant::now() + Duration::from_secs(1));
+                        if !matches!(
+                            tokio::time::timeout_at(finish_by, peer.finish_reply(reply)).await,
+                            Ok(Ok(()))
+                        ) {
+                            tokio::time::timeout_at(
+                                deadline.min(Instant::now() + Duration::from_secs(1)),
+                                peer.try_shutdown(),
+                            )
+                            .await
+                            .expect("close partial permission reply before deadline")
+                            .expect("close partial permission reply");
+                        }
+                    }
+                    return (Some(idle), seen, last_progress);
+                }
+            }
+        } else if peer.receive_ready() {
+            continue;
+        } else if Instant::now() >= cutoff
+            || peer.trace().closed
+            || (pending.is_none() && peer.write_interrupted())
+        {
+            break;
+        } else if pending.is_some() || reply_cursor < cursor {
+            continue;
+        } else if !matches!(
+            tokio::time::timeout_at(cutoff, peer.receive_one()).await,
+            Ok(true)
+        ) {
+            break;
+        }
+    }
+    (None, seen, last_progress)
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_observes_idle_during_traffic() {
+    use tokio::io::AsyncWriteExt;
+    for (idle_tick, succeeds) in [(599, true), (600, false), (601, false)] {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(client);
+        let mut peer = common::peer::Peer::spawn(read, write);
+        let started = Instant::now();
+        let writer = tokio::spawn(async move {
+            for tick in 1..=610 {
+                tokio::time::sleep_until(started + Duration::from_millis(tick * 100)).await;
+                let frame = if tick == idle_tick {
+                    json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"idle"}}})
+                } else {
+                    json!({"method":"noise"})
+                };
+                server
+                    .write_all(format!("{frame}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let (idle, _, _) = observe_pressure(&mut peer, started, "s", 0).await;
+        assert_eq!(idle.is_some(), succeeds, "tick {idle_tick}");
+        assert!(started.elapsed() <= Duration::from_secs(60));
+        writer.abort();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_stall_preserves_peer_buffer_and_permission_reply() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (client, mut server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    let started = Instant::now();
+    for frame in [
+        json!({"id":"old","result":{}}),
+        json!({"method":"session/request_permission","id":"perm","params":{"sessionId":"s"}}),
+        json!({"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"terminal_output_chunk"}}}),
+        json!({"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"state_update","state":"idle"}}}),
+    ] {
+        server
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    let (idle, chunks, last_progress) = observe_pressure(&mut peer, started, "s", 0).await;
+    assert!(idle.is_none());
+    assert_eq!(chunks, 1);
+    assert_eq!(last_progress.elapsed(), Duration::from_secs(35));
+    assert_eq!(peer.take_id("old").unwrap()["result"], json!({}));
+    let mut line = String::new();
+    BufReader::new(&mut server)
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], "perm");
+    assert_eq!(reply["result"]["outcome"]["optionId"], "allow-once");
+    server
+        .write_all(b"{\"id\":\"next\",\"result\":1}\n")
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+    assert_eq!(peer.collect().await.len(), 1);
+    assert_eq!(peer.take_id("next").unwrap()["result"], 1);
+    assert!(peer.observed_clean_eof());
+}
+
+async fn cancel_failed_pressure(peer: &mut common::peer::Peer, session: &str) {
+    let budget = Duration::from_secs(1);
+    if !peer.write_interrupted()
+        && timeout(
+            budget,
+            peer.notify("session/cancel", json!({"sessionId":session})),
+        )
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    // A cancelled write can leave a JSON record unfinished. Send EOF only.
+    let _ = timeout(budget, peer.try_shutdown()).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_unterminated_idle_fails() {
+    use tokio::io::AsyncWriteExt;
+    let (client, mut server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    server.write_all(br#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"state_update","state":"idle"}}}"#).await.unwrap();
+    server.shutdown().await.unwrap();
+    assert!(observe_pressure(&mut peer, Instant::now(), "s", 0)
+        .await
+        .0
+        .is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_delayed_chunk_does_not_extend_stall() {
+    use tokio::io::AsyncWriteExt;
+    let (client, mut server) = tokio::io::duplex(8);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    let started = Instant::now();
+    server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"terminal_output_chunk\"}}}\n{\"id\":\"received\",\"result\":{}}\n").await.unwrap();
+    // The following record exceeds the pipe capacity, so the reader has
+    // already queued the chunk while the consumer has dispatched nothing.
+    assert!(peer.trace().frames.is_empty());
+    tokio::time::advance(Duration::from_secs(36)).await;
+    server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\"}}}\n").await.unwrap();
+    let (idle, seen, last_progress) = observe_pressure(&mut peer, started, "s", 0).await;
+    assert!(idle.is_none());
+    assert_eq!((seen, last_progress), (1, started));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_accepts_queued_timely_idle() {
+    use tokio::io::AsyncWriteExt;
+    let (client, mut server) = tokio::io::duplex(8);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    let started = Instant::now();
+    server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"terminal_output_chunk\"}}}\n{\"id\":\"received\",\"result\":{}}\n").await.unwrap();
+    // The following record exceeds the pipe capacity, so the reader has
+    // already queued the chunk while the consumer has dispatched nothing.
+    assert!(peer.trace().frames.is_empty());
+    tokio::time::advance(Duration::from_secs(34)).await;
+    server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\"}}}\n").await.unwrap();
+    server
+        .write_all(b"{\"method\":\"marker\"}\n")
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let (idle, seen, last_progress) = observe_pressure(&mut peer, started, "s", 0).await;
+    assert!(idle.is_some());
+    assert_eq!((seen, last_progress), (1, started));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_accepts_queued_idle_after_permission() {
+    use tokio::io::AsyncWriteExt;
+    let (client, mut server) = tokio::io::duplex(8);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    let started = Instant::now();
+    server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"terminal_output_chunk\"}}}\n{\"id\":\"received\",\"result\":{}}\n").await.unwrap();
+    // The following record exceeds the pipe capacity, so the reader has
+    // already queued the chunk while the consumer has dispatched nothing.
+    assert!(peer.trace().frames.is_empty());
+    tokio::time::advance(Duration::from_secs(33)).await;
+    server.write_all(b"{\"method\":\"session/request_permission\",\"id\":\"perm\",\"params\":{\"sessionId\":\"s\"}}\n{\"method\":\"marker\"}\n").await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\"}}}\n").await.unwrap();
+    server
+        .write_all(b"{\"method\":\"marker\"}\n")
+        .await
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let (idle, seen, last_progress) = observe_pressure(&mut peer, started, "s", 0).await;
+    assert!(idle.is_some());
+    assert_eq!((seen, last_progress), (1, started));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_replies_before_draining_noise() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let (client, mut server) = tokio::io::duplex(8);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    peer.capture_sent_frames();
+    let started = Instant::now();
+    server.write_all(b"{\"method\":\"session/request_permission\",\"id\":\"perm\",\"params\":{\"sessionId\":\"s\"}}\n").await.unwrap();
+    for _ in 0..128 {
+        server.write_all(b"{\"method\":\"noise\"}\n").await.unwrap();
+    }
+    let remote = tokio::spawn(async move {
+        let mut line = String::new();
+        BufReader::new(&mut server)
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        assert!(line.ends_with('\n'));
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], "perm");
+        assert_eq!(reply["result"]["outcome"]["optionId"], "allow-once");
+        server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\"}}}\n").await.unwrap();
+        server.shutdown().await.unwrap();
+    });
+    let (idle, _, _) = observe_pressure(&mut peer, started, "s", 0).await;
+    assert!(idle.is_some());
+    remote.await.unwrap();
+    peer.try_shutdown().await.unwrap();
+    peer.collect().await;
+    // The first record is the request, followed by 128 noise records.
+    assert_eq!(peer.sealed_dispatch_counts().unwrap()[64], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_idle_during_partial_reply() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    for blocked in [false, true] {
+        let (client, mut server) = tokio::io::duplex(8);
+        let (read, write) = tokio::io::split(client);
+        let mut peer = common::peer::Peer::spawn(read, write);
+        let (done, observed) = tokio::sync::oneshot::channel();
+        let remote = tokio::spawn(async move {
+            server.write_all(b"{\"method\":\"session/request_permission\",\"id\":\"perm\",\"params\":{\"sessionId\":\"s\"}}\n").await.unwrap();
+            let mut prefix = [0; 8];
+            server.read_exact(&mut prefix).await.unwrap();
+            server.write_all(b"{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"state_update\",\"state\":\"idle\"}}}\n").await.unwrap();
+            let mut record = prefix.to_vec();
+            if blocked {
+                observed.await.unwrap();
+                server.read_to_end(&mut record).await.unwrap();
+                assert!(!record.ends_with(b"\n"));
+            } else {
+                BufReader::new(server)
+                    .read_until(b'\n', &mut record)
+                    .await
+                    .unwrap();
+                assert!(record.ends_with(b"\n"));
+                let reply: Value = serde_json::from_slice(&record).unwrap();
+                assert_eq!(reply["id"], "perm");
+                assert_eq!(reply["result"]["outcome"]["optionId"], "allow-once");
+            }
+        });
+        let started = Instant::now();
+        assert!(observe_pressure(&mut peer, started, "s", 0)
+            .await
+            .0
+            .is_some());
+        assert!(started.elapsed() <= Duration::from_secs(1));
+        let _ = done.send(());
+        timeout(Duration::from_secs(2), remote)
+            .await
+            .expect("reply completion or EOF")
+            .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_deadline_partial_permission_cleanup_is_bounded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client, mut server) = tokio::io::duplex(8);
+    let (read, write) = tokio::io::split(client);
+    let mut peer = common::peer::Peer::spawn(read, write);
+    server.write_all(b"{\"method\":\"session/request_permission\",\"id\":\"perm\",\"params\":{\"sessionId\":\"s\"}}\n").await.unwrap();
+    let (idle, _, _) = observe_pressure(&mut peer, Instant::now(), "s", 0).await;
+    assert!(idle.is_none());
+    timeout(
+        Duration::from_secs(3),
+        cancel_failed_pressure(&mut peer, "s"),
+    )
+    .await
+    .expect("bounded cleanup");
+    let mut bytes = Vec::new();
+    timeout(Duration::from_secs(1), server.read_to_end(&mut bytes))
+        .await
+        .expect("EOF after partial reply")
+        .unwrap();
+    assert_eq!(bytes.len(), 8);
+}
+
+#[cfg(unix)]
 async fn retained_bash_output_in_this_process() {
     let lines = 1_500usize;
     let args = json!({
@@ -1103,39 +1577,14 @@ async fn retained_bash_output_in_this_process() {
         AcpTestRig::start_with_factory(acp::ProtocolFlavor::V2, limits, factory, home).await;
     assert!(gateway.initialize().await.get("result").is_some());
     let session = gateway.open_session().await;
+    let first_prompt_frame = gateway.trace().frames.len();
     let response = gateway
         .call("session/prompt", prompt(&session, "run retained output"))
         .await;
     assert!(response["result"]["messageId"].is_string(), "{response}");
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(60);
-    let mut last_progress = started;
-    let mut seen = 0usize;
-    let mut answered = std::collections::HashSet::new();
-    let idle = loop {
-        answer_permissions(&mut gateway, &mut answered).await;
-        let updates = session_updates(gateway.trace());
-        let chunks = updates
-            .iter()
-            .filter(|update| update["sessionUpdate"] == "terminal_output_chunk")
-            .count();
-        if chunks > seen {
-            seen = chunks;
-            last_progress = Instant::now();
-        }
-        if let Some(idle) = updates
-            .iter()
-            .find(|update| update["sessionUpdate"] == "state_update" && update["state"] == "idle")
-        {
-            break Some(idle.clone());
-        }
-        if Instant::now() >= deadline
-            || (seen > 0 && last_progress.elapsed() >= Duration::from_secs(35))
-        {
-            break None;
-        }
-        gateway.collect().await;
-    };
+    let (idle, seen, last_progress) =
+        observe_pressure(gateway.peer_mut(), started, &session, first_prompt_frame).await;
     let updates = session_updates(gateway.trace());
     let mut actual = Vec::new();
     for update in &updates {
@@ -1174,9 +1623,7 @@ async fn retained_bash_output_in_this_process() {
         )
     });
     if idle.is_none() && !gateway.trace().closed {
-        gateway
-            .notify("session/cancel", json!({"sessionId": session}))
-            .await;
+        cancel_failed_pressure(gateway.peer_mut(), &session).await;
     }
     let closed = timeout(
         Duration::from_secs(10),
@@ -1184,8 +1631,23 @@ async fn retained_bash_output_in_this_process() {
     )
     .await;
     if closed.is_err() {
-        gateway.close_client().await;
+        let _ = timeout(Duration::from_secs(1), gateway.try_close_client()).await;
     }
+    let metrics = PressureMetrics {
+        idle: idle.is_some(),
+        chunks: seen,
+        bytes: actual.len(),
+        elapsed_ms: elapsed
+            .as_millis()
+            .try_into()
+            .expect("elapsed milliseconds fit u64"),
+        deadline: elapsed >= PRESSURE_LIMIT,
+        close_ok: matches!(closed, Ok(Ok(_))),
+    };
+    eprintln!(
+        "v2 pressure metrics {}",
+        serde_json::to_string(&metrics).unwrap()
+    );
     assert!(
         actual.len() <= expected.len() && expected.as_bytes().starts_with(&actual),
         "delivered bytes must remain an exact prefix"
@@ -1194,6 +1656,8 @@ async fn retained_bash_output_in_this_process() {
         "v2 output neither finished nor reported an explicit error before the deadline or progress limit; chunks={seen}, bytes={}, queued={queued}, content={content}, elapsed={elapsed:?}, since_progress={since_progress:?}, transport={transport:?}, consumer_failure={consumer_failure:?}, session_state={session_state:?}, close={closed:?}",
         actual.len(),
     ));
+    assert!(elapsed < PRESSURE_LIMIT,
+        "post-acceptance observation and output decoding exceeded the pressure deadline: {elapsed:?}");
     let ended_normally = idle["stopReason"] == "end_turn";
     if ended_normally {
         assert_eq!(seen, lines);

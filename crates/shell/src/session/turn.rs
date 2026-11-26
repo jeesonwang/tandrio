@@ -29,7 +29,9 @@ use super::mentions::{attach_mentions, emit_attach_skip_notices};
 use super::stationarity::{
     is_true_noop_step, stationarity_nudge, step_signature, IdenticalToolCallRun,
 };
-use super::tool_calls::{execute_tool_calls, fail_truncated_tool_calls, ToolBatch};
+use super::tool_calls::{
+    execute_tool_calls_with_batch, fail_truncated_tool_calls_with_batch, ToolBatch,
+};
 use super::{
     SessionEvent, SessionEventSender, SharedSamplerEvents, TurnCtx, TurnKey, TurnOutcome,
     TurnPreparation, TurnRequest,
@@ -116,26 +118,40 @@ async fn persist_sample_response(
     ctx: &TurnCtx,
     anchor: chat::RequestAnchor,
     mut response: ConversationResponse,
-) -> Result<(), ChatError> {
+    batch_mode: chat::ToolBatchMode,
+) -> Result<Option<chat::ToolBatchRecord>, ChatError> {
     chat::validate_jsonl_items(&response.items)?;
     let display_content = ctx
         .events
         .prepare_native_assistants(&mut response.items)
         .map_err(ChatError::PersistenceFailed)?;
+    let batch_request = if response
+        .items
+        .iter()
+        .any(|item| matches!(item, ConversationItem::Assistant(a) if !a.tool_calls.is_empty()))
+    {
+        ctx.events
+            .tool_batch_request(batch_mode)
+            .map_err(ChatError::PersistenceFailed)?
+    } else {
+        None
+    };
     let extension = crate::skill_extension_context(&ctx.extensions.skills());
-    let next = ctx
+    let committed = ctx
         .chat
-        .commit_sample_display(
+        .commit_sample_with_batch(
             anchor,
             response.items,
             response.usage.unwrap_or_default(),
             &extension,
             display_content,
+            batch_request,
         )
         .await?;
     ctx.events
-        .native_history_position(next)
-        .map_err(ChatError::PersistenceFailed)
+        .native_history_position(committed.next_assistant_ordinal)
+        .map_err(ChatError::PersistenceFailed)?;
+    Ok(committed.tool_batch)
 }
 
 enum HardCompactAction {
@@ -1047,9 +1063,16 @@ pub(crate) async fn process_conversation_turn(
                 Err(outcome) => return outcome,
             }
         }
-        if let Err(error) = persist_sample_response(&ctx, sample_anchor, response).await {
-            return persistence_outcome(&ctx.events, error);
-        }
+        let batch_mode = if stop_reason == Some(StopReason::MaxTokens) {
+            chat::ToolBatchMode::Truncated
+        } else {
+            chat::ToolBatchMode::Normal
+        };
+        let committed_batch =
+            match persist_sample_response(&ctx, sample_anchor, response, batch_mode).await {
+                Ok(batch) => batch,
+                Err(error) => return persistence_outcome(&ctx.events, error),
+            };
         if tool_calls.is_empty() {
             let chat_request = match ctx
                 .chat
@@ -1165,9 +1188,23 @@ pub(crate) async fn process_conversation_turn(
         };
 
         let batch = if stop_reason == Some(StopReason::MaxTokens) {
-            fail_truncated_tool_calls(tool_calls, &ctx, &exec.tools, &cancel).await
+            fail_truncated_tool_calls_with_batch(
+                tool_calls,
+                committed_batch.as_ref(),
+                &ctx,
+                &exec.tools,
+                &cancel,
+            )
+            .await
         } else {
-            execute_tool_calls(tool_calls, &ctx, &cancel, &exec.tools).await
+            execute_tool_calls_with_batch(
+                tool_calls,
+                committed_batch.as_ref(),
+                &ctx,
+                &cancel,
+                &exec.tools,
+            )
+            .await
         };
         match batch {
             ToolBatch::Continue => {

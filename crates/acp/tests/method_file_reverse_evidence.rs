@@ -84,3 +84,19 @@ async fn v1_outside_root_read_is_denied_before_editor_callback() {
 async fn v1_outside_root_write_is_denied_before_editor_callback() {
     method_file_reverse_support::outside_root_is_denied(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_write_only_with_same_namespace_rw_mcp_keeps_single_source_and_editor_isolated() {
+    method_file_reverse_support::write_only_with_rw_mcp().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_write_only_ignores_read_only_mcp_in_local_and_remote_namespaces() {
+    method_file_reverse_support::write_only_with_read_only_mcp("native").await;
+    method_file_reverse_support::write_only_with_read_only_mcp("remote-example").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_write_only_mcp_write_disconnect_keeps_quarantine_and_no_second_write() {
+    method_file_reverse_support::write_only_mcp_write_disconnect().await;
+}

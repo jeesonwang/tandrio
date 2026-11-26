@@ -383,6 +383,14 @@ impl AcpTestRig {
         self.peer.capture_sent_frames();
     }
 
+    pub fn strict_sent_frames(&self) -> Option<Vec<Value>> {
+        self.peer.strict_sent_frames()
+    }
+
+    pub fn sealed_dispatch_counts(&self) -> Option<&[usize]> {
+        self.peer.sealed_dispatch_counts()
+    }
+
     pub fn captured_sent_frames(&self) -> Option<Vec<Value>> {
         self.peer.captured_sent_frames()
     }
@@ -421,6 +429,10 @@ impl AcpTestRig {
 
     pub async fn write_raw(&mut self, bytes: &[u8]) {
         self.peer.write_raw(bytes).await;
+    }
+
+    pub fn peer_mut(&mut self) -> &mut Peer {
+        &mut self.peer
     }
 
     pub async fn collect(&mut self) -> Vec<Value> {

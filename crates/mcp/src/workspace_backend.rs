@@ -104,6 +104,7 @@ pub struct McpWorkspaceBackend {
     transport: Arc<dyn McpMessageTransport>,
     source: McpSource,
     session_slot: Option<Arc<Mutex<String>>>,
+    disk_edit: bool,
 }
 
 impl McpWorkspaceBackend {
@@ -117,11 +118,17 @@ impl McpWorkspaceBackend {
             transport,
             source,
             session_slot: None,
+            disk_edit: false,
         }
     }
 
     pub fn with_session_slot(mut self, slot: Arc<Mutex<String>>) -> Self {
         self.session_slot = Some(slot);
+        self
+    }
+
+    pub fn with_disk_edit(mut self) -> Self {
+        self.disk_edit = true;
         self
     }
 
@@ -190,6 +197,10 @@ impl McpWorkspaceBackend {
 impl FileBackend for McpWorkspaceBackend {
     fn authority(&self) -> BackendAuthorityId {
         format!("mcp:{}", self.binding.namespace)
+    }
+
+    fn disk_edit(&self) -> bool {
+        self.disk_edit
     }
 
     async fn resolve(

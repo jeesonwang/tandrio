@@ -428,11 +428,9 @@ impl BashTool {
         if let Some(shell) = &exit.shell {
             apply_snapshot(&self.state, shell);
         }
-        let terminal_id = handle.terminal_label();
-        let output = handle
-            .output(None)
-            .await
-            .unwrap_or_else(|_| CommandOutput::empty(crate::OutputView::Snapshot));
+        let output = handle.output(None).await;
+        let snapshot_failed = output.is_err();
+        let output = output.unwrap_or_else(|_| CommandOutput::empty(crate::OutputView::Snapshot));
         let cleanup_id = if handle.release().await.is_err() {
             Some(self.retain_task(
                 handle,
@@ -443,7 +441,7 @@ impl BashTool {
                     signal: exit.signal,
                     timed_out: exit.timed_out,
                     cancelled: exit.cancelled,
-                    output_failed: completion.output_failed,
+                    output_failed: completion.output_failed || snapshot_failed,
                 },
             ))
         } else {
@@ -464,6 +462,18 @@ impl BashTool {
             }
             outcome.push_str("command output delivery failed");
         }
+        let mut summary = summary;
+        if snapshot_failed {
+            ok = false;
+            let detail = "command output snapshot unavailable";
+            if !outcome.is_empty() {
+                outcome.push_str("; ");
+            }
+            outcome.push_str(detail);
+            // The V1 failure content takes its reason from the tool summary.
+            summary.push('\n');
+            summary.push_str(detail);
+        }
         if let Some(id) = cleanup_id {
             ok = false;
             if !outcome.is_empty() {
@@ -476,7 +486,9 @@ impl BashTool {
             prompt_text(output.stdout_text(), output.stderr_text(), outcome),
             summary,
             command,
-            terminal_id,
+            // A successful foreground result follows a confirmed release.
+            // Reusing the released reference would publish a stale terminal.
+            None,
         );
         if exit.cancelled && !exit.timed_out {
             result.outcome = protocol::InvocationOutcome::Cancelled;
