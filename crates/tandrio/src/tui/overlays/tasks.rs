@@ -102,6 +102,15 @@ impl TasksState {
             }
         }
     }
+
+    pub(crate) fn render_scroll_state(&self) -> (usize, usize) {
+        (self.log_wrap_width.get(), self.list_scroll.get())
+    }
+
+    pub(crate) fn sync_render_scroll_state(&self, log_wrap_width: usize, list_scroll: usize) {
+        self.log_wrap_width.set(log_wrap_width);
+        self.list_scroll.set(list_scroll);
+    }
 }
 
 fn find_task<'a>(

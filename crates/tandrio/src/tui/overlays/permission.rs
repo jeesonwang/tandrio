@@ -49,24 +49,40 @@ pub(crate) fn handle_key(view: &mut TuiView, key: KeyEvent) -> Option<InputEvent
         KeyCode::PageUp | KeyCode::PageDown if view.overlays.rewind.is_some() => None,
         KeyCode::PageUp if view.permission.as_ref().is_some_and(|s| s.edit_preview) => {
             let step = view.transcript_page_step();
-            view.scroll_by(-step);
+            if !view.subagent_view_stack.is_empty() {
+                view.scroll_subagent_view(-step);
+            } else {
+                view.scroll_by(-step);
+            }
             None
         }
         KeyCode::PageDown if view.permission.as_ref().is_some_and(|s| s.edit_preview) => {
             let step = view.transcript_page_step();
-            view.scroll_by(step);
+            if !view.subagent_view_stack.is_empty() {
+                view.scroll_subagent_view(step);
+            } else {
+                view.scroll_by(step);
+            }
             None
         }
         KeyCode::Up | KeyCode::Char('k' | 'K')
             if view.permission.as_ref().is_some_and(|s| s.edit_preview) =>
         {
-            view.scroll_by(-1);
+            if !view.subagent_view_stack.is_empty() {
+                view.scroll_subagent_view(-1);
+            } else {
+                view.scroll_by(-1);
+            }
             None
         }
         KeyCode::Down | KeyCode::Char('j' | 'J')
             if view.permission.as_ref().is_some_and(|s| s.edit_preview) =>
         {
-            view.scroll_by(1);
+            if !view.subagent_view_stack.is_empty() {
+                view.scroll_subagent_view(1);
+            } else {
+                view.scroll_by(1);
+            }
             None
         }
         KeyCode::PageUp => {

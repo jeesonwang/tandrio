@@ -285,7 +285,12 @@ impl TuiView {
             return;
         }
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
-            self.scroll_by(dir.saturating_mul(3));
+            let delta = dir.saturating_mul(3);
+            if !self.subagent_view_stack.is_empty() {
+                self.scroll_subagent_view(delta);
+            } else {
+                self.scroll_by(delta);
+            }
             return;
         }
         if self.permission.is_some() {

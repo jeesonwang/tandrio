@@ -491,7 +491,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                     }
                 }
                 None => {
-                    view.system("session actor exited unexpectedly", SystemKind::Error);
+                    let msg = "session actor exited unexpectedly";
+                    view.system(msg, SystemKind::Error);
+                    view.add_exit_warnings(vec![msg.to_string()]);
                     return finish_session_loop(view, rt.replace_phase, 1);
                 }
             },
@@ -650,8 +652,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 match deleted {
                     Some(Ok(Ok(()))) => return finish_session_loop(view, rt.replace_phase, 0),
                     Some(Ok(Err(err))) => {
-                        view.system(&format!("delete failed: {}", err.message), SystemKind::Error);
+                        let msg = format!("delete failed: {}", err.message);
+                        view.system(&msg, SystemKind::Error);
                         if err.actor_exited {
+                            view.add_exit_warnings(vec![msg]);
                             return finish_session_loop(view, rt.replace_phase, 1);
                         }
                         rt.delete_rx = None;
@@ -666,7 +670,9 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         }
                     }
                     Some(Err(_)) | None => {
-                        view.system("delete failed", SystemKind::Error);
+                        let msg = "delete failed";
+                        view.system(msg, SystemKind::Error);
+                        view.add_exit_warnings(vec![msg.to_string()]);
                         return finish_session_loop(view, rt.replace_phase, 1);
                     }
                 }

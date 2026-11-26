@@ -400,16 +400,10 @@ pub(crate) async fn install_prepared_session(
         clear_replace_ui(view);
         return;
     };
-    match handle.shutdown_tree_with_report().await {
-        Ok(report) => {
-            for warning in format_tree_cleanup_warnings(&report) {
-                view.system(&warning, SystemKind::Error);
-            }
-        }
-        Err(err) => {
-            view.system(&format!("session shutdown failed: {err}"), SystemKind::Error);
-        }
-    }
+    let shutdown_warnings = match handle.shutdown_tree_with_report().await {
+        Ok(report) => format_tree_cleanup_warnings(&report),
+        Err(err) => vec![format!("session shutdown failed: {err}")],
+    };
     *handle = new_handle;
     *events = prepared.events;
     *queue = PromptQueueView::default();
@@ -435,6 +429,9 @@ pub(crate) async fn install_prepared_session(
             view.set_subagents(&rows);
         }
         Err(_) => view.system("subagent list unavailable", SystemKind::Error),
+    }
+    for warning in shutdown_warnings {
+        view.system(&warning, SystemKind::Error);
     }
     view.set_header(branch, &handle.cwd());
     view.set_skill_slash_entries(&skill_slash_entries(skills_cache));

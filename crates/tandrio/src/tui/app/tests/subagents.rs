@@ -3677,3 +3677,346 @@ fn frozen_subagent_view_does_not_pin_dead_mirror_and_blocks_parent_scrollback_or
         "frozen !live view must not pin dead mirror after row leaves snapshots"
     );
 }
+
+#[test]
+fn inflight_subagent_tool_call_without_tool_result_stays_running_and_completed_skips_output_delta() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("DONE-PROMPT"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c-done".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo ok"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c-done", "DONE-OUTPUT"),
+            ConversationItem::assistant("DONE-SUMMARY", vec![]),
+            ConversationItem::user("LIVE-PROMPT"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c-live".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"sleep 1"}"#.into(),
+                }],
+            ),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    // Live stream saw completed turn + active step 2 (c-live still running without ToolResult).
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p1".into(),
+        text: "DONE-PROMPT".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(prepared("c-done", "bash", "echo ok")));
+    v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
+        call_id: "c-done".into(),
+        name: "bash".into(),
+        summary: "echo ok".into(),
+        display: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::ToolOutputDelta {
+        call_id: "c-done".into(),
+        name: "bash".into(),
+        text: "DUP-DONE-DELTA\n".into(),
+    }));
+    v.apply_event(&child_stream_event(finished("c-done", "bash", true, "DONE-OUTPUT")));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p1".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "DONE-SUMMARY".into(),
+        },
+    }));
+
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p2".into(),
+        text: "LIVE-PROMPT".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(prepared("c-live", "bash", "sleep 1")));
+    v.apply_event(&child_stream_event(SessionEvent::ToolStarted {
+        call_id: "c-live".into(),
+        name: "bash".into(),
+        summary: "sleep 1".into(),
+        display: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::ToolOutputDelta {
+        call_id: "c-live".into(),
+        name: "bash".into(),
+        text: "LIVE-STREAM-LINE\n".into(),
+    }));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+
+    let open_view = v.subagent_view_stack.last().expect("open child view");
+    let mut done_count = 0usize;
+    let mut done_output_has_dup = false;
+    let mut live_status = None;
+    for entry in open_view.transcript.entries() {
+        if let TranscriptEntry::Tool {
+            call_id: Some(id),
+            status,
+            output,
+            ..
+        } = entry
+        {
+            if id == "c-done" {
+                done_count += 1;
+                if output.contains("DUP-DONE-DELTA") {
+                    done_output_has_dup = true;
+                }
+            }
+            if id == "c-live" {
+                live_status = Some(*status);
+            }
+        }
+    }
+    assert_eq!(done_count, 1, "completed tool call must not duplicate");
+    assert!(
+        !done_output_has_dup,
+        "completed tool call must suppress replayed ToolOutputDelta"
+    );
+    assert_eq!(
+        live_status,
+        Some(ToolStatus::Running),
+        "inflight tool call without ToolResult must resume to ToolStatus::Running on ToolStarted/ToolOutputDelta"
+    );
+
+    let rendered = buffer_text(&v);
+    assert!(rendered.contains("LIVE-STREAM-LINE"), "{rendered}");
+    assert_eq!(
+        rendered.matches("DONE-PROMPT").count(),
+        1,
+        "persisted completed turn must not replay duplicate prompt:\n{rendered}"
+    );
+    assert_eq!(
+        rendered.matches("LIVE-PROMPT").count(),
+        1,
+        "persisted active-turn prompt must not duplicate:\n{rendered}"
+    );
+}
+
+#[test]
+fn multi_turn_prefix_replays_unpersisted_agent_wake_after_persisted_first_turn() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("TURN-1-PROMPT"),
+            ConversationItem::assistant("TURN-1-REPLY", vec![]),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    // Turn 1 persisted + completed; Turn 2 completed in live buffer (not yet on disk / snapshot missed it).
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "t1".into(),
+        text: "TURN-1-PROMPT".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "TURN-1-REPLY".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "t1".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "TURN-1-REPLY".into(),
+        },
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "t2".into(),
+        text: "TURN-2-WAKE".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "TURN-2-LIVE".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "t2".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "TURN-2-LIVE".into(),
+        },
+    }));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let rendered = buffer_text(&v);
+    assert_eq!(rendered.matches("TURN-1-PROMPT").count(), 1, "{rendered}");
+    assert!(
+        rendered.contains("TURN-2-WAKE") && rendered.contains("TURN-2-LIVE"),
+        "second unpersisted completed turn must still replay after persisted first turn:\n{rendered}"
+    );
+}
+
+#[test]
+fn edit_preview_wheel_and_key_scroll_inside_subagent_view_do_not_scroll_parent() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    for i in 0..50 {
+        v.echo_user(&format!("PARENT-LINE-{i}"));
+    }
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    v.draw().expect("draw parent");
+    let parent_scroll_before = v.scroll;
+    let parent_follow_before = v.follow;
+
+    v.subagent_open_request = Some(OPEN_AGENT.into());
+    v.draw().expect("draw child");
+
+    v.set_permission_preview(
+        "edit_file",
+        &PermissionPreview {
+            call_id: "perm-edit-1".into(),
+            summary: "edit src/lib.rs".into(),
+            display: Some(tools::ToolDisplayData::Edit(tools::EditDisplay {
+                path: "src/lib.rs".into(),
+                kind: tools::EditKind::Update,
+                hunks: Vec::new(),
+                additions: 1,
+                deletions: 0,
+                line_count: None,
+                preview: None,
+            })),
+            source_agent_id: None,
+            source_agent_path: Some(OPEN_AGENT.into()),
+            source_session_id: Some(OPEN_AGENT_SID.into()),
+        },
+    );
+    assert!(v.permission.as_ref().is_some_and(|p| p.edit_preview));
+
+    let _ = v.handle_crossterm(crossterm::event::Event::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+    ));
+    let _ = v.handle_crossterm(key_code(KeyCode::PageUp));
+    assert_eq!(
+        v.scroll, parent_scroll_before,
+        "edit_preview scroll inside subagent view must not move parent scroll"
+    );
+    assert_eq!(
+        v.follow, parent_follow_before,
+        "edit_preview scroll inside subagent view must not mutate parent follow"
+    );
+}
+
+#[tokio::test]
+async fn install_prepared_session_retains_shutdown_warnings_on_tui_view() {
+    use crate::session_ui::{
+        install_prepared_session, AfterCancel, PreparedSession, UninstalledHandleGuard,
+    };
+    use shell::session::session_event_channel;
+    use shell::SessionCommand;
+
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    let mut old_handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "old-tui-replace".into(),
+        std::path::PathBuf::from("/tmp"),
+        std::path::PathBuf::from("/tmp/old-tui-replace.jsonl"),
+        Arc::new(tools::AtomicPermission::deny_by_default()),
+    );
+    let (new_cmd_tx, _new_cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_new_event_tx, new_event_rx) = session_event_channel();
+    let new_handle = SessionHandle::from_parts(
+        new_cmd_tx,
+        new_event_rx,
+        "new-tui-replace".into(),
+        std::path::PathBuf::from("/tmp"),
+        std::path::PathBuf::from("/tmp/new-tui-replace.jsonl"),
+        Arc::new(tools::AtomicPermission::deny_by_default()),
+    );
+    let (_dummy_tx, dummy_rx) = session_event_channel();
+    let prepared = PreparedSession {
+        guard: UninstalledHandleGuard::capture(new_handle),
+        events: dummy_rx,
+        items: vec![ConversationItem::user("NEW-SESSION-PROMPT")],
+    };
+
+    let mut view = TuiView::headless_for_test(100, 24);
+    let (_asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut queue = PromptQueueView::default();
+    let mut active_ask = None;
+    let mut cancel_wait = None;
+    let mut compact_rx = None;
+    let mut rewind_rx = None;
+    let mut mcp_rx = None;
+    let mut mcp_cache = Vec::new();
+    let mut skills_rx = None;
+    let mut skill_toggle_rx = None;
+    let mut skills_cache = Vec::new();
+    let mut delete_rx = None;
+    let mut pending_line = None;
+    let mut pending_rewind = None;
+    let mut after_cancel = AfterCancel::None;
+    let (_ev_tx, mut events) = session_event_channel();
+
+    let install_task = tokio::spawn(async move {
+        install_prepared_session(
+            &mut old_handle,
+            &mut events,
+            &mut asks_rx,
+            &mut queue,
+            &mut active_ask,
+            &mut cancel_wait,
+            &mut compact_rx,
+            &mut rewind_rx,
+            &mut mcp_rx,
+            &mut mcp_cache,
+            &mut skills_rx,
+            &mut skill_toggle_rx,
+            &mut skills_cache,
+            &mut delete_rx,
+            &mut pending_line,
+            &mut pending_rewind,
+            &mut after_cancel,
+            &mut view,
+            prepared,
+            None,
+        )
+        .await;
+        view
+    });
+
+    while let Some(cmd) = cmd_rx.recv().await {
+        if let SessionCommand::ConfirmShutdownWithReport { respond_to } = cmd {
+            let _ = respond_to.send(Ok(tools::ShutdownCleanupReport {
+                cleanup_unconfirmed_task_ids: vec!["orphan-tui-task".into()],
+                timed_out: false,
+            }));
+            break;
+        }
+    }
+
+    let mut view = tokio::time::timeout(Duration::from_secs(2), install_task)
+        .await
+        .expect("install timeout")
+        .expect("install join");
+    view.draw().expect("draw replaced TuiView");
+    let rendered = buffer_text(&view);
+    assert!(
+        rendered.contains("orphan-tui-task"),
+        "shutdown warnings must survive TuiView replacement:\n{rendered}"
+    );
+}

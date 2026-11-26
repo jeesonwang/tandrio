@@ -5039,6 +5039,69 @@ fn tasks_overlay_handles_wheel_scroll_and_blocks_paste_and_selection() {
         TasksViewMode::LogPage { scroll, .. } => assert!(*scroll > 0),
         other => panic!("expected LogPage, got {other:?}"),
     }
+    assert!(
+        v.overlays.tasks.as_ref().unwrap().render_scroll_state().0 > 0,
+        "frame draw must sync log_wrap_width back into tasks overlay state"
+    );
     assert_eq!(v.follow, parent_follow_before);
     assert_eq!(v.scroll, parent_scroll_before);
+}
+
+#[test]
+fn tasks_log_page_scrolls_wrapped_single_long_line_via_synced_wrap_width() {
+    let mut v = TuiView::headless_for_test(90, 24);
+    let task = tools::TaskRecordSnapshot {
+        id: "t-wrap".into(),
+        tool_call_id: None,
+        owner_session_id: Some("sess-root".into()),
+        owner_agent_path: Some("/root".into()),
+        command: "echo long".into(),
+        description: Some("long".into()),
+        cwd: None,
+        started_at_ms: 10,
+        finished_at_ms: None,
+        phase: tools::TaskPhase::Running,
+        termination: None,
+        cleanup_unconfirmed: false,
+        output_drain_incomplete: false,
+        log_availability: tools::LogAvailability::Available,
+        output_bytes: 0,
+        tail_preview: String::new(),
+        needs_model_delivery: false,
+        origin_branch_active: false,
+    };
+    v.overlay(OverlayCommand::Open(OverlayOpen::Tasks { tasks: vec![task] }));
+    let _ = v.handle_crossterm(key_code(KeyCode::Enter));
+    v.overlay(OverlayCommand::Refresh(OverlayRefresh::TaskLogPage {
+        owner_session_id: Some("sess-root".into()),
+        page: tools::TaskLogPage {
+            task_id: "t-wrap".into(),
+            offset: 0,
+            next_offset: 600,
+            total_log_bytes: 600,
+            total_stream_bytes: 600,
+            content: "w".repeat(600),
+            eof: false,
+            completed: false,
+            log_availability: tools::LogAvailability::Available,
+            integrity_note: None,
+        },
+    }));
+    v.draw().unwrap();
+    let (wrap_width, _) = v.overlays.tasks.as_ref().unwrap().render_scroll_state();
+    assert!(wrap_width > 0, "draw must sync nonzero log_wrap_width");
+    let _ = v.handle_crossterm(crossterm::event::Event::Mouse(
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: 10,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+    ));
+    match &v.overlays.tasks.as_ref().unwrap().mode {
+        TasksViewMode::LogPage { scroll, .. } => {
+            assert!(*scroll > 0, "single wrapped line must scroll down");
+        }
+        other => panic!("expected LogPage, got {other:?}"),
+    }
 }

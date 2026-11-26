@@ -1738,6 +1738,15 @@ impl TranscriptModel {
         self.entries.get_mut(index)
     }
 
+    pub(crate) fn resume_inflight_tool(&mut self, call_id: &str) {
+        if let Some(TranscriptEntry::Tool { status, .. }) = self.tool_mut(call_id, "") {
+            if *status == ToolStatus::Failed {
+                *status = ToolStatus::Running;
+                self.bump_revision();
+            }
+        }
+    }
+
     fn append_tool_output(&mut self, call_id: &str, name: &str, text: &str) {
         let mut found = false;
         if let Some(TranscriptEntry::Tool {

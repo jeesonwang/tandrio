@@ -15,6 +15,7 @@ pub(super) struct FrameCommit {
     pub(super) page: u16,
     pub(super) total: usize,
     pub(super) follow_off: usize,
+    pub(super) tasks_sync: Option<(usize, usize)>,
 }
 
 impl TuiView {
@@ -35,10 +36,16 @@ impl TuiView {
             page,
             total,
             follow_off,
+            tasks_sync,
         } = commit;
         self.overlays.modal_chrome = chrome;
         self.overlays.modal_list = modal_list;
         self.geometry.modal_row_hits = modal_row_hits;
+        if let Some((wrap_width, list_scroll)) = tasks_sync {
+            if let Some(tasks) = self.overlays.tasks.as_ref() {
+                tasks.sync_render_scroll_state(wrap_width, list_scroll);
+            }
+        }
         if self.permission.is_some() {
             self.overlays.modal_chrome.popup_area = None;
             self.overlays.modal_chrome.close_button_rect = None;

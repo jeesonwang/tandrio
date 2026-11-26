@@ -9642,6 +9642,80 @@ async fn delete_failure_exits_cleanly_when_input_channel_already_closed() {
     }
 }
 
+#[tokio::test]
+async fn actor_exit_delete_error_records_exit_warning_and_exits_with_code_1() {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let (_event_tx, event_rx) = session_event_channel();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                SessionCommand::GetItems { respond_to } => {
+                    let _ = respond_to.send(Ok(Vec::new()));
+                }
+                SessionCommand::Delete { respond_to } => {
+                    drop(cmd_rx);
+                    let _ = respond_to.send(Err("delete actor dropped".into()));
+                    break;
+                }
+                SessionCommand::ConfirmShutdown { respond_to } => {
+                    let _ = respond_to.send(Ok(()));
+                    break;
+                }
+                SessionCommand::ConfirmShutdownWithReport { respond_to } => {
+                    let _ = respond_to.send(Ok(tools::ShutdownCleanupReport::default()));
+                    break;
+                }
+                SessionCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+    });
+    let handle = SessionHandle::from_parts(
+        cmd_tx,
+        event_rx,
+        "actor-exit-delete".into(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/tmp/actor-exit-delete.jsonl"),
+        Arc::new(AtomicPermission::deny_by_default()),
+    );
+    let events = handle.subscribe().unwrap();
+    let (permission, asks_rx) = InteractivePermission::pair();
+    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let mut view = RecordingView::new();
+    let exit_warnings = view.exit_warnings.clone();
+    let ui = tokio::spawn(async move {
+        run_session_loop_with_factory(
+            handle,
+            events,
+            permission,
+            asks_rx,
+            input_rx,
+            None,
+            None,
+            AgentDefinition::builtin(),
+            test_sampler_config(),
+            test_wiring(),
+            hanging_factory(Arc::new(AtomicUsize::new(0))),
+            &mut view,
+        )
+        .await
+    });
+
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+
+    let code = timeout(Duration::from_secs(2), ui)
+        .await
+        .expect("ui should finish on actor-exited delete")
+        .expect("ui join");
+    assert_eq!(code, 1);
+    let warnings = exit_warnings.lock().expect("exit_warnings");
+    assert!(
+        warnings.iter().any(|w| w.contains("delete actor dropped")),
+        "expected delete error in exit_warnings, got {warnings:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_session_exit_uses_direct_delete_and_surfaces_warnings_via_view() {
     let dir = tempfile::tempdir().unwrap();

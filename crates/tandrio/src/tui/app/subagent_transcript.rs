@@ -680,7 +680,7 @@ impl TuiView {
         }
     }
 
-    pub(super) fn scroll_subagent_view(&mut self, delta: i32) {
+    pub(crate) fn scroll_subagent_view(&mut self, delta: i32) {
         if self.subagent_view_stack.is_empty()
             || self
                 .subagent_view_stack
@@ -1208,56 +1208,119 @@ fn replay_post_persisted_mirror_events(
     if events.is_empty() {
         return;
     }
-    let tail_start = events
-        .iter()
-        .rposition(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
-        .map_or(0, |idx| idx + 1);
-    let prefix = &events[..tail_start];
-    let skip_prefix = !prefix.is_empty() && prefix_turn_already_persisted(items, prefix);
-    let replay_slice = if skip_prefix {
-        &events[tail_start..]
-    } else {
-        events
-    };
-    let mut skip_first_prompt = false;
-    if let Some(SessionEvent::PromptStarted { text, .. }) = replay_slice.first() {
-        skip_first_prompt = match items.last() {
-            Some(ConversationItem::User(u)) => u.content == *text,
-            Some(ConversationItem::AgentMessage(m)) => m.body == *text,
-            _ => false,
-        };
+    let mut replay_start = 0usize;
+    let mut turn_start = 0usize;
+    let mut turn_ranges = Vec::new();
+    for (idx, ev) in events.iter().enumerate() {
+        if matches!(ev, SessionEvent::TurnEnded { .. }) {
+            turn_ranges.push((turn_start, idx));
+            turn_start = idx + 1;
+        }
     }
-    let persisted_call_ids: HashSet<&str> = items
+    for &(start, end_idx) in turn_ranges.iter().rev() {
+        if turn_slice_already_persisted(items, &events[start..=end_idx]) {
+            replay_start = end_idx + 1;
+            break;
+        }
+    }
+    let replay_slice = &events[replay_start..];
+    if replay_slice.is_empty() {
+        return;
+    }
+
+    let completed_call_ids: HashSet<&str> = items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(tr) => Some(tr.tool_call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let prepared_only_call_ids: HashSet<&str> = items
         .iter()
         .flat_map(|item| match item {
             ConversationItem::Assistant(a) => a
                 .tool_calls
                 .iter()
                 .map(|c| c.id.as_str())
+                .filter(|id| !completed_call_ids.contains(id))
                 .collect::<Vec<_>>(),
-            ConversationItem::ToolResult(tr) => vec![tr.tool_call_id.as_str()],
             _ => Vec::new(),
         })
         .collect();
-    let start = usize::from(skip_first_prompt);
-    for event in &replay_slice[start..] {
-        let already_persisted_call = match event {
-            SessionEvent::ToolCallPrepared { call_id, .. }
-            | SessionEvent::ToolStarted { call_id, .. }
-            | SessionEvent::ToolFinished { call_id, .. } => {
-                persisted_call_ids.contains(call_id.as_str())
-            }
+
+    let last_persisted_prepared_idx = replay_slice.iter().rposition(|ev| match ev {
+        SessionEvent::ToolCallPrepared { call_id, .. } => {
+            completed_call_ids.contains(call_id.as_str())
+                || prepared_only_call_ids.contains(call_id.as_str())
+        }
+        _ => false,
+    });
+    let last_persisted_done_idx = replay_slice.iter().rposition(|ev| match ev {
+        SessionEvent::ToolFinished { call_id, .. } => {
+            completed_call_ids.contains(call_id.as_str())
+        }
+        _ => false,
+    });
+    let step_start = if let Some(idx) = last_persisted_prepared_idx.max(last_persisted_done_idx) {
+        idx + 1
+    } else if let Some(SessionEvent::PromptStarted { text, .. }) = replay_slice.first() {
+        let matched = match items.last() {
+            Some(ConversationItem::User(u)) => u.content == *text,
+            Some(ConversationItem::AgentMessage(m)) => m.body == *text,
             _ => false,
         };
-        if already_persisted_call {
-            continue;
+        usize::from(matched)
+    } else {
+        0
+    };
+
+    for event in &replay_slice[step_start..] {
+        match event {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. }
+                if completed_call_ids.contains(call_id.as_str()) =>
+            {
+                continue;
+            }
+            SessionEvent::ToolCallPrepared { call_id, .. }
+                if prepared_only_call_ids.contains(call_id.as_str()) =>
+            {
+                continue;
+            }
+            SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolOutputDelta { call_id, .. }
+                if prepared_only_call_ids.contains(call_id.as_str()) =>
+            {
+                transcript.resume_inflight_tool(call_id);
+            }
+            _ => {}
         }
         apply_child_event(transcript, event);
     }
 }
 
-fn prefix_turn_already_persisted(items: &[ConversationItem], prefix: &[SessionEvent]) -> bool {
-    if let Some(prompt_text) = prefix.iter().rev().find_map(|ev| match ev {
+fn turn_slice_already_persisted(items: &[ConversationItem], turn_slice: &[SessionEvent]) -> bool {
+    let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
+        return false;
+    };
+    let expects_final_text = matches!(
+        outcome,
+        shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty()
+    );
+    let has_completion_after = |tail: &[ConversationItem]| -> bool {
+        tail.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if a.tool_calls.is_empty())
+                || (!expects_final_text
+                    && matches!(
+                        item,
+                        ConversationItem::ToolResult(_) | ConversationItem::TurnAborted(_)
+                    ))
+        })
+    };
+
+    if let Some(prompt_text) = turn_slice.iter().rev().find_map(|ev| match ev {
         SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
         _ => None,
     }) {
@@ -1266,47 +1329,22 @@ fn prefix_turn_already_persisted(items: &[ConversationItem], prefix: &[SessionEv
             ConversationItem::AgentMessage(m) => m.body == prompt_text,
             _ => false,
         }) {
-            if items[pos + 1..].iter().any(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
-                )
-            }) {
+            if has_completion_after(&items[pos + 1..]) {
                 return true;
             }
         }
     }
 
-    let Some(last_end_idx) = prefix
-        .iter()
-        .rposition(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
-    else {
-        return false;
-    };
-    let SessionEvent::TurnEnded { prompt_id, outcome } = &prefix[last_end_idx] else {
-        unreachable!()
-    };
     if let Some(pos) = items.iter().rposition(|item| {
         matches!(
             item,
             ConversationItem::AgentMessage(m) if m.turn_id.as_deref() == Some(prompt_id.as_str())
         )
     }) {
-        if items[pos + 1..].iter().any(|item| {
-            matches!(
-                item,
-                ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
-            )
-        }) {
+        if has_completion_after(&items[pos + 1..]) {
             return true;
         }
     }
-
-    let turn_start = prefix[..last_end_idx]
-        .iter()
-        .rposition(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
-        .map_or(0, |idx| idx + 1);
-    let turn_slice = &prefix[turn_start..=last_end_idx];
 
     match outcome {
         shell::TurnOutcome::Completed { final_text } if !final_text.trim().is_empty() => {
@@ -1338,12 +1376,10 @@ fn prefix_turn_already_persisted(items: &[ConversationItem], prefix: &[SessionEv
             _ => false,
         });
         if let Some(pos) = last_call_pos {
-            if items[pos..].iter().any(|item| {
-                matches!(
-                    item,
-                    ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
-                )
-            }) {
+            if (!expects_final_text
+                && matches!(items.get(pos), Some(ConversationItem::ToolResult(_))))
+                || has_completion_after(&items[pos + 1..])
+            {
                 return true;
             }
         }

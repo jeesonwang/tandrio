@@ -357,6 +357,9 @@ impl TuiView {
         let draw_resume = resume_state.is_some() && self.permission.is_none();
         let tasks_state = self.overlays.tasks.clone();
         let draw_tasks = tasks_state.is_some() && self.permission.is_none();
+        let tasks_sync_out =
+            draw_tasks.then(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
+        let tasks_sync_in = tasks_sync_out.clone();
         let resume_cwd = self.cwd.clone();
         let resume_home = dirs::home_dir();
         let resume_now = SystemTime::now();
@@ -656,6 +659,11 @@ impl TuiView {
                             chrome,
                             state,
                         );
+                        if let Some(slot) = tasks_sync_in.as_ref() {
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some(state.render_scroll_state());
+                            }
+                        }
                     }
                 }
                 if let Some(toast_line) = draw_toast {
@@ -663,6 +671,8 @@ impl TuiView {
                 }
             }
         });
+        let tasks_sync = tasks_sync_out
+            .and_then(|slot| slot.lock().ok().and_then(|guard| *guard));
         let toast_visible = toast_area.height > 0;
         let result = self.commit_frame(
             draw_result,
@@ -678,6 +688,7 @@ impl TuiView {
                 page,
                 total,
                 follow_off,
+                tasks_sync,
             },
         );
         if result.is_ok() {
