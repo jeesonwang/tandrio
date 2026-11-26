@@ -956,6 +956,13 @@ struct AdmittedTurn {
     result_delivered: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingInitialTurn {
+    pub runtime_gen: u64,
+    pub turn_id: String,
+    pub early_terminal: Option<(TurnOutcome, bool)>,
+}
+
 /// Shared in-memory state of one agent tree; mutations hold `std::sync::Mutex<TreeState>` briefly
 /// and never across `.await`.
 #[derive(Debug)]
@@ -972,6 +979,7 @@ pub struct TreeState {
     pub nodes_by_session: HashMap<String, TreeNode>,
     pub path_to_session: HashMap<String, PathEntry>,
     pub runtimes_by_session: HashMap<String, ResidentRuntime>,
+    pub(crate) pending_initial_turns: HashMap<String, PendingInitialTurn>,
     admitted_turns: HashMap<(String, String), AdmittedTurn>,
     ops_table: HashMap<IdempotencyKey, OpEntry>,
 }
@@ -1004,6 +1012,7 @@ impl TreeState {
             nodes_by_session,
             path_to_session,
             runtimes_by_session,
+            pending_initial_turns: HashMap::new(),
             admitted_turns: HashMap::new(),
             ops_table: HashMap::new(),
         }
@@ -1163,6 +1172,20 @@ impl TreeState {
             .nodes_by_session
             .get(parent_session_id)
             .ok_or(SubagentError::NotFound)?;
+        if parent_node.status == AgentStatus::Shutdown {
+            return Err(SubagentError::ShuttingDown);
+        }
+        if parent_node.status == AgentStatus::PendingInit
+            || (!parent_node.is_root()
+                && !matches!(
+                    state.path_to_session.get(&parent_node.canonical_path),
+                    Some(PathEntry::Committed(sid)) if sid == parent_session_id
+                ))
+        {
+            return Err(SubagentError::Runtime(
+                "parent agent is not committed yet".into(),
+            ));
+        }
         let parent_path = AgentPath::parse_absolute(&parent_node.canonical_path)
             .map_err(|err| SubagentError::InvalidArguments(err.to_string()))?;
         let child_path = parent_path

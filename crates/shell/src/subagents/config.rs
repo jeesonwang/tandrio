@@ -222,7 +222,7 @@ impl PersistedRouteSettings {
     }
 }
 
-/// Disk shape for a child. Version 2. Secrets stay out of this value.
+/// Disk shape for a child. Version 1. Secrets stay out of this value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedChildConfig {
     pub version: u32,
@@ -325,13 +325,17 @@ pub(crate) fn sanitize_base_url(url: &str) -> String {
     };
     let rest = rest.split('?').next().unwrap_or(rest);
     let rest = rest.split('#').next().unwrap_or(rest);
-    let rest = match rest.rfind('@') {
-        Some(index) => &rest[index + 1..],
-        None => rest,
+    let (authority, suffix) = match rest.find('/') {
+        Some(slash) => (&rest[..slash], &rest[slash..]),
+        None => (rest, ""),
+    };
+    let authority = match authority.rfind('@') {
+        Some(index) => &authority[index + 1..],
+        None => authority,
     };
     match scheme {
-        Some(scheme) => format!("{scheme}://{rest}"),
-        None => rest.to_string(),
+        Some(scheme) => format!("{scheme}://{authority}{suffix}"),
+        None => format!("{authority}{suffix}"),
     }
 }
 
@@ -435,6 +439,18 @@ mod tests {
                 .evaluate(&ToolAccess::Edit(cwd.join("src/other.rs")), cwd)
                 .is_none(),
             "reloaded layered policy must preserve strict meet revocation on src/other.rs"
+        );
+    }
+
+    #[test]
+    fn sanitize_base_url_strips_authority_credentials_only() {
+        assert_eq!(
+            sanitize_base_url("https://user:secret@api.example.com:8443/v1/@org/models?key=1#top"),
+            "https://api.example.com:8443/v1/@org/models"
+        );
+        assert_eq!(
+            sanitize_base_url("https://api.example.com/users/@alice"),
+            "https://api.example.com/users/@alice"
         );
     }
 }

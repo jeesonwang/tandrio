@@ -1,15 +1,59 @@
+use std::any::Any;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io::{BufRead, Read};
-use std::path::Path;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
-use protocol::ConversationItem;
-use tokio::sync::Notify;
+use agent::RoleCatalog;
+use async_trait::async_trait;
+use protocol::{
+    AgentMessageDraft, AgentMessageKind, AgentTurnStatus, ConversationItem, ThinkingLevel,
+};
+use tokio::sync::{oneshot, Notify, OwnedRwLockReadGuard};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tools::SubagentError;
+use tokio_util::task::task_tracker::TaskTrackerToken;
+use tokio_util::task::TaskTracker;
+use tools::{
+    task_dir_for, AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode,
+    AgentPath, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus,
+    AgentWaitResult, ForkTurns, KillOutcome, PathError, SessionPolicy, SubagentError,
+    TaskLogConfig, TaskLogPage, TaskLogStore, TaskPhase, TaskRecordSnapshot,
+    TreeCleanupReport, WaitBounds, MAX_DISPLAY_BYTES,
+};
 
-use super::factory::SpawnTestGate;
-use crate::session::SessionEvent;
+use super::boot::SubagentBoot;
+use super::config::{
+    ChildConfigResolver, ReloadConfigError, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
+};
+use super::control_slot::AgentControlSlot;
+use super::control_view::{self, AgentControlView};
+use super::factory::{
+    remove_staged_artifacts_sync, ChildSessionFactory, ReloadRequest, SpawnPause, SpawnRequest,
+    SpawnTestGate, StagedChildArtifacts,
+};
+use super::fork;
+use super::inbox::{ActivityEvent, DeliveryTiming};
+use super::store::{AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
+use super::taint::{
+    CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, ProvisionalTaintGuard,
+    SessionCheckpointTaint, TurnEffectKind,
+};
+use super::tree::{
+    agent_status_from_turn_outcome, task_line_from, AdmissionMode, CachedOpResult,
+    ExecutionPermit, FenceBarrierGuard, IdempotencyKey, OpAdmission, OpFingerprint, OpGuard,
+    PathEntry, PathReservationGuard, PendingInitialTurn, ResidencySlotGuard, ResidentRuntime,
+    TerminalDisposition, TreeAdmissionFence, TreeNode, TreeState,
+};
+use crate::session::rewind_state::RewindAdmission;
+use crate::session::{
+    AgentEventCorrelation, AgentInboxDrainer, NextAgentTurn, SessionCommand, SessionEvent,
+    SessionEventReceiver, SessionHandle, SessionRef, TurnOutcome, SHUTDOWN_TURN_ERROR,
+};
 
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const MAX_NOTICE_BYTES: usize = 8 * 1024;
@@ -155,79 +199,6 @@ fn schema_header_version(trimmed: &str) -> Option<u32> {
     u32::try_from(version).ok()
 }
 
-#[allow(dead_code)]
-fn format_transcript_line(item: &ConversationItem) -> Option<String> {
-    let line = match item {
-        ConversationItem::User(u) => format!("[user] {}", u.content),
-        ConversationItem::Assistant(a) if !a.content.trim().is_empty() => {
-            format!("[assistant] {}", a.content)
-        }
-        ConversationItem::ToolResult(tr) => format!("[tool:{}] {}", tr.tool_call_id, tr.content),
-        ConversationItem::AgentMessage(m) => {
-            format!("[message from {}] {}", m.sender_path, m.body)
-        }
-        ConversationItem::TurnAborted(t) => format!("[aborted] {}", t.reason),
-        _ => return None,
-    };
-    Some(cap_notice(&line).0)
-}
-
-
-use std::any::Any;
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Mutex, Weak};
-use std::time::Duration;
-
-use agent::RoleCatalog;
-use async_trait::async_trait;
-use protocol::{
-    AgentMessageDraft, AgentMessageKind, AgentTurnStatus, ThinkingLevel,
-};
-use tokio::sync::{oneshot, OwnedRwLockReadGuard};
-use tokio::task::{JoinHandle, JoinSet};
-use tokio_util::task::task_tracker::TaskTrackerToken;
-use tokio_util::task::TaskTracker;
-use tools::{
-    task_dir_for, AgentControl, AgentInterruptResult, AgentListResult, AgentMessageMode,
-    AgentPath, AgentSendResult, AgentSnapshot, AgentSpawnResult, AgentStatus,
-    AgentWaitResult, ForkTurns, KillOutcome, PathError, SessionPolicy,
-    TaskLogConfig, TaskLogPage, TaskLogStore, TaskPhase, TaskRecordSnapshot,
-    TreeCleanupReport, WaitBounds, MAX_DISPLAY_BYTES,
-};
-
-use super::boot::SubagentBoot;
-use super::config::{
-    ChildConfigResolver, ReloadConfigError, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
-};
-use super::control_slot::AgentControlSlot;
-use super::control_view::{self, AgentControlView};
-use super::factory::{
-    remove_staged_artifacts_sync, ChildSessionFactory, SpawnPause,
-    StagedChildArtifacts, ReloadRequest, SpawnRequest,
-};
-use super::fork;
-use super::inbox::{ActivityEvent, DeliveryTiming};
-use super::store::{AgentRecord, SubagentStore, AGENT_RECORD_VERSION};
-use super::taint::{
-    CallerTaintCoordinator, CallerTaintSession, CallerTurnOrigin, ProvisionalTaintGuard,
-    SessionCheckpointTaint, TurnEffectKind,
-};
-use super::tree::{
-    agent_status_from_turn_outcome, task_line_from, AdmissionMode, CachedOpResult,
-    ExecutionPermit, FenceBarrierGuard, IdempotencyKey, OpAdmission, OpFingerprint, OpGuard,
-    PathEntry, PathReservationGuard, ResidencySlotGuard, ResidentRuntime, TerminalDisposition,
-    TreeAdmissionFence, TreeNode, TreeState,
-};
-use crate::session::rewind_state::RewindAdmission;
-use crate::session::{
-    AgentEventCorrelation, AgentInboxDrainer, NextAgentTurn, SessionCommand,
-    SessionEventReceiver, SessionHandle, SessionRef, TurnOutcome, SHUTDOWN_TURN_ERROR,
-};
-
 const ACCEPT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCELLED_EVENT_FLUSH_WAIT: Duration = Duration::from_millis(50);
 
@@ -338,20 +309,13 @@ struct LiveHandle {
     event_task: Option<JoinHandle<()>>,
 }
 
-struct PendingInitialTurn {
-    runtime_gen: u64,
-    turn_id: String,
-    early_terminal: Option<(TurnOutcome, bool)>,
-}
-
-type ChildControlFactory = Arc<dyn Fn(&str) -> Arc<dyn AgentControl> + Send + Sync>;
-
 struct SharedTree {
     root_session_id: String,
     root_ref: SessionRef,
     tree: Arc<Mutex<TreeState>>,
     fence: Arc<TreeAdmissionFence>,
     shutdown_cancel: CancellationToken,
+    shutdown_lock: tokio::sync::Mutex<()>,
     terminal_tasks: TaskTracker,
     turn_settled: Arc<Notify>,
     store: SubagentStore,
@@ -363,7 +327,6 @@ struct SharedTree {
     origins: SubagentOrigins,
     taint_coordinator: CallerTaintCoordinator,
     live_handles: Mutex<HashMap<String, LiveHandle>>,
-    pending_initial_turns: Mutex<HashMap<String, PendingInitialTurn>>,
     live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
     child_control_factory: Mutex<Option<ChildControlFactory>>,
     test_gate: Mutex<Option<SpawnTestGate>>,
@@ -379,6 +342,8 @@ struct SharedTree {
     inject_note_drain_error: Mutex<Option<String>>,
     wait_hooks: Mutex<WaitTestHooks>,
 }
+
+type ChildControlFactory = Arc<dyn Fn(&str) -> Arc<dyn AgentControl> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct AgentTreeManager {
@@ -511,7 +476,14 @@ impl PendingSpawnGuard {
     async fn rollback_now(mut self, err: SubagentError) {
         self.disarmed = true;
         self.accepted_ctx = None;
-        self.take_parts().run(err).await;
+        let parts = self.take_parts();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let _ = rt
+                .spawn(async move {
+                    parts.run(err).await;
+                })
+                .await;
+        }
     }
 
     fn disarm(&mut self) {
@@ -568,9 +540,10 @@ impl PendingSpawnCleanup {
         if let Some(ref shared) = self.shared {
             if let Some(ref sid) = self.inserted_node_sid {
                 shared
-                    .pending_initial_turns
+                    .tree
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
+                    .pending_initial_turns
                     .remove(sid);
                 if let Some(live) = shared
                     .live_handles
@@ -709,7 +682,14 @@ impl PendingReloadGuard {
 
     async fn rollback_now(mut self) {
         self.disarmed = true;
-        self.take_parts().run().await;
+        let parts = self.take_parts();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let _ = rt
+                .spawn(async move {
+                    parts.run().await;
+                })
+                .await;
+        }
     }
 
     fn disarm(&mut self) {
@@ -1760,19 +1740,13 @@ impl AgentInboxDrainer for NodeInboxDrainer {
         };
 
         let (next, stopping_or_closed, claimed_record, should_emit_claim) = {
-            let mut pending_initial = shared
-                .pending_initial_turns
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(entry) = pending_initial.get_mut(&session_id) {
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = state.pending_initial_turns.get_mut(&session_id) {
                 if entry.runtime_gen == self.runtime_gen && entry.turn_id == finished_turn_id {
                     entry.early_terminal = Some((outcome.clone(), allow_chain));
                     return None;
                 }
             }
-            drop(pending_initial);
-
-            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let next = state.finish_turn_and_claim_next(
                 &session_id,
                 finished_turn_id,
@@ -1922,6 +1896,7 @@ impl AgentTreeManager {
             tree: Arc::new(Mutex::new(tree_state)),
             fence: Arc::new(TreeAdmissionFence::new()),
             shutdown_cancel: CancellationToken::new(),
+            shutdown_lock: tokio::sync::Mutex::new(()),
             terminal_tasks: TaskTracker::new(),
             turn_settled: Arc::new(Notify::new()),
             store: boot.store,
@@ -1933,7 +1908,6 @@ impl AgentTreeManager {
             origins: config.origins,
             taint_coordinator,
             live_handles: Mutex::new(live_handles),
-            pending_initial_turns: Mutex::new(HashMap::new()),
             live_root_policy,
             child_control_factory: Mutex::new(None),
             test_gate: Mutex::new(None),
@@ -2171,9 +2145,10 @@ impl AgentTreeManager {
     #[cfg(test)]
     pub fn has_pending_early_terminal(&self, session_id: &str) -> bool {
         self.shared
-            .pending_initial_turns
+            .tree
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .pending_initial_turns
             .get(session_id)
             .is_some_and(|entry| entry.early_terminal.is_some())
     }
@@ -2282,9 +2257,10 @@ impl AgentTreeManager {
     #[cfg(test)]
     pub fn pending_initial_turns_empty_for_test(&self) -> bool {
         self.shared
-            .pending_initial_turns
+            .tree
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .pending_initial_turns
             .is_empty()
     }
 
@@ -2302,9 +2278,10 @@ impl AgentTreeManager {
     #[cfg(test)]
     pub fn first_early_terminal_sid_for_test(&self) -> Option<String> {
         self.shared
-            .pending_initial_turns
+            .tree
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .pending_initial_turns
             .iter()
             .find(|(_, e)| e.early_terminal.is_some())
             .map(|(sid, _)| sid.clone())
@@ -2725,6 +2702,17 @@ impl AgentTreeManager {
                 if caller_node.status == AgentStatus::Shutdown {
                     return Err(SubagentError::ShuttingDown);
                 }
+                if caller_node.status == AgentStatus::PendingInit
+                    || (!caller_node.is_root()
+                        && !matches!(
+                            state.path_to_session.get(&caller_node.canonical_path),
+                            Some(PathEntry::Committed(sid)) if sid == caller_session_id
+                        ))
+                {
+                    return Err(SubagentError::Runtime(
+                        "caller agent is not committed yet".into(),
+                    ));
+                }
                 if !caller_node.is_root()
                     && caller_node
                         .creation_config
@@ -3100,21 +3088,6 @@ impl AgentTreeManager {
                 },
             );
         }
-        {
-            let mut pending_init = self
-                .shared
-                .pending_initial_turns
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            pending_init.insert(
-                child_session_id.clone(),
-                PendingInitialTurn {
-                    runtime_gen,
-                    turn_id: turn_id.clone(),
-                    early_terminal: None,
-                },
-            );
-        }
         let caller_shutting_down = {
             let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             let shutting_down = state.admission_mode() != AdmissionMode::Open
@@ -3123,6 +3096,14 @@ impl AgentTreeManager {
                     .get(caller_session_id)
                     .is_some_and(|n| n.status == AgentStatus::Shutdown);
             if !shutting_down {
+                state.pending_initial_turns.insert(
+                    child_session_id.clone(),
+                    PendingInitialTurn {
+                        runtime_gen,
+                        turn_id: turn_id.clone(),
+                        early_terminal: None,
+                    },
+                );
                 state.nodes_by_session.insert(child_session_id.clone(), node);
             }
             shutting_down
@@ -3706,7 +3687,7 @@ impl AgentTreeManager {
                 }
 
                 enum WakeAcceptOutcome {
-                    Accepted { cancelled_after_accept: bool },
+                    Accepted { post_accept_err: Option<SubagentError> },
                     Rejected { err: SubagentError, purge_dead: bool },
                 }
 
@@ -3725,7 +3706,7 @@ impl AgentTreeManager {
                         Ok(Ok(Ok(Ok(_)))) => {
                             pending.set_accept_state(AcceptRxState::ConsumedAccepted);
                             WakeAcceptOutcome::Accepted {
-                                cancelled_after_accept: false,
+                                post_accept_err: None,
                             }
                         }
                         Ok(Ok(Ok(Err(msg)))) => {
@@ -3756,7 +3737,7 @@ impl AgentTreeManager {
                         }
                         Ok(Err(_)) => match pending.probe_and_mark_accept(true) {
                             AcceptProbeVerdict::Accepted => WakeAcceptOutcome::Accepted {
-                                cancelled_after_accept: false,
+                                post_accept_err: None,
                             },
                             AcceptProbeVerdict::Rejected { err, actor_closed } => {
                                 WakeAcceptOutcome::Rejected {
@@ -3775,7 +3756,7 @@ impl AgentTreeManager {
                         },
                         Err(cancel_err) => match pending.probe_and_mark_accept(true) {
                             AcceptProbeVerdict::Accepted => WakeAcceptOutcome::Accepted {
-                                cancelled_after_accept: true,
+                                post_accept_err: Some(cancel_err),
                             },
                             AcceptProbeVerdict::Rejected { actor_closed, .. } => {
                                 WakeAcceptOutcome::Rejected {
@@ -3793,10 +3774,8 @@ impl AgentTreeManager {
                     }
                 };
 
-                let cancelled_after_accept = match wake_outcome {
-                    WakeAcceptOutcome::Accepted {
-                        cancelled_after_accept,
-                    } => cancelled_after_accept,
+                let post_accept_err = match wake_outcome {
+                    WakeAcceptOutcome::Accepted { post_accept_err } => post_accept_err,
                     WakeAcceptOutcome::Rejected { err, purge_dead } => {
                         pending.rollback_now(err.clone(), purge_dead).await;
                         return Err(err);
@@ -3818,8 +3797,8 @@ impl AgentTreeManager {
                 self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
                     .await;
                 let committed = pending.commit_now().await;
-                if cancelled_after_accept {
-                    Err(SubagentError::Cancelled)
+                if let Some(err) = post_accept_err {
+                    Err(err)
                 } else {
                     Ok(committed)
                 }
@@ -3882,9 +3861,9 @@ impl AgentTreeManager {
             None
         };
 
-        if !is_target_root {
-            if let Some(ref tref) = target_ref_if_resident {
-                if tref.command_sender().is_closed() {
+        if !is_target_root && pin.is_some() {
+            match target_ref_if_resident {
+                Some(ref tref) if tref.command_sender().is_closed() => {
                     drop(pin);
                     if let Some(gen) = resident_gen {
                         purge_dead_child_runtime(&self.shared, target_sid, gen);
@@ -3893,6 +3872,13 @@ impl AgentTreeManager {
                     op_guard.rollback(err.clone());
                     return Err(err);
                 }
+                None => {
+                    drop(pin);
+                    let err = SubagentError::Runtime("session actor closed".into());
+                    op_guard.rollback(err.clone());
+                    return Err(err);
+                }
+                Some(_) => {}
             }
         }
 
@@ -3921,6 +3907,7 @@ impl AgentTreeManager {
                     .is_some_and(|rt| Some(rt.runtime_gen) == resident_gen);
             let is_idle_resident = still_resident_same_gen
                 && pin.is_some()
+                && target_ref_if_resident.is_some()
                 && state.runtimes_by_session.get(target_sid).is_some_and(|rt| {
                     rt.active_turn_id.is_none() && !rt.stopping
                 })
@@ -4075,7 +4062,7 @@ impl AgentTreeManager {
             }
 
             enum NoteOutcome {
-                Accepted { cancelled_after_accept: bool },
+                Accepted { post_accept_err: Option<SubagentError> },
                 Rejected { err: SubagentError, purge_dead: bool },
             }
 
@@ -4094,7 +4081,7 @@ impl AgentTreeManager {
                     Ok(Ok(Ok(Ok(_)))) => {
                         pending.set_accept_state(AcceptRxState::ConsumedAccepted);
                         NoteOutcome::Accepted {
-                            cancelled_after_accept: false,
+                            post_accept_err: None,
                         }
                     }
                     Ok(Ok(Ok(Err(msg)))) => {
@@ -4126,7 +4113,7 @@ impl AgentTreeManager {
                             if delivered {
                                 pending.set_accept_state(AcceptRxState::ConsumedAccepted);
                                 NoteOutcome::Accepted {
-                                    cancelled_after_accept: false,
+                                    post_accept_err: None,
                                 }
                             } else {
                                 NoteOutcome::Rejected {
@@ -4149,7 +4136,7 @@ impl AgentTreeManager {
                     }
                     Ok(Err(_)) => match pending.probe_and_mark_accept(!is_target_root) {
                         AcceptProbeVerdict::Accepted => NoteOutcome::Accepted {
-                            cancelled_after_accept: false,
+                            post_accept_err: None,
                         },
                         AcceptProbeVerdict::Rejected {
                             err,
@@ -4172,7 +4159,7 @@ impl AgentTreeManager {
                             if delivered {
                                 pending.set_accept_state(AcceptRxState::ConsumedAccepted);
                                 NoteOutcome::Accepted {
-                                    cancelled_after_accept: false,
+                                    post_accept_err: None,
                                 }
                             } else {
                                 NoteOutcome::Rejected {
@@ -4192,7 +4179,7 @@ impl AgentTreeManager {
                             if delivered {
                                 pending.set_accept_state(AcceptRxState::ConsumedAccepted);
                                 NoteOutcome::Accepted {
-                                    cancelled_after_accept: false,
+                                    post_accept_err: None,
                                 }
                             } else {
                                 NoteOutcome::Rejected {
@@ -4206,7 +4193,7 @@ impl AgentTreeManager {
                     },
                     Err(cancel_err) => match pending.probe_and_mark_accept(!is_target_root) {
                         AcceptProbeVerdict::Accepted => NoteOutcome::Accepted {
-                            cancelled_after_accept: true,
+                            post_accept_err: Some(cancel_err),
                         },
                         AcceptProbeVerdict::Rejected {
                             actor_closed: true,
@@ -4230,7 +4217,7 @@ impl AgentTreeManager {
                             if delivered {
                                 pending.set_accept_state(AcceptRxState::ConsumedAccepted);
                                 NoteOutcome::Accepted {
-                                    cancelled_after_accept: true,
+                                    post_accept_err: Some(cancel_err),
                                 }
                             } else {
                                 NoteOutcome::Rejected {
@@ -4244,9 +4231,7 @@ impl AgentTreeManager {
             };
 
             match outcome {
-                NoteOutcome::Accepted {
-                    cancelled_after_accept,
-                } => {
+                NoteOutcome::Accepted { post_accept_err } => {
                     record_accepted_send_activity(
                         &self.shared,
                         target_sid,
@@ -4258,9 +4243,9 @@ impl AgentTreeManager {
                         "note received",
                     );
                     pending.set_accepted_before_commit(true, send_result.clone());
-                    if cancelled_after_accept {
+                    if let Some(err) = post_accept_err {
                         let _ = pending.commit_now().await;
-                        return Err(SubagentError::Cancelled);
+                        return Err(err);
                     }
                     pending
                 }
@@ -5426,10 +5411,13 @@ impl AgentTreeManager {
         }
 
         // Wait for any in-flight terminal routing (e.g. from running children stopped above).
-        self.shared.terminal_tasks.close();
-        self.shared.terminal_tasks.wait().await;
-        if !permanent && !self.shared.fence.is_permanently_closed() {
-            self.shared.terminal_tasks.reopen();
+        {
+            let _shutdown_guard = self.shared.shutdown_lock.lock().await;
+            self.shared.terminal_tasks.close();
+            self.shared.terminal_tasks.wait().await;
+            if !permanent && !self.shared.fence.is_permanently_closed() {
+                self.shared.terminal_tasks.reopen();
+            }
         }
 
         // If /root still has pending TurnResult/Note envelopes and is idle, flush best-effort.
@@ -5559,7 +5547,7 @@ impl AgentTreeManager {
     }
 
     pub async fn list_tree_tasks(&self) -> Result<Vec<TaskRecordSnapshot>, SubagentError> {
-        let node_metas: Vec<(String, String, Option<String>, bool)> = {
+        let node_metas: Vec<(String, String, Arc<tokio::sync::Mutex<()>>, Option<String>, bool)> = {
             let state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
             state
                 .nodes_by_session
@@ -5575,13 +5563,14 @@ impl AgentTreeManager {
                     (
                         sid.clone(),
                         node.canonical_path.clone(),
+                        Arc::clone(&node.reload_lock),
                         node.session_path.clone(),
                         state.runtimes_by_session.contains_key(sid),
                     )
                 })
                 .collect()
         };
-        let nodes: Vec<(String, String, Option<String>, Option<SessionRef>)> = {
+        let nodes: Vec<(String, String, Arc<tokio::sync::Mutex<()>>, Option<String>, Option<SessionRef>)> = {
             let handles = self
                 .shared
                 .live_handles
@@ -5589,19 +5578,19 @@ impl AgentTreeManager {
                 .unwrap_or_else(|p| p.into_inner());
             node_metas
                 .into_iter()
-                .map(|(sid, canonical_path, session_path, is_resident)| {
+                .map(|(sid, canonical_path, reload_lock, session_path, is_resident)| {
                     let sref = if is_resident {
                         handles.get(&sid).map(|live| live.session_ref.clone())
                     } else {
                         None
                     };
-                    (sid, canonical_path, session_path, sref)
+                    (sid, canonical_path, reload_lock, session_path, sref)
                 })
                 .collect()
         };
 
         let mut all_tasks = Vec::new();
-        for (sid, canonical_path, session_path, live_ref) in nodes {
+        for (sid, canonical_path, reload_lock, session_path, live_ref) in nodes {
             let mut node_tasks: Option<Vec<TaskRecordSnapshot>> = None;
             if let Some(ref sref) = live_ref {
                 if !sref.command_sender().is_closed() {
@@ -5611,24 +5600,70 @@ impl AgentTreeManager {
                         .send(SessionCommand::ListTasks { respond_to: tx })
                         .is_ok()
                     {
-                        if let Ok(Ok(Ok(tasks))) =
-                            tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx).await
-                        {
-                            node_tasks = Some(tasks);
+                        match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx).await {
+                            Ok(Ok(Ok(tasks))) => node_tasks = Some(tasks),
+                            Ok(Ok(Err(msg))) => {
+                                if !msg.contains("session shut down") {
+                                    return Err(SubagentError::Persistence(msg));
+                                }
+                            }
+                            Ok(Err(_)) => {}
+                            Err(_) => {
+                                return Err(SubagentError::Runtime(
+                                    "timed out waiting for list_tree_tasks receipt".into(),
+                                ));
+                            }
                         }
                     }
                 }
             }
             let mut tasks = match node_tasks {
                 Some(tasks) => tasks,
-                None => match session_path {
-                    Some(ref path) => {
-                        let checked = checked_node_session_path(&self.shared, &sid, path)?;
-                        TaskLogStore::recover_persisted_tasks(&checked)
-                            .map_err(|err| SubagentError::Persistence(err.to_string()))?
+                None => {
+                    let _reload_guard = reload_lock.lock().await;
+                    let refreshed = match lookup_committed_task_owner(&self.shared, &sid) {
+                        Ok(owner) => owner,
+                        Err(SubagentError::NotFound) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    let mut refreshed_tasks = None;
+                    if let Some(ref sref) = refreshed.2 {
+                        if !sref.command_sender().is_closed() {
+                            let (tx, rx) = oneshot::channel();
+                            if sref
+                                .command_sender()
+                                .send(SessionCommand::ListTasks { respond_to: tx })
+                                .is_ok()
+                            {
+                                match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx).await {
+                                    Ok(Ok(Ok(tasks))) => refreshed_tasks = Some(tasks),
+                                    Ok(Ok(Err(msg))) => {
+                                        if !msg.contains("session shut down") {
+                                            return Err(SubagentError::Persistence(msg));
+                                        }
+                                    }
+                                    Ok(Err(_)) => {}
+                                    Err(_) => {
+                                        return Err(SubagentError::Runtime(
+                                            "timed out waiting for list_tree_tasks receipt".into(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    None => Vec::new(),
-                },
+                    match refreshed_tasks {
+                        Some(tasks) => tasks,
+                        None => match refreshed.0.or(session_path) {
+                            Some(ref path) => {
+                                let checked = checked_node_session_path(&self.shared, &sid, path)?;
+                                TaskLogStore::recover_persisted_tasks(&checked)
+                                    .map_err(|err| SubagentError::Persistence(err.to_string()))?
+                            }
+                            None => Vec::new(),
+                        },
+                    }
+                }
             };
             for task in &mut tasks {
                 task.owner_session_id = Some(sid.clone());
@@ -5660,7 +5695,7 @@ impl AgentTreeManager {
         length: usize,
     ) -> Result<TaskLogPage, SubagentError> {
         let target_sid = owner_session_id.unwrap_or(&self.shared.root_session_id);
-        let (session_path, reload_lock, live_ref) =
+        let (_, reload_lock, live_ref) =
             lookup_committed_task_owner(&self.shared, target_sid)?;
 
         if let Some(ref sref) = live_ref {
@@ -5697,10 +5732,45 @@ impl AgentTreeManager {
             }
         }
 
+        let _reload_guard = reload_lock.lock().await;
+        let (session_path, _, live_ref) =
+            lookup_committed_task_owner(&self.shared, target_sid)?;
+        if let Some(ref sref) = live_ref {
+            if !sref.command_sender().is_closed() {
+                let (tx, rx) = oneshot::channel();
+                if sref
+                    .command_sender()
+                    .send(SessionCommand::ReadTaskLogPage {
+                        task_id: task_id.to_string(),
+                        offset,
+                        length,
+                        respond_to: tx,
+                    })
+                    .is_ok()
+                {
+                    match tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx).await {
+                        Ok(Ok(Ok(page))) => return Ok(page),
+                        Ok(Ok(Err(msg))) => {
+                            if !msg.contains("session shut down") {
+                                if msg.to_ascii_lowercase().contains("not found") {
+                                    return Err(SubagentError::NotFound);
+                                }
+                                return Err(SubagentError::Persistence(msg));
+                            }
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => {
+                            return Err(SubagentError::Runtime(
+                                "timed out waiting for read_task_log_page receipt".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let Some(path) = session_path else {
             return Err(SubagentError::NotFound);
         };
-        let _reload_guard = reload_lock.lock().await;
         let session_path = checked_node_session_path(&self.shared, target_sid, &path)?;
         let sidecar_dir = task_dir_for(&session_path);
         match std::fs::symlink_metadata(&sidecar_dir) {
@@ -5742,7 +5812,7 @@ impl AgentTreeManager {
         task_id: &str,
     ) -> Result<KillOutcome, SubagentError> {
         let target_sid = owner_session_id.unwrap_or(&self.shared.root_session_id);
-        let (session_path, _reload_lock, live_ref) =
+        let (_, reload_lock, live_ref) =
             lookup_committed_task_owner(&self.shared, target_sid)?;
 
         if let Some(ref sref) = live_ref {
@@ -5774,6 +5844,37 @@ impl AgentTreeManager {
             }
         }
 
+        let _reload_guard = reload_lock.lock().await;
+        let (session_path, _, live_ref) =
+            lookup_committed_task_owner(&self.shared, target_sid)?;
+        if let Some(ref sref) = live_ref {
+            if !sref.command_sender().is_closed() {
+                let (tx, rx) = oneshot::channel();
+                if sref
+                    .command_sender()
+                    .send(SessionCommand::KillSessionTask {
+                        task_id: task_id.to_string(),
+                        respond_to: tx,
+                    })
+                    .is_ok()
+                {
+                    match tokio::time::timeout(Duration::from_secs(15), rx).await {
+                        Ok(Ok(Ok(outcome))) => return Ok(outcome),
+                        Ok(Ok(Err(msg))) => {
+                            if !msg.contains("session shut down") {
+                                return Err(SubagentError::Runtime(msg));
+                            }
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => {
+                            return Err(SubagentError::Runtime(
+                                "timed out waiting for kill_tree_task receipt".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let Some(path) = session_path else {
             return Ok(KillOutcome::NotFound);
         };
@@ -6888,16 +6989,11 @@ async fn commit_accepted_spawn_parts(
     };
 
     let commit_outcome: Result<(Option<AgentRecord>, Option<(TurnOutcome, bool)>), SubagentError> = {
-        let mut pending_init = shared
+        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+        let early = state
             .pending_initial_turns
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let early = pending_init
             .remove(&ctx.child_session_id)
             .and_then(|e| e.early_terminal);
-        drop(pending_init);
-
-        let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
         let caller_shutting_down = state.admission_mode() == AdmissionMode::Closed
             || state
                 .nodes_by_session

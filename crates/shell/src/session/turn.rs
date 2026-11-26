@@ -1461,6 +1461,11 @@ pub(crate) fn spawn_turn_supervisor(
         if !tasks.running_snapshots().is_empty() {
             rewind.mark_taint(CheckpointTaint::BackgroundTask);
         }
+        if rewind.agents_are_open() {
+            rewind.mark_taint(CheckpointTaint::Subagent {
+                reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+            });
+        }
         let outcome = match rewind.finalize().await {
             Ok(()) => outcome,
             Err(error) => TurnOutcome::Error {

@@ -958,6 +958,13 @@ impl SessionActor {
         if !is_synthetic_wake {
             if let Some(index) = start_input.persisted_prompt_index {
                 self.turn_ctx.rewind.begin_prompt(index);
+                if self.turn_ctx.rewind.agents_are_open() {
+                    self.turn_ctx
+                        .rewind
+                        .mark_taint(chat::rewind::CheckpointTaint::Subagent {
+                            reason: crate::subagents::SUBAGENT_TAINT_REASON.to_string(),
+                        });
+                }
             }
         }
         let generation = self.next_turn_generation;
@@ -1757,12 +1764,20 @@ impl SessionActor {
         };
         match self.turn_ctx.chat.items().await {
             Ok(items) => {
+                let mut providers = self.catalog_provider_origins.clone();
+                if let Some(active) = self.origins.providers.get(&self.turn_ctx.route_name) {
+                    providers.insert(self.turn_ctx.route_name.clone(), active.clone());
+                }
+                let origins = SubagentOrigins {
+                    providers,
+                    mcp: self.origins.mcp.clone(),
+                };
                 let _ = respond_to.send(Ok(ForkSnapshot {
                     items,
                     is_mid_turn,
                     session_path,
                     child_config,
-                    origins: self.origins.clone(),
+                    origins,
                 }));
             }
             Err(err) => {
@@ -2017,6 +2032,7 @@ impl SessionActor {
         // Only idle input can be appended without changing queue/steer ordering.
         // New and reloaded children enter through this path before MCP preparation.
         let registered = if self.running.is_none() && start_if_idle {
+            self.flush_pending_task_notices_before_user_turn().await;
             let registration = async {
                 let previous_items = self.turn_ctx.chat.items().await?;
                 let previous_ledger = self.turn_ctx.chat.usage_snapshot().await?;
@@ -2169,9 +2185,6 @@ impl SessionActor {
         let effective_policy = self.turn_ctx.effective_policy();
         let effective_tool_scope = self.turn_ctx.bridge.tool_scope();
         let can_background_bash = self.turn_ctx.bridge.can_background_bash();
-        let coord_allowed = tools::AGENT_COORDINATION_TOOLS
-            .iter()
-            .any(|name| effective_tool_scope.allows(name));
         let mut spec = PersistedChildConfig {
             version: crate::AGENT_RECORD_VERSION,
             cwd: self.turn_ctx.cwd.clone(),
@@ -2191,8 +2204,8 @@ impl SessionActor {
             credential_refs,
             role_name: role.name.clone(),
             role_instructions: role.instructions,
-            effective_tool_scope,
-            can_delegate: role.can_delegate && coord_allowed,
+            effective_tool_scope: effective_tool_scope.clone(),
+            can_delegate: role.can_delegate && effective_tool_scope.allows("spawn_agent"),
             can_background_bash,
             fork_turns: tools::ForkTurns::None,
             wait_bounds: self.root_wait_bounds,
@@ -3186,6 +3199,7 @@ impl SessionActor {
         let mut cancel_acks = Vec::new();
         let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
         let mut shutting_down = false;
+        let mut mailbox_closed = false;
         let mut delete_reply = None;
         let mut pending_efforts = Vec::new();
 
@@ -3198,7 +3212,13 @@ impl SessionActor {
                     }
                 }
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
-                    None | Some(SessionCommand::Shutdown) => {
+                    None => {
+                        mailbox_closed = true;
+                        shutting_down = true;
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                    }
+                    Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
@@ -3464,11 +3484,17 @@ impl SessionActor {
                 },
             }
         };
-        if let Some(bind) = bind {
-            self.apply_route_bind(bind, origin);
-        }
-        for (level, respond_to) in pending_efforts {
-            self.apply_set_effort(level, respond_to).await;
+        if !shutting_down {
+            if let Some(bind) = bind {
+                self.apply_route_bind(bind, origin);
+            }
+            for (level, respond_to) in pending_efforts {
+                self.apply_set_effort(level, respond_to).await;
+            }
+        } else {
+            for (_, respond_to) in pending_efforts {
+                let _ = respond_to.send(Err("session shut down".into()));
+            }
         }
 
         let batch = quiet_cancel_batch.unwrap_or_default();
@@ -3479,8 +3505,8 @@ impl SessionActor {
             if let Some(reply) = delete_reply {
                 self.delete_reply = Some(reply);
             }
-            self.shutdown_session().await;
-            return (true, report);
+            let clean = self.shutdown_session().await;
+            return (clean || mailbox_closed, report);
         }
         self.drain_task_events();
         self.flush_idle_agent_inbox().await;
@@ -3510,6 +3536,7 @@ impl SessionActor {
         let mut cancel_acks = Vec::new();
         let mut quiet_cancel_batch: Option<Vec<RestoredQueueItem>> = None;
         let mut shutting_down = false;
+        let mut mailbox_closed = false;
         let mut delete_reply = None;
 
         let result = loop {
@@ -3521,7 +3548,14 @@ impl SessionActor {
                     }
                 }
                 cmd = self.mailbox.recv(), if !shutting_down => match cmd {
-                    None | Some(SessionCommand::Shutdown) => {
+                    None => {
+                        mailbox_closed = true;
+                        shutting_down = true;
+                        self.fail_queue(TurnOutcome::Cancelled);
+                        self.publish_queue_state();
+                        cancel.cancel();
+                    }
+                    Some(SessionCommand::Shutdown) => {
                         shutting_down = true;
                         self.fail_queue(TurnOutcome::Cancelled);
                         self.publish_queue_state();
@@ -3828,8 +3862,8 @@ impl SessionActor {
             if let Some(reply) = delete_reply {
                 self.delete_reply = Some(reply);
             }
-            self.shutdown_session().await;
-            return true;
+            let clean = self.shutdown_session().await;
+            return clean || mailbox_closed;
         }
         self.maybe_start_next().await;
         self.publish_queue_state();
@@ -5152,5 +5186,301 @@ mod tests {
             .unwrap();
         drop(cmd_tx);
         let _ = task.await;
+    }
+
+    fn build_actor_for_test(
+        jsonl: std::path::PathBuf,
+        cwd: std::path::PathBuf,
+        routes: Vec<super::super::RouteSnapshot>,
+        route_name: &str,
+        origins: SubagentOrigins,
+        shutdown_test_hold: Arc<Mutex<Option<ShutdownTestHold>>>,
+        rewind_test_hold: Arc<Mutex<Option<super::super::RewindTestHold>>>,
+        scripts: Vec<sampler::ScriptedResponse>,
+    ) -> (
+        SessionActor,
+        mpsc::UnboundedSender<SessionCommand>,
+        Arc<super::super::RewindState>,
+        sampler::ScriptedProbe,
+    ) {
+        let rt = tokio::runtime::Handle::current();
+        let chat = tokio::task::block_in_place(|| {
+            rt.block_on(chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into()))
+        })
+        .unwrap();
+        let (sampler, probe) = sampler::scripted_handle(scripts);
+        let (event_tx, _event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (_task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let rewind = Arc::new(super::super::RewindState::new(jsonl));
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::allow_all()),
+            cwd: cwd.clone(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                route_name,
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::clone(&rewind),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes,
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: route_name.to_string(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold,
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-test".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: true,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+        };
+        let agent = agent::AgentBuilder::new(cwd, agent::AgentDefinition::builtin())
+            .tools(bridge)
+            .build();
+        let actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx.clone(),
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            origins,
+            shutdown_test_hold,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+        (actor, cmd_tx, rewind, probe)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answer_fork_snapshot_merges_catalog_provider_origins() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("fork-origins.jsonl");
+        let p1_origin = crate::ProviderOrigin {
+            config_ref: crate::ConfigRef {
+                source: crate::ConfigSourceRef::Ephemeral,
+                selector: "p1".into(),
+                revision: "rev-1".into(),
+            },
+            credential_refs: Vec::new(),
+        };
+        let p2_origin = crate::ProviderOrigin {
+            config_ref: crate::ConfigRef {
+                source: crate::ConfigSourceRef::Ephemeral,
+                selector: "p2".into(),
+                revision: "rev-2".into(),
+            },
+            credential_refs: Vec::new(),
+        };
+        let mut initial_origins = SubagentOrigins::default();
+        initial_origins.providers.insert("p1".into(), p1_origin.clone());
+        let (actor, cmd_tx, _, _) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            initial_origins,
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        let task = tokio::spawn(actor.run());
+
+        let mut catalog_providers = BTreeMap::new();
+        catalog_providers.insert("p1".into(), p1_origin.clone());
+        catalog_providers.insert("p2".into(), p2_origin.clone());
+        let (rep_tx, rep_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ReplaceRoutes {
+                routes: Vec::new(),
+                default_thinking_level: protocol::ThinkingLevel::Medium,
+                origins: Some(super::super::RouteCatalogOrigins {
+                    providers: catalog_providers,
+                    startup: None,
+                    live: Arc::new(Mutex::new(None)),
+                    bind_active: None,
+                }),
+                respond_to: rep_tx,
+            })
+            .unwrap();
+        rep_rx.await.unwrap();
+
+        let (snap_tx, snap_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SnapshotForFork { respond_to: snap_tx })
+            .unwrap();
+        let snap = snap_rx.await.unwrap().unwrap();
+        assert_eq!(snap.origins.providers.get("p1"), Some(&p1_origin));
+        assert_eq!(snap.origins.providers.get("p2"), Some(&p2_origin));
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), shut_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(cmd_tx);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_clean_shutdown_during_rewind_keeps_actor_alive_and_rejects_pending_efforts() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("rewind-shutdown.jsonl");
+        let rewind_started = Arc::new(tokio::sync::Notify::new());
+        let rewind_release = Arc::new(tokio::sync::Notify::new());
+        let rewind_hold = Arc::new(Mutex::new(Some(super::super::RewindTestHold {
+            started: Arc::clone(&rewind_started),
+            release: Arc::clone(&rewind_release),
+        })));
+        let shut_started = Arc::new(tokio::sync::Notify::new());
+        let shut_release = Arc::new(tokio::sync::Notify::new());
+        let shutdown_hold_slot = Arc::new(Mutex::new(Some(ShutdownTestHold {
+            started: Arc::clone(&shut_started),
+            release: Arc::clone(&shut_release),
+            fail_with: Some("injected shutdown failure".into()),
+        })));
+        let (actor, cmd_tx, _, _) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::clone(&shutdown_hold_slot),
+            rewind_hold,
+            vec![],
+        );
+        let task = tokio::spawn(actor.run());
+
+        let (rw_tx, rw_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Rewind {
+                target: Some(99),
+                respond_to: rw_tx,
+            })
+            .unwrap();
+        rewind_started.notified().await;
+
+        let (eff_tx, eff_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SetEffort {
+                level: protocol::ThinkingLevel::High,
+                respond_to: eff_tx,
+            })
+            .unwrap();
+        let (ping_tx, ping_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SnapshotForSubagent {
+                respond_to: ping_tx,
+            })
+            .unwrap();
+        let _ = ping_rx.await.unwrap();
+
+        let (shut_tx, shut_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .unwrap();
+        // Give poll_rewind's select! loop a moment to receive ConfirmShutdown before releasing rewind_hold.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        rewind_release.notify_waiters();
+        shut_started.notified().await;
+        *shutdown_hold_slot.lock().unwrap() = None;
+        shut_release.notify_waiters();
+
+        let _ = rw_rx.await.unwrap();
+        let eff_res = eff_rx.await.unwrap();
+        assert!(
+            eff_res.is_err(),
+            "pending SetEffort must fail with shutdown error: {eff_res:?}"
+        );
+        let shut_res = shut_rx.await.unwrap();
+        assert!(shut_res.is_err(), "expected injected shutdown failure");
+
+        let (alive_tx, alive_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::SnapshotForSubagent {
+                respond_to: alive_tx,
+            })
+            .unwrap();
+        let alive_res = tokio::time::timeout(std::time::Duration::from_secs(2), alive_rx)
+            .await
+            .expect("actor must stay alive and answer mailbox when shutdown_session is non-clean")
+            .unwrap();
+        assert_eq!(alive_res.err().as_deref(), Some("session shut down"));
+        assert!(!task.is_finished());
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_turn_input_taints_rewind_synchronously_when_open_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("sync-taint.jsonl");
+        let (mut actor, _cmd_tx, rewind, _probe) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![],
+        );
+        rewind.set_open_agents_probe(Arc::new(|| true));
+        actor.turn_ctx.rewind.begin_prompt(1);
+        let (tx, _rx) = oneshot::channel();
+        let started = actor.start_turn_input(
+            "p-1".into(),
+            super::TurnStart {
+                request: super::TurnRequest::Prompt {
+                    text: "hello".into(),
+                    image_spans: Vec::new(),
+                },
+                persisted_prompt_index: Some(1),
+            },
+            tx,
+        );
+        assert!(started);
+        assert!(
+            rewind.range_has_subagent(&[], 1),
+            "start_turn_input must taint rewind synchronously when agents_are_open()"
+        );
+        actor.shutdown_session().await;
     }
 }

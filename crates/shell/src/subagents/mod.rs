@@ -33,8 +33,7 @@ pub use factory::{
 pub use inbox::{ActivityEvent, AgentEnvelope, DeliveryTiming, NodeActivityLog, NodeInbox};
 #[allow(unused_imports)]
 pub use manager::{
-    AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, PendingSpawnGuard,
-    WaitTestHooks,
+    AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, WaitTestHooks,
 };
 pub use permission::ChildPermissionHandle;
 #[allow(unused_imports)]

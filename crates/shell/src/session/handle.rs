@@ -513,13 +513,17 @@ impl TreeCleanupCoordinator {
                     message: "session actor closed".to_string(),
                     actor_exited: true,
                 })?;
-            return await_receipt(rx, timeout, "delete")
-                .await
-                .and_then(|res| res)
-                .map_err(|message| DeleteError {
+            return match await_receipt(rx, timeout, "delete").await.and_then(|res| res) {
+                Ok(()) => {
+                    self.root_confirmed.store(true, Ordering::Release);
+                    self.delete_completed.store(true, Ordering::Release);
+                    Ok(())
+                }
+                Err(message) => Err(DeleteError {
                     message,
-                    actor_exited: true,
-                });
+                    actor_exited: self.cmd_tx.is_closed(),
+                }),
+            };
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -1795,5 +1799,60 @@ impl SessionHandle {
             operation_id,
             completion: rx,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_delete_sets_completed_and_reports_live_actor_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("direct-delete.jsonl");
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let coord = TreeCleanupCoordinator::new(
+            cmd_tx,
+            path,
+            Arc::new(AtomicU64::new(Duration::from_secs(5).as_nanos() as u64)),
+        );
+
+        // 1. Live actor returns Err -> actor_exited must be false while cmd_rx is open.
+        let recv_task = tokio::spawn(async move {
+            match cmd_rx.recv().await {
+                Some(SessionCommand::Delete { respond_to }) => {
+                    let _ = respond_to.send(Err("busy deleting".into()));
+                }
+                _ => panic!("unexpected cmd"),
+            }
+            cmd_rx
+        });
+        let err = coord.delete_detailed().await.unwrap_err();
+        assert_eq!(err.message, "busy deleting");
+        assert!(
+            !err.actor_exited,
+            "failed direct delete with live cmd_tx must report actor_exited=false"
+        );
+        let mut cmd_rx = recv_task.await.unwrap();
+
+        // 2. Successful direct delete sets root_confirmed & delete_completed so subsequent
+        //    delete_detailed() short-circuits even after mailbox drops.
+        let recv_ok = tokio::spawn(async move {
+            match cmd_rx.recv().await {
+                Some(SessionCommand::Delete { respond_to }) => {
+                    let _ = respond_to.send(Ok(()));
+                }
+                _ => panic!("unexpected cmd"),
+            }
+            drop(cmd_rx);
+        });
+        coord.delete_detailed().await.unwrap();
+        recv_ok.await.unwrap();
+        assert!(coord.root_confirmed.load(Ordering::Acquire));
+        assert!(coord.delete_completed.load(Ordering::Acquire));
+        coord
+            .delete_detailed()
+            .await
+            .expect("second delete_detailed should short-circuit via delete_completed");
     }
 }

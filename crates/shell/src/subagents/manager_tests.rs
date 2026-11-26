@@ -9190,3 +9190,428 @@ async fn undelivered_result_reason_persists_across_boot_load() {
     assert_eq!(restored_reason.as_deref(), Some("parent queue full"));
     h.manager.shutdown_descendants().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_terminal_during_commit_initial_turn_never_loses_completion() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![completed_text_response("early-ok")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+    h.manager.set_test_gate(Some(gate.clone()));
+
+    let mgr = h.manager.clone();
+    let root_id = h.root_id.clone();
+    let cancel = CancellationToken::new();
+    let spawn_task = tokio::spawn(async move {
+        mgr.spawn_agent(
+            &root_id,
+            "early",
+            "finish fast".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-early",
+            &cancel,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    // Wait until the fast worker turn completes while parked at AfterAcceptBeforeCommit.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if h.manager.first_early_terminal_sid_for_test().is_some() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for early_terminal");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.manager.set_test_gate(None);
+    gate.release.notify_waiters();
+
+    spawn_task.await.unwrap().unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/early", AgentStatus::Completed).await;
+    assert!(h.manager.pending_initial_turns_empty_for_test());
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uncommitted_pending_init_caller_cannot_spawn_grandchild() {
+    let h = TreeHarness::new(
+        4,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![completed_text_response("ok")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+    h.manager.set_test_gate(Some(gate.clone()));
+
+    let mgr = h.manager.clone();
+    let root_id = h.root_id.clone();
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let spawn_task = tokio::spawn(async move {
+        mgr.spawn_agent(
+            &root_id,
+            "parent",
+            "work".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-parent",
+            &cancel_child,
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), gate.entered.notified())
+        .await
+        .unwrap();
+    let parent_sid = {
+        let state = h.manager.shared.tree.lock().unwrap();
+        state
+            .nodes_by_session
+            .iter()
+            .find(|(_, node)| node.canonical_path == "/root/parent")
+            .map(|(sid, node)| {
+                assert_eq!(node.status, AgentStatus::PendingInit);
+                sid.clone()
+            })
+            .expect("provisional /root/parent node must exist")
+    };
+
+    assert!(
+        super::TreeState::reserve_path(&h.manager.shared.tree, &parent_sid, "gc_res").is_err(),
+        "PendingInit caller must not reserve child path"
+    );
+    let gc_err = h
+        .manager
+        .spawn_agent(
+            &parent_sid,
+            "gc",
+            "orphan".into(),
+            None,
+            ForkTurns::None,
+            None,
+            None,
+            Some("u-p"),
+            "c-gc",
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(gc_err, SubagentError::Runtime(_)), "{gc_err:?}");
+    {
+        let state = h.manager.shared.tree.lock().unwrap();
+        assert!(!state.path_to_session.contains_key("/root/parent/gc"));
+        assert!(!state.path_to_session.contains_key("/root/parent/gc_res"));
+    }
+
+    cancel.cancel();
+    h.manager.set_test_gate(None);
+    gate.release.notify_waiters();
+    let _ = spawn_task.await.unwrap();
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn send_note_inner_does_not_leak_in_flight_delivery_count_when_live_handle_missing() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![completed_text_response("done")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "w",
+            "work".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-w",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w", AgentStatus::Completed).await;
+    let w_sid = h.manager.resolve_target(&h.root_id, "/root/w").unwrap();
+
+    // Remove live handle while runtime still appears resident to trigger missing target_ref race.
+    let removed = h
+        .manager
+        .shared
+        .live_handles
+        .lock()
+        .unwrap()
+        .remove(&w_sid);
+    let err = h
+        .manager
+        .send_agent_message(
+            &h.root_id,
+            "/root/w",
+            AgentMessageMode::Note,
+            "note".into(),
+            Some("u1"),
+            "c-note-race",
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SubagentError::Runtime(_)), "{err:?}");
+    assert_eq!(h.manager.in_flight_delivery_count(&w_sid), 0);
+
+    if let Some(live) = removed {
+        h.manager
+            .shared
+            .live_handles
+            .lock()
+            .unwrap()
+            .insert(w_sid, live);
+    }
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_spawn_and_reload_rollback_now_complete_when_caller_dropped() {
+    let h = TreeHarness::new(2, WaitBounds::default(), vec![], vec![]).await;
+    h.begin_root_checkpoint(1);
+
+    let path_guard = super::TreeState::reserve_path(&h.manager.shared.tree, &h.root_id, "dropcheck")
+        .unwrap();
+    let slot_guard = h
+        .manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .try_reserve_residency_slot()
+        .unwrap();
+    let exec_permit = Arc::new(
+        h.manager
+            .shared
+            .tree
+            .lock()
+            .unwrap()
+            .acquire_execution_permit()
+            .unwrap(),
+    );
+    let key = super::IdempotencyKey::new(&h.root_id, "c-drop-spawn");
+    let fp = super::OpFingerprint::spawn(&h.root_id, "dropcheck", "m", None, ForkTurns::None, None, None);
+    let op_guard = match super::TreeState::begin_op(&h.manager.shared.tree, key, fp).unwrap() {
+        super::OpAdmission::Owner(guard) => guard,
+        other => panic!("unexpected op admission: {other:?}"),
+    };
+    let origin = super::CallerTurnOrigin::UserTurn {
+        session_id: h.root_id.clone(),
+        turn_id: "u1".into(),
+        tool_call_id: "c-drop-spawn".into(),
+    };
+    let taint_guard = h
+        .manager
+        .shared
+        .taint_coordinator
+        .begin_effect(&origin, TurnEffectKind::SpawnAgent)
+        .await
+        .unwrap();
+    let fence_token = h.manager.shared.fence.admit_start().unwrap();
+    let spawn_guard = super::PendingSpawnGuard::new(
+        fence_token,
+        &h.manager.shared,
+        op_guard,
+        path_guard,
+        slot_guard,
+        exec_permit,
+        taint_guard,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+    );
+    {
+        let mut fut = Box::pin(spawn_guard.rollback_now(SubagentError::Cancelled));
+        let _ = futures_util_or_now(&mut fut).await;
+    }
+
+    let reload_slot = h
+        .manager
+        .shared
+        .tree
+        .lock()
+        .unwrap()
+        .try_reserve_residency_slot()
+        .unwrap();
+    let reload_guard = super::PendingReloadGuard::new(
+        h.manager.shared.fence.admit_start().unwrap(),
+        &h.manager.shared,
+        reload_slot,
+        "missing".into(),
+        99,
+    );
+    {
+        let mut fut = Box::pin(reload_guard.rollback_now());
+        let _ = futures_util_or_now(&mut fut).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let (has_path, slot1_free, slot2_free) = {
+            let state = h.manager.shared.tree.lock().unwrap();
+            let s1 = state.try_reserve_residency_slot();
+            let s2 = state.try_reserve_residency_slot();
+            let free = s1.is_some() && s2.is_some();
+            drop(s1);
+            drop(s2);
+            (state.path_to_session.contains_key("/root/dropcheck"), free, free)
+        };
+        if !has_path && slot1_free && slot2_free {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "dropped rollback_now did not finish");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.manager.shutdown_descendants().await.unwrap();
+}
+
+async fn futures_util_or_now<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        out = fut => Some(out),
+        _ = tokio::task::yield_now() => None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_non_permanent_shutdown_descendants_do_not_deadlock() {
+    let h = TreeHarness::new(
+        2,
+        WaitBounds::default(),
+        vec![],
+        vec![("worker", vec![completed_text_response("ok")])],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "w1",
+            "work".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-w1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w1", AgentStatus::Completed).await;
+
+    let (r1, r2) = tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::join_all_helper_pair(h.manager.shutdown_descendants(), h.manager.shutdown_descendants()),
+    )
+    .await
+    .expect("concurrent non-permanent shutdown_descendants must not deadlock");
+    r1.unwrap();
+    r2.unwrap();
+}
+
+mod futures {
+    pub async fn join_all_helper_pair<F1, F2, R1, R2>(f1: F1, f2: F2) -> (R1, R2)
+    where
+        F1: std::future::Future<Output = R1>,
+        F2: std::future::Future<Output = R2>,
+    {
+        tokio::join!(f1, f2)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_task_query_serializes_with_reload_lock() {
+    let h = TreeHarness::new(
+        1,
+        WaitBounds::default(),
+        vec![],
+        vec![
+            ("worker", vec![completed_text_response("w1")]),
+            ("worker", vec![completed_text_response("w2")]),
+        ],
+    )
+    .await;
+    h.begin_root_checkpoint(1);
+    let cancel = CancellationToken::new();
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "w1",
+            "work".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-w1",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w1", AgentStatus::Completed).await;
+    let w1_sid = h.manager.resolve_target(&h.root_id, "/root/w1").unwrap();
+
+    // Evict w1 by spawning w2 under cap=1.
+    h.manager
+        .spawn_agent(
+            &h.root_id,
+            "w2",
+            "work2".into(),
+            Some("worker"),
+            ForkTurns::None,
+            None,
+            None,
+            Some("u1"),
+            "c-w2",
+            &cancel,
+        )
+        .await
+        .unwrap();
+    wait_for_status(&h.manager, &h.root_id, "/root/w2", AgentStatus::Completed).await;
+
+    let reload_lock = {
+        let state = h.manager.shared.tree.lock().unwrap();
+        Arc::clone(&state.nodes_by_session.get(&w1_sid).unwrap().reload_lock)
+    };
+    let guard = reload_lock.lock().await;
+    let mgr = h.manager.clone();
+    let sid_clone = w1_sid.clone();
+    let mut query_fut = Box::pin(async move { mgr.kill_tree_task(Some(&sid_clone), "missing-task").await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), &mut query_fut)
+            .await
+            .is_err(),
+        "offline kill_tree_task fallback must wait for reload_lock"
+    );
+    drop(guard);
+    let outcome = query_fut.await.unwrap();
+    assert_eq!(outcome, tools::KillOutcome::NotFound);
+    h.manager.shutdown_descendants().await.unwrap();
+}

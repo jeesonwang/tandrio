@@ -344,22 +344,24 @@ impl UserCheckpointLedger {
     }
 
     fn discard_pending(&mut self, id: u64, epoch: u64) -> CheckpointRollback {
-        if let Some(entry) = self.checkpoints.get_mut(&id) {
-            entry.pending = entry.pending.saturating_sub(1);
-            if entry.pending == 0 && entry.kept == 0 && entry.max_epoch <= epoch {
-                self.checkpoints.remove(&id);
-            } else {
-                return CheckpointRollback::No;
-            }
+        let Some(entry) = self.checkpoints.get_mut(&id) else {
+            return CheckpointRollback::No;
+        };
+        entry.pending = entry.pending.saturating_sub(1);
+        let clear_epoch = entry.max_epoch.max(epoch);
+        if entry.pending == 0 && entry.kept == 0 {
+            self.checkpoints.remove(&id);
+        } else {
+            return CheckpointRollback::No;
         }
         if self.inflight_unassigned > 0 {
-            self.deferred_clears.push((id, epoch));
+            self.deferred_clears.push((id, clear_epoch));
             return CheckpointRollback::No;
         }
         self.deferred_clears.retain(|&(c, _)| c != id);
         CheckpointRollback::Clear {
             preserve: self.checkpoints.keys().next_back().copied(),
-            max_epoch: Some(epoch),
+            max_epoch: Some(clear_epoch),
         }
     }
 }
@@ -1231,5 +1233,44 @@ mod tests {
         );
         user_cp.clear_unless(None, Some(2)).await.unwrap();
         assert!(!user_cp.is_tainted(99));
+    }
+
+    #[tokio::test]
+    async fn out_of_order_sibling_discard_pending_clears_max_epoch_without_leak() {
+        let recorder = Arc::new(InMemoryTurnEffectRecorder::new());
+        let user_cp = Arc::new(MockUserCheckpoint::new(Some(55)));
+        let coord = Arc::new(CallerTaintCoordinator::new(
+            Some(user_cp.clone()),
+            recorder,
+        ));
+        let session = CallerTaintSession::new("sess-root".into());
+        session.note_turn_started("u-55", true);
+
+        let o_a = session.bind_dispatch_origin(Some("u-55"), "c-a", false);
+        let g_a = coord
+            .begin_effect(&o_a, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
+        let o_b = session.bind_dispatch_origin(Some("u-55"), "c-b", false);
+        let g_b = coord
+            .begin_effect(&o_b, TurnEffectKind::SendAgentMessage)
+            .await
+            .unwrap();
+
+        // Newer sibling B (epoch=2) rolls back before older sibling A (epoch=1).
+        g_b.rollback_pre_accept().await.unwrap();
+        assert!(user_cp.is_tainted(55));
+        assert!(coord.user_ledger.lock().unwrap().checkpoints.contains_key(&55));
+
+        // Older sibling A now rolls back: max_epoch (2) must be used and checkpoint removed.
+        g_a.rollback_pre_accept().await.unwrap();
+        assert!(
+            !user_cp.is_tainted(55),
+            "taint must clear with max_epoch=2 when sibling B rolled back before A"
+        );
+        assert!(
+            !coord.user_ledger.lock().unwrap().checkpoints.contains_key(&55),
+            "checkpoint entry must not leak after last pre-accept sibling rolls back"
+        );
     }
 }
