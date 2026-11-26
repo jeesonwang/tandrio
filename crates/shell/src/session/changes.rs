@@ -3343,6 +3343,7 @@ mod tests {
         .with_changes(parent.changes_ledger().expect("ledger"));
         let make_req = |path: &str, cfg| crate::V2SpawnRequest {
             parent_config: cfg,
+            parent_origins: crate::subagents::SubagentOrigins::default(),
             parent_items: Vec::new(),
             parent_is_mid_turn: false,
             parent_session_path: parent.session_path(),

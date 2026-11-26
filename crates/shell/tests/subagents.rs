@@ -1216,6 +1216,7 @@ async fn child_slots_and_extensions_are_isolated() {
     let reloaded = factory
         .reload_v2(V2ReloadRequest {
             config: spawned.config,
+            origins: Default::default(),
             session_path: path.clone(),
             root_session_id: "root-test".into(),
             parent_session_id: "root-test".into(),
@@ -1758,6 +1759,7 @@ fn v2_spawn_req(
 ) -> V2SpawnRequest {
     V2SpawnRequest {
         parent_config,
+        parent_origins: Default::default(),
         parent_items: Vec::new(),
         parent_is_mid_turn: false,
         parent_session_path,
@@ -2371,6 +2373,8 @@ async fn cancel_before_observed_taint_receipt_leaves_no_mark() {
         reason: "block mailbox".into(),
         rollback: false,
         preserve: None,
+        max_epoch: None,
+        epoch_out: None,
         respond_to: block_tx,
     });
     timeout(Duration::from_secs(3), hold_started.notified())

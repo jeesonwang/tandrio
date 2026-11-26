@@ -585,6 +585,7 @@ mod tests {
             last_used_seq: 1,
             persist_seq: 0,
             uninitialized_tombstone: false,
+            undelivered_result_reason: None,
         }
     }
 

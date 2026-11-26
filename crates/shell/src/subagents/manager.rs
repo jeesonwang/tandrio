@@ -1,5 +1,5 @@
 use std::io::{BufRead, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -87,7 +87,7 @@ fn transcript_unavailable() -> SubagentError {
 const TRANSCRIPT_LINE_MAX: usize = 16 * 1024 * 1024;
 
 fn read_transcript_file(store: &Path, path: &Path) -> Result<Vec<ConversationItem>, SubagentError> {
-    let checked = checked_transcript_path(store, path)?;
+    let checked = super::store::checked_transcript_path_in_store(store, path)?;
     #[cfg(unix)]
     let file = match tools::open_snapshot_nofollow(store, &checked) {
         Ok(tools::SnapshotOpen::File(file)) => file,
@@ -155,84 +155,23 @@ fn schema_header_version(trimmed: &str) -> Option<u32> {
     u32::try_from(version).ok()
 }
 
-/// `subagents`, the store directory, and every component of `path` below the store.
-/// Ancestors above `subagents` are not walked. A symlink is not opened.
-///
-/// `symlink_metadata` on the store alone still follows an intermediate
-/// `subagents` link, so that directory is checked first.
-fn checked_transcript_path(store: &Path, path: &Path) -> Result<PathBuf, SubagentError> {
-    let Some(subagents) = store.parent() else {
-        return Err(transcript_unavailable());
+#[allow(dead_code)]
+fn format_transcript_line(item: &ConversationItem) -> Option<String> {
+    let line = match item {
+        ConversationItem::User(u) => format!("[user] {}", u.content),
+        ConversationItem::Assistant(a) if !a.content.trim().is_empty() => {
+            format!("[assistant] {}", a.content)
+        }
+        ConversationItem::ToolResult(tr) => format!("[tool:{}] {}", tr.tool_call_id, tr.content),
+        ConversationItem::AgentMessage(m) => {
+            format!("[message from {}] {}", m.sender_path, m.body)
+        }
+        ConversationItem::TurnAborted(t) => format!("[aborted] {}", t.reason),
+        _ => return None,
     };
-    if subagents.as_os_str().is_empty() {
-        return Err(transcript_unavailable());
-    }
-    reject_symlink_dir(subagents)?;
-    reject_symlink_dir(store)?;
-    let below = components_inside_store(store, path)?;
-    let mut acc = store.to_path_buf();
-    for (index, part) in below.iter().enumerate() {
-        acc.push(part);
-        let meta = std::fs::symlink_metadata(&acc).map_err(|_| transcript_unavailable())?;
-        if meta.file_type().is_symlink() {
-            return Err(transcript_unavailable());
-        }
-        let last = index + 1 == below.len();
-        if last && !meta.is_file() {
-            return Err(transcript_unavailable());
-        }
-        if !last && !meta.is_dir() {
-            return Err(transcript_unavailable());
-        }
-    }
-    Ok(acc)
+    Some(cap_notice(&line).0)
 }
 
-fn reject_symlink_dir(path: &Path) -> Result<(), SubagentError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|_| transcript_unavailable())?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(transcript_unavailable());
-    }
-    Ok(())
-}
-
-fn components_inside_store(
-    store: &Path,
-    path: &Path,
-) -> Result<Vec<std::ffi::OsString>, SubagentError> {
-    let mut store_parts = store.components();
-    let mut path_parts = path.components();
-    loop {
-        match (store_parts.next(), path_parts.next()) {
-            (Some(left), Some(right)) if left == right => {}
-            (None, Some(component)) => {
-                let mut below = Vec::new();
-                push_store_component(&mut below, component)?;
-                for component in path_parts {
-                    push_store_component(&mut below, component)?;
-                }
-                if below.is_empty() {
-                    return Err(transcript_unavailable());
-                }
-                return Ok(below);
-            }
-            _ => return Err(transcript_unavailable()),
-        }
-    }
-}
-
-fn push_store_component(
-    below: &mut Vec<std::ffi::OsString>,
-    component: std::path::Component<'_>,
-) -> Result<(), SubagentError> {
-    match component {
-        std::path::Component::Normal(part) => {
-            below.push(part.to_os_string());
-            Ok(())
-        }
-        _ => Err(transcript_unavailable()),
-    }
-}
 pub use v2::{AgentInboxDrainerSlot, AgentTreeManager, AgentTreeManagerConfig, PendingSpawnGuard};
 
 #[allow(dead_code)]
@@ -266,7 +205,7 @@ mod v2 {
 
     use super::super::boot::SubagentBootV2;
     use super::super::config::{
-        ChildConfigResolver, ReloadConfigError, DEFAULT_MAX_RESIDENT_SUBAGENTS,
+        ChildConfigResolver, ReloadConfigError, SubagentOrigins, DEFAULT_MAX_RESIDENT_SUBAGENTS,
     };
     use super::super::control_slot::AgentControlSlot;
     use super::super::control_view::{self, AgentControlView};
@@ -373,6 +312,7 @@ mod v2 {
         pub default_thinking_level: ThinkingLevel,
         pub max_resident_subagents: usize,
         pub wait_bounds: WaitBounds,
+        pub origins: SubagentOrigins,
     }
 
     impl Default for AgentTreeManagerConfig {
@@ -382,8 +322,16 @@ mod v2 {
                 default_thinking_level: ThinkingLevel::Medium,
                 max_resident_subagents: DEFAULT_MAX_RESIDENT_SUBAGENTS,
                 wait_bounds: WaitBounds::default(),
+                origins: SubagentOrigins::default(),
             }
         }
+    }
+
+    #[derive(Default)]
+    struct EventTurnState {
+        stream_partial: String,
+        ended_turns: HashMap<String, String>,
+        stream_closed: bool,
     }
 
     struct LiveHandle {
@@ -392,7 +340,7 @@ mod v2 {
         handle: Option<SessionHandle>,
         drain_lock: Arc<tokio::sync::Mutex<()>>,
         caller_taint: Option<Arc<CallerTaintSession>>,
-        partial_text: Arc<Mutex<String>>,
+        partial_text: Arc<Mutex<EventTurnState>>,
         event_stop: CancellationToken,
         event_done: Arc<Notify>,
         event_task: Option<JoinHandle<()>>,
@@ -420,6 +368,7 @@ mod v2 {
         role_catalog: RoleCatalog,
         default_thinking_level: ThinkingLevel,
         wait_bounds: WaitBounds,
+        origins: SubagentOrigins,
         taint_coordinator: CallerTaintCoordinator,
         live_handles: Mutex<HashMap<String, LiveHandle>>,
         pending_initial_turns: Mutex<HashMap<String, PendingInitialTurn>>,
@@ -444,9 +393,21 @@ mod v2 {
         shared: Arc<SharedTree>,
     }
 
-    /// RAII guard for uncommitted child spawns; dropping without `disarm()` detaches a
-    /// `TaskTrackerToken`-held task to shut down any provisional actor, delete staged disk
-    /// artifacts, roll back provisional taint, and release reservations.
+    #[derive(Clone)]
+    struct AcceptedSpawnContext {
+        child_session_id: String,
+        runtime_gen: u64,
+        turn_id: String,
+        initial_msg_id: String,
+        caller_session_id: String,
+        waiting_counter: Arc<AtomicUsize>,
+        canonical_path: String,
+    }
+
+    /// RAII guard for uncommitted child spawns; dropping without `disarm()` either finishes
+    /// committing an already-accepted spawn or detaches a `TaskTrackerToken`-held task to shut
+    /// down any provisional actor, delete staged disk artifacts, roll back provisional taint, and
+    /// release reservations.
     pub struct PendingSpawnGuard {
         fence_token: Option<TaskTrackerToken>,
         shared: Weak<SharedTree>,
@@ -459,6 +420,9 @@ mod v2 {
         staged_slot: Arc<Mutex<Option<StagedChildArtifacts>>>,
         owned_handle: Option<SessionHandle>,
         inserted_node_sid: Option<String>,
+        accept_state: AcceptRxState,
+        accepted_ctx: Option<AcceptedSpawnContext>,
+        accepted_before_commit: bool,
         disarmed: bool,
     }
 
@@ -487,7 +451,52 @@ mod v2 {
                 staged_slot,
                 owned_handle: None,
                 inserted_node_sid: None,
+                accept_state: AcceptRxState::NotSent,
+                accepted_ctx: None,
+                accepted_before_commit: false,
                 disarmed: false,
+            }
+        }
+
+        fn set_accept_pending(
+            &mut self,
+            rx: oneshot::Receiver<Result<String, String>>,
+            ctx: AcceptedSpawnContext,
+        ) {
+            self.accept_state = AcceptRxState::Pending(rx);
+            self.accepted_ctx = Some(ctx);
+        }
+
+        fn accept_rx_mut(&mut self) -> Option<&mut oneshot::Receiver<Result<String, String>>> {
+            match &mut self.accept_state {
+                AcceptRxState::Pending(rx) => Some(rx),
+                _ => None,
+            }
+        }
+
+        fn probe_accept(&mut self, close_means_dead: bool) -> AcceptProbeVerdict {
+            match std::mem::replace(&mut self.accept_state, AcceptRxState::CheckPendingOnly) {
+                AcceptRxState::Pending(rx) => {
+                    let (next_state, verdict) = probe_pending_accept_rx(rx, close_means_dead);
+                    self.accept_state = next_state;
+                    verdict
+                }
+                AcceptRxState::ConsumedAccepted => {
+                    self.accept_state = AcceptRxState::ConsumedAccepted;
+                    AcceptProbeVerdict::Accepted
+                }
+                AcceptRxState::ConsumedRejected { err, actor_closed } => {
+                    self.accept_state = AcceptRxState::ConsumedRejected {
+                        err: err.clone(),
+                        actor_closed,
+                    };
+                    AcceptProbeVerdict::Rejected { err, actor_closed }
+                }
+                AcceptRxState::NotSent => {
+                    self.accept_state = AcceptRxState::NotSent;
+                    AcceptProbeVerdict::CheckPendingOnly
+                }
+                AcceptRxState::CheckPendingOnly => AcceptProbeVerdict::CheckPendingOnly,
             }
         }
 
@@ -509,6 +518,7 @@ mod v2 {
 
         async fn rollback_now(mut self, err: SubagentError) {
             self.disarmed = true;
+            self.accepted_ctx = None;
             self.take_parts().run(err).await;
         }
 
@@ -516,6 +526,7 @@ mod v2 {
             self.disarmed = true;
             self.fence_token = None;
             self.exec_permit = None;
+            self.accepted_ctx = None;
         }
     }
 
@@ -525,8 +536,19 @@ mod v2 {
                 return;
             }
             self.disarmed = true;
+            let accepted = self.accepted_before_commit
+                || matches!(self.probe_accept(true), AcceptProbeVerdict::Accepted);
+            let ctx = self.accepted_ctx.take();
             let parts = self.take_parts();
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                if accepted {
+                    if let (Some(shared), Some(ctx)) = (parts.shared.clone(), ctx) {
+                        rt.spawn(async move {
+                            let _ = commit_accepted_spawn_parts(shared, parts, ctx).await;
+                        });
+                        return;
+                    }
+                }
                 rt.spawn(async move {
                     parts.run(SubagentError::Cancelled).await;
                 });
@@ -1734,7 +1756,15 @@ mod v2 {
                     .get(&session_id)
                     .filter(|live| live.runtime_gen == self.runtime_gen)
                     .map(|live| (Arc::clone(&live.partial_text), Arc::clone(&live.event_done)))
-                    .unwrap_or_else(|| (Arc::new(Mutex::new(String::new())), Arc::new(Notify::new())))
+                    .unwrap_or_else(|| {
+                        (
+                            Arc::new(Mutex::new(EventTurnState {
+                                stream_closed: true,
+                                ..Default::default()
+                            })),
+                            Arc::new(Notify::new()),
+                        )
+                    })
             };
 
             let (next, stopping_or_closed, claimed_record, should_emit_claim) = {
@@ -1800,16 +1830,29 @@ mod v2 {
             let outcome_owned = outcome.clone();
             shared.terminal_tasks.spawn(async move {
                 if matches!(outcome_owned, TurnOutcome::Cancelled) {
-                    let _ = tokio::time::timeout(
-                        CANCELLED_EVENT_FLUSH_WAIT,
-                        event_done.notified(),
-                    )
-                    .await;
+                    let deadline = tokio::time::Instant::now() + CANCELLED_EVENT_FLUSH_WAIT;
+                    loop {
+                        let notified = event_done.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        let ready = {
+                            let st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                            st.ended_turns.contains_key(&turn_id) || st.stream_closed
+                        };
+                        if ready {
+                            break;
+                        }
+                        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                            break;
+                        }
+                    }
                 }
-                let partial = partial_text
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
+                let partial = {
+                    let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                    st.ended_turns
+                        .remove(&turn_id)
+                        .unwrap_or_else(|| st.stream_partial.clone())
+                };
                 let (turn_status, raw_body) =
                     turn_status_and_body_from_outcome(&outcome_owned, &partial, stopping_or_closed);
                 route_turn_terminal_shared(
@@ -1866,7 +1909,7 @@ mod v2 {
                     handle: None,
                     drain_lock: Arc::new(tokio::sync::Mutex::new(())),
                     caller_taint: Some(root_taint),
-                    partial_text: Arc::new(Mutex::new(String::new())),
+                    partial_text: Arc::new(Mutex::new(EventTurnState::default())),
                     event_stop: CancellationToken::new(),
                     event_done: Arc::new(Notify::new()),
                     event_task: None,
@@ -1895,6 +1938,7 @@ mod v2 {
                 role_catalog: config.role_catalog,
                 default_thinking_level: config.default_thinking_level,
                 wait_bounds: config.wait_bounds,
+                origins: config.origins,
                 taint_coordinator,
                 live_handles: Mutex::new(live_handles),
                 pending_initial_turns: Mutex::new(HashMap::new()),
@@ -2215,6 +2259,123 @@ mod v2 {
                     handle.set_shutdown_test_hold(hold);
                 }
             }
+        }
+
+        #[cfg(test)]
+        pub fn set_child_taint_test_hold(
+            &self,
+            session_id: &str,
+            hold: Option<crate::session::SubagentTaintTestHold>,
+        ) {
+            let handles = self
+                .shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(live) = handles.get(session_id) {
+                if let Some(ref handle) = live.handle {
+                    handle.set_subagent_taint_test_hold(hold);
+                }
+            }
+        }
+
+        #[cfg(test)]
+        pub fn mark_node_shutdown_for_test(&self, session_id: &str) {
+            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(node) = state.nodes_by_session.get_mut(session_id) {
+                node.status = AgentStatus::Shutdown;
+            }
+        }
+
+        #[cfg(test)]
+        pub fn pending_initial_turns_empty_for_test(&self) -> bool {
+            self.shared
+                .pending_initial_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_empty()
+        }
+
+        #[cfg(test)]
+        pub fn live_handle_sids_for_test(&self) -> Vec<String> {
+            self.shared
+                .live_handles
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .keys()
+                .cloned()
+                .collect()
+        }
+
+        #[cfg(test)]
+        pub fn first_early_terminal_sid_for_test(&self) -> Option<String> {
+            self.shared
+                .pending_initial_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|(_, e)| e.early_terminal.is_some())
+                .map(|(sid, _)| sid.clone())
+        }
+
+        #[cfg(test)]
+        pub fn enqueue_followup_raw_for_test(&self, sid: &str, draft: protocol::AgentMessageDraft) {
+            let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(node) = state.nodes_by_session.get_mut(sid) {
+                node.inbox
+                    .enqueue(draft, super::super::inbox::DeliveryTiming::Queue);
+            }
+        }
+
+        #[cfg(test)]
+        pub fn last_turn_message_for_test(&self, sid: &str) -> Option<String> {
+            self.shared
+                .tree
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .nodes_by_session
+                .get(sid)
+                .and_then(|n| n.last_turn_message.clone())
+        }
+
+        #[cfg(test)]
+        pub fn set_undelivered_reason_and_persist_for_test(
+            &self,
+            sid: &str,
+            reason: Option<String>,
+        ) {
+            let rec = {
+                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+                let node = state
+                    .nodes_by_session
+                    .get_mut(sid)
+                    .expect("target node exists");
+                node.undelivered_result_reason = reason;
+                node_to_record_v2(node, true).expect("serialize v2 record")
+            };
+            self.shared
+                .store
+                .write_record_v2(&rec)
+                .expect("persist v2 record");
+        }
+
+        #[cfg(test)]
+        pub async fn reload_boot_and_node_for_test(
+            &self,
+            sid: &str,
+        ) -> (Option<String>, Option<String>) {
+            let root_path = self.shared.root_ref.session_path().to_path_buf();
+            let boot = SubagentBootV2::load(root_path, self.shared.config_resolver.as_ref())
+                .await
+                .expect("boot load");
+            let loaded_rec = boot
+                .records
+                .iter()
+                .find(|r| r.session_id == sid)
+                .expect("reloaded worker record");
+            let rec_reason = loaded_rec.undelivered_result_reason.clone();
+            let restored = TreeNode::from_record_v2(loaded_rec);
+            (rec_reason, restored.undelivered_result_reason)
         }
 
         pub fn set_child_inject_test_pause(
@@ -2778,6 +2939,7 @@ mod v2 {
 
             let req = V2SpawnRequest {
                 parent_config: fork_snap.child_config,
+                parent_origins: fork_snap.origins,
                 parent_items: fork_snap.items,
                 parent_is_mid_turn: fork_snap.is_mid_turn,
                 parent_session_path: fork_snap.session_path,
@@ -2911,7 +3073,7 @@ mod v2 {
                 return Err(err);
             }
 
-            let partial_text = Arc::new(Mutex::new(String::new()));
+            let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
             let event_stop = CancellationToken::new();
             let event_done = Arc::new(Notify::new());
             let event_task = spawn_child_event_task(
@@ -2924,6 +3086,7 @@ mod v2 {
                 Arc::clone(&event_done),
             );
 
+            pending.inserted_node_sid = Some(child_session_id.clone());
             {
                 let mut live = self
                     .shared
@@ -2976,14 +3139,13 @@ mod v2 {
                 pending.rollback_now(SubagentError::ShuttingDown).await;
                 return Err(SubagentError::ShuttingDown);
             }
-            pending.inserted_node_sid = Some(child_session_id.clone());
 
-            let (accept_tx, mut accept_rx) = oneshot::channel();
+            let (accept_tx, accept_rx) = oneshot::channel();
             if child_cmd_tx
                 .send(SessionCommand::DrainAgentInbox {
                     wake_if_idle: true,
                     turn_id: Some(turn_id.clone()),
-                    origin_message_id: Some(initial_msg_id),
+                    origin_message_id: Some(initial_msg_id.clone()),
                     execution_permit: Some(Arc::clone(&exec_permit) as Arc<dyn Any + Send + Sync>),
                     accept: accept_tx,
                 })
@@ -2993,40 +3155,47 @@ mod v2 {
                 pending.rollback_now(err.clone()).await;
                 return Err(err);
             }
+            let ctx = AcceptedSpawnContext {
+                child_session_id: child_session_id.clone(),
+                runtime_gen,
+                turn_id: turn_id.clone(),
+                initial_msg_id,
+                caller_session_id: caller_session_id.to_string(),
+                waiting_counter,
+                canonical_path,
+            };
+            pending.set_accept_pending(accept_rx, ctx.clone());
 
             if let Err(err) = self
                 .pause_gate(SpawnPause::BeforeAcceptObserve, cancel, &barrier_cancel)
                 .await
             {
-                if let Some(_admitted) = check_cancelled_accept(&mut accept_rx) {
-                    // Accepted before cancel: fall through and commit receipt.
+                if matches!(pending.probe_accept(true), AcceptProbeVerdict::Accepted) {
                     return self
-                        .finalize_spawn_commit(
-                            pending,
-                            &child_session_id,
-                            runtime_gen,
-                            &turn_id,
-                            caller_session_id,
-                            &exec_permit,
-                            waiting_counter,
-                            canonical_path,
-                            true,
-                        )
+                        .finalize_spawn_commit(pending, ctx, Some(err))
                         .await;
                 }
                 pending.rollback_now(err.clone()).await;
                 return Err(err);
             }
 
-            let accept_outcome = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(SubagentError::Cancelled),
-                _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
-                _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
-                res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, &mut accept_rx) => Ok(res),
+            let accept_outcome = {
+                let Some(rx) = pending.accept_rx_mut() else {
+                    unreachable!("accept receiver staged in PendingSpawnGuard");
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(SubagentError::Cancelled),
+                    _ = barrier_cancel.cancelled() => Err(SubagentError::ShuttingDown),
+                    _ = self.shared.shutdown_cancel.cancelled() => Err(SubagentError::ShuttingDown),
+                    res = tokio::time::timeout(ACCEPT_RECEIPT_TIMEOUT, rx) => Ok(res),
+                }
             };
-            let cancelled_after_accept = match accept_outcome {
-                Ok(Ok(Ok(Ok(_admitted)))) => false,
+            let post_accept_err = match accept_outcome {
+                Ok(Ok(Ok(Ok(_admitted)))) => {
+                    pending.accept_state = AcceptRxState::ConsumedAccepted;
+                    None
+                }
                 Ok(Ok(Ok(Err(msg)))) => {
                     let err = SubagentError::Runtime(msg);
                     pending.rollback_now(err.clone()).await;
@@ -3039,12 +3208,16 @@ mod v2 {
                 }
                 Ok(Err(_)) => {
                     let err = SubagentError::Runtime("timed out waiting for child accept".into());
-                    pending.rollback_now(err.clone()).await;
-                    return Err(err);
+                    if matches!(pending.probe_accept(true), AcceptProbeVerdict::Accepted) {
+                        Some(err)
+                    } else {
+                        pending.rollback_now(err.clone()).await;
+                        return Err(err);
+                    }
                 }
                 Err(cancel_err) => {
-                    if check_cancelled_accept(&mut accept_rx).is_some() {
-                        true
+                    if matches!(pending.probe_accept(true), AcceptProbeVerdict::Accepted) {
+                        Some(cancel_err)
                     } else {
                         pending.rollback_now(cancel_err.clone()).await;
                         return Err(cancel_err);
@@ -3052,33 +3225,17 @@ mod v2 {
                 }
             };
 
-            self.finalize_spawn_commit(
-                pending,
-                &child_session_id,
-                runtime_gen,
-                &turn_id,
-                caller_session_id,
-                &exec_permit,
-                waiting_counter,
-                canonical_path,
-                cancelled_after_accept,
-            )
-            .await
+            self.finalize_spawn_commit(pending, ctx, post_accept_err)
+                .await
         }
 
-        #[allow(clippy::too_many_arguments)]
         async fn finalize_spawn_commit(
             &self,
             mut pending: PendingSpawnGuard,
-            child_session_id: &str,
-            runtime_gen: u64,
-            turn_id: &str,
-            caller_session_id: &str,
-            exec_permit: &Arc<ExecutionPermit>,
-            waiting_counter: Arc<AtomicUsize>,
-            canonical_path: String,
-            cancelled_after_accept: bool,
+            ctx: AcceptedSpawnContext,
+            post_accept_err: Option<SubagentError>,
         ) -> Result<AgentSpawnResult, SubagentError> {
+            pending.accepted_before_commit = true;
             self.park_gate_uninterruptible(SpawnPause::AfterAcceptBeforeCommit)
                 .await;
 
@@ -3087,7 +3244,7 @@ mod v2 {
                 state.admission_mode() == AdmissionMode::Closed
                     || state
                         .nodes_by_session
-                        .get(caller_session_id)
+                        .get(&ctx.caller_session_id)
                         .is_some_and(|n| n.status == AgentStatus::Shutdown)
             };
             if pre_commit_shutting_down {
@@ -3095,157 +3252,24 @@ mod v2 {
                 return Err(SubagentError::ShuttingDown);
             }
 
-            if let Some(taint) = pending.taint_guard.take() {
-                if let Err(msg) = taint.finalize().await {
-                    // Accepted already occurred; log/keep conservative mark or return error?
-                    // Taint persistence failure should not duplicate child, keep conservative.
-                    let _ = msg;
-                }
-            }
-
-            let mut runtime = ResidentRuntime::new(runtime_gen);
-            runtime.permission_waiting_count = waiting_counter;
-
-            let result = AgentSpawnResult {
-                task_name: canonical_path,
-            };
-
-            let commit_outcome: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), SubagentError> = {
-                let mut pending_init = self
-                    .shared
-                    .pending_initial_turns
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let early = pending_init
-                    .remove(child_session_id)
-                    .and_then(|e| e.early_terminal);
-                drop(pending_init);
-
-                let mut state = self.shared.tree.lock().unwrap_or_else(|p| p.into_inner());
-                let caller_shutting_down = state.admission_mode() == AdmissionMode::Closed
-                    || state
-                        .nodes_by_session
-                        .get(caller_session_id)
-                        .is_some_and(|n| n.status == AgentStatus::Shutdown);
-                if caller_shutting_down {
-                    Err(SubagentError::ShuttingDown)
-                } else {
-                    (|| {
-                        let expected_path = pending
-                            .path_guard
-                            .as_ref()
-                            .ok_or_else(|| {
-                                SubagentError::Runtime("missing path reservation guard".into())
-                            })?
-                            .canonical_path()
-                            .to_string();
-                        if !state.nodes_by_session.contains_key(child_session_id) {
-                            return Err(SubagentError::NotFound);
-                        }
-                        if !matches!(
-                            state.path_to_session.get(&expected_path),
-                            Some(PathEntry::ReservedPlaceholder)
-                        ) {
-                            return Err(SubagentError::Runtime(format!(
-                                "missing reserved placeholder for '{expected_path}'"
-                            )));
-                        }
-                        if state.runtimes_by_session.contains_key(child_session_id) {
-                            return Err(SubagentError::Runtime(format!(
-                                "session '{child_session_id}' already has a resident runtime"
-                            )));
-                        }
-                        if state.has_admitted_turn(child_session_id, turn_id) {
-                            return Err(SubagentError::Runtime(format!(
-                                "duplicate turn_id '{turn_id}' for session '{child_session_id}'"
-                            )));
-                        }
-
-                        // Pre-validation passed: commit guards cannot fail or drop uncommitted in-lock.
-                        let mut path_guard = pending.path_guard.take().expect("path guard");
-                        let slot_guard = pending.slot_guard.take().expect("slot guard");
-
-                        if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
-                            node.status = AgentStatus::Running;
-                            node.uninitialized_tombstone = false;
-                            node.resumable = true;
-                            node.updated_at = utc_now();
-                        }
-                        path_guard
-                            .commit_in_lock(&mut state, child_session_id.to_string())
-                            .expect("pre-validated path placeholder");
-                        slot_guard
-                            .commit(&mut state, child_session_id.to_string(), runtime)
-                            .expect("pre-validated residency slot");
-                        state
-                            .record_turn_started(
-                                child_session_id,
-                                runtime_gen,
-                                turn_id,
-                                Some(caller_session_id.to_string()),
-                                Some(exec_permit.as_ref()),
-                            )
-                            .expect("pre-validated turn start");
-                        let mut early_dispatch = None;
-                        if let Some((outcome, allow_chain)) = early {
-                            let _ = state.finish_turn_and_claim_next(
-                                child_session_id,
-                                turn_id,
-                                &outcome,
-                                allow_chain,
-                            );
-                            if let Some(node) = state.nodes_by_session.get_mut(child_session_id) {
-                                node.resumable = node.session_path.is_some()
-                                    && node.status != AgentStatus::Shutdown
-                                    && node.reload_failure.is_none()
-                                    && !node.uninitialized_tombstone;
-                            }
-                            let stopping_or_closed =
-                                state.admission_mode() != AdmissionMode::Open
-                                    || self.shared.fence.is_closed();
-                            early_dispatch = Some((outcome, stopping_or_closed));
-                        }
-                        state.touch_lru(caller_session_id);
-                        let mut op_guard = pending.op_guard.take().expect("op guard");
-                        op_guard.commit_in_lock(&mut state, CachedOpResult::Spawn(result.clone()));
-
-                        let rec = state
-                            .nodes_by_session
-                            .get_mut(child_session_id)
-                            .and_then(|node| node_to_record_v2(node, true).ok());
-                        Ok((rec, early_dispatch))
-                    })()
-                }
-            };
-            let (record_to_write, early_terminal_dispatch) = match commit_outcome {
-                Ok(v) => v,
-                Err(err) => {
-                    pending.rollback_now(err.clone()).await;
-                    return Err(err);
-                }
-            };
-
-            if let Some(rec) = record_to_write {
-                let _ = self.shared.store.write_record_v2(&rec);
-            }
-            emit_v2_subagent_updated(&self.shared, child_session_id);
-            if let Some((outcome, stopping_or_closed)) = early_terminal_dispatch {
-                let shared_term = Arc::clone(&self.shared);
-                let sid = child_session_id.to_string();
-                let tid = turn_id.to_string();
-                self.shared.terminal_tasks.spawn(async move {
-                    let (st, body) =
-                        turn_status_and_body_from_outcome(&outcome, "", stopping_or_closed);
-                    route_turn_terminal_shared(&shared_term, &sid, runtime_gen, &tid, st, body, false)
-                        .await;
-                });
-            }
+            let parts = pending.take_parts();
             pending.disarm();
+            let shared = Arc::clone(&self.shared);
+            let commit_handle = tokio::spawn(async move {
+                commit_accepted_spawn_parts(shared, parts, ctx).await
+            });
+            let result = match commit_handle.await {
+                Ok(res) => res?,
+                Err(err) => {
+                    return Err(SubagentError::Runtime(format!(
+                        "spawn commit task failed: {err}"
+                    )));
+                }
+            };
 
-            if cancelled_after_accept {
-                Err(SubagentError::Cancelled)
-            } else {
-                Ok(result)
+            match post_accept_err {
+                Some(err) => Err(err),
+                None => Ok(result),
             }
         }
 
@@ -3523,6 +3547,7 @@ mod v2 {
                         &turn_id,
                         Some(caller_session_id.to_string()),
                         Some(exec_permit.as_ref()),
+                        Some(message_id.clone()),
                     ) {
                         if let Some(node) = state.nodes_by_session.get_mut(&target_sid) {
                             node.in_flight_delivery_count =
@@ -4452,6 +4477,7 @@ mod v2 {
 
                 let reload_req = V2ReloadRequest {
                     config,
+                    origins: self.shared.origins.clone(),
                     session_path,
                     root_session_id: self.shared.root_session_id.clone(),
                     parent_session_id,
@@ -4494,7 +4520,7 @@ mod v2 {
                     };
                     (handle_ref.session_ref(), events)
                 };
-                let partial_text = Arc::new(Mutex::new(String::new()));
+                let partial_text = Arc::new(Mutex::new(EventTurnState::default()));
                 let event_stop = CancellationToken::new();
                 let event_done = Arc::new(Notify::new());
                 let event_task = spawn_child_event_task(
@@ -5026,6 +5052,39 @@ mod v2 {
             // and abort in-flight mutating tools without deadlocking against turn_settled!
             drop(pin);
 
+            struct PostCancelInterruptGuard {
+                op_guard: Option<OpGuard>,
+                taint_guard: Option<ProvisionalTaintGuard>,
+            }
+
+            impl PostCancelInterruptGuard {
+                fn take_both(&mut self) -> (Option<OpGuard>, Option<ProvisionalTaintGuard>) {
+                    (self.op_guard.take(), self.taint_guard.take())
+                }
+            }
+
+            impl Drop for PostCancelInterruptGuard {
+                fn drop(&mut self) {
+                    if let Some(op_guard) = self.op_guard.take() {
+                        op_guard.commit(CachedOpResult::Interrupt(AgentInterruptResult {
+                            previous_status: AgentStatus::Running,
+                        }));
+                    }
+                    if let Some(taint_guard) = self.taint_guard.take() {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let _ = taint_guard.finalize().await;
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut post_cancel_guard = PostCancelInterruptGuard {
+                op_guard: Some(op_guard),
+                taint_guard: Some(taint_guard),
+            };
+
             let settle_deadline = tokio::time::Instant::now() + ACCEPT_RECEIPT_TIMEOUT;
             let mut timed_out_after_accept = false;
 
@@ -5057,9 +5116,14 @@ mod v2 {
                             })
                     };
                     if !settled {
-                        let _ = taint_guard.rollback_pre_accept().await;
+                        let (op_guard, taint_guard) = post_cancel_guard.take_both();
+                        if let Some(taint_guard) = taint_guard {
+                            let _ = taint_guard.rollback_pre_accept().await;
+                        }
                         let err = SubagentError::Runtime("session actor closed".into());
-                        op_guard.rollback(err.clone());
+                        if let Some(op_guard) = op_guard {
+                            op_guard.rollback(err.clone());
+                        }
                         return Err(err);
                     }
                 }
@@ -5067,19 +5131,29 @@ mod v2 {
                     timed_out_after_accept = true;
                 }
                 Err(PostSendAbort::CallerCancelled) => {
-                    let _ = taint_guard.finalize().await;
+                    let (op_guard, taint_guard) = post_cancel_guard.take_both();
+                    if let Some(taint_guard) = taint_guard {
+                        let _ = taint_guard.finalize().await;
+                    }
                     let result = AgentInterruptResult {
                         previous_status: AgentStatus::Running,
                     };
-                    op_guard.commit(CachedOpResult::Interrupt(result));
+                    if let Some(op_guard) = op_guard {
+                        op_guard.commit(CachedOpResult::Interrupt(result));
+                    }
                     return Err(SubagentError::Cancelled);
                 }
                 Err(PostSendAbort::BarrierOrShutdown) => {
-                    let _ = taint_guard.finalize().await;
+                    let (op_guard, taint_guard) = post_cancel_guard.take_both();
+                    if let Some(taint_guard) = taint_guard {
+                        let _ = taint_guard.finalize().await;
+                    }
                     let result = AgentInterruptResult {
                         previous_status: AgentStatus::Running,
                     };
-                    op_guard.commit(CachedOpResult::Interrupt(result));
+                    if let Some(op_guard) = op_guard {
+                        op_guard.commit(CachedOpResult::Interrupt(result));
+                    }
                     return Err(SubagentError::ShuttingDown);
                 }
             }
@@ -5111,27 +5185,42 @@ mod v2 {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        let _ = taint_guard.finalize().await;
+                        let (op_guard, taint_guard) = post_cancel_guard.take_both();
+                        if let Some(taint_guard) = taint_guard {
+                            let _ = taint_guard.finalize().await;
+                        }
                         let result = AgentInterruptResult {
                             previous_status: AgentStatus::Running,
                         };
-                        op_guard.commit(CachedOpResult::Interrupt(result));
+                        if let Some(op_guard) = op_guard {
+                            op_guard.commit(CachedOpResult::Interrupt(result));
+                        }
                         return Err(SubagentError::Cancelled);
                     }
                     _ = barrier_cancel.cancelled() => {
-                        let _ = taint_guard.finalize().await;
+                        let (op_guard, taint_guard) = post_cancel_guard.take_both();
+                        if let Some(taint_guard) = taint_guard {
+                            let _ = taint_guard.finalize().await;
+                        }
                         let result = AgentInterruptResult {
                             previous_status: AgentStatus::Running,
                         };
-                        op_guard.commit(CachedOpResult::Interrupt(result));
+                        if let Some(op_guard) = op_guard {
+                            op_guard.commit(CachedOpResult::Interrupt(result));
+                        }
                         return Err(SubagentError::ShuttingDown);
                     }
                     _ = self.shared.shutdown_cancel.cancelled() => {
-                        let _ = taint_guard.finalize().await;
+                        let (op_guard, taint_guard) = post_cancel_guard.take_both();
+                        if let Some(taint_guard) = taint_guard {
+                            let _ = taint_guard.finalize().await;
+                        }
                         let result = AgentInterruptResult {
                             previous_status: AgentStatus::Running,
                         };
-                        op_guard.commit(CachedOpResult::Interrupt(result));
+                        if let Some(op_guard) = op_guard {
+                            op_guard.commit(CachedOpResult::Interrupt(result));
+                        }
                         return Err(SubagentError::ShuttingDown);
                     }
                     res = tokio::time::timeout_at(settle_deadline, notified) => {
@@ -5161,16 +5250,27 @@ mod v2 {
                 };
 
                 if !effective {
-                    return finish_noop_interrupt(None, taint_guard, op_guard, observed_status)
-                        .await;
+                    let (op_guard, taint_guard) = post_cancel_guard.take_both();
+                    if let (Some(op_guard), Some(taint_guard)) = (op_guard, taint_guard) {
+                        return finish_noop_interrupt(None, taint_guard, op_guard, observed_status)
+                            .await;
+                    }
+                    return Ok(AgentInterruptResult {
+                        previous_status: observed_status,
+                    });
                 }
             }
 
-            let _ = taint_guard.finalize().await;
+            let (op_guard, taint_guard) = post_cancel_guard.take_both();
+            if let Some(taint_guard) = taint_guard {
+                let _ = taint_guard.finalize().await;
+            }
             let result = AgentInterruptResult {
                 previous_status: AgentStatus::Running,
             };
-            op_guard.commit(CachedOpResult::Interrupt(result.clone()));
+            if let Some(op_guard) = op_guard {
+                op_guard.commit(CachedOpResult::Interrupt(result.clone()));
+            }
             Ok(result)
         }
 
@@ -6766,12 +6866,194 @@ mod v2 {
         }
     }
 
+    async fn commit_accepted_spawn_parts(
+        shared: Arc<SharedTree>,
+        mut parts: PendingSpawnCleanup,
+        ctx: AcceptedSpawnContext,
+    ) -> Result<AgentSpawnResult, SubagentError> {
+        let pre_commit_shutting_down = {
+            let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            state.admission_mode() == AdmissionMode::Closed
+                || state
+                    .nodes_by_session
+                    .get(&ctx.caller_session_id)
+                    .is_some_and(|n| n.status == AgentStatus::Shutdown)
+        };
+        if pre_commit_shutting_down {
+            parts.run(SubagentError::ShuttingDown).await;
+            return Err(SubagentError::ShuttingDown);
+        }
+
+        if let Some(taint) = parts.taint_guard.take() {
+            let _ = taint.finalize().await;
+        }
+
+        let mut runtime = ResidentRuntime::new(ctx.runtime_gen);
+        runtime.permission_waiting_count = Arc::clone(&ctx.waiting_counter);
+
+        let result = AgentSpawnResult {
+            task_name: ctx.canonical_path.clone(),
+        };
+
+        let commit_outcome: Result<(Option<AgentRecordV2>, Option<(TurnOutcome, bool)>), SubagentError> = {
+            let mut pending_init = shared
+                .pending_initial_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let early = pending_init
+                .remove(&ctx.child_session_id)
+                .and_then(|e| e.early_terminal);
+            drop(pending_init);
+
+            let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
+            let caller_shutting_down = state.admission_mode() == AdmissionMode::Closed
+                || state
+                    .nodes_by_session
+                    .get(&ctx.caller_session_id)
+                    .is_some_and(|n| n.status == AgentStatus::Shutdown);
+            if caller_shutting_down {
+                Err(SubagentError::ShuttingDown)
+            } else {
+                (|| {
+                    let expected_path = parts
+                        .path_guard
+                        .as_ref()
+                        .ok_or_else(|| {
+                            SubagentError::Runtime("missing path reservation guard".into())
+                        })?
+                        .canonical_path()
+                        .to_string();
+                    if !state.nodes_by_session.contains_key(&ctx.child_session_id) {
+                        return Err(SubagentError::NotFound);
+                    }
+                    if !matches!(
+                        state.path_to_session.get(&expected_path),
+                        Some(PathEntry::ReservedPlaceholder)
+                    ) {
+                        return Err(SubagentError::Runtime(format!(
+                            "missing reserved placeholder for '{expected_path}'"
+                        )));
+                    }
+                    if state.runtimes_by_session.contains_key(&ctx.child_session_id) {
+                        return Err(SubagentError::Runtime(format!(
+                            "session '{}' already has a resident runtime",
+                            ctx.child_session_id
+                        )));
+                    }
+                    if state.has_admitted_turn(&ctx.child_session_id, &ctx.turn_id) {
+                        return Err(SubagentError::Runtime(format!(
+                            "duplicate turn_id '{}' for session '{}'",
+                            ctx.turn_id, ctx.child_session_id
+                        )));
+                    }
+
+                    // Pre-validation passed: commit guards cannot fail or drop uncommitted in-lock.
+                    let mut path_guard = parts.path_guard.take().expect("path guard");
+                    let slot_guard = parts.slot_guard.take().expect("slot guard");
+
+                    if let Some(node) = state.nodes_by_session.get_mut(&ctx.child_session_id) {
+                        node.status = AgentStatus::Running;
+                        node.uninitialized_tombstone = false;
+                        node.resumable = true;
+                        node.updated_at = utc_now();
+                    }
+                    path_guard
+                        .commit_in_lock(&mut state, ctx.child_session_id.clone())
+                        .expect("pre-validated path placeholder");
+                    slot_guard
+                        .commit(&mut state, ctx.child_session_id.clone(), runtime)
+                        .expect("pre-validated residency slot");
+                    let exec_permit_ref = parts.exec_permit.as_deref();
+                    state
+                        .record_turn_started(
+                            &ctx.child_session_id,
+                            ctx.runtime_gen,
+                            &ctx.turn_id,
+                            Some(ctx.caller_session_id.clone()),
+                            exec_permit_ref,
+                            Some(ctx.initial_msg_id.clone()),
+                        )
+                        .expect("pre-validated turn start");
+                    let mut early_dispatch = None;
+                    if let Some((outcome, _allow_chain)) = early {
+                        let _ = state.finish_turn_and_claim_next(
+                            &ctx.child_session_id,
+                            &ctx.turn_id,
+                            &outcome,
+                            false,
+                        );
+                        if let Some(node) = state.nodes_by_session.get_mut(&ctx.child_session_id) {
+                            node.resumable = node.session_path.is_some()
+                                && node.status != AgentStatus::Shutdown
+                                && node.reload_failure.is_none()
+                                && !node.uninitialized_tombstone;
+                        }
+                        let stopping_or_closed =
+                            state.admission_mode() != AdmissionMode::Open || shared.fence.is_closed();
+                        early_dispatch = Some((outcome, stopping_or_closed));
+                    }
+                    state.touch_lru(&ctx.caller_session_id);
+                    let mut op_guard = parts.op_guard.take().expect("op guard");
+                    op_guard.commit_in_lock(&mut state, CachedOpResult::Spawn(result.clone()));
+
+                    let rec = state
+                        .nodes_by_session
+                        .get_mut(&ctx.child_session_id)
+                        .and_then(|node| node_to_record_v2(node, true).ok());
+                    Ok((rec, early_dispatch))
+                })()
+            }
+        };
+        let (record_to_write, early_terminal_dispatch) = match commit_outcome {
+            Ok(v) => v,
+            Err(err) => {
+                parts.run(err.clone()).await;
+                return Err(err);
+            }
+        };
+
+        drop(parts.exec_permit.take());
+        if let Some(rec) = record_to_write {
+            let _ = shared.store.write_record_v2(&rec);
+        }
+        emit_v2_subagent_updated(&shared, &ctx.child_session_id);
+        if let Some((outcome, stopping_or_closed)) = early_terminal_dispatch {
+            shared.turn_settled.notify_waiters();
+            let shared_term = Arc::clone(&shared);
+            let sid = ctx.child_session_id;
+            let tid = ctx.turn_id;
+            let gen = ctx.runtime_gen;
+            shared.terminal_tasks.spawn(async move {
+                let partial = shared_term
+                    .live_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&sid)
+                    .filter(|live| live.runtime_gen == gen)
+                    .map(|live| {
+                        let st = live.partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                        st.ended_turns
+                            .get(&tid)
+                            .cloned()
+                            .unwrap_or_else(|| st.stream_partial.clone())
+                    })
+                    .unwrap_or_default();
+                let (st, body) =
+                    turn_status_and_body_from_outcome(&outcome, &partial, stopping_or_closed);
+                route_turn_terminal_shared(&shared_term, &sid, gen, &tid, st, body, false).await;
+            });
+        }
+        parts.fence_token = None;
+
+        Ok(result)
+    }
+
     fn spawn_child_event_task(
         shared: Arc<SharedTree>,
         session_id: String,
         runtime_gen: u64,
         mut events: SessionEventReceiver,
-        partial_text: Arc<Mutex<String>>,
+        partial_text: Arc<Mutex<EventTurnState>>,
         stop: CancellationToken,
         event_done: Arc<Notify>,
     ) -> JoinHandle<()> {
@@ -6791,6 +7073,10 @@ mod v2 {
                             )
                             .await;
                         }
+                        partial_text
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .stream_closed = true;
                         event_done.notify_waiters();
                         return;
                     }
@@ -6807,6 +7093,10 @@ mod v2 {
                             .await;
                         }
                         None => {
+                            partial_text
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .stream_closed = true;
                             event_done.notify_waiters();
                             return;
                         }
@@ -6892,7 +7182,7 @@ mod v2 {
         shared: &Arc<SharedTree>,
         session_id: &str,
         runtime_gen: u64,
-        partial_text: &Arc<Mutex<String>>,
+        partial_text: &Arc<Mutex<EventTurnState>>,
         event_done: &Arc<Notify>,
         event: SessionEvent,
     ) {
@@ -6901,6 +7191,7 @@ mod v2 {
                 partial_text
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
+                    .stream_partial
                     .clear();
                 {
                     let mut state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
@@ -6917,6 +7208,7 @@ mod v2 {
                 partial_text
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
+                    .stream_partial
                     .push_str(text);
                 emit_child_transcript(shared, session_id, event);
             }
@@ -6947,10 +7239,10 @@ mod v2 {
                     prompt_id: prompt_id.clone(),
                     outcome: outcome.clone(),
                 };
-                let partial = partial_text
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
+                let partial = {
+                    let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                    std::mem::take(&mut st.stream_partial)
+                };
                 let stopping_or_closed = {
                     let state = shared.tree.lock().unwrap_or_else(|p| p.into_inner());
                     state.admission_mode() != AdmissionMode::Open
@@ -6972,10 +7264,13 @@ mod v2 {
                     false,
                 )
                 .await;
-                partial_text
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clear();
+                {
+                    let mut st = partial_text.lock().unwrap_or_else(|p| p.into_inner());
+                    if st.ended_turns.len() >= 128 {
+                        st.ended_turns.clear();
+                    }
+                    st.ended_turns.insert(prompt_id, partial);
+                }
                 event_done.notify_waiters();
                 emit_child_transcript(shared, session_id, transcript_ev);
             }
@@ -7685,6 +7980,7 @@ mod v2 {
             status: node.status,
             resumable: node.resumable,
             reload_failure: node.reload_failure,
+            undelivered_result_reason: node.undelivered_result_reason.clone(),
             creation_config,
             snapshot,
             created_at: node.created_at.clone(),

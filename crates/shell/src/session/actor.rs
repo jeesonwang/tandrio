@@ -1029,6 +1029,7 @@ impl SessionActor {
                 .any(|row| matches!(row.request, TurnRequest::AgentWake { .. }))
             || self.shutdown_finished
             || self.exit_after_transition
+            || self.local_teardown_done
         {
             return;
         }
@@ -1057,6 +1058,7 @@ impl SessionActor {
             || self.cancel_episode.is_some()
             || self.exit_after_transition
             || self.shutdown_finished
+            || self.local_teardown_done
             || !self.shutdown_replies.is_empty()
             || !self.turn_ctx.background_task_auto_wake
             || self.max_turns_exhausted()
@@ -1755,6 +1757,7 @@ impl SessionActor {
                     is_mid_turn,
                     session_path,
                     child_config,
+                    origins: self.origins.clone(),
                 }));
             }
             Err(err) => {
@@ -1778,7 +1781,7 @@ impl SessionActor {
             if accept.is_closed() {
                 return;
             }
-            if nested_busy || shutting_down || self.running.is_some() {
+            if nested_busy || shutting_down || self.local_teardown_done || self.running.is_some() {
                 let _ = accept.send(Ok(String::new()));
                 return;
             }
@@ -1797,7 +1800,11 @@ impl SessionActor {
             }
             return;
         }
-        if shutting_down || self.shutdown_finished || self.exit_after_transition {
+        if shutting_down
+            || self.shutdown_finished
+            || self.exit_after_transition
+            || self.local_teardown_done
+        {
             let _ = accept.send(Err("session shut down".into()));
             return;
         }
@@ -1852,6 +1859,8 @@ impl SessionActor {
         reason: String,
         rollback: bool,
         preserve: Option<u64>,
+        max_epoch: Option<u64>,
+        epoch_out: Option<Arc<std::sync::atomic::AtomicU64>>,
         mut respond_to: oneshot::Sender<Result<u64, String>>,
     ) {
         if !rollback {
@@ -1871,13 +1880,22 @@ impl SessionActor {
             if respond_to.is_closed() {
                 return;
             }
-            let result = self.turn_ctx.rewind.mark_open_subagent(&reason);
+            let result = self
+                .turn_ctx
+                .rewind
+                .mark_open_subagent_with_epoch(&reason)
+                .map(|(id, epoch)| {
+                    if let Some(out) = epoch_out {
+                        out.store(epoch, Ordering::SeqCst);
+                    }
+                    id
+                });
             let _ = respond_to.send(result);
             return;
         }
         self.turn_ctx
             .rewind
-            .clear_open_subagent_taint_unless(preserve);
+            .clear_open_subagent_taint_unless_epoch(preserve, max_epoch);
         let _ = respond_to.send(Ok(0));
     }
 
@@ -3220,10 +3238,14 @@ impl SessionActor {
                         reason,
                         rollback,
                         preserve,
+                        max_epoch,
+                        epoch_out,
                         respond_to,
                     }) => {
-                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
-                            .await;
+                        self.answer_mark_subagent_taint(
+                            reason, rollback, preserve, max_epoch, epoch_out, respond_to,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -3542,10 +3564,14 @@ impl SessionActor {
                         reason,
                         rollback,
                         preserve,
+                        max_epoch,
+                        epoch_out,
                         respond_to,
                     }) => {
-                        self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
-                            .await;
+                        self.answer_mark_subagent_taint(
+                            reason, rollback, preserve, max_epoch, epoch_out, respond_to,
+                        )
+                        .await;
                     }
                     Some(SessionCommand::SubmitSubagentPrompt {
                         prompt_id,
@@ -3860,6 +3886,25 @@ impl SessionActor {
                     }
                 }
             };
+            if self.local_teardown_done {
+                match cmd {
+                    None
+                    | Some(
+                        SessionCommand::Shutdown
+                        | SessionCommand::ConfirmShutdown { .. }
+                        | SessionCommand::ConfirmShutdownWithReport { .. }
+                        | SessionCommand::Delete { .. }
+                        | SessionCommand::GetItems { .. }
+                        | SessionCommand::ListTasks { .. }
+                        | SessionCommand::ReadTaskLogPage { .. }
+                        | SessionCommand::KillSessionTask { .. },
+                    ) => {}
+                    Some(other) => {
+                        self.nack_unprocessed(other);
+                        continue;
+                    }
+                }
+            }
             match cmd {
                 None => {
                     let _ = self.shutdown_session().await;
@@ -4152,10 +4197,14 @@ impl SessionActor {
                     reason,
                     rollback,
                     preserve,
+                    max_epoch,
+                    epoch_out,
                     respond_to,
                 }) => {
-                    self.answer_mark_subagent_taint(reason, rollback, preserve, respond_to)
-                        .await;
+                    self.answer_mark_subagent_taint(
+                        reason, rollback, preserve, max_epoch, epoch_out, respond_to,
+                    )
+                    .await;
                 }
                 Some(SessionCommand::SubmitSubagentPrompt {
                     prompt_id,
@@ -4933,5 +4982,170 @@ mod tests {
             }
         }
         assert_eq!(ended_ids, vec!["wake-blocked", "wake-on-drop"]);
+    }
+
+    #[tokio::test]
+    async fn local_teardown_done_blocks_new_turns_wakes_and_drains() {
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("teardown.jsonl");
+        let chat = chat::ChatStateHandle::spawn(jsonl.clone(), "sys".into())
+            .await
+            .unwrap();
+        let (sampler, _probe) = sampler::scripted_handle(vec![]);
+        let (event_tx, _event_rx) = super::super::session_event_channel();
+        let bridge = Arc::new(tools::ToolBridge::mvp());
+        let (_task_sink, task_event_rx) = tools::TaskEventSink::channel();
+        let (cmd_tx, mailbox) = mpsc::unbounded_channel();
+        let (finished_tx, finished_rx) = mpsc::unbounded_channel();
+        let turn_ctx = TurnCtx {
+            sampler_events: Arc::new(tokio::sync::Mutex::new(sampler.subscribe())),
+            sampler,
+            current_request_id: Arc::new(Mutex::new(None)),
+            chat,
+            bridge: Arc::clone(&bridge),
+            permission: Arc::new(tools::AtomicPermission::deny_by_default()),
+            cwd: dir.path().to_path_buf(),
+            provider_scope: protocol::ProviderScope::new(
+                protocol::ApiBackend::ChatCompletions,
+                "test",
+                "grok-4",
+            ),
+            policy: tools::SessionPolicy::default(),
+            events: event_tx,
+            max_turns: Some(100),
+            rewind: Arc::new(super::super::RewindState::new(jsonl)),
+            compact: super::super::CompactPolicy::new(),
+            extensions: super::super::ExtensionOps::disabled(),
+            cmd_tx: cmd_tx.clone(),
+            inject_pause: TurnCtx::idle_inject_pause(),
+            accepts_images: true,
+            routes: Vec::new(),
+            default_thinking_level: protocol::ThinkingLevel::Medium,
+            route_name: String::new(),
+            reasoning: false,
+            thinking_level: TurnCtx::idle_thinking_level(),
+            thinking_map: BTreeMap::new(),
+            sampling_blocked: false,
+            startup_route: None,
+            live_route: None,
+            rewind_test_hold: TurnCtx::idle_rewind_hold(),
+            steer_note: super::super::INTERJECTION_NOTE,
+            resume_queue_after_cancel: false,
+            changes: None,
+            executor_session_id: "sess-teardown".into(),
+            change_turn: TurnCtx::idle_change_turn(),
+            background_task_auto_wake: true,
+            tasks_coordinator: TurnCtx::idle_tasks_coordinator(),
+            inbox_drainer: None,
+            current_turn_id: TurnCtx::idle_current_turn_id(),
+            live_root_policy: None,
+            caller_taint: None,
+            event_correlation: None,
+        };
+        let agent = agent::AgentBuilder::new(
+            dir.path().to_path_buf(),
+            agent::AgentDefinition::builtin(),
+        )
+        .tools(bridge)
+        .build();
+        let mut actor = SessionActor::new(
+            agent,
+            turn_ctx,
+            mailbox,
+            cmd_tx.clone(),
+            finished_tx,
+            finished_rx,
+            BTreeMap::new(),
+            None,
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            SessionHub::new(),
+            task_event_rx,
+        );
+        actor.local_teardown_done = true;
+
+        // Enqueue a pending background completion notice that would trigger synthetic wake if unguarded.
+        actor
+            .coordinator
+            .lock()
+            .unwrap()
+            .on_task_completed(tools::TaskCompleteEvent {
+                id: "t-late".into(),
+                snapshot: tools::TaskRecordSnapshot {
+                    id: "t-late".into(),
+                    tool_call_id: None,
+                    owner_session_id: None,
+                    owner_agent_path: None,
+                    command: "sleep 1".into(),
+                    description: None,
+                    cwd: None,
+                    started_at_ms: 1,
+                    finished_at_ms: Some(2),
+                    phase: tools::TaskPhase::Terminal,
+                    termination: Some(tools::TerminationReason::Exited(0)),
+                    cleanup_unconfirmed: false,
+                    output_drain_incomplete: false,
+                    log_availability: tools::LogAvailability::Available,
+                    output_bytes: 0,
+                    tail_preview: String::new(),
+                    needs_model_delivery: true,
+                    origin_branch_active: true,
+                },
+            });
+        actor.maybe_trigger_synthetic_wake().await;
+        assert!(
+            actor.running.is_none(),
+            "local_teardown_done must block synthetic background wake"
+        );
+
+        let task = tokio::spawn(actor.run());
+        let (prompt_tx, prompt_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                prompt_id: "p-after-teardown".into(),
+                text: "hello".into(),
+                image_spans: Vec::new(),
+                route: super::super::FollowUpRoute::Queue,
+                respond_to: prompt_tx,
+            })
+            .unwrap();
+        let prompt_outcome = tokio::time::timeout(std::time::Duration::from_secs(2), prompt_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prompt_outcome, TurnOutcome::Cancelled);
+
+        let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::DrainAgentInbox {
+                wake_if_idle: true,
+                turn_id: Some("t-late".into()),
+                origin_message_id: None,
+                execution_permit: None,
+                accept: accept_tx,
+            })
+            .unwrap();
+        let drain_res = tokio::time::timeout(std::time::Duration::from_secs(2), accept_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            drain_res.is_err(),
+            "local_teardown_done must reject DrainAgentInbox: {drain_res:?}"
+        );
+
+        let (shut_tx, shut_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::ConfirmShutdown { respond_to: shut_tx })
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), shut_rx)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(cmd_tx);
+        let _ = task.await;
     }
 }

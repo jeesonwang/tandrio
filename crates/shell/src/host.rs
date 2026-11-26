@@ -603,6 +603,7 @@ pub(crate) async fn load_child_chat_v2(
 }
 
 pub(crate) struct ChildSessionV2Wiring {
+    pub origins: SubagentOrigins,
     pub changes: Option<Arc<crate::ChangesLedger>>,
     pub inbox_drainer: Option<Arc<dyn AgentInboxDrainer>>,
     pub live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
@@ -706,7 +707,7 @@ fn finish_child_session_inner(
         provider_scope,
         policy: config.policy.clone(),
         events: event_tx,
-        max_turns: Some(100),
+        max_turns: Some(config.max_turns),
         rewind,
         compact: CompactPolicy::new(),
         extensions,
@@ -736,14 +737,15 @@ fn finish_child_session_inner(
         caller_taint: v2.caller_taint,
         event_correlation: v2.event_correlation,
     };
-    session::spawn(
+    session::start_prepared(session::prepare_session(
         agent,
         turn_ctx,
         event_rx,
         mcp_servers,
         Some(config.reload_spec),
         subagents_enabled,
-    )
+        v2.origins,
+    ))
 }
 
 impl AgentHost {
@@ -1051,6 +1053,7 @@ fn bind_agent_tree_manager(
             default_thinking_level: wiring.default_thinking_level,
             max_resident_subagents: wiring.max_resident_subagents,
             wait_bounds: wiring.wait_bounds,
+            origins: wiring.subagent_origins.clone(),
         },
     );
     root_drainer_slot.bind(manager.drainer_for_session(&handle.session_id()));

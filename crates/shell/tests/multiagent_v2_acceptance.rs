@@ -1070,6 +1070,7 @@ impl GatedTreeFixture {
                 default_thinking_level: ThinkingLevel::Medium,
                 max_resident_subagents: max_resident,
                 wait_bounds,
+                origins: Default::default(),
             },
         );
         root_drainer_slot.bind(manager.drainer_for_session(&root_handle.session_id()));
@@ -2030,7 +2031,7 @@ async fn s9_03_config_precedence_role_intersection_and_approval_isolation() {
             name: "fg_delegator".into(),
             description: "Foreground bash + read_file + delegation only.".into(),
             instructions: "No skills, no background bash.".into(),
-            allowed_tools: Some(vec!["read_file".into(), "bash".into()]),
+            allowed_tools: Some(vec!["read_file".into(), "bash".into(), "spawn_agent".into()]),
             default_model: None,
             default_reasoning_effort: None,
             can_delegate: true,

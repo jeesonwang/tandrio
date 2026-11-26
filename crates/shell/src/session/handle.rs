@@ -1121,10 +1121,14 @@ impl SessionHandle {
                     .read_tree_task_log_page(owner_session_id, task_id, offset, length)
                     .await
             }
-            None => self
-                .read_task_log_page(task_id, offset, length)
-                .await
-                .map_err(SubagentError::Runtime),
+            None => {
+                if owner_session_id.is_some_and(|sid| sid != self.session_id) {
+                    return Err(SubagentError::NotFound);
+                }
+                self.read_task_log_page(task_id, offset, length)
+                    .await
+                    .map_err(SubagentError::Runtime)
+            }
         }
     }
 
@@ -1138,10 +1142,14 @@ impl SessionHandle {
         }
         match self.agent_control() {
             Some(control) => control.kill_tree_task(owner_session_id, task_id).await,
-            None => self
-                .kill_task_from_ui(task_id)
-                .await
-                .map_err(SubagentError::Runtime),
+            None => {
+                if owner_session_id.is_some_and(|sid| sid != self.session_id) {
+                    return Err(SubagentError::NotFound);
+                }
+                self.kill_task_from_ui(task_id)
+                    .await
+                    .map_err(SubagentError::Runtime)
+            }
         }
     }
 

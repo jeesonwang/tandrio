@@ -261,6 +261,7 @@ mod v2_tests {
                     default_thinking_level: ThinkingLevel::Medium,
                     max_resident_subagents: max_resident,
                     wait_bounds,
+                    origins: Default::default(),
                 },
             );
             root_drainer_slot.bind(manager.drainer_for_session(&root_id));
@@ -5181,7 +5182,11 @@ mod v2_tests {
                 name: "fg_delegator".to_string(),
                 description: "Can delegate and run foreground bash only; no skills".to_string(),
                 instructions: "Respect restricted tool scope.".to_string(),
-                allowed_tools: Some(vec!["read_file".to_string(), "bash".to_string()]),
+                allowed_tools: Some(vec![
+                    "read_file".to_string(),
+                    "bash".to_string(),
+                    "spawn_agent".to_string(),
+                ]),
                 default_model: None,
                 default_reasoning_effort: None,
                 can_delegate: true,
@@ -8688,5 +8693,502 @@ mod v2_tests {
             super::super::mirrored_child_event(&completed),
             "TaskCompleted must be mirrored to parent event stream for /tasks refresh"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_agent_caller_shutting_down_cleans_up_live_handles_and_pending_initial_turns() {
+        let h = V2Harness::new(
+            4,
+            WaitBounds::default(),
+            vec![],
+            vec![("worker", vec![completed_text_response("lead-ok")])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "lead",
+                "lead turn".into(),
+                Some("worker"),
+                ForkTurns::None,
+                None,
+                None,
+                Some("u1"),
+                "c-lead",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/lead", AgentStatus::Completed).await;
+        let lead_sid = h.manager.resolve_target(&h.root_id, "/root/lead").unwrap();
+
+        let return_gate = SpawnTestGate::new(SpawnPause::BeforeFactoryReturn);
+        h.factory.set_return_gate(Some(return_gate.clone()));
+        let mgr = h.manager.clone();
+        let lead_for_task = lead_sid.clone();
+        let c_spawn = cancel.clone();
+        let spawn_task = tokio::spawn(async move {
+            mgr.spawn_agent(
+                &lead_for_task,
+                "grand",
+                "grand work".into(),
+                None,
+                ForkTurns::None,
+                None,
+                None,
+                Some("lead-t1"),
+                "c-grand",
+                &c_spawn,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), return_gate.entered.notified())
+            .await
+            .unwrap();
+        h.factory.set_return_gate(None);
+
+        // Simulate caller (/root/lead) transitioning to Shutdown right before spawn_agent's post-create check.
+        h.manager.mark_node_shutdown_for_test(&lead_sid);
+        return_gate.release.notify_waiters();
+
+        let err = spawn_task.await.unwrap().unwrap_err();
+        assert_eq!(err, SubagentError::ShuttingDown);
+
+        // Clean rollback must leave neither live_handles nor pending_initial_turns for the aborted grandchild.
+        assert!(
+            h.manager.pending_initial_turns_empty_for_test(),
+            "caller_shutting_down must clean pending_initial_turns"
+        );
+        let live_sids = h.manager.live_handle_sids_for_test();
+        assert!(
+            live_sids.iter().all(|sid| sid == &h.root_id || sid == &lead_sid),
+            "caller_shutting_down leaked child actor in live_handles: {live_sids:?}"
+        );
+        h.manager.shutdown_descendants().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_agent_early_turn_error_settles_to_errored_without_wedge() {
+        let h = V2Harness::new(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "worker",
+                vec![ScriptedResponse::Events(vec![SamplingEvent::Error {
+                    request_id: String::new(),
+                    error: sampler::SamplingError::Transport {
+                        message: "early boom".into(),
+                    },
+                }])],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        let commit_gate = SpawnTestGate::new(SpawnPause::AfterAcceptBeforeCommit);
+        h.manager.set_test_gate(Some(commit_gate.clone()));
+        let mgr = h.manager.clone();
+        let r_id = h.root_id.clone();
+        let c_spawn = cancel.clone();
+        let spawn_task = tokio::spawn(async move {
+            mgr.spawn_agent(
+                &r_id,
+                "early_err",
+                "fail fast".into(),
+                Some("worker"),
+                ForkTurns::None,
+                None,
+                None,
+                Some("u1"),
+                "c-early-err",
+                &c_spawn,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), commit_gate.entered.notified())
+            .await
+            .unwrap();
+        h.manager.set_test_gate(None);
+
+        // Wait until the worker hits early terminal AND queue another message into its inbox while still uncommitted.
+        let child_sid = loop {
+            if let Some(sid) = h.manager.first_early_terminal_sid_for_test() {
+                break sid;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        h.manager.enqueue_followup_raw_for_test(
+            &child_sid,
+            protocol::AgentMessageDraft {
+                message_id: "queued-during-early".into(),
+                sender_session_id: h.root_id.clone(),
+                sender_path: "/root".into(),
+                recipient_session_id: child_sid.clone(),
+                recipient_path: "/root/early_err".into(),
+                kind: AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "follow up".into(),
+                truncated: false,
+            },
+        );
+        commit_gate.release.notify_waiters();
+
+        let spawned = spawn_task.await.unwrap().unwrap();
+        assert_eq!(spawned.task_name, "/root/early_err");
+
+        wait_for_status(&h.manager, &h.root_id, "/root/early_err", AgentStatus::Errored).await;
+        h.manager.shutdown_descendants().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_agent_drop_after_accept_commits_accepted_child_and_retry_is_idempotent() {
+        let h = V2Harness::new(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![("worker", vec![completed_text_response("worker-ok")])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        let observe_gate = SpawnTestGate::new(SpawnPause::BeforeAcceptObserve);
+        h.manager.set_test_gate(Some(observe_gate.clone()));
+
+        {
+            let mgr = h.manager.clone();
+            let r_id = h.root_id.clone();
+            let c_spawn = cancel.clone();
+            let mut spawn_fut = Box::pin(async move {
+                mgr.spawn_agent(
+                    &r_id,
+                    "accepted_drop",
+                    "work".into(),
+                    Some("worker"),
+                    ForkTurns::None,
+                    None,
+                    None,
+                    Some("u1"),
+                    "c-drop-accept",
+                    &c_spawn,
+                )
+                .await
+            });
+            tokio::select! {
+                _ = &mut spawn_fut => panic!("spawn_agent should wait on BeforeAcceptObserve gate"),
+                _ = observe_gate.entered.notified() => {}
+            }
+            h.manager.set_test_gate(None);
+
+            // Wait for the child SessionActor to process DrainAgentInbox and start sampling (meaning accept_tx was sent!).
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let has_probe = {
+                    let probes = h.child_probes.lock().unwrap();
+                    probes
+                        .get("worker")
+                        .is_some_and(|v| !v.is_empty() && !v[0].captured_requests().is_empty())
+                };
+                if has_probe {
+                    break;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Drop `spawn_fut` while paused at BeforeAcceptObserve BEFORE releasing the gate.
+            drop(spawn_fut);
+        }
+        // Release the gate in case anything waits; wait briefly for detached drop commit task.
+        observe_gate.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Retrying with the exact same caller_call_id must return the committed child without creating a duplicate.
+        let retry = h
+            .manager
+            .spawn_agent(
+                &h.root_id,
+                "accepted_drop",
+                "work".into(),
+                Some("worker"),
+                ForkTurns::None,
+                None,
+                None,
+                Some("u1"),
+                "c-drop-accept",
+                &cancel,
+            )
+            .await
+            .expect("retry after post-accept Future drop must recover committed spawn receipt");
+        assert_eq!(retry.task_name, "/root/accepted_drop");
+        assert_eq!(
+            h.factory.create_count(),
+            1,
+            "must NOT spawn a duplicate child after post-accept drop"
+        );
+        wait_for_status(
+            &h.manager,
+            &h.root_id,
+            "/root/accepted_drop",
+            AgentStatus::Completed,
+        )
+        .await;
+        h.manager.shutdown_descendants().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupt_agent_drop_after_cancel_sent_commits_cached_result() {
+        let h = V2Harness::new(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![("worker", vec![ScriptedResponse::HangUntilCancel])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "worker",
+                "hang".into(),
+                Some("worker"),
+                ForkTurns::None,
+                None,
+                None,
+                Some("u1"),
+                "c-spawn-int",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+        let worker_ref = h.child_handles.lock().unwrap()[&worker_sid].clone();
+
+        // Wait until worker is actively running.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Park the worker's actor loop in answer_mark_subagent_taint so SessionCommand::Cancel queues without being read yet.
+        let hold_started = Arc::new(Notify::new());
+        let hold_release = Arc::new(Notify::new());
+        h.manager.set_child_taint_test_hold(
+            &worker_sid,
+            Some(crate::session::SubagentTaintTestHold {
+                started: Arc::clone(&hold_started),
+                release: Arc::clone(&hold_release),
+            }),
+        );
+        let (taint_tx, _taint_rx) = tokio::sync::oneshot::channel();
+        worker_ref
+            .command_sender()
+            .send(SessionCommand::MarkSubagentTaint {
+                reason: "hold".into(),
+                rollback: false,
+                preserve: None,
+                max_epoch: None,
+                epoch_out: None,
+                respond_to: taint_tx,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), hold_started.notified())
+            .await
+            .unwrap();
+
+        {
+            let mgr = h.manager.clone();
+            let r_id = h.root_id.clone();
+            let c_int = cancel.clone();
+            let mut int_fut = Box::pin(async move {
+                mgr.interrupt_agent(&r_id, "/root/worker", Some("u2"), "c-post-cancel-drop", &c_int)
+                    .await
+            });
+            tokio::select! {
+                _ = &mut int_fut => panic!("interrupt_agent should block waiting on Cancel ack while actor is held"),
+                _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+            }
+            drop(int_fut);
+        }
+
+        h.manager.set_child_taint_test_hold(&worker_sid, None);
+        hold_release.notify_waiters();
+        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
+
+        let retry = h
+            .manager
+            .interrupt_agent(
+                &h.root_id,
+                "/root/worker",
+                Some("u2"),
+                "c-post-cancel-drop",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retry.previous_status,
+            AgentStatus::Running,
+            "retry after drop post-Cancel must observe cached previous_status=Running"
+        );
+        h.manager.shutdown_descendants().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn child_turn_ended_isolates_partial_text_and_turn_specific_event_done() {
+        let turn2_started = Arc::new(Notify::new());
+        let turn2_release = Arc::new(Notify::new());
+        let h = V2Harness::new_with_actor_batches(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![(
+                "worker",
+                vec![vec![
+                    ScriptedResponse::Events(vec![
+                        SamplingEvent::TextDelta {
+                            request_id: String::new(),
+                            text: "turn1-only".into(),
+                        },
+                        SamplingEvent::Completed {
+                            request_id: String::new(),
+                            response: ConversationResponse::with_items(vec![
+                                ConversationItem::assistant("turn1-only", vec![]),
+                            ]),
+                        },
+                    ]),
+                    ScriptedResponse::PrefixGated {
+                        prefix: vec![SamplingEvent::TextDelta {
+                            request_id: String::new(),
+                            text: "turn2-partial".into(),
+                        }],
+                        started: Arc::clone(&turn2_started),
+                        release: Arc::clone(&turn2_release),
+                        suffix: vec![],
+                    },
+                ]],
+            )],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        // Pause Turn 1's route_turn_terminal_shared BEFORE Turn 1's TurnEnded clears partial_text!
+        let route_gate = SpawnTestGate::new(SpawnPause::BeforeListMerge);
+        h.manager.set_terminal_route_gate(Some(route_gate.clone()));
+
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "worker",
+                "turn 1".into(),
+                Some("worker"),
+                ForkTurns::None,
+                None,
+                None,
+                Some("u1"),
+                "c-t1",
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), route_gate.entered.notified())
+            .await
+            .unwrap();
+        h.manager.set_terminal_route_gate(None);
+        // Turn 1 finished turn execution and settled node to Completed; TurnEnded handler is STILL blocked before partial_text.clear()!
+        // Start Turn 2 which emits TextDelta("turn2-partial").
+        h.manager
+            .send_agent_message(
+                &h.root_id,
+                "/root/worker",
+                AgentMessageMode::Queue,
+                "turn 2".into(),
+                Some("u1"),
+                "c-t2-msg",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), turn2_started.notified())
+            .await
+            .unwrap();
+
+        // Release Turn 1's route_turn_terminal_shared AFTER Turn 2 already emitted TextDelta("turn2-partial"),
+        // then cancel Turn 2. Turn 2's interrupted result MUST still preserve "turn2-partial"!
+        route_gate.release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        h.manager
+            .interrupt_agent(&h.root_id, "/root/worker", Some("u2"), "c-t2-int", &cancel)
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Interrupted).await;
+
+        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+        let msg_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let last_turn_message = loop {
+            if let Some(msg) = h.manager.last_turn_message_for_test(&worker_sid) {
+                break Some(msg);
+            }
+            if tokio::time::Instant::now() >= msg_deadline {
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(
+            last_turn_message.as_deref(),
+            Some("turn2-partial"),
+            "Turn 1 late TurnEnded must not wipe Turn 2 partial_text: {:?}",
+            last_turn_message
+        );
+        h.manager.shutdown_descendants().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn undelivered_result_reason_persists_across_boot_load() {
+        let h = V2Harness::new(
+            2,
+            WaitBounds::default(),
+            vec![],
+            vec![("worker", vec![completed_text_response("done")])],
+        )
+        .await;
+        h.begin_root_checkpoint(1);
+        let cancel = CancellationToken::new();
+
+        h.manager
+            .spawn_agent(
+                &h.root_id,
+                "worker",
+                "work".into(),
+                Some("worker"),
+                ForkTurns::None,
+                None,
+                None,
+                Some("u1"),
+                "c-undeliv",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        wait_for_status(&h.manager, &h.root_id, "/root/worker", AgentStatus::Completed).await;
+
+        let worker_sid = h.manager.resolve_target(&h.root_id, "/root/worker").unwrap();
+        h.manager
+            .set_undelivered_reason_and_persist_for_test(&worker_sid, Some("parent queue full".into()));
+        let (rec_reason, restored_reason) = h
+            .manager
+            .reload_boot_and_node_for_test(&worker_sid)
+            .await;
+        assert_eq!(rec_reason.as_deref(), Some("parent queue full"));
+        assert_eq!(restored_reason.as_deref(), Some("parent queue full"));
+        h.manager.shutdown_descendants().await.unwrap();
     }
 }

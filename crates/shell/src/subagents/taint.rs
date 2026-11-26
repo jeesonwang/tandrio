@@ -123,9 +123,13 @@ pub trait TurnEffectRecorder: Send + Sync {
 /// Checkpoint taint bridge for interactive user turns using the session's open `RewindPoint`.
 #[async_trait]
 pub trait UserCheckpointTaint: Send + Sync {
-    async fn mark_provisional(&self, reason: &str) -> Result<u64, String>;
+    async fn mark_provisional(&self, reason: &str) -> Result<(u64, u64), String>;
 
-    async fn clear_unless(&self, preserve: Option<u64>) -> Result<(), String>;
+    async fn clear_unless(
+        &self,
+        preserve: Option<u64>,
+        max_epoch: Option<u64>,
+    ) -> Result<(), String>;
 }
 
 /// Routes user-turn checkpoint taints through the session actor's `MarkSubagentTaint` command.
@@ -141,26 +145,36 @@ impl SessionCheckpointTaint {
 
 #[async_trait]
 impl UserCheckpointTaint for SessionCheckpointTaint {
-    async fn mark_provisional(&self, reason: &str) -> Result<u64, String> {
+    async fn mark_provisional(&self, reason: &str) -> Result<(u64, u64), String> {
         let (tx, rx) = oneshot::channel();
+        let epoch_out = Arc::new(std::sync::atomic::AtomicU64::new(0));
         self.cmd_tx
             .send(SessionCommand::MarkSubagentTaint {
                 reason: reason.to_string(),
                 rollback: false,
                 preserve: None,
+                max_epoch: None,
+                epoch_out: Some(Arc::clone(&epoch_out)),
                 respond_to: tx,
             })
             .map_err(|_| "session actor closed".to_string())?;
-        rx.await.map_err(|_| "session actor closed".to_string())?
+        let id = rx.await.map_err(|_| "session actor closed".to_string())??;
+        Ok((id, epoch_out.load(std::sync::atomic::Ordering::SeqCst)))
     }
 
-    async fn clear_unless(&self, preserve: Option<u64>) -> Result<(), String> {
+    async fn clear_unless(
+        &self,
+        preserve: Option<u64>,
+        max_epoch: Option<u64>,
+    ) -> Result<(), String> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(SessionCommand::MarkSubagentTaint {
                 reason: String::new(),
                 rollback: true,
                 preserve,
+                max_epoch,
+                epoch_out: None,
                 respond_to: tx,
             })
             .map_err(|_| "session actor closed".to_string())?;
@@ -272,18 +286,22 @@ impl CallerTaintSession {
 struct CheckpointCounters {
     pending: usize,
     kept: usize,
+    max_epoch: u64,
 }
 
 #[derive(Default)]
 struct UserCheckpointLedger {
     checkpoints: BTreeMap<u64, CheckpointCounters>,
     inflight_unassigned: usize,
-    deferred_clears: Vec<u64>,
+    deferred_clears: Vec<(u64, u64)>,
 }
 
 enum CheckpointRollback {
     No,
-    Clear { preserve: Option<u64> },
+    Clear {
+        preserve: Option<u64>,
+        max_epoch: Option<u64>,
+    },
 }
 
 impl UserCheckpointLedger {
@@ -291,10 +309,12 @@ impl UserCheckpointLedger {
         self.inflight_unassigned += 1;
     }
 
-    fn bind_pending(&mut self, id: u64) {
+    fn bind_pending(&mut self, id: u64, epoch: u64) {
         self.inflight_unassigned = self.inflight_unassigned.saturating_sub(1);
-        self.deferred_clears.retain(|&c| c != id);
-        self.checkpoints.entry(id).or_default().pending += 1;
+        self.deferred_clears.retain(|&(c, _)| c != id);
+        let entry = self.checkpoints.entry(id).or_default();
+        entry.pending += 1;
+        entry.max_epoch = entry.max_epoch.max(epoch);
     }
 
     fn discard_unassigned(&mut self) -> CheckpointRollback {
@@ -302,13 +322,16 @@ impl UserCheckpointLedger {
         if self.inflight_unassigned > 0 || self.deferred_clears.is_empty() {
             return CheckpointRollback::No;
         }
-        let pending_clears: Vec<u64> = self.deferred_clears.drain(..).collect();
-        if pending_clears
+        let pending_clears: Vec<(u64, u64)> = self.deferred_clears.drain(..).collect();
+        let max_epoch = pending_clears
             .iter()
-            .any(|id| !self.checkpoints.contains_key(id))
-        {
+            .filter(|(id, _)| !self.checkpoints.contains_key(id))
+            .map(|(_, epoch)| *epoch)
+            .max();
+        if let Some(max_epoch) = max_epoch {
             return CheckpointRollback::Clear {
                 preserve: self.checkpoints.keys().next_back().copied(),
+                max_epoch: Some(max_epoch),
             };
         }
         CheckpointRollback::No
@@ -320,24 +343,23 @@ impl UserCheckpointLedger {
         entry.kept += 1;
     }
 
-    fn discard_pending(&mut self, id: u64) -> CheckpointRollback {
+    fn discard_pending(&mut self, id: u64, epoch: u64) -> CheckpointRollback {
         if let Some(entry) = self.checkpoints.get_mut(&id) {
             entry.pending = entry.pending.saturating_sub(1);
-            if entry.pending == 0 && entry.kept == 0 {
+            if entry.pending == 0 && entry.kept == 0 && entry.max_epoch <= epoch {
                 self.checkpoints.remove(&id);
             } else {
                 return CheckpointRollback::No;
             }
         }
         if self.inflight_unassigned > 0 {
-            if !self.deferred_clears.contains(&id) {
-                self.deferred_clears.push(id);
-            }
+            self.deferred_clears.push((id, epoch));
             return CheckpointRollback::No;
         }
-        self.deferred_clears.retain(|&c| c != id);
+        self.deferred_clears.retain(|&(c, _)| c != id);
         CheckpointRollback::Clear {
             preserve: self.checkpoints.keys().next_back().copied(),
+            max_epoch: Some(epoch),
         }
     }
 }
@@ -345,6 +367,7 @@ impl UserCheckpointLedger {
 enum GuardTarget {
     UserCheckpoint {
         checkpoint_id: u64,
+        epoch: u64,
         checkpoint: Arc<dyn UserCheckpointTaint>,
         ledger: Arc<Mutex<UserCheckpointLedger>>,
     },
@@ -395,15 +418,20 @@ impl ProvisionalTaintGuard {
         match target {
             GuardTarget::UserCheckpoint {
                 checkpoint_id,
+                epoch,
                 checkpoint,
                 ledger,
             } => {
                 let rollback = ledger
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .discard_pending(checkpoint_id);
-                if let CheckpointRollback::Clear { preserve } = rollback {
-                    checkpoint.clear_unless(preserve).await?;
+                    .discard_pending(checkpoint_id, epoch);
+                if let CheckpointRollback::Clear {
+                    preserve,
+                    max_epoch,
+                } = rollback
+                {
+                    checkpoint.clear_unless(preserve, max_epoch).await?;
                 }
                 Ok(())
             }
@@ -454,15 +482,16 @@ impl UnassignedPreGuard {
         }
     }
 
-    fn into_provisional_guard(mut self, checkpoint_id: u64) -> ProvisionalTaintGuard {
+    fn into_provisional_guard(mut self, checkpoint_id: u64, epoch: u64) -> ProvisionalTaintGuard {
         self.ledger
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .bind_pending(checkpoint_id);
+            .bind_pending(checkpoint_id, epoch);
         self.active = false;
         ProvisionalTaintGuard {
             target: Some(GuardTarget::UserCheckpoint {
                 checkpoint_id,
+                epoch,
                 checkpoint: Arc::clone(&self.checkpoint),
                 ledger: Arc::clone(&self.ledger),
             }),
@@ -487,11 +516,15 @@ impl UnassignedPreGuard {
 
 impl Drop for UnassignedPreGuard {
     fn drop(&mut self) {
-        if let CheckpointRollback::Clear { preserve } = self.take_unassigned_rollback() {
+        if let CheckpointRollback::Clear {
+            preserve,
+            max_epoch,
+        } = self.take_unassigned_rollback()
+        {
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 let checkpoint = Arc::clone(&self.checkpoint);
                 rt.spawn(async move {
-                    let _ = checkpoint.clear_unless(preserve).await;
+                    let _ = checkpoint.clear_unless(preserve, max_epoch).await;
                 });
             }
         }
@@ -539,11 +572,17 @@ impl CallerTaintCoordinator {
                     Arc::clone(&checkpoint),
                 );
                 match checkpoint.mark_provisional(V2_SUBAGENT_TAINT_REASON).await {
-                    Ok(checkpoint_id) => Ok(pre_guard.into_provisional_guard(checkpoint_id)),
+                    Ok((checkpoint_id, epoch)) => {
+                        Ok(pre_guard.into_provisional_guard(checkpoint_id, epoch))
+                    }
                     Err(err) => {
                         let rollback = pre_guard.release_unassigned();
-                        if let CheckpointRollback::Clear { preserve } = rollback {
-                            let _ = checkpoint.clear_unless(preserve).await;
+                        if let CheckpointRollback::Clear {
+                            preserve,
+                            max_epoch,
+                        } = rollback
+                        {
+                            let _ = checkpoint.clear_unless(preserve, max_epoch).await;
                         }
                         Err(err)
                     }
@@ -748,8 +787,8 @@ mod tests {
 
     #[async_trait]
     impl UserCheckpointTaint for MockUserCheckpoint {
-        async fn mark_provisional(&self, _reason: &str) -> Result<u64, String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+        async fn mark_provisional(&self, _reason: &str) -> Result<(u64, u64), String> {
+            let epoch = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let id = self
                 .open_id
                 .lock()
@@ -759,14 +798,21 @@ mod tests {
             if !tainted.contains(&id) {
                 tainted.push(id);
             }
-            Ok(id)
+            Ok((id, epoch))
         }
 
-        async fn clear_unless(&self, preserve: Option<u64>) -> Result<(), String> {
+        async fn clear_unless(
+            &self,
+            preserve: Option<u64>,
+            max_epoch: Option<u64>,
+        ) -> Result<(), String> {
             let Some(id) = *self.open_id.lock().unwrap() else {
                 return Ok(());
             };
             if preserve == Some(id) {
+                return Ok(());
+            }
+            if max_epoch.is_some_and(|e| self.calls.load(Ordering::SeqCst) > e) {
                 return Ok(());
             }
             self.tainted_points.lock().unwrap().retain(|&p| p != id);
@@ -920,7 +966,7 @@ mod tests {
 
         #[async_trait]
         impl UserCheckpointTaint for GatedUserCheckpoint {
-            async fn mark_provisional(&self, _reason: &str) -> Result<u64, String> {
+            async fn mark_provisional(&self, _reason: &str) -> Result<(u64, u64), String> {
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 let id = {
                     let guard = self.open_id.lock().unwrap();
@@ -937,14 +983,21 @@ mod tests {
                 if !tainted.contains(&id) {
                     tainted.push(id);
                 }
-                Ok(id)
+                Ok((id, n + 1))
             }
 
-            async fn clear_unless(&self, preserve: Option<u64>) -> Result<(), String> {
+            async fn clear_unless(
+                &self,
+                preserve: Option<u64>,
+                max_epoch: Option<u64>,
+            ) -> Result<(), String> {
                 let Some(id) = *self.open_id.lock().unwrap() else {
                     return Ok(());
                 };
                 if preserve == Some(id) {
+                    return Ok(());
+                }
+                if max_epoch.is_some_and(|e| self.calls.load(Ordering::SeqCst) > e) {
                     return Ok(());
                 }
                 self.tainted_points.lock().unwrap().retain(|&p| p != id);
@@ -1040,7 +1093,7 @@ mod tests {
 
         #[async_trait]
         impl UserCheckpointTaint for BlockingCheckpoint {
-            async fn mark_provisional(&self, _reason: &str) -> Result<u64, String> {
+            async fn mark_provisional(&self, _reason: &str) -> Result<(u64, u64), String> {
                 let gate = self.block_next.lock().unwrap().take();
                 if let Some((started, release)) = gate {
                     started.notify_one();
@@ -1050,10 +1103,14 @@ mod tests {
                 if !tainted.contains(&self.open_id) {
                     tainted.push(self.open_id);
                 }
-                Ok(self.open_id)
+                Ok((self.open_id, 1))
             }
 
-            async fn clear_unless(&self, preserve: Option<u64>) -> Result<(), String> {
+            async fn clear_unless(
+                &self,
+                preserve: Option<u64>,
+                _max_epoch: Option<u64>,
+            ) -> Result<(), String> {
                 if preserve == Some(self.open_id) {
                     return Ok(());
                 }
@@ -1137,5 +1194,42 @@ mod tests {
             !user_cp.tainted_points.lock().unwrap().contains(&42),
             "dropping c4 mid-mark_provisional must run the deferred clear"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_clear_cannot_erase_newer_concurrent_mark_or_finalize() {
+        let recorder = Arc::new(InMemoryTurnEffectRecorder::new());
+        let user_cp = Arc::new(MockUserCheckpoint::new(Some(99)));
+        let coord = Arc::new(CallerTaintCoordinator::new(
+            Some(user_cp.clone()),
+            recorder,
+        ));
+        let session = CallerTaintSession::new("sess-root".into());
+        session.note_turn_started("u-99", true);
+
+        let o1 = session.bind_dispatch_origin(Some("u-99"), "c1", false);
+        let g1 = coord
+            .begin_effect(&o1, TurnEffectKind::SpawnAgent)
+            .await
+            .unwrap();
+        let o2 = session.bind_dispatch_origin(Some("u-99"), "c2", false);
+        let g2 = coord
+            .begin_effect(&o2, TurnEffectKind::SendAgentMessage)
+            .await
+            .unwrap();
+
+        g2.finalize().await.unwrap();
+        // Rolling back c1 must preserve kept c2 AND pass max_epoch = 1 (older than c2's epoch = 2).
+        g1.rollback_pre_accept().await.unwrap();
+        assert!(user_cp.is_tainted(99));
+
+        // Even an explicit stale clear_unless(None, Some(1)) must NOT erase epoch 2!
+        user_cp.clear_unless(None, Some(1)).await.unwrap();
+        assert!(
+            user_cp.is_tainted(99),
+            "stale clear with max_epoch=1 must not erase newer epoch 2 mark"
+        );
+        user_cp.clear_unless(None, Some(2)).await.unwrap();
+        assert!(!user_cp.is_tainted(99));
     }
 }

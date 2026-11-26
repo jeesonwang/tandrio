@@ -176,6 +176,7 @@ pub(crate) fn start_prepared(prepared: PreparedSession) -> SessionHandle {
     handle
 }
 
+#[cfg(test)]
 pub(crate) fn spawn(
     agent: Agent,
     turn_ctx: TurnCtx,

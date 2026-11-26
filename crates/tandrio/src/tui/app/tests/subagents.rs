@@ -2154,6 +2154,7 @@ async fn subagent_view_resume_snapshot_comes_from_manager() {
         last_used_seq: 0,
         persist_seq: 0,
         uninitialized_tombstone: false,
+        undelivered_result_reason: None,
     };
     store.write_record_v2(&record).unwrap();
 
@@ -2503,6 +2504,7 @@ async fn subagent_transcript_replays_file() {
         last_used_seq: 0,
         persist_seq: 0,
         uninitialized_tombstone: false,
+        undelivered_result_reason: None,
     };
     store.write_record_v2(&record).unwrap();
 

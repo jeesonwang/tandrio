@@ -1361,13 +1361,38 @@ async fn execute_prepared(
         .ok()
         .and_then(|guard| guard.clone())
         .or_else(|| (!change_turn_id.is_empty()).then(|| change_turn_id.clone()));
-    if let Some(taint) = &ctx.caller_taint {
-        let _ = taint.bind_dispatch_origin(
-            current_turn_id.as_deref(),
-            &call_id,
-            !change_turn_id.is_empty(),
-        );
+    struct CallOriginGuard {
+        taint: Arc<crate::subagents::CallerTaintSession>,
+        turn_id: Option<String>,
+        call_id: String,
     }
+    impl Drop for CallOriginGuard {
+        fn drop(&mut self) {
+            let _ = self
+                .taint
+                .take_call_origin(self.turn_id.as_deref(), &self.call_id);
+        }
+    }
+    let is_agent_coord_call = matches!(
+        prepared.call.name.as_str(),
+        "spawn_agent" | "send_agent_message" | "interrupt_agent"
+    );
+    let _call_origin_guard = if is_agent_coord_call {
+        ctx.caller_taint.as_ref().map(|taint| {
+            let _ = taint.bind_dispatch_origin(
+                current_turn_id.as_deref(),
+                &call_id,
+                !change_turn_id.is_empty(),
+            );
+            CallOriginGuard {
+                taint: Arc::clone(taint),
+                turn_id: current_turn_id.clone(),
+                call_id: call_id.clone(),
+            }
+        })
+    } else {
+        None
+    };
     let tool_ctx = guarded_context(
         &ctx,
         &effective_policy,

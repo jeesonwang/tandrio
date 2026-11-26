@@ -199,7 +199,7 @@ impl TreeNode {
             in_flight_message_ids: HashSet::new(),
             sampled_before_push: HashSet::new(),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
-            undelivered_result_reason: None,
+            undelivered_result_reason: record.undelivered_result_reason.clone(),
             task_line: record.snapshot.task_line.clone(),
             activity_name: None,
             activity_summary: None,
@@ -950,6 +950,7 @@ pub enum TerminalDisposition {
 struct AdmittedTurn {
     runtime_gen: u64,
     initiator_session_id: Option<String>,
+    origin_message_id: Option<String>,
     turn_finished: bool,
     claim_next_handled: bool,
     result_delivered: bool,
@@ -1306,6 +1307,7 @@ impl TreeState {
         turn_id: impl Into<String>,
         initiator_session_id: Option<String>,
         permit: Option<&ExecutionPermit>,
+        origin_message_id: Option<String>,
     ) -> Result<(), SubagentError> {
         let turn_id = turn_id.into();
         let runtime = self
@@ -1328,6 +1330,7 @@ impl TreeState {
             AdmittedTurn {
                 runtime_gen,
                 initiator_session_id,
+                origin_message_id,
                 turn_finished: false,
                 claim_next_handled: false,
                 result_delivered: false,
@@ -1451,14 +1454,14 @@ impl TreeState {
             return None;
         }
 
-        let was_result_delivered = {
+        let (was_result_delivered, admitted_origin_message_id) = {
             let admitted = self.admitted_turns.get_mut(&turn_key)?;
             if admitted.runtime_gen != runtime_gen || admitted.claim_next_handled {
                 return None;
             }
             admitted.claim_next_handled = true;
             admitted.turn_finished = true;
-            admitted.result_delivered
+            (admitted.result_delivered, admitted.origin_message_id.clone())
         };
 
         let followup_meta = self.nodes_by_session.get(session_id).and_then(|node| {
@@ -1474,10 +1477,15 @@ impl TreeState {
             .nodes_by_session
             .get(session_id)
             .is_some_and(|node| node.status == AgentStatus::Shutdown);
+        let unconsumed_failing_origin = matches!(outcome, TurnOutcome::Error { .. })
+            && followup_meta.as_ref().is_some_and(|(mid, _, _)| {
+                admitted_origin_message_id.as_deref() == Some(mid.as_str())
+            });
         let can_chain = self.admission_mode == AdmissionMode::Open
             && !stopping
             && !is_shutdown
             && allow_chain
+            && !unconsumed_failing_origin
             && followup_meta.is_some();
 
         if can_chain {
@@ -1505,6 +1513,7 @@ impl TreeState {
                     AdmittedTurn {
                         runtime_gen,
                         initiator_session_id: Some(initiator_session_id),
+                        origin_message_id: Some(origin_message_id.clone()),
                         turn_finished: false,
                         claim_next_handled: false,
                         result_delivered: false,
@@ -1618,6 +1627,7 @@ impl TreeState {
                     AdmittedTurn {
                         runtime_gen,
                         initiator_session_id: Some(initiator_session_id),
+                        origin_message_id: Some(origin_message_id.clone()),
                         turn_finished: false,
                         claim_next_handled: false,
                         result_delivered: false,
@@ -1716,6 +1726,7 @@ impl TreeState {
                     &next_turn_id,
                     Some(initiator_sid),
                     Some(permit.as_ref()),
+                    Some(origin_msg_id.clone()),
                 )
                 .is_err()
             {
@@ -2127,6 +2138,7 @@ mod tests {
             "turn-a",
             Some("root-1".to_string()),
             Some(&permit_a),
+            None,
         )
         .unwrap();
 
@@ -2236,6 +2248,7 @@ mod tests {
             "turn-c",
             Some("root-1".to_string()),
             Some(&permit_c),
+            None,
         )
         .unwrap();
 
@@ -2580,6 +2593,7 @@ mod tests {
             "turn-a",
             Some("root-1".to_string()),
             Some(&permit_a),
+            None,
         )
         .unwrap();
 
@@ -2661,5 +2675,67 @@ mod tests {
             .list_resident_agents("root-1", Some("/other/foo"))
             .expect_err("non-/root absolute path must fail");
         assert!(matches!(bad_path, SubagentError::InvalidArguments(_)));
+    }
+
+    #[test]
+    fn finish_turn_error_before_consuming_origin_message_id_does_not_rechain() {
+        let mut tree = TreeState::new("root-1", 2);
+        let mut child = TreeNode::new_child(
+            "root-1".into(),
+            "child-1".into(),
+            "root-1".into(),
+            "/root/c1".into(),
+            "c1".into(),
+            "worker".into(),
+            ForkTurns::None,
+            tools::ToolScope::All,
+        );
+        child.status = AgentStatus::Running;
+        let msg_id = "m-unconsumed".to_string();
+        child.inbox.enqueue(
+            protocol::AgentMessageDraft {
+                message_id: msg_id.clone(),
+                sender_session_id: "root-1".into(),
+                sender_path: "/root".into(),
+                recipient_session_id: "child-1".into(),
+                recipient_path: "/root/c1".into(),
+                kind: protocol::AgentMessageKind::Followup,
+                turn_id: None,
+                status: None,
+                body: "follow up".into(),
+                truncated: false,
+            },
+            super::super::inbox::DeliveryTiming::Queue,
+        );
+        tree.nodes_by_session.insert("child-1".into(), child);
+        tree.path_to_session
+            .insert("/root/c1".into(), PathEntry::Committed("child-1".into()));
+        tree.runtimes_by_session
+            .insert("child-1".into(), ResidentRuntime::new(1));
+        let permit = tree.execution_pool.acquire().unwrap();
+        tree.record_turn_started(
+            "child-1",
+            1,
+            "turn-err",
+            Some("root-1".into()),
+            Some(&permit),
+            Some(msg_id),
+        )
+        .unwrap();
+
+        let next = tree.finish_turn_and_claim_next(
+            "child-1",
+            "turn-err",
+            &TurnOutcome::Error {
+                message: "boom before drain".into(),
+            },
+            true,
+        );
+        assert!(
+            next.is_none(),
+            "TurnOutcome::Error with unconsumed origin_message_id must not infinitely re-chain"
+        );
+        assert_eq!(tree.nodes_by_session["child-1"].status, AgentStatus::Errored);
+        drop(permit);
     }
 }

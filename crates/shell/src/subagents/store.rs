@@ -38,6 +38,8 @@ pub struct AgentRecordV2 {
     pub persist_seq: u64,
     #[serde(default)]
     pub uninitialized_tombstone: bool,
+    #[serde(default)]
+    pub undelivered_result_reason: Option<String>,
 }
 
 #[derive(Clone)]
@@ -581,9 +583,14 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.flush()?;
         file.sync_all()?;
-        tighten_mode(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = file.metadata()?.permissions();
+            perms.set_mode(0o600);
+            file.set_permissions(perms)?;
+        }
         std::fs::rename(&tmp, path)?;
-        tighten_mode(path)?;
         sync_parent_dir(path)?;
         Ok(())
     })();
@@ -602,18 +609,6 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     }
     let dir = std::fs::File::open(parent)?;
     dir.sync_all()
-}
-
-fn tighten_mode(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(path, perms)?;
-    }
-    let _ = path;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -733,6 +728,7 @@ mod tests {
             last_used_seq: 1,
             persist_seq: 0,
             uninitialized_tombstone: false,
+            undelivered_result_reason: None,
         }
     }
 

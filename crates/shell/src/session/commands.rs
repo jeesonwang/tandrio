@@ -42,6 +42,7 @@ pub struct ForkSnapshot {
     pub is_mid_turn: bool,
     pub session_path: PathBuf,
     pub child_config: ChildSessionConfig,
+    pub origins: SubagentOrigins,
 }
 
 pub(crate) fn image_refs_in_span_order(spans: &[ImageSpan]) -> Vec<ImageRef> {
@@ -349,6 +350,8 @@ pub enum SessionCommand {
         reason: String,
         rollback: bool,
         preserve: Option<u64>,
+        max_epoch: Option<u64>,
+        epoch_out: Option<Arc<std::sync::atomic::AtomicU64>>,
         respond_to: oneshot::Sender<Result<u64, String>>,
     },
     SubmitSubagentPrompt {

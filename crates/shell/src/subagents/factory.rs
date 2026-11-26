@@ -15,7 +15,7 @@ use super::fork::{
     tighten_session_policy, PreflightBudgetReport,
 };
 use super::permission::ChildPermissionHandle;
-use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy};
+use super::{CallerTaintSession, ChildSessionConfig, PersistedSessionPolicy, SubagentOrigins};
 use crate::host::{finish_child_session_v2, load_child_chat_v2, ChildSessionV2Wiring};
 use crate::session::{AgentEventCorrelation, AgentInboxDrainer, SessionHandle};
 use crate::HostError;
@@ -121,6 +121,7 @@ pub(crate) fn remove_staged_artifacts_sync(session_path: &Path, images_dir: &Pat
 #[derive(Clone)]
 pub struct V2SpawnRequest {
     pub parent_config: ChildSessionConfig,
+    pub parent_origins: SubagentOrigins,
     pub parent_items: Vec<ConversationItem>,
     pub parent_is_mid_turn: bool,
     pub parent_session_path: PathBuf,
@@ -154,6 +155,7 @@ pub struct V2SpawnedChild {
 #[derive(Clone)]
 pub struct V2ReloadRequest {
     pub config: ChildSessionConfig,
+    pub origins: SubagentOrigins,
     pub session_path: PathBuf,
     pub root_session_id: String,
     pub parent_session_id: String,
@@ -362,6 +364,7 @@ impl ChildSessionFactory {
 
         let mut config = build_child_config_for_spawn(
             &req.parent_config,
+            &req.parent_origins,
             role.clone(),
             req.fork_turns,
             route.clone(),
@@ -444,6 +447,7 @@ impl ChildSessionFactory {
                 req.agent_path,
                 req.root_session_id,
                 req.parent_session_id,
+                req.parent_origins,
                 &req.role_catalog,
                 req.live_root_policy,
                 caller_taint,
@@ -452,7 +456,11 @@ impl ChildSessionFactory {
                 req.child_control_slot,
             )
             .await
-            .map_err(|err| SubagentError::Runtime(err.to_string()))?;
+            .map_err(|err| match err {
+                HostError::Io(e) => SubagentError::Persistence(e.to_string()),
+                HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+                other => SubagentError::Runtime(other.to_string()),
+            })?;
         {
             *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
         }
@@ -506,6 +514,7 @@ impl ChildSessionFactory {
             req.agent_path,
             req.root_session_id,
             req.parent_session_id,
+            req.origins,
             &req.role_catalog,
             req.live_root_policy,
             caller_taint,
@@ -514,7 +523,11 @@ impl ChildSessionFactory {
             req.child_control_slot,
         )
         .await
-        .map_err(|err| SubagentError::Runtime(err.to_string()))
+        .map_err(|err| match err {
+            HostError::Io(e) => SubagentError::Persistence(e.to_string()),
+            HostError::Chat(e) => SubagentError::Persistence(e.to_string()),
+            other => SubagentError::Runtime(other.to_string()),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -527,6 +540,7 @@ impl ChildSessionFactory {
         agent_path: String,
         root_session_id: String,
         parent_session_id: String,
+        origins: SubagentOrigins,
         role_catalog: &RoleCatalog,
         live_root_policy: Option<Arc<std::sync::RwLock<SessionPolicy>>>,
         caller_taint: Option<Arc<CallerTaintSession>>,
@@ -577,6 +591,7 @@ impl ChildSessionFactory {
             permission,
             provider_scope,
             ChildSessionV2Wiring {
+                origins,
                 changes: self.changes.clone(),
                 inbox_drainer,
                 live_root_policy,
@@ -953,6 +968,7 @@ mod tests {
         let (handle, spawned) = factory
             .create_v2(V2SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
                 parent_items,
                 parent_is_mid_turn: true,
                 parent_session_path: parent_jsonl,
@@ -1108,6 +1124,7 @@ mod tests {
         let reloaded = reload_factory
             .reload_v2(V2ReloadRequest {
                 config: spawned.config,
+                origins: SubagentOrigins::default(),
                 session_path: child_path,
                 root_session_id: "root-1".to_string(),
                 parent_session_id: "root-1".to_string(),
@@ -1164,6 +1181,7 @@ mod tests {
             .create_tracked_v2(
                 V2SpawnRequest {
                     parent_config: parent_config(dir.path(), test_route("gpt-5", 10)),
+                    parent_origins: SubagentOrigins::default(),
                     parent_items: vec![ConversationItem::User(UserItem {
                         content: "with image".to_string(),
                         images: vec![ImageRef::path(img1.to_string_lossy().into_owned())],
@@ -1214,6 +1232,7 @@ mod tests {
         let fut = gated_factory.create_tracked_v2(
             V2SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
                 parent_is_mid_turn: false,
                 parent_session_path: parent_jsonl,
@@ -1371,6 +1390,7 @@ mod tests {
         let (handle_none, spawned_none) = factory_none
             .create_v2(V2SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
                 parent_is_mid_turn: false,
                 parent_session_path: parent_jsonl.clone(),
@@ -1419,6 +1439,7 @@ mod tests {
         let (handle_some, spawned_some) = factory_some
             .create_v2(V2SpawnRequest {
                 parent_config: parent_config(dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
                 parent_items: vec![],
                 parent_is_mid_turn: false,
                 parent_session_path: parent_jsonl,
@@ -1498,6 +1519,7 @@ mod tests {
         let err = match factory
             .create_v2(V2SpawnRequest {
                 parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
                 parent_items: vec![ConversationItem::User(UserItem {
                     content: "look at escaped image".to_string(),
                     images: vec![ImageRef::path(escaped_ws_img.to_string_lossy().into_owned())],
@@ -1539,6 +1561,7 @@ mod tests {
         let (handle, spawned) = factory
             .create_v2(V2SpawnRequest {
                 parent_config: parent_config(cwd_dir.path(), test_route("gpt-5", 128_000)),
+                parent_origins: SubagentOrigins::default(),
                 parent_items: vec![ConversationItem::User(UserItem {
                     content: "look at workspace image".to_string(),
                     images: vec![ImageRef::path(real_ws_img.to_string_lossy().into_owned())],

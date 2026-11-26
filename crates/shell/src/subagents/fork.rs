@@ -11,8 +11,9 @@ use sampler::estimate_request_token_budget;
 use tools::{FileOpLock, ForkTurns, SessionPolicy, SubagentError, ToolBridge, ToolScope};
 
 use super::config::{
-    default_child_role, ChildSessionConfig, PersistedChildConfig, PersistedRouteSettings,
-    PersistedSessionPolicy,
+    default_child_role, definition_fingerprint, ChildSessionConfig, ConfigRef, ConfigSourceRef,
+    CredentialRef, PersistedChildConfig, PersistedRouteSettings, PersistedSessionPolicy,
+    SubagentOrigins,
 };
 use crate::session::RouteSnapshot;
 
@@ -308,6 +309,7 @@ pub fn build_child_capabilities(
 
 pub(crate) fn build_child_config_for_spawn(
     parent_config: &ChildSessionConfig,
+    parent_origins: &SubagentOrigins,
     role: AgentRole,
     fork_turns: ForkTurns,
     route: RouteSnapshot,
@@ -338,10 +340,23 @@ pub(crate) fn build_child_config_for_spawn(
     reload_spec.version = 2;
     reload_spec.policy = PersistedSessionPolicy::from_policy(&policy);
     reload_spec.route = PersistedRouteSettings::from_route(&route, thinking_level);
-    if route.route_name != parent_config.route.route_name
-        || route.model_id != parent_config.route.model_id
-    {
-        reload_spec.provider.selector = route.model_id.clone();
+    if route.route_name != parent_config.route.route_name {
+        if let Some(origin) = parent_origins.providers.get(&route.route_name) {
+            reload_spec.provider = origin.config_ref.clone();
+            reload_spec.credential_refs = origin.credential_refs.clone();
+        } else {
+            reload_spec.provider = ConfigRef {
+                source: ConfigSourceRef::Ephemeral,
+                selector: format!("provider:{}", route.route_name),
+                revision: definition_fingerprint(""),
+            };
+            reload_spec.credential_refs =
+                if route.endpoint.auth_scheme == protocol::AuthScheme::None {
+                    Vec::new()
+                } else {
+                    vec![CredentialRef::Unavailable]
+                };
+        }
     }
     reload_spec.role_name = role.name.clone();
     reload_spec.role_instructions = role.instructions.clone();
@@ -1413,8 +1428,16 @@ mod tests {
             vec![std::fs::canonicalize(&root_b).unwrap()]
         );
         // Deny from live_root applies, while Allow from live_root does NOT loosen saved Ask!
+        let ls_verdict = tightened
+            .policy
+            .evaluate(&tools::ToolAccess::Bash("ls -la".to_string()), &root_b);
+        assert!(matches!(ls_verdict, Some(tools::PolicyVerdict::Ask(_))));
+        let rm_verdict = tightened
+            .policy
+            .evaluate(&tools::ToolAccess::Bash("rm -rf /".to_string()), &root_b);
+        assert!(matches!(rm_verdict, Some(tools::PolicyVerdict::Deny(_))));
+        assert_eq!(tightened.policy.source_rule_layers().len(), 2);
         let rules = tightened.policy.source_rules();
-        assert!(!rules.iter().any(|r| r.action == RuleAction::Allow));
         assert!(rules
             .iter()
             .any(|r| r.action == RuleAction::Deny && r.pattern.as_deref() == Some("rm*")));
@@ -1587,8 +1610,15 @@ mod tests {
             },
         };
 
-        let worker_cfg =
-            build_child_config_for_spawn(&parent_cfg, worker, ForkTurns::None, route.clone(), None, None);
+        let worker_cfg = build_child_config_for_spawn(
+            &parent_cfg,
+            &SubagentOrigins::default(),
+            worker,
+            ForkTurns::None,
+            route.clone(),
+            None,
+            None,
+        );
         // 1. child_control_slot == None: neither preview nor live advertises/registers coordination tools.
         let (prev_none_sys, prev_none_env, prev_none_defs) =
             preview_child_agent_surface(&worker_cfg, "/root/w", &catalog, None);
@@ -1627,8 +1657,15 @@ mod tests {
         }
 
         // 3. can_delegate == false still excludes coordination tools even when slot is Some.
-        let explorer_cfg =
-            build_child_config_for_spawn(&parent_cfg, explorer, ForkTurns::None, route.clone(), None, None);
+        let explorer_cfg = build_child_config_for_spawn(
+            &parent_cfg,
+            &SubagentOrigins::default(),
+            explorer,
+            ForkTurns::None,
+            route.clone(),
+            None,
+            None,
+        );
         let (exp_sys, _, exp_defs) =
             preview_child_agent_surface(&explorer_cfg, "/root/e", &catalog, Some(Arc::clone(&slot)));
         for coord in V2_AGENT_COORDINATION_TOOLS {
@@ -1644,6 +1681,7 @@ mod tests {
         non_delegating_worker.can_delegate = false;
         let nd_worker_cfg = build_child_config_for_spawn(
             &parent_cfg,
+            &SubagentOrigins::default(),
             non_delegating_worker,
             ForkTurns::None,
             route.clone(),
@@ -1673,6 +1711,7 @@ mod tests {
         let default_role = catalog.get("default").unwrap().clone();
         let coord_child_cfg = build_child_config_for_spawn(
             &coord_parent_cfg,
+            &SubagentOrigins::default(),
             default_role.clone(),
             ForkTurns::None,
             route.clone(),
@@ -1707,6 +1746,7 @@ mod tests {
         zero_parent_cfg.reload_spec.max_resident_subagents = 0;
         let zero_child_cfg = build_child_config_for_spawn(
             &zero_parent_cfg,
+            &SubagentOrigins::default(),
             default_role,
             ForkTurns::None,
             route,

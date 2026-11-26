@@ -1709,6 +1709,7 @@ fn sample_record_v2(
         last_used_seq: 0,
         persist_seq: 0,
         uninitialized_tombstone: false,
+        undelivered_result_reason: None,
     }
 }
 

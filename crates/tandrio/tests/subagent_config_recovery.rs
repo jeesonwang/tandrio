@@ -196,6 +196,7 @@ fn seed_completed_record(
         last_used_seq: 0,
         persist_seq: 0,
         uninitialized_tombstone: false,
+        undelivered_result_reason: None,
     };
     let meta_path = store.directory().join(format!("{session_id}.meta.json"));
     std::fs::write(&meta_path, serde_json::to_vec(&record).unwrap()).unwrap();
@@ -971,7 +972,7 @@ max_resident = 2
 [subagents.roles.scoped]
 description = "Scoped worker without background bash or write_file"
 instructions = "Run scoped checks."
-allowed_tools = ["read_file", "bash"]
+allowed_tools = ["read_file", "bash", "spawn_agent"]
 can_delegate = true
 can_background_bash = false
 "#
@@ -1513,4 +1514,117 @@ async fn resolver_preserves_full_catalog_routes_across_child_reload() {
     assert!(keys.contains(&("a", "a-model")), "missing primary route: {keys:?}");
     assert!(keys.contains(&("a", "a-fast")), "missing sibling model on same provider: {keys:?}");
     assert!(keys.contains(&("b", "b-model")), "missing secondary provider route: {keys:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_with_cross_and_same_provider_model_overrides_persists_valid_origin_and_reloads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"providers = [
+  { id = "a", api = "chat_completions", base_url = "https://inference-a.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }, { id = "a-fast" }] },
+  { id = "b", api = "chat_completions", base_url = "https://inference-b.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "b-model" }] }
+]
+"#,
+    )
+    .unwrap();
+    let sessions_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let parent_path = sessions_dir.join("parent.jsonl");
+    std::fs::write(&parent_path, "").unwrap();
+
+    let wiring = load_wiring(&path, tmp.path());
+    let (host_handle, _probe) = root(wiring, tmp.path(), parent_path.clone()).await;
+    let parent_turn = host_handle.submit_prompt("orchestrate".into()).unwrap();
+    timeout(Duration::from_secs(5), parent_turn.accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // 1. Cross-provider override "b/b-model"
+    let spawned_cross = host_handle
+        .agent_control()
+        .expect("v2 agent control")
+        .spawn_agent(
+            "cross_worker",
+            "run on b".into(),
+            Some("worker"),
+            ForkTurns::None,
+            Some("b/b-model"),
+            None,
+            None,
+            "c-cross",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("cross-provider spawn");
+
+    // 2. Same-provider override "a-fast"
+    let spawned_same = host_handle
+        .agent_control()
+        .expect("v2 agent control")
+        .spawn_agent(
+            "same_worker",
+            "run on a-fast".into(),
+            Some("worker"),
+            ForkTurns::None,
+            Some("a-fast"),
+            None,
+            None,
+            "c-same",
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("same-provider spawn");
+
+    host_handle.shutdown().await.unwrap();
+
+    // Verify persisted AgentRecordV2 reload_specs have valid provider selector ("provider:b" / "provider:a")
+    // and successfully resolve through SourceChildConfigResolver after restart!
+    let store = SubagentStore::open(&parent_path).unwrap();
+    let recs: Vec<AgentRecordV2> = std::fs::read_dir(store.directory())
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                let bytes = std::fs::read(&path).ok()?;
+                serde_json::from_slice::<AgentRecordV2>(&bytes).ok()
+            } else {
+                None
+            }
+        })
+        .collect();
+    let resolver = load_config_from_path(
+        &Cli::try_parse_from(["tandrio", "--model", "a/a-model"]).unwrap(),
+        &EnvSnapshot::default(),
+        &path,
+    )
+    .unwrap()
+    .child_config_resolver();
+
+    let cross_rec = recs
+        .iter()
+        .find(|r| r.canonical_path == spawned_cross.task_name)
+        .unwrap();
+    assert_eq!(cross_rec.creation_config.provider.selector, "provider:b");
+    let resolved_cross = resolver
+        .resolve(&cross_rec.creation_config)
+        .await
+        .expect("cross-provider child must resolve without ConfigMissing");
+    assert_eq!(resolved_cross.route.route_name, "b");
+    assert_eq!(resolved_cross.route.model_id, "b-model");
+
+    let same_rec = recs
+        .iter()
+        .find(|r| r.canonical_path == spawned_same.task_name)
+        .unwrap();
+    assert_eq!(same_rec.creation_config.provider.selector, "provider:a");
+    let resolved_same = resolver
+        .resolve(&same_rec.creation_config)
+        .await
+        .expect("same-provider child must resolve without ConfigMissing");
+    assert_eq!(resolved_same.route.route_name, "a");
+    assert_eq!(resolved_same.route.model_id, "a-fast");
 }
