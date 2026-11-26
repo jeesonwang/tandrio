@@ -1502,6 +1502,12 @@ impl TreeState {
                 }
                 if let Some(node) = self.nodes_by_session.get_mut(session_id) {
                     node.status = AgentStatus::Running;
+                    if !was_result_delivered
+                        && node.last_turn_id.as_deref() != Some(finished_turn_id)
+                    {
+                        node.last_turn_message = None;
+                        node.last_turn_truncated = false;
+                    }
                     node.last_turn_id = Some(finished_turn_id.to_string());
                     if !node.is_root() {
                         node.task_line = next_task_line;
@@ -1533,8 +1539,14 @@ impl TreeState {
             rt.active_turn_id = None;
         }
         if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-            if !was_result_delivered && node.status != AgentStatus::Shutdown {
-                node.status = agent_status_from_turn_outcome(outcome);
+            if !was_result_delivered {
+                if node.status != AgentStatus::Shutdown {
+                    node.status = agent_status_from_turn_outcome(outcome);
+                }
+                if node.last_turn_id.as_deref() != Some(finished_turn_id) {
+                    node.last_turn_message = None;
+                    node.last_turn_truncated = false;
+                }
             }
             node.last_turn_id = Some(finished_turn_id.to_string());
         }

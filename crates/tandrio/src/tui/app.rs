@@ -348,6 +348,7 @@ pub struct TuiView {
     /// Agents this view has already observed as resident. A `resident: false`
     /// snapshot before that is the pre-commit row, not an unload.
     subagent_seen_resident: HashSet<String>,
+    subagent_reloaded_needs_disk: HashSet<String>,
     pub(crate) subagent_view_stack: Vec<subagent_transcript::SubagentTranscriptView>,
     subagent_reader: Option<Arc<dyn tools::AgentControl>>,
     modal_pointer_capture: bool,
@@ -490,6 +491,7 @@ impl TuiView {
             subagent_open_request: None,
             subagent_mirrors: HashMap::new(),
             subagent_seen_resident: HashSet::new(),
+            subagent_reloaded_needs_disk: HashSet::new(),
             subagent_view_stack: Vec::new(),
             subagent_reader: None,
             modal_pointer_capture: false,

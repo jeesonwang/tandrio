@@ -4,11 +4,17 @@ impl TuiView {
     pub(super) fn handle_key(&mut self, key: KeyEvent) -> Option<InputEvent> {
         match key.code {
             KeyCode::PageUp => {
+                if !self.subagent_view_stack.is_empty() {
+                    return None;
+                }
                 let step = self.transcript_page_step();
                 self.scroll_by(-step);
                 None
             }
             KeyCode::PageDown => {
+                if !self.subagent_view_stack.is_empty() {
+                    return None;
+                }
                 let step = self.transcript_page_step();
                 self.scroll_by(step);
                 None

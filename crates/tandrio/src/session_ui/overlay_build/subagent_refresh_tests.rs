@@ -223,6 +223,28 @@ async fn assert_file_refresh(updated: &str, selected: &str, expected_url: &str) 
         restored.route.endpoint.api_key.as_deref(),
         Some("updated-file-secret")
     );
+    assert!(
+        restored
+            .routes
+            .iter()
+            .any(|r| r.route_name == selected.split('/').next().unwrap_or("")
+                && format!("{}/{}", r.route_name, r.model_id) == selected),
+        "live resolver must synchronize refreshed catalog routes after /model: {:?}",
+        restored.routes
+    );
+    let old_reloaded_after_model = resolver
+        .resolve(&before.creation_config)
+        .await;
+    if let Ok(old_resolved) = old_reloaded_after_model {
+        assert!(
+            old_resolved
+                .routes
+                .iter()
+                .any(|r| format!("{}/{}", r.route_name, r.model_id) == selected),
+            "existing child resolver must expose newly loaded model routes: {:?}",
+            old_resolved.routes
+        );
+    }
     assert!(matches!(
         saved.provider.source,
         ConfigSourceRef::File { .. }

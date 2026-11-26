@@ -578,6 +578,7 @@ impl SessionView for TuiView {
         self.subagent_view_stack.clear();
         self.subagent_mirrors.clear();
         self.subagent_seen_resident.clear();
+        self.subagent_reloaded_needs_disk.clear();
         self.subagent_open_request = None;
         self.dirty = true;
     }

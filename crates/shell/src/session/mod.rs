@@ -43,6 +43,7 @@ pub use handle::{
     ActorExitProbe, SessionHandle, SubmittedOperation, SubmittedPrompt, SubmittedSkill,
     TreeCleanupCoordinator,
 };
+pub use handle::DeleteError;
 pub use rewind_state::RewindState;
 pub use tasks::{
     DeliveryProof, DeliveryProofKind, DeliveryState, SessionTaskCoordinator, SessionTaskRecord,

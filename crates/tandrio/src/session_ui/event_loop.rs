@@ -649,8 +649,11 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                 match deleted {
                     Some(Ok(Ok(()))) => return finish_session_loop(view, rt.replace_phase, 0),
                     Some(Ok(Err(err))) => {
-                        view.system(&format!("delete failed: {err}"), SystemKind::Error);
-                        return finish_session_loop(view, rt.replace_phase, 1);
+                        view.system(&format!("delete failed: {}", err.message), SystemKind::Error);
+                        if err.actor_exited {
+                            return finish_session_loop(view, rt.replace_phase, 1);
+                        }
+                        rt.delete_rx = None;
                     }
                     Some(Err(_)) | None => {
                         view.system("delete failed", SystemKind::Error);

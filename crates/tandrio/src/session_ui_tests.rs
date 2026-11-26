@@ -9423,3 +9423,116 @@ async fn apply_task_lifecycle_event_refreshes_tasks_overlay_for_subagent_task_ev
     );
     let _ = rt.handle.shutdown_tree_with_report().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_delete_failure_on_unconfirmed_cleanup_keeps_ui_loop_open_for_retry() {
+    let dir = tempfile::tempdir().expect("dir");
+    let parent_path = dir.path().join("44444444-4444-4444-8444-444444444441.jsonl");
+    seed_session_file(&parent_path);
+    let started_child = Arc::new(tokio::sync::Notify::new());
+    let release_child = Arc::new(tokio::sync::Notify::new());
+    let started_for_task = Arc::clone(&started_child);
+    let release_for_task = Arc::clone(&release_child);
+    tokio::spawn(async move {
+        loop {
+            started_for_task.notified().await;
+            release_for_task.notify_waiters();
+        }
+    });
+    let clear_child_hold: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+        Arc::new(Mutex::new(None));
+    let clear_slot_for_hook = Arc::clone(&clear_child_hold);
+
+    let (root_sampler, _root_probe) = scripted_handle(vec![ScriptedResponse::HangUntilCancel]);
+    let wiring = test_wiring()
+        .with_active_route(test_active_route())
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_child_config_resolver(Arc::new(NoopChildConfigResolver))
+        .with_sampler_override(root_sampler)
+        .with_child_sampler_factory(|_| {
+            scripted_handle(vec![ScriptedResponse::HangUntilCancel]).0
+        })
+        .with_child_observer(move |child| {
+            child.set_shutdown_test_hold(Some(shell::session::ShutdownTestHold {
+                started: Arc::clone(&started_child),
+                release: Arc::clone(&release_child),
+                fail_with: Some("child busy cleanup".into()),
+            }));
+            *clear_slot_for_hook.lock().unwrap() = Some(child.shutdown_test_hold_clearer());
+        });
+
+    let sampler = test_sampler_config();
+    let handle = AgentHost::new_session(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        sampler,
+        Arc::new(AtomicPermission::allow_all()),
+        Some(parent_path.clone()),
+        wiring,
+    )
+    .await
+    .expect("host session");
+
+    // Begin an open parent prompt checkpoint so spawn_agent succeeds.
+    let turn = handle.submit_prompt("spawn child".into()).expect("prompt");
+    timeout(Duration::from_secs(2), turn.accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    handle
+        .agent_control()
+        .unwrap()
+        .spawn_agent(
+            "sticky",
+            "work".into(),
+            None,
+            tools::ForkTurns::None,
+            None,
+            None,
+            None,
+            "c-sticky",
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("spawn child");
+
+    let factory = hanging_factory(Arc::new(AtomicUsize::new(0)));
+    let (mut ui, input_tx, systems, _toasts, _overlay) =
+        spawn_recording_ui(handle, factory, None).await;
+
+    // 1. First /delete fails due to descendant cleanup failure -> UI prints "delete failed: ..." and STAYS OPEN!
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if systems
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("delete failed: "))
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first failed delete should emit system error");
+    assert_ui_still_running(&mut ui, "unconfirmed descendant delete must keep loop open").await;
+    assert!(parent_path.exists(), "parent artifact must remain on failed delete");
+
+    // 2. Clear child's failure hold and retry /delete -> succeeds cleanly with exit code 0!
+    if let Some(clear) = clear_child_hold.lock().unwrap().as_ref() {
+        clear();
+    }
+    input_tx.send(InputEvent::Line("/delete".into())).unwrap();
+    input_tx.send(InputEvent::DeleteConfirm).unwrap();
+    let code = timeout(Duration::from_secs(5), ui)
+        .await
+        .expect("retry delete should finish UI")
+        .expect("ui task");
+    assert_eq!(code, 0);
+    assert!(!parent_path.exists(), "parent artifact must be removed on retry delete");
+}

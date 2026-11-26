@@ -148,18 +148,6 @@ fn assistant_text(v: &TuiView) -> String {
         .join("\n")
 }
 
-fn system_text(v: &TuiView) -> String {
-    v.transcript
-        .entries()
-        .iter()
-        .filter_map(|entry| match entry {
-            TranscriptEntry::System { text, .. } => Some(text.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 fn turn_idle(v: &TuiView) -> bool {
     v.turn_status
         .line(Instant::now(), 40, v.used_tokens)
@@ -2314,12 +2302,16 @@ async fn subagent_view_delete_keeps_artifacts_when_shutdown_fails() {
     let mut view = TuiView::headless_for_test(80, 24);
     let mut delete_rx = None;
     confirm_delete(&handle, &mut delete_rx, &mut view).await;
-    assert!(delete_rx.is_none(), "delete started after shutdown failure");
+    let err = delete_rx
+        .expect("delete task started")
+        .await
+        .expect("delete reply")
+        .expect_err("delete must fail when child shutdown fails");
+    assert!(!err.actor_exited, "root actor must remain alive on descendant failure");
     assert!(path.exists(), "parent artifact deleted");
     assert!(meta.exists(), "child record deleted");
-    let text = system_text(&view);
-    assert!(text.contains(&spawned.task_name), "{text}");
-    assert!(!text.contains("sk-"), "{text}");
+    assert!(err.message.contains(&spawned.task_name), "{}", err.message);
+    assert!(!err.message.contains("sk-"), "{}", err.message);
     parent_release.notify_one();
     let _ = prompt.await;
     let _ = handle.shutdown_subagents().await;
@@ -3270,5 +3262,222 @@ fn closed_permission_ask_does_not_dismiss_agents_overlay_or_enter_queue() {
     assert!(
         v.overlay_open(OverlayKind::Agents),
         "closed ask must not clobber open /agents overlay"
+    );
+}
+
+#[test]
+fn subagent_view_shift_page_up_down_scrolls_child_not_parent() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    for i in 0..50 {
+        v.echo_user(&format!("PARENT-LINE-{i}"));
+    }
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    v.draw().expect("draw parent");
+    assert!(v.follow);
+    let parent_scroll_before = v.scroll;
+
+    v.subagent_open_request = Some(OPEN_AGENT.into());
+    v.draw().expect("draw child");
+    assert!(buffer_has(&v, "SCROLL-TAIL"));
+
+    let shift_pgup = crossterm::event::Event::Key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+    let shift_pgdn = crossterm::event::Event::Key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
+    assert!(v.handle_crossterm(shift_pgup).is_none());
+    v.draw().expect("draw child after Shift+PageUp");
+    assert!(
+        !buffer_has(&v, "SCROLL-TAIL"),
+        "Shift+PageUp must scroll child view off bottom:\n{}",
+        buffer_text(&v)
+    );
+    assert!(v.follow, "Shift+PageUp must not scroll parent");
+    assert_eq!(v.scroll, parent_scroll_before);
+
+    assert!(v.handle_crossterm(shift_pgdn).is_none());
+    v.draw().expect("draw child after Shift+PageDown");
+    assert!(buffer_has(&v, "SCROLL-TAIL"));
+    assert!(v.follow);
+    assert_eq!(v.scroll, parent_scroll_before);
+}
+
+struct MockReloadTranscriptReader {
+    items: std::sync::Mutex<Vec<ConversationItem>>,
+}
+
+#[async_trait::async_trait]
+impl tools::AgentControl for MockReloadTranscriptReader {
+    async fn spawn_agent(
+        &self,
+        _: &str,
+        _: String,
+        _: Option<&str>,
+        _: tools::ForkTurns,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSpawnResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn send_agent_message(
+        &self,
+        _: &str,
+        _: String,
+        _: tools::AgentMessageMode,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentSendResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn interrupt_agent(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &str,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentInterruptResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn list_agents(&self, _: Option<&str>) -> Result<tools::AgentListResult, tools::SubagentError> {
+        Ok(tools::AgentListResult { agents: Vec::new() })
+    }
+    async fn wait_agent(
+        &self,
+        _: u64,
+        _: &tokio_util::sync::CancellationToken,
+    ) -> Result<tools::AgentWaitResult, tools::SubagentError> {
+        Err(tools::SubagentError::Runtime("unused".into()))
+    }
+    async fn terminate_agent(&self, _: &str) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn shutdown_descendants(&self) -> Result<tools::TreeCleanupReport, tools::SubagentError> {
+        Ok(tools::TreeCleanupReport::default())
+    }
+    async fn snapshots(&self) -> Result<Vec<AgentSnapshotV2>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    fn has_open_agents(&self) -> bool {
+        false
+    }
+    fn read_transcript(&self, target: &str) -> Result<Vec<ConversationItem>, tools::SubagentError> {
+        if target == OPEN_AGENT {
+            Ok(self.items.lock().unwrap().clone())
+        } else {
+            Err(tools::SubagentError::NotFound)
+        }
+    }
+    async fn list_tree_tasks(&self) -> Result<Vec<tools::TaskRecordSnapshot>, tools::SubagentError> {
+        Ok(Vec::new())
+    }
+    async fn read_tree_task_log_page(
+        &self,
+        _: Option<&str>,
+        _: &str,
+        _: u64,
+        _: usize,
+    ) -> Result<tools::TaskLogPage, tools::SubagentError> {
+        Err(tools::SubagentError::NotFound)
+    }
+    async fn kill_tree_task(
+        &self,
+        _: Option<&str>,
+        _: &str,
+    ) -> Result<tools::KillOutcome, tools::SubagentError> {
+        Err(tools::SubagentError::NotFound)
+    }
+}
+
+#[test]
+fn reloaded_subagent_view_keeps_disk_history_and_decouples_frozen_view() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("PRE-UNLOAD-PROMPT"),
+            ConversationItem::assistant("PRE-UNLOAD-REPLY", vec![]),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 24);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+
+    // 1. Initial resident run & open view -> sees INITIAL-LIVE
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "INITIAL-LIVE".into(),
+    }));
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let initial_buf = buffer_text(&v);
+    assert!(initial_buf.contains("INITIAL-LIVE"), "{initial_buf}");
+
+    // 2. Unload freezes open view.
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+
+    // 3. Reload happens while frozen view is STILL open -> completed persisted turn + in-progress turn arrive.
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    *reader.items.lock().unwrap() = vec![
+        ConversationItem::user("PRE-UNLOAD-PROMPT"),
+        ConversationItem::assistant("PRE-UNLOAD-REPLY", vec![]),
+        ConversationItem::user("RELOADED-DONE-PROMPT"),
+        ConversationItem::assistant("RELOADED-DONE-REPLY", vec![]),
+    ];
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "turn-done".into(),
+        text: "RELOADED-DONE-PROMPT".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "RELOADED-DONE-REPLY".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "turn-done".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "RELOADED-DONE-REPLY".into(),
+        },
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "turn-live".into(),
+        text: "RELOADED-LIVE-PROMPT".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "RELOADED-LIVE-STREAM".into(),
+    }));
+
+    // Frozen open view MUST remain unchanged (no live events leaked into it).
+    v.draw().expect("draw frozen");
+    let frozen_buf = buffer_text(&v);
+    assert!(frozen_buf.contains("INITIAL-LIVE"), "{frozen_buf}");
+    assert!(!frozen_buf.contains("RELOADED-LIVE-STREAM"), "{frozen_buf}");
+    assert!(!frozen_buf.contains("PRE-UNLOAD-PROMPT"), "{frozen_buf}");
+
+    // 4. Close frozen view & reopen reloaded resident view -> shows disk history + non-duplicated post-reload live stream!
+    assert!(v.handle_crossterm(key_code(KeyCode::Esc)).is_none());
+    v.draw().expect("draw parent after Esc");
+    assert_eq!(selected_subagent(&v), Some(OPEN_AGENT));
+    assert!(v.handle_crossterm(key_code(KeyCode::Enter)).is_none());
+    v.draw().expect("draw reopened");
+    let reopened = buffer_text(&v);
+    assert!(reopened.contains("PRE-UNLOAD-PROMPT"), "{reopened}");
+    assert!(reopened.contains("PRE-UNLOAD-REPLY"), "{reopened}");
+    assert!(reopened.contains("RELOADED-DONE-PROMPT"), "{reopened}");
+    assert!(reopened.contains("RELOADED-DONE-REPLY"), "{reopened}");
+    assert!(reopened.contains("RELOADED-LIVE-PROMPT"), "{reopened}");
+    assert!(reopened.contains("RELOADED-LIVE-STREAM"), "{reopened}");
+    assert_eq!(
+        reopened.matches("RELOADED-DONE-PROMPT").count(),
+        1,
+        "persisted completed turn must not be duplicated:\n{reopened}"
     );
 }

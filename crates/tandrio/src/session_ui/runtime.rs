@@ -69,6 +69,7 @@ struct SharedRouteCatalogInner {
     routes: Vec<RouteSnapshot>,
     default_thinking_level: ThinkingLevel,
     origins: SubagentOrigins,
+    child_resolver: Option<Arc<dyn shell::ChildConfigResolver>>,
 }
 
 pub(crate) struct RootSessionConfig {
@@ -109,6 +110,7 @@ impl RouteMemory {
                 routes: wiring.routes.clone(),
                 default_thinking_level: wiring.default_thinking_level,
                 origins: wiring.subagent_origins().clone(),
+                child_resolver: wiring.child_config_resolver(),
             })),
         };
         if let Some(startup) = wiring.startup_route.clone() {
@@ -170,6 +172,9 @@ impl RouteMemory {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.routes = routes;
         guard.default_thinking_level = default_thinking_level;
+        if let Some(ref resolver) = guard.child_resolver {
+            resolver.sync_catalog_routes(&guard.routes);
+        }
     }
 
     pub(crate) fn set_catalog_with_provider_origins(
@@ -186,6 +191,9 @@ impl RouteMemory {
         guard.routes = routes;
         guard.default_thinking_level = default_thinking_level;
         guard.origins.providers = providers;
+        if let Some(ref resolver) = guard.child_resolver {
+            resolver.sync_catalog_routes(&guard.routes);
+        }
     }
 
     pub(crate) fn configuration_for_call(&self, resume: bool) -> RootSessionConfig {
@@ -284,7 +292,7 @@ pub(crate) struct SessionRuntime {
     pub skills_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skill_toggle_rx: Option<oneshot::Receiver<Result<(), String>>>,
     pub skills_cache: Vec<SkillInfo>,
-    pub delete_rx: Option<oneshot::Receiver<Result<(), String>>>,
+    pub delete_rx: Option<oneshot::Receiver<Result<(), shell::DeleteError>>>,
     pub pending_delete: bool,
     pub pending_rewind: Option<u64>,
     pub after_cancel: AfterCancel,

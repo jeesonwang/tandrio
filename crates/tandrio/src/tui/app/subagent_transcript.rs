@@ -235,6 +235,9 @@ impl TuiView {
         if !self.subagent_seen_resident.contains(&key) {
             return;
         }
+        self.subagent_reloaded_needs_disk.insert(key.clone());
+        self.subagent_reloaded_needs_disk
+            .insert(snapshot.canonical_path.clone());
         self.freeze_or_drop_mirror(&key, &snapshot.canonical_path);
     }
 
@@ -300,12 +303,23 @@ impl TuiView {
             .iter()
             .map(|row| snapshot_mirror_key(row).to_string())
             .collect();
+        let listed_paths: HashSet<String> = self
+            .subagents
+            .iter()
+            .map(|row| row.canonical_path.clone())
+            .collect();
         self.subagent_seen_resident
             .retain(|key| listed.contains(key));
+        self.subagent_reloaded_needs_disk
+            .retain(|key| listed.contains(key) || listed_paths.contains(key));
         for row in &self.subagents {
+            let key = snapshot_mirror_key(row).to_string();
             if row.resident {
-                self.subagent_seen_resident
-                    .insert(snapshot_mirror_key(row).to_string());
+                self.subagent_seen_resident.insert(key);
+            } else if row.status != tools::AgentStatus::PendingInit {
+                self.subagent_reloaded_needs_disk.insert(key);
+                self.subagent_reloaded_needs_disk
+                    .insert(row.canonical_path.clone());
             }
         }
     }
@@ -564,7 +578,9 @@ impl TuiView {
     }
 
     pub(super) fn handle_subagent_view_key(&mut self, key: &KeyEvent) -> bool {
-        if self.subagent_view_stack.is_empty() || !key.modifiers.is_empty() {
+        let allow_shift_page = key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+        if self.subagent_view_stack.is_empty() || (!key.modifiers.is_empty() && !allow_shift_page) {
             return false;
         }
         // The composer, slash card, and mention card keep their own keys.
@@ -830,8 +846,15 @@ impl TuiView {
 
     fn accepts_subagent_mirror(&self, key: &str, agent_path: &str) -> bool {
         // An open view that already unloaded stays frozen: no live events,
-        // and no file reread. A closed view, and any agent not yet seen
-        // resident, still takes the stream (including `PromptStarted`).
+        // and no file reread. However, if the agent later reloads (`resident: true`),
+        // resume buffering live mirror events for when a user reopens it while keeping
+        // the existing `!view.live` view untouched.
+        if self.subagents.iter().any(|row| {
+            row.resident
+                && (snapshot_mirror_key(row) == key || row.canonical_path == agent_path)
+        }) {
+            return true;
+        }
         !self
             .subagent_view_stack
             .iter()
@@ -839,17 +862,13 @@ impl TuiView {
     }
 
     fn freeze_or_drop_mirror(&mut self, key: &str, agent_path: &str) {
-        let mut open = false;
         for view in &mut self.subagent_view_stack {
             if view.matches_key_or_path(key, agent_path) {
                 view.live = false;
-                open = true;
             }
         }
-        if !open {
-            self.subagent_mirrors.remove(key);
-            self.subagent_mirrors.remove(agent_path);
-        }
+        self.subagent_mirrors.remove(key);
+        self.subagent_mirrors.remove(agent_path);
     }
 
     #[cfg(test)]
@@ -882,9 +901,28 @@ impl TuiView {
                 .cloned()
                 .unwrap_or_default()
         };
+        let needs_disk = (!session_id.is_empty()
+            && self.subagent_reloaded_needs_disk.contains(&session_id))
+            || self.subagent_reloaded_needs_disk.contains(&agent_path);
         let mut transcript = self.fresh_child_transcript(&agent_path);
-        for event in &events {
-            apply_child_event(&mut transcript, event);
+        let mut overlaid_from_disk = false;
+        if needs_disk {
+            if let Some(items) = self
+                .subagent_reader
+                .as_ref()
+                .and_then(|reader| reader.read_transcript(&agent_path).ok())
+            {
+                if !items.is_empty() {
+                    transcript.replace_items_with_subagents(&items, &self.subagents);
+                    replay_post_persisted_mirror_events(&mut transcript, &items, &events);
+                    overlaid_from_disk = true;
+                }
+            }
+        }
+        if !overlaid_from_disk {
+            for event in &events {
+                apply_child_event(&mut transcript, event);
+            }
         }
         transcript.sync_subagent_rows(&self.subagents);
         self.install_subagent_view(session_id, agent_path, transcript, true, false);
@@ -1154,6 +1192,62 @@ impl TuiView {
             palette(self.theme).dim,
         )
     }
+}
+
+fn replay_post_persisted_mirror_events(
+    transcript: &mut TranscriptModel,
+    items: &[ConversationItem],
+    events: &[SessionEvent],
+) {
+    if events.is_empty() {
+        return;
+    }
+    let tail_start = events
+        .iter()
+        .rposition(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
+        .map_or(0, |idx| idx + 1);
+    let prefix = &events[..tail_start];
+    let skip_prefix = !prefix.is_empty() && prefix_turn_already_persisted(items, prefix);
+    let replay_slice = if skip_prefix {
+        &events[tail_start..]
+    } else {
+        events
+    };
+    let mut skip_first_prompt = false;
+    if let Some(SessionEvent::PromptStarted { text, .. }) = replay_slice.first() {
+        skip_first_prompt = match items.last() {
+            Some(ConversationItem::User(u)) => u.content == *text,
+            Some(ConversationItem::AgentMessage(m)) => m.body == *text,
+            _ => false,
+        };
+    }
+    let start = usize::from(skip_first_prompt);
+    for event in &replay_slice[start..] {
+        apply_child_event(transcript, event);
+    }
+}
+
+fn prefix_turn_already_persisted(items: &[ConversationItem], prefix: &[SessionEvent]) -> bool {
+    let last_prompt = prefix.iter().rev().find_map(|ev| match ev {
+        SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    let Some(prompt_text) = last_prompt else {
+        return false;
+    };
+    let Some(pos) = items.iter().rposition(|item| match item {
+        ConversationItem::User(u) => u.content == prompt_text,
+        ConversationItem::AgentMessage(m) => m.body == prompt_text,
+        _ => false,
+    }) else {
+        return false;
+    };
+    items[pos + 1..].iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
+        )
+    })
 }
 
 fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {

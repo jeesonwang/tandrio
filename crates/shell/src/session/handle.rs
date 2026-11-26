@@ -58,6 +58,18 @@ struct InflightCleanup {
     delete_rx: watch::Receiver<Option<Result<(), String>>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeleteError {
+    pub message: String,
+    pub actor_exited: bool,
+}
+
+impl fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Actor-independent coordinator for bounded single-flight tree shutdown,
 /// per-path confirmation caching, and retry-safe root deletion.
 pub struct TreeCleanupCoordinator {
@@ -68,6 +80,7 @@ pub struct TreeCleanupCoordinator {
     op_lock: Arc<tokio::sync::Mutex<CleanupProgress>>,
     inflight: Mutex<Option<InflightCleanup>>,
     delete_completed: AtomicBool,
+    root_confirmed: AtomicBool,
     #[cfg(test)]
     panic_next_cleanup: AtomicBool,
 }
@@ -86,6 +99,7 @@ impl TreeCleanupCoordinator {
             op_lock: Arc::new(tokio::sync::Mutex::new(CleanupProgress::default())),
             inflight: Mutex::new(None),
             delete_completed: AtomicBool::new(false),
+            root_confirmed: AtomicBool::new(false),
             #[cfg(test)]
             panic_next_cleanup: AtomicBool::new(false),
         })
@@ -229,6 +243,10 @@ impl TreeCleanupCoordinator {
         if mode == CleanupMode::DescendantsOnly {
             return (Ok(report), Ok(()));
         }
+        if mode == CleanupMode::Delete && !report.is_clean() {
+            let delete_err = format_tree_cleanup_error("session delete failed", &report);
+            return (Ok(report), Err(delete_err));
+        }
 
         if !progress.root_confirmed {
             let (tx, rx) = oneshot::channel();
@@ -274,6 +292,7 @@ impl TreeCleanupCoordinator {
                         }
                     } else {
                         progress.root_confirmed = true;
+                        self.root_confirmed.store(true, Ordering::Release);
                     }
                 }
             }
@@ -468,6 +487,10 @@ impl TreeCleanupCoordinator {
     }
 
     pub async fn delete(self: &Arc<Self>) -> Result<(), String> {
+        self.delete_detailed().await.map_err(|err| err.message)
+    }
+
+    pub async fn delete_detailed(self: &Arc<Self>) -> Result<(), DeleteError> {
         if self.delete_completed.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -480,14 +503,23 @@ impl TreeCleanupCoordinator {
                     .unwrap_or_else(|p| p.into_inner())
                     .is_some()
             });
-            t.manager.is_none() && has_hook
+            t.manager.is_none() && (has_hook || t.chat.is_none())
         };
         if use_v1_delete_cmd {
             let (tx, rx) = oneshot::channel();
             self.cmd_tx
                 .send(SessionCommand::Delete { respond_to: tx })
-                .map_err(|_| "session actor closed".to_string())?;
-            return await_receipt(rx, timeout, "delete").await?;
+                .map_err(|_| DeleteError {
+                    message: "session actor closed".to_string(),
+                    actor_exited: true,
+                })?;
+            return await_receipt(rx, timeout, "delete")
+                .await
+                .and_then(|res| res)
+                .map_err(|message| DeleteError {
+                    message,
+                    actor_exited: true,
+                });
         }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -499,13 +531,28 @@ impl TreeCleanupCoordinator {
                     timeout,
                     "delete",
                 )
-                .await?;
+                .await
+                .map_err(|message| DeleteError {
+                    message,
+                    actor_exited: self.root_confirmed.load(Ordering::Acquire)
+                        || self.cmd_tx.is_closed(),
+                })?;
                 if !report.is_clean() {
-                    return Err(format_tree_cleanup_error("session delete failed", &report));
+                    return Err(DeleteError {
+                        message: format_tree_cleanup_error("session delete failed", &report),
+                        actor_exited: self.root_confirmed.load(Ordering::Acquire)
+                            || self.cmd_tx.is_closed(),
+                    });
                 }
                 continue;
             }
-            return Self::await_delete_watch_until(inflight.delete_rx, deadline, timeout).await;
+            return Self::await_delete_watch_until(inflight.delete_rx, deadline, timeout)
+                .await
+                .map_err(|message| DeleteError {
+                    message,
+                    actor_exited: self.root_confirmed.load(Ordering::Acquire)
+                        || self.cmd_tx.is_closed(),
+                });
         }
     }
 }
@@ -995,6 +1042,15 @@ impl SessionHandle {
         self.shutdown_hold_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    pub fn shutdown_test_hold_clearer(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let hold = Arc::clone(&self.shutdown_test_hold);
+        let epoch = Arc::clone(&self.shutdown_hold_epoch);
+        Arc::new(move || {
+            *hold.lock().expect("shutdown hold") = None;
+            epoch.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
     pub(crate) fn with_event_sender(mut self, events: SessionEventSender) -> Self {
         self.events = Some(events.downgrade());
         self
@@ -1481,6 +1537,15 @@ impl SessionHandle {
 
     pub async fn delete(&self) -> Result<(), String> {
         self.cleanup_coordinator.delete().await
+    }
+
+    pub fn spawn_delete(&self) -> oneshot::Receiver<Result<(), DeleteError>> {
+        let (tx, rx) = oneshot::channel();
+        let coord = Arc::clone(&self.cleanup_coordinator);
+        tokio::spawn(async move {
+            let _ = tx.send(coord.delete_detailed().await);
+        });
+        rx
     }
 
     pub async fn set_model(

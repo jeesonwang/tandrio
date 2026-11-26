@@ -11,7 +11,7 @@ pub use session::{
     clamp_retained_thinking, format_runtime_compaction_reminder, interjection_reminder,
     merge_pending_transition, route_snapshot_from_sampler, sampler_config_from_route,
     session_event_channel, AgentEventCorrelation, AgentInboxDrainer, ChangesError, ChangesLedger,
-    CompactPolicy, DeliveryProof, DeliveryProofKind, DeliveryState, ExtensionOperationKind,
+    CompactPolicy, DeleteError, DeliveryProof, DeliveryProofKind, DeliveryState, ExtensionOperationKind,
     ExtensionOps, ExtensionServerStatus, ExtensionSnapshot, FollowUpRoute, ForkSnapshot,
     InjectTestPause, NextAgentTurn, PendingTurnTransition, QueuedKind, QueuedPromptView,
     RestoredQueueItem, RewindRecheckHold, RewindReport, RewindState, RewindTestHold,

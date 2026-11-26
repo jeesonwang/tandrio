@@ -313,6 +313,9 @@ pub trait ChildConfigResolver: Send + Sync {
     fn preflight_runtime(&self, _config: &ChildSessionConfig) -> Result<(), ReloadConfigError> {
         Ok(())
     }
+
+    /// Synchronize updated catalog routes after runtime reloads such as `/model`.
+    fn sync_catalog_routes(&self, _routes: &[crate::session::RouteSnapshot]) {}
 }
 
 pub(crate) fn sanitize_base_url(url: &str) -> String {

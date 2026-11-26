@@ -9,8 +9,8 @@ use agent::AgentDefinition;
 use mcp::McpServerInfo;
 use protocol::ConversationItem;
 use shell::{
-    sampler_config_from_route, AgentHost, HostError, RestoredQueueItem, RewindReport,
-    SessionCommand, SessionEventReceiver, SessionHandle, SessionWiring, SubagentError,
+    sampler_config_from_route, AgentHost, DeleteError, HostError, RestoredQueueItem, RewindReport,
+    SessionCommand, SessionEventReceiver, SessionHandle, SessionWiring,
 };
 use skills::SkillInfo;
 use tokio::sync::{mpsc, oneshot};
@@ -298,7 +298,7 @@ pub(crate) fn take_turn_ended_restore(wait: &mut Option<CancelWait>) -> TurnEnde
 }
 
 pub(crate) fn delete_pending(
-    delete_rx: &Option<oneshot::Receiver<Result<(), String>>>,
+    delete_rx: &Option<oneshot::Receiver<Result<(), DeleteError>>>,
     after_cancel: &AfterCancel,
 ) -> bool {
     delete_rx.is_some() || matches!(after_cancel, AfterCancel::Delete)
@@ -387,7 +387,7 @@ pub(crate) async fn install_prepared_session(
     skills_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skill_toggle_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
     skills_cache: &mut Vec<SkillInfo>,
-    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), DeleteError>>>,
     pending_line: &mut Option<String>,
     pending_rewind: &mut Option<u64>,
     after_cancel: &mut AfterCancel,
@@ -633,10 +633,8 @@ fn format_tree_cleanup_warnings(report: &tools::TreeCleanupReport) -> Vec<String
             .collect::<Vec<_>>()
             .join("; ");
         warnings.push(format!("session shutdown failed: {detail}"));
-    } else if report.timed_out
-        && report.unconfirmed_agent_paths.is_empty()
-        && report.cleanup_unconfirmed_task_ids.is_empty()
-    {
+    }
+    if report.timed_out {
         warnings.push("session shutdown timed out".to_string());
     }
     warnings
@@ -691,7 +689,7 @@ pub(crate) fn remember_exit_after_cancel(after_cancel: &mut AfterCancel, code: i
 pub(crate) async fn apply_after_cancel(
     after_cancel: &mut AfterCancel,
     handle: &SessionHandle,
-    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), DeleteError>>>,
     view: &mut dyn SessionView,
 ) -> Option<i32> {
     match std::mem::take(after_cancel) {
@@ -740,17 +738,10 @@ pub(crate) fn start_rewind(
 
 pub(crate) async fn confirm_delete(
     handle: &SessionHandle,
-    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-    view: &mut dyn SessionView,
+    delete_rx: &mut Option<oneshot::Receiver<Result<(), DeleteError>>>,
+    _view: &mut dyn SessionView,
 ) {
-    if let Err(err) = handle.shutdown_subagents().await {
-        view.system(
-            &format!("subagent cleanup failed: {}", subagent_failure_target(&err)),
-            SystemKind::Error,
-        );
-        return;
-    }
-    start_delete(handle, delete_rx);
+    *delete_rx = Some(handle.spawn_delete());
 }
 
 pub(crate) fn show_queued_permission(view: &mut dyn SessionView, ask: Option<&PermissionAsk>) {
@@ -764,26 +755,6 @@ pub(crate) fn show_queued_permission(view: &mut dyn SessionView, ask: Option<&Pe
             }
         }
         None => view.set_permission_ask(None),
-    }
-}
-
-pub(crate) fn subagent_failure_target(err: &SubagentError) -> String {
-    let detail = match err {
-        SubagentError::Runtime(detail) | SubagentError::Persistence(detail) => detail.as_str(),
-        _ => return "subagent".to_string(),
-    };
-    if let Some(start) = detail.find("unconfirmed agents: [") {
-        let rest = &detail[start + "unconfirmed agents: [".len()..];
-        if let Some(end) = rest.find(']') {
-            let paths = rest[..end].trim();
-            if !paths.is_empty() {
-                return paths.to_string();
-            }
-        }
-    }
-    match detail.split_whitespace().next() {
-        Some(token) if !token.is_empty() => token.to_string(),
-        _ => "subagent".to_string(),
     }
 }
 
@@ -950,11 +921,38 @@ fn drop_closed_queued(rt: &mut SessionRuntime) {
     rt.queued_asks = kept;
 }
 
-pub(crate) fn start_delete(
-    handle: &SessionHandle,
-    delete_rx: &mut Option<oneshot::Receiver<Result<(), String>>>,
-) {
-    let (tx, rx) = oneshot::channel();
-    handle.send(SessionCommand::Delete { respond_to: tx });
-    *delete_rx = Some(rx);
+#[cfg(test)]
+mod tests {
+    use super::format_tree_cleanup_warnings;
+
+    #[test]
+    fn format_tree_cleanup_warnings_keeps_timeout_alongside_unconfirmed_paths() {
+        let report = tools::TreeCleanupReport {
+            unconfirmed_agent_paths: vec!["/root/worker".to_string()],
+            cleanup_unconfirmed_task_ids: vec!["task-9".to_string()],
+            timed_out: true,
+            errors: vec![("/root/worker".to_string(), "boom".to_string())],
+        };
+        let warnings = format_tree_cleanup_warnings(&report);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("subagent cleanup unconfirmed: /root/worker")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("background task cleanup unconfirmed: task-9")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("boom")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w == "session shutdown timed out"),
+            "{warnings:?}"
+        );
+    }
 }
