@@ -755,15 +755,8 @@ async fn push(
         let mut next = items.clone();
         if persist::fill_missing_tool_results(&mut next) > 0 {
             let rewrite = persistence.rewrite(&next).await;
-            match recover_committed_rewrite(persistence, rewrite, failed).await {
-                Ok(true) => {
-                    *items = next;
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    *failed = Some(err.to_string());
-                    return Err(err);
-                }
+            if recover_committed_rewrite(persistence, rewrite, failed).await? {
+                *items = next;
             }
             if let Some(msg) = failed.as_ref() {
                 return Err(ChatError::PersistenceFailed(msg.clone()));

@@ -2371,6 +2371,7 @@ async fn cancel_before_observed_taint_receipt_leaves_no_mark() {
     fixture.handle.send(SessionCommand::MarkSubagentTaint {
         reason: "block mailbox".into(),
         rollback: false,
+        target_checkpoint: None,
         preserve: None,
         max_epoch: None,
         epoch_out: None,

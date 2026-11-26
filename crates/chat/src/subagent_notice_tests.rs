@@ -2111,3 +2111,130 @@ fn mixed_user_then_agent_message_multi_compaction_preserves_all_turns() {
         );
     }
 }
+
+#[test]
+fn merge_rewind_history_mixed_compact_then_new_user_preserves_intermediate_agent_messages() {
+    let sys = ConversationItem::system("sys");
+    let env = ConversationItem::user(format!(
+        "{ENVIRONMENT_CONTEXT_OPEN_TAG}<cwd>/repo</cwd>{ENVIRONMENT_CONTEXT_CLOSE_TAG}"
+    ));
+    let meta = ConversationItem::SessionMeta(SessionMetaItem {
+        title: Some("mixed".into()),
+        manual: false,
+    });
+    let mut u1 = ConversationItem::user("user 1");
+    if let ConversationItem::User(u) = &mut u1 {
+        u.prompt_index = Some(1);
+    }
+    let a1 = ConversationItem::assistant("a1", Vec::new());
+    let m1 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 1,
+        message_id: "msg-1".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m1".into()),
+        status: None,
+        body: "agent wakeup 1".into(),
+        truncated: false,
+    });
+    let a2 = ConversationItem::assistant("a2", Vec::new());
+    let m2 = ConversationItem::AgentMessage(AgentMessageItem {
+        notice_seq: 2,
+        message_id: "msg-2".into(),
+        sender_session_id: "child-1".into(),
+        sender_path: "/root/a".into(),
+        recipient_session_id: "root".into(),
+        recipient_path: "/root".into(),
+        kind: AgentMessageKind::Followup,
+        turn_id: Some("turn-m2".into()),
+        status: None,
+        body: "agent wakeup 2".into(),
+        truncated: false,
+    });
+    let a3 = ConversationItem::assistant("a3", Vec::new());
+    let mut u2 = ConversationItem::user("user 2");
+    if let ConversationItem::User(u) = &mut u2 {
+        u.prompt_index = Some(2);
+    }
+    let a4 = ConversationItem::assistant("a4", Vec::new());
+
+    let archive = vec![
+        sys.clone(),
+        env.clone(),
+        meta.clone(),
+        u1.clone(),
+        a1.clone(),
+        m1.clone(),
+        a2.clone(),
+    ];
+    let live = vec![
+        sys,
+        env,
+        meta,
+        m1.clone(),
+        ConversationItem::system_reminder(format!("{CONTINUATION_PREFIX}summary")),
+        m2.clone(),
+        a3.clone(),
+        u2.clone(),
+        a4.clone(),
+    ];
+    let merged = merge_rewind_history(&archive, &live);
+    for expected in [&u1, &a1, &m1, &a2, &m2, &a3, &u2, &a4] {
+        assert_eq!(
+            merged.iter().filter(|i| *i == expected).count(),
+            1,
+            "expected one copy of {expected:?} in {merged:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn push_uncommitted_repair_failure_does_not_poison_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("push-uncommitted-repair.jsonl");
+    let chat = ChatStateHandle::spawn(path.clone(), "sys".into())
+        .await
+        .unwrap();
+    chat.push_item(ConversationItem::assistant(
+        "running",
+        vec![call("unpaired-push-call")],
+    ))
+    .await
+    .unwrap();
+    let before = chat.items().await.unwrap();
+
+    fail_atomic_replace_for(path);
+    assert!(
+        chat.push_user_message("next prompt".into()).await.is_err(),
+        "uncommitted atomic replace failure should fail push"
+    );
+    assert_eq!(
+        chat.items().await.unwrap(),
+        before,
+        "uncommitted repair failure must not poison failed or mutate items"
+    );
+    chat.push_user_message("retry prompt".into())
+        .await
+        .expect("retry after uncommitted rewrite failure should succeed");
+}
+
+#[tokio::test]
+async fn spawn_forked_derives_next_prompt_index_from_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spawn-forked-prompt-idx.jsonl");
+    let mut inherited = ConversationItem::user("inherited prompt");
+    if let ConversationItem::User(u) = &mut inherited {
+        u.prompt_index = Some(3);
+    }
+    let items = vec![
+        ConversationItem::system("sys"),
+        inherited,
+        ConversationItem::assistant("ok", Vec::new()),
+    ];
+    let chat = ChatStateHandle::spawn_forked(path, items).await.unwrap();
+    let reserved = chat.reserve_prompt_index().await.unwrap();
+    assert_eq!(reserved, 4);
+}

@@ -1587,19 +1587,23 @@ impl TreeState {
         prev_status: AgentStatus,
         prev_task_line: Option<String>,
     ) {
+        let mut matched_active = false;
         if let Some(rt) = self.runtimes_by_session.get_mut(session_id) {
             if rt.runtime_gen == runtime_gen && rt.active_turn_id.as_deref() == Some(turn_id) {
                 rt.active_turn_id = None;
+                matched_active = true;
             }
         }
         self.admitted_turns
             .remove(&(session_id.to_string(), turn_id.to_string()));
         self.execution_pool.release_turn(session_id, turn_id);
-        if let Some(node) = self.nodes_by_session.get_mut(session_id) {
-            if node.status == AgentStatus::Running {
-                node.status = prev_status;
-                if !node.is_root() {
-                    node.task_line = prev_task_line;
+        if matched_active {
+            if let Some(node) = self.nodes_by_session.get_mut(session_id) {
+                if node.status == AgentStatus::Running {
+                    node.status = prev_status;
+                    if !node.is_root() {
+                        node.task_line = prev_task_line;
+                    }
                 }
             }
         }

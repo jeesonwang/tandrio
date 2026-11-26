@@ -772,6 +772,14 @@ pub fn merge_rewind_history(
             }
             return archive.to_vec();
         };
+        let live_after_fork = live_after_fork_index(live);
+        if live_after_fork < start
+            && live[live_after_fork..start]
+                .iter()
+                .any(|item| rewind_agent_message_id(item).is_some())
+        {
+            return merge_rewind_history_by_agent_message(archive, live);
+        }
         let mut out = archive[..=archive_user_pos].to_vec();
         out.extend(archive_tail);
         out.extend(filtered_rewind_tail(&live[start..]));

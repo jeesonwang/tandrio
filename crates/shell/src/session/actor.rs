@@ -1878,6 +1878,7 @@ impl SessionActor {
         &self,
         reason: String,
         rollback: bool,
+        target_checkpoint: Option<u64>,
         preserve: Option<u64>,
         max_epoch: Option<u64>,
         epoch_out: Option<Arc<std::sync::atomic::AtomicU64>>,
@@ -1915,7 +1916,7 @@ impl SessionActor {
         }
         self.turn_ctx
             .rewind
-            .clear_open_subagent_taint_unless_epoch(preserve, max_epoch);
+            .clear_open_subagent_taint_unless_epoch(target_checkpoint, preserve, max_epoch);
         let _ = respond_to.send(Ok(0));
     }
 
@@ -2032,6 +2033,7 @@ impl SessionActor {
         // Only idle input can be appended without changing queue/steer ordering.
         // New and reloaded children enter through this path before MCP preparation.
         let registered = if self.running.is_none() && start_if_idle {
+            self.flush_idle_agent_inbox().await;
             self.flush_pending_task_notices_before_user_turn().await;
             let registration = async {
                 let previous_items = self.turn_ctx.chat.items().await?;
@@ -3262,13 +3264,20 @@ impl SessionActor {
                     Some(SessionCommand::MarkSubagentTaint {
                         reason,
                         rollback,
+                        target_checkpoint,
                         preserve,
                         max_epoch,
                         epoch_out,
                         respond_to,
                     }) => {
                         self.answer_mark_subagent_taint(
-                            reason, rollback, preserve, max_epoch, epoch_out, respond_to,
+                            reason,
+                            rollback,
+                            target_checkpoint,
+                            preserve,
+                            max_epoch,
+                            epoch_out,
+                            respond_to,
                         )
                         .await;
                     }
@@ -3602,13 +3611,20 @@ impl SessionActor {
                     Some(SessionCommand::MarkSubagentTaint {
                         reason,
                         rollback,
+                        target_checkpoint,
                         preserve,
                         max_epoch,
                         epoch_out,
                         respond_to,
                     }) => {
                         self.answer_mark_subagent_taint(
-                            reason, rollback, preserve, max_epoch, epoch_out, respond_to,
+                            reason,
+                            rollback,
+                            target_checkpoint,
+                            preserve,
+                            max_epoch,
+                            epoch_out,
+                            respond_to,
                         )
                         .await;
                     }
@@ -4235,13 +4251,20 @@ impl SessionActor {
                 Some(SessionCommand::MarkSubagentTaint {
                     reason,
                     rollback,
+                    target_checkpoint,
                     preserve,
                     max_epoch,
                     epoch_out,
                     respond_to,
                 }) => {
                     self.answer_mark_subagent_taint(
-                        reason, rollback, preserve, max_epoch, epoch_out, respond_to,
+                        reason,
+                        rollback,
+                        target_checkpoint,
+                        preserve,
+                        max_epoch,
+                        epoch_out,
+                        respond_to,
                     )
                     .await;
                 }
@@ -5480,6 +5503,100 @@ mod tests {
         assert!(
             rewind.range_has_subagent(&[], 1),
             "start_turn_input must taint rewind synchronously when agents_are_open()"
+        );
+        actor.shutdown_session().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admit_subagent_prompt_idle_flushes_agent_inbox_before_persisting_user() {
+        struct RecordingDrainer(chat::ChatStateHandle);
+
+        #[async_trait::async_trait]
+        impl super::super::AgentInboxDrainer for RecordingDrainer {
+            async fn drain_ready(
+                &self,
+                _for_running_turn: bool,
+                _close_if_empty: bool,
+                _turn_id: &str,
+            ) -> Result<usize, String> {
+                self.0
+                    .append_agent_message(protocol::AgentMessageDraft {
+                        message_id: "pending-note-1".into(),
+                        sender_session_id: "child-1".into(),
+                        sender_path: "/root/c1".into(),
+                        recipient_session_id: "root".into(),
+                        recipient_path: "/root".into(),
+                        kind: protocol::AgentMessageKind::TurnResult,
+                        turn_id: Some("t-c1".into()),
+                        status: Some(protocol::AgentTurnStatus::Completed),
+                        body: "arrived before user prompt".into(),
+                        truncated: false,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(1)
+            }
+
+            fn on_sampling_submitted(&self, _message_ids: &[String]) {}
+
+            fn on_turn_finished_and_claim_next(
+                &self,
+                _finished_turn_id: &str,
+                _outcome: &super::TurnOutcome,
+                _allow_chain: bool,
+            ) -> Option<super::super::NextAgentTurn> {
+                None
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("idle-flush.jsonl");
+        let (mut actor, _cmd_tx, _rewind, _probe) = build_actor_for_test(
+            jsonl,
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "p1",
+            SubagentOrigins::default(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            vec![sampler::ScriptedResponse::Events(vec![
+                sampler::SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: protocol::ConversationResponse::assistant("ok", vec![]),
+                },
+            ])],
+        );
+        actor.turn_ctx.inbox_drainer = Some(Arc::new(RecordingDrainer(actor.turn_ctx.chat.clone())));
+
+        let (acc_tx, acc_rx) = oneshot::channel();
+        let (res_tx, _res_rx) = oneshot::channel();
+        actor
+            .admit_subagent_prompt(
+                "u-idle".into(),
+                super::TurnRequest::Prompt {
+                    text: "new user prompt".into(),
+                    image_spans: Vec::new(),
+                },
+                super::FollowUpRoute::Queue,
+                acc_tx,
+                res_tx,
+                true,
+            )
+            .await;
+        assert_eq!(acc_rx.await.unwrap().as_deref(), Ok("u-idle"));
+
+        let items = actor.turn_ctx.chat.items().await.unwrap();
+        let note_pos = items
+            .iter()
+            .position(|i| matches!(i, protocol::ConversationItem::AgentMessage(m) if m.message_id == "pending-note-1"))
+            .expect("flushed agent message");
+        let user_pos = items
+            .iter()
+            .position(|i| matches!(i, protocol::ConversationItem::User(u) if u.content == "new user prompt"))
+            .expect("persisted user prompt");
+        assert!(
+            note_pos < user_pos,
+            "idle inbox note ({note_pos}) must persist before new UserItem ({user_pos}): {items:?}"
         );
         actor.shutdown_session().await;
     }

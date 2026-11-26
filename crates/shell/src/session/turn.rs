@@ -620,7 +620,9 @@ pub(crate) async fn process_conversation_turn(
 ) -> TurnOutcome {
     if !input.is_background_wake {
         if let Some(drainer) = ctx.inbox_drainer.as_ref() {
-            let _ = drainer.drain_ready(false, false, "").await;
+            if let Err(message) = drainer.drain_ready(false, false, "").await {
+                return TurnOutcome::Error { message };
+            }
         }
     }
     let prompt_index = if input.is_background_wake {

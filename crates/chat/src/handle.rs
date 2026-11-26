@@ -145,7 +145,12 @@ impl ChatStateHandle {
             writer: file,
             format,
         };
-        let meta = usage::SessionMeta::new(1, items.len() as u64, TokenLedger::default());
+        let next_prompt_index = crate::rewind::next_index_from_items(&items).max(1);
+        let meta = usage::SessionMeta::new(
+            next_prompt_index,
+            items.len() as u64,
+            TokenLedger::default(),
+        );
         let (notices, _) = usage::reconcile_notice_book(&meta, &items);
         Ok(Self::start(
             path.clone(),
@@ -153,7 +158,7 @@ impl ChatStateHandle {
             persistence,
             items,
             TokenLedger::default(),
-            1,
+            next_prompt_index,
             0,
             notices,
         ))

@@ -349,6 +349,7 @@ pub enum SessionCommand {
     MarkSubagentTaint {
         reason: String,
         rollback: bool,
+        target_checkpoint: Option<u64>,
         preserve: Option<u64>,
         max_epoch: Option<u64>,
         epoch_out: Option<Arc<std::sync::atomic::AtomicU64>>,
