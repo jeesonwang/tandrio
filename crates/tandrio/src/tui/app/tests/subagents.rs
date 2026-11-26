@@ -3198,3 +3198,75 @@ fn tui_leaf_subagent_tab_selects_activity_group_toggles_and_renders_child_hints(
     assert!(!recollapsed_buf.contains("alpha.rs"), "{recollapsed_buf}");
     assert!(recollapsed_buf.contains("→ expand"), "{recollapsed_buf}");
 }
+
+#[test]
+fn subagent_view_page_up_down_with_input_focus_scrolls_child_not_parent() {
+    let mut v = TuiView::headless_for_test(100, 24);
+    for i in 0..50 {
+        v.echo_user(&format!("PARENT-LINE-{i}"));
+    }
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    push_live_child_stream(&mut v);
+    v.draw().expect("draw parent");
+    assert!(v.follow);
+    let parent_scroll_before = v.scroll;
+
+    v.subagent_open_request = Some(OPEN_AGENT.into());
+    v.draw().expect("draw child");
+    assert_eq!(v.active_subagent_path(), Some(OPEN_AGENT));
+    assert_eq!(v.focus, Focus::Input);
+    assert!(
+        buffer_has(&v, "SCROLL-TAIL"),
+        "child view should start at bottom showing SCROLL-TAIL:\n{}",
+        buffer_text(&v)
+    );
+
+    assert!(v.handle_crossterm(key_code(KeyCode::PageUp)).is_none());
+    v.draw().expect("draw child after PageUp");
+    assert!(
+        !buffer_has(&v, "SCROLL-TAIL"),
+        "PageUp with Focus::Input must scroll open subagent view off bottom:\n{}",
+        buffer_text(&v)
+    );
+    assert!(v.follow, "PageUp in open subagent view must not scroll parent");
+    assert_eq!(v.scroll, parent_scroll_before);
+
+    assert!(v.handle_crossterm(key_code(KeyCode::PageDown)).is_none());
+    v.draw().expect("draw child after PageDown");
+    assert!(
+        buffer_has(&v, "SCROLL-TAIL"),
+        "PageDown with Focus::Input must scroll open subagent view back to bottom:\n{}",
+        buffer_text(&v)
+    );
+    assert!(v.follow);
+    assert_eq!(v.scroll, parent_scroll_before);
+}
+
+#[test]
+fn closed_permission_ask_does_not_dismiss_agents_overlay_or_enter_queue() {
+    let mut rt = crate::session_ui_tests::test_runtime();
+    let mut v = TuiView::headless_for_test(100, 24);
+    let _ = v.overlay(OverlayCommand::Open(OverlayOpen::Agents));
+    assert!(v.overlay_open(OverlayKind::Agents));
+
+    let (closed_ask, rx) = child_ask("bash", "/root/dead");
+    drop(rx);
+    queue_permission_ask(&mut rt, &mut v, closed_ask);
+
+    assert!(rt.active_ask.is_none(), "closed ask must not become active");
+    assert!(
+        rt.queued_asks.is_empty(),
+        "closed ask must not enter queued_asks"
+    );
+    assert!(
+        v.permission.is_none(),
+        "closed ask must not paint permission card"
+    );
+    assert!(
+        v.overlay_open(OverlayKind::Agents),
+        "closed ask must not clobber open /agents overlay"
+    );
+}

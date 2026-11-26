@@ -8654,4 +8654,39 @@ mod v2_tests {
 
         h.manager.shutdown_descendants().await.unwrap();
     }
+
+    #[test]
+    fn mirrored_child_event_forwards_task_started_and_task_completed() {
+        let started = crate::SessionEvent::TaskStarted {
+            session_id: "sid-child-1".into(),
+            task_id: "task-child-1".into(),
+            tool_call_id: None,
+            command: "sleep 10".into(),
+            description: None,
+            cwd: None,
+            started_at_ms: 1,
+            correlation: None,
+        };
+        let completed = crate::SessionEvent::TaskCompleted {
+            session_id: "sid-child-1".into(),
+            task_id: "task-child-1".into(),
+            tool_call_id: None,
+            label: "sleep 10".into(),
+            duration_ms: 100,
+            termination: tools::TerminationReason::Exited(0),
+            output_drain_incomplete: false,
+            cleanup_unconfirmed: false,
+            log_availability: tools::LogAvailability::Available,
+            summary: "ok".into(),
+            correlation: None,
+        };
+        assert!(
+            super::super::mirrored_child_event(&started),
+            "TaskStarted must be mirrored to parent event stream for /tasks refresh"
+        );
+        assert!(
+            super::super::mirrored_child_event(&completed),
+            "TaskCompleted must be mirrored to parent event stream for /tasks refresh"
+        );
+    }
 }

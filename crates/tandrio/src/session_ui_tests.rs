@@ -9174,3 +9174,252 @@ async fn install_prepared_session_reports_unconfirmed_agent_paths() {
     );
     let _ = old_handle.shutdown_tree_with_report().await;
 }
+
+fn root_ask(name: &str) -> (crate::permission_ui::PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+    let (reply, rx) = oneshot::channel();
+    let ask = crate::permission_ui::PermissionAsk {
+        name: name.into(),
+        summary: format!("allow {name}"),
+        preview: Some(tools::PermissionPreview {
+            call_id: format!("call-{name}"),
+            summary: format!("allow {name}"),
+            display: None,
+            source_agent_id: None,
+            source_agent_path: None,
+            source_session_id: None,
+        }),
+        grant: None,
+        reply,
+    };
+    (ask, rx)
+}
+
+fn subagent_ask(
+    name: &str,
+    path: &str,
+    sid: &str,
+) -> (crate::permission_ui::PermissionAsk, oneshot::Receiver<PermissionDecision>) {
+    let (reply, rx) = oneshot::channel();
+    let ask = crate::permission_ui::PermissionAsk {
+        name: name.into(),
+        summary: format!("allow {name}"),
+        preview: Some(tools::PermissionPreview {
+            call_id: format!("call-{name}"),
+            summary: format!("allow {name}"),
+            display: None,
+            source_agent_id: Some(sid.into()),
+            source_agent_path: Some(path.into()),
+            source_session_id: Some(sid.into()),
+        }),
+        grant: None,
+        reply,
+    };
+    (ask, rx)
+}
+
+#[tokio::test]
+async fn ctrl_c_running_root_cancels_root_ask_only_and_promotes_child_ask() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("root-p1".into());
+    let mut view = RecordingView::new();
+
+    let (r_ask, mut r_rx) = root_ask("write_file");
+    let (c_ask, mut c_rx) = subagent_ask("bash", "/root/worker", "sid-worker");
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, r_ask);
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, c_ask);
+
+    let code = rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+    assert!(code.is_none());
+    assert_eq!(
+        r_rx.try_recv().expect("root ask must be cancelled"),
+        PermissionDecision::Cancelled
+    );
+    assert!(
+        c_rx.try_recv().is_err(),
+        "child ask must NOT be cancelled when cancelling /root"
+    );
+    assert_eq!(
+        rt.active_ask.as_ref().and_then(|a| a.source_agent_path()),
+        Some("/root/worker"),
+        "child ask must be promoted to active_ask"
+    );
+    assert!(
+        view.permission_ask
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(name, _)| name == "bash"),
+        "promoted child ask must be shown on view"
+    );
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Cancel { .. })
+    ));
+}
+
+#[tokio::test]
+async fn ctrl_c_running_root_preserves_active_child_ask() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    rt.queue.running_prompt_id = Some("root-p1".into());
+    let mut view = RecordingView::new();
+
+    let (c_ask, mut c_rx) = subagent_ask("bash", "/root/worker", "sid-worker");
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, c_ask);
+
+    let code = rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+    assert!(code.is_none());
+    assert!(
+        c_rx.try_recv().is_err(),
+        "active child ask must remain pending when /root turn is cancelled"
+    );
+    assert_eq!(
+        rt.active_ask.as_ref().and_then(|a| a.source_agent_path()),
+        Some("/root/worker")
+    );
+    assert!(
+        view.permission_ask
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(name, _)| name == "bash"),
+        "view must keep displaying active child permission card"
+    );
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(SessionCommand::Cancel { .. })
+    ));
+}
+
+#[tokio::test]
+async fn ctrl_c_idle_root_with_child_asks_cancels_only_active_child_ask_without_cancelling_root() {
+    let (mut rt, mut cmd_rx) = runtime_with_mailbox();
+    let mut view = RecordingView::new();
+
+    let (ask_a, mut rx_a) = subagent_ask("bash", "/root/a", "sid-a");
+    let (ask_b, mut rx_b) = subagent_ask("read_file", "/root/b", "sid-b");
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, ask_a);
+    crate::session_ui::queue_permission_ask(&mut rt, &mut view, ask_b);
+
+    let code = rt.dispatch_input(ctrl_c(false, None, None), &mut view).await;
+    assert!(code.is_none());
+    assert_eq!(
+        rx_a.try_recv().expect("active child ask must be cancelled"),
+        PermissionDecision::Cancelled
+    );
+    assert!(
+        rx_b.try_recv().is_err(),
+        "queued child ask for /root/b must NOT be cancelled"
+    );
+    assert_eq!(
+        rt.active_ask.as_ref().and_then(|a| a.source_agent_path()),
+        Some("/root/b")
+    );
+    assert!(
+        view.permission_ask
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(name, _)| name == "read_file"),
+        "queued /root/b ask must be promoted onto view"
+    );
+    assert!(
+        rt.cancel_wait.is_none(),
+        "idle /root must not enter cancel_wait"
+    );
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "idle /root must not receive SessionCommand::Cancel"
+    );
+    assert_eq!(view.cancelling.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_task_lifecycle_event_refreshes_tasks_overlay_for_subagent_task_events() {
+    let dir = tempfile::tempdir().expect("dir");
+    let session_path = dir.path().join("33333333-3333-4333-8333-333333333331.jsonl");
+    seed_session_file(&session_path);
+    let (sampler, _probe) = scripted_handle(vec![completed_text("ok")]);
+    let wiring = test_wiring()
+        .with_active_route(test_active_route())
+        .with_file_op_lock(tools::FileOpLock::new())
+        .with_sampler_override(sampler);
+    let handle = AgentHost::new_session_with_max_turns(
+        dir.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        test_sampler_config(),
+        Arc::new(AtomicPermission::allow_all()),
+        Some(session_path),
+        None,
+        wiring,
+    )
+    .await
+    .expect("session");
+
+    let mut rt = runtime_with_handle(handle);
+    let mut view = RecordingView::new();
+    rt.dispatch_input(InputEvent::OpenTasks, &mut view).await;
+    assert!(view.overlay_open(OverlayKind::Tasks));
+    assert_eq!(view.tasks_overlays.lock().unwrap().len(), 1);
+
+    let corr = shell::AgentEventCorrelation {
+        root_session_id: "33333333-3333-4333-8333-333333333331".into(),
+        parent_session_id: Some("33333333-3333-4333-8333-333333333331".into()),
+        session_id: "sid-child-1".into(),
+        agent_path: "/root/worker".into(),
+        turn_id: Some("turn-1".into()),
+        tool_call_id: None,
+    };
+    rt.apply_task_lifecycle_event(
+        &SessionEvent::SubagentTranscript {
+            correlation: corr.clone(),
+            event: Box::new(SessionEvent::TaskStarted {
+                session_id: "sid-child-1".into(),
+                task_id: "child-task-1".into(),
+                tool_call_id: None,
+                command: "sleep 10".into(),
+                description: None,
+                cwd: None,
+                started_at_ms: 1,
+                correlation: Some(corr.clone()),
+            }),
+        },
+        &mut view,
+    )
+    .await;
+    assert_eq!(
+        view.tasks_overlays.lock().unwrap().len(),
+        2,
+        "child TaskStarted must refresh open /tasks overlay"
+    );
+
+    rt.apply_task_lifecycle_event(
+        &SessionEvent::SubagentTranscript {
+            correlation: corr.clone(),
+            event: Box::new(SessionEvent::TaskCompleted {
+                session_id: "sid-child-1".into(),
+                task_id: "child-task-1".into(),
+                tool_call_id: None,
+                label: "sleep 10".into(),
+                duration_ms: 100,
+                termination: tools::TerminationReason::Exited(0),
+                output_drain_incomplete: false,
+                cleanup_unconfirmed: false,
+                log_availability: tools::LogAvailability::Available,
+                summary: "ok".into(),
+                correlation: Some(corr),
+            }),
+        },
+        &mut view,
+    )
+    .await;
+    assert_eq!(
+        view.tasks_overlays.lock().unwrap().len(),
+        3,
+        "child TaskCompleted must refresh open /tasks overlay"
+    );
+    assert!(
+        view.systems.lock().unwrap().is_empty(),
+        "mirrored child TaskCompleted must not emit root system completion line"
+    );
+    let _ = rt.handle.shutdown_tree_with_report().await;
+}

@@ -409,21 +409,27 @@ impl SessionRuntime {
         view: &mut dyn SessionView,
     ) {
         self.apply_task_event(event, view);
-        if matches!(
+        let is_task_lifecycle = matches!(
             event,
             SessionEvent::TaskStarted { .. } | SessionEvent::TaskCompleted { .. }
-        ) {
-            if view.overlay_open(OverlayKind::Tasks) {
-                match self.handle.list_tree_tasks().await {
-                    Ok(tasks) => {
-                        let _ = view
-                            .overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
-                    }
-                    Err(err) => view.system(
-                        &format!("failed to refresh background tasks: {err}"),
-                        SystemKind::Error,
-                    ),
+        ) || matches!(
+            event,
+            SessionEvent::SubagentTranscript { event: inner, .. }
+                if matches!(
+                    inner.as_ref(),
+                    SessionEvent::TaskStarted { .. } | SessionEvent::TaskCompleted { .. }
+                )
+        );
+        if is_task_lifecycle && view.overlay_open(OverlayKind::Tasks) {
+            match self.handle.list_tree_tasks().await {
+                Ok(tasks) => {
+                    let _ = view
+                        .overlay(OverlayCommand::Refresh(OverlayRefresh::Tasks { tasks }));
                 }
+                Err(err) => view.system(
+                    &format!("failed to refresh background tasks: {err}"),
+                    SystemKind::Error,
+                ),
             }
         }
     }

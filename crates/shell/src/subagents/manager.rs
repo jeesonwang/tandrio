@@ -74,6 +74,8 @@ fn mirrored_child_event(event: &SessionEvent) -> bool {
             | SessionEvent::ToolCallPrepared { .. }
             | SessionEvent::ToolStarted { .. }
             | SessionEvent::ToolFinished { .. }
+            | SessionEvent::TaskStarted { .. }
+            | SessionEvent::TaskCompleted { .. }
             | SessionEvent::TurnEnded { .. }
     )
 }
@@ -6935,7 +6937,9 @@ mod v2 {
             }
             SessionEvent::ReasoningDelta { .. }
             | SessionEvent::ToolCallPrepared { .. }
-            | SessionEvent::ToolFinished { .. } => {
+            | SessionEvent::ToolFinished { .. }
+            | SessionEvent::TaskStarted { .. }
+            | SessionEvent::TaskCompleted { .. } => {
                 emit_child_transcript(shared, session_id, event);
             }
             SessionEvent::TurnEnded { prompt_id, outcome } => {

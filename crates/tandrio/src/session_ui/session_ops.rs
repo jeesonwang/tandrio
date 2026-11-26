@@ -204,11 +204,8 @@ pub(crate) fn ctrl_c_work_outstanding(
     queue.running_prompt_id.is_some() || compact_rx.is_some() || has_ask || extension_busy
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_ctrl_c(
     handle: &SessionHandle,
-    active_ask: &mut Option<PermissionAsk>,
-    queued_asks: &mut VecDeque<PermissionAsk>,
     cancel_wait: &mut Option<CancelWait>,
     work_outstanding: bool,
     drop_queue: bool,
@@ -221,12 +218,6 @@ pub(crate) fn handle_ctrl_c(
             return Some(1);
         }
         return None;
-    }
-    if let Some(ask) = active_ask.take() {
-        let _ = ask.reply.send(PermissionDecision::Cancelled);
-    }
-    while let Some(ask) = queued_asks.pop_front() {
-        let _ = ask.reply.send(PermissionDecision::Cancelled);
     }
     if work_outstanding || quiet_drop {
         let exit_ack = !quiet_drop || work_outstanding;
@@ -801,6 +792,9 @@ pub(crate) fn queue_permission_ask(
     view: &mut dyn SessionView,
     ask: PermissionAsk,
 ) {
+    if ask.reply.is_closed() {
+        return;
+    }
     if rt.active_ask.is_some() {
         rt.queued_asks.push_back(ask);
         return;
@@ -870,6 +864,25 @@ fn drop_matching_permission_asks(
         promote_permission_ask(rt, view);
     }
     dropped_active
+}
+
+pub(crate) fn drop_root_permission_asks(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+) -> bool {
+    drop_matching_permission_asks(rt, view, PermissionAsk::is_root_ask)
+}
+
+pub(crate) fn cancel_active_permission_ask(
+    rt: &mut SessionRuntime,
+    view: &mut dyn SessionView,
+) -> bool {
+    let Some(ask) = rt.active_ask.take() else {
+        return false;
+    };
+    let _ = ask.reply.send(PermissionDecision::Cancelled);
+    promote_permission_ask(rt, view);
+    true
 }
 
 #[cfg(test)]

@@ -358,8 +358,10 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
         tokio::select! {
             biased;
             ask = asks_rx.recv() => if let Some(ask) = ask {
-                dismiss_delete_overlay(&mut rt.pending_delete, view);
-                queue_permission_ask(&mut rt, view, ask);
+                if !ask.reply.is_closed() {
+                    dismiss_delete_overlay(&mut rt.pending_delete, view);
+                    queue_permission_ask(&mut rt, view, ask);
+                }
             },
             event = events.recv(), if rt.delete_rx.is_none() => match event {
                 Some(event) => {

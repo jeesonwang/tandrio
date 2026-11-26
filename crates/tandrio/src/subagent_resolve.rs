@@ -78,7 +78,8 @@ impl AppConfig {
     }
 
     pub fn child_config_resolver(&self) -> Arc<dyn ChildConfigResolver> {
-        Arc::new(SourceChildConfigResolver)
+        let (_, catalog_routes) = crate::route_snapshots(self);
+        Arc::new(SourceChildConfigResolver { catalog_routes })
     }
 }
 
@@ -101,7 +102,9 @@ pub async fn resolve_child_config_with_live_policy(
     Ok(resolved)
 }
 
-struct SourceChildConfigResolver;
+struct SourceChildConfigResolver {
+    catalog_routes: Vec<RouteSnapshot>,
+}
 
 #[async_trait]
 impl ChildConfigResolver for SourceChildConfigResolver {
@@ -178,11 +181,20 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             models_url,
             models_inherit_request_config,
         );
+        let mut routes = self.catalog_routes.clone();
+        if let Some(existing) = routes
+            .iter_mut()
+            .find(|r| r.route_name == route.route_name && r.model_id == route.model_id)
+        {
+            *existing = route.clone();
+        } else {
+            routes.push(route.clone());
+        }
         Ok(ChildSessionConfig {
             cwd: saved.cwd.clone(),
             definition,
-            route: route.clone(),
-            routes: vec![route],
+            route,
+            routes,
             thinking_level: saved.route.thinking_level,
             policy,
             mcp_servers,

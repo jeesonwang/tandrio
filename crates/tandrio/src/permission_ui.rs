@@ -37,6 +37,18 @@ impl PermissionAsk {
             .and_then(|preview| preview.source_session_id.as_deref())
     }
 
+    pub fn is_child_ask(&self) -> bool {
+        self.preview.as_ref().is_some_and(|preview| {
+            preview.source_session_id.is_some()
+                || preview.source_agent_path.is_some()
+                || preview.source_agent_id.is_some()
+        })
+    }
+
+    pub fn is_root_ask(&self) -> bool {
+        !self.is_child_ask()
+    }
+
     pub fn matches_session(&self, session_id: &str, agent_path: Option<&str>) -> bool {
         let Some(preview) = self.preview.as_ref() else {
             return false;

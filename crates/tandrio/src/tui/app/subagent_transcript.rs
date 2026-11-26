@@ -580,8 +580,6 @@ impl TuiView {
             }
             KeyCode::Up
             | KeyCode::Down
-            | KeyCode::PageUp
-            | KeyCode::PageDown
             | KeyCode::Home
             | KeyCode::End
             | KeyCode::Tab
@@ -595,6 +593,11 @@ impl TuiView {
                     self.enter_child_scrollback();
                     return true;
                 }
+                false
+            }
+            KeyCode::PageUp | KeyCode::PageDown
+                if self.slash_card_open() || self.mention_card_open() =>
+            {
                 false
             }
             KeyCode::Up if has_interactive_child => {

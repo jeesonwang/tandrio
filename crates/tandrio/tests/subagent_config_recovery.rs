@@ -1475,3 +1475,42 @@ can_background_bash = true
         "editing [subagents.roles.<name>] in TOML must not widen saved can_background_bash"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolver_preserves_full_catalog_routes_across_child_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        r#"providers = [
+  { id = "a", api = "chat_completions", base_url = "https://inference-a.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }, { id = "a-fast" }] },
+  { id = "b", api = "chat_completions", base_url = "https://inference-b.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "b-model" }] }
+]
+"#,
+    )
+    .unwrap();
+    let wiring = load_wiring(&path, tmp.path());
+    let saved = disk_snapshot(&wiring, tmp.path());
+    let resolved = wiring
+        .child_config_resolver()
+        .unwrap()
+        .resolve(&saved)
+        .await
+        .expect("reloaded child config must resolve");
+
+    assert_eq!(resolved.route.route_name, "a");
+    assert_eq!(resolved.route.model_id, "a-model");
+    let keys: Vec<(&str, &str)> = resolved
+        .routes
+        .iter()
+        .map(|r| (r.route_name.as_str(), r.model_id.as_str()))
+        .collect();
+    assert_eq!(
+        keys.len(),
+        3,
+        "expected all 3 catalog routes without duplicates, got: {keys:?}"
+    );
+    assert!(keys.contains(&("a", "a-model")), "missing primary route: {keys:?}");
+    assert!(keys.contains(&("a", "a-fast")), "missing sibling model on same provider: {keys:?}");
+    assert!(keys.contains(&("b", "b-model")), "missing secondary provider route: {keys:?}");
+}

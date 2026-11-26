@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use crate::permission_ui::PermissionAsk;
 use crate::tui::{
     cycle_permission_mode, permission_cycle_kind, permission_cycle_notice, SystemKind, ToastKind,
 };
@@ -17,10 +18,11 @@ use super::overlay_build::{
 use super::restore::RestoreCapture;
 use super::runtime::{AfterCancel, SessionRuntime};
 use super::session_ops::{
-    cancellable_busy, confirm_delete, ctrl_c_work_outstanding, delete_pending,
-    dismiss_delete_overlay, handle_ctrl_c, handle_exit, reject_rewind_message,
-    remember_exit_after_cancel, request_cancel, request_session_replace, session_busy,
-    session_is_empty, start_rewind, SessionReplacePhase, SessionReplaceRequest,
+    cancel_active_permission_ask, cancellable_busy, confirm_delete, ctrl_c_work_outstanding,
+    delete_pending, dismiss_delete_overlay, drop_root_permission_asks, handle_ctrl_c, handle_exit,
+    reject_rewind_message, remember_exit_after_cancel, request_cancel, request_session_replace,
+    session_busy, session_is_empty, settle_idle_permissions, start_rewind, SessionReplacePhase,
+    SessionReplaceRequest,
 };
 use super::UiOperation;
 
@@ -496,15 +498,16 @@ impl SessionRuntime {
                     }
                     return None;
                 }
-                let had_ask = self.active_ask.is_some();
+                settle_idle_permissions(self, view);
+                let has_root_ask = self.active_ask.as_ref().is_some_and(PermissionAsk::is_root_ask)
+                    || self.queued_asks.iter().any(PermissionAsk::is_root_ask);
                 if self.compact_rx.is_some() {
                     if queue_edit_aborted {
                         restore_edit_stash(view, &edit_stash);
                     }
+                    drop_root_permission_asks(self, view);
                     if let Some(code) = handle_ctrl_c(
                         &self.handle,
-                        &mut self.active_ask,
-                        &mut self.queued_asks,
                         &mut self.cancel_wait,
                         true,
                         true,
@@ -513,19 +516,22 @@ impl SessionRuntime {
                     ) {
                         return Some(code);
                     }
-                    if had_ask {
-                        view.set_permission_ask(None);
-                    }
                     view.set_cancelling();
                     return None;
                 }
                 let connecting = self.handle.extension_snapshot().in_flight.is_some();
                 let extension_busy =
                     connecting || self.mcp_rx.is_some() || self.skills_rx.is_some();
-                let outstanding =
-                    ctrl_c_work_outstanding(&self.queue, &self.compact_rx, had_ask, extension_busy);
-                if outstanding || !self.queue.queued.is_empty() || self.queue.has_unconfirmed() {
+                let root_outstanding = ctrl_c_work_outstanding(
+                    &self.queue,
+                    &self.compact_rx,
+                    has_root_ask,
+                    extension_busy,
+                );
+                if root_outstanding || !self.queue.queued.is_empty() || self.queue.has_unconfirmed()
+                {
                     self.queue.clear_unconfirmed();
+                    drop_root_permission_asks(self, view);
                     let capture = RestoreCapture {
                         s0,
                         editing_prompt_id,
@@ -533,22 +539,25 @@ impl SessionRuntime {
                     };
                     if let Some(code) = handle_ctrl_c(
                         &self.handle,
-                        &mut self.active_ask,
-                        &mut self.queued_asks,
                         &mut self.cancel_wait,
-                        outstanding,
+                        root_outstanding,
                         true,
                         true,
                         Some(capture),
                     ) {
                         return Some(code);
                     }
-                    if had_ask {
-                        view.set_permission_ask(None);
-                    }
-                    if outstanding {
+                    if root_outstanding {
                         view.set_cancelling();
                     }
+                    return None;
+                }
+                if self.active_ask.is_some() {
+                    if queue_edit_aborted {
+                        restore_edit_stash(view, &edit_stash);
+                        self.handle.queue_abort_edit(false);
+                    }
+                    cancel_active_permission_ask(self, view);
                     return None;
                 }
                 if queue_edit_aborted {
