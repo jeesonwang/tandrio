@@ -81,6 +81,9 @@ impl AppConfig {
         let (_, catalog_routes) = crate::route_snapshots(self);
         Arc::new(SourceChildConfigResolver {
             catalog_routes: std::sync::Mutex::new(catalog_routes),
+            catalog_provider_origins: std::sync::Mutex::new(Some(
+                self.subagent_origins.providers.clone(),
+            )),
         })
     }
 }
@@ -106,6 +109,7 @@ pub async fn resolve_child_config_with_live_policy(
 
 struct SourceChildConfigResolver {
     catalog_routes: std::sync::Mutex<Vec<RouteSnapshot>>,
+    catalog_provider_origins: std::sync::Mutex<Option<BTreeMap<String, ProviderOrigin>>>,
 }
 
 #[async_trait]
@@ -115,6 +119,20 @@ impl ChildConfigResolver for SourceChildConfigResolver {
             .catalog_routes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = routes.to_vec();
+    }
+
+    fn sync_catalog_provider_origins(&self, providers: &BTreeMap<String, ProviderOrigin>) {
+        *self
+            .catalog_provider_origins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(providers.clone());
+    }
+
+    fn live_catalog_provider_origins(&self) -> Option<BTreeMap<String, ProviderOrigin>> {
+        self.catalog_provider_origins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     async fn resolve(

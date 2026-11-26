@@ -61,6 +61,10 @@ impl TuiView {
                     self.begin_text_selection(mouse.column, mouse.row);
                     return self.handle_click(mouse.column, mouse.row);
                 }
+                if self.overlays.delete.is_some() || self.overlays.rewind.is_some() {
+                    self.modal_pointer_capture = true;
+                    return self.handle_click(mouse.column, mouse.row);
+                }
                 if self.modal_is_open() {
                     return self.handle_modal_click(mouse.column, mouse.row);
                 }
@@ -198,7 +202,11 @@ impl TuiView {
         if rail.width == 0 || rail.height == 0 || !rail.contains(pos) {
             return false;
         }
-        if self.modal_is_open() {
+        if self.modal_is_open()
+            && self.permission.is_none()
+            && self.overlays.delete.is_none()
+            && self.overlays.rewind.is_none()
+        {
             return false;
         }
         if self
@@ -279,11 +287,6 @@ impl TuiView {
     }
 
     pub(super) fn handle_wheel(&mut self, dir: i32) {
-        if self.modal_is_open()
-            && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
-        {
-            return;
-        }
         if self.permission.as_ref().is_some_and(|s| s.edit_preview) {
             let delta = dir.saturating_mul(3);
             if !self.subagent_view_stack.is_empty() {
@@ -297,12 +300,17 @@ impl TuiView {
             permission_overlay::scroll(self, dir.saturating_mul(3));
             return;
         }
+        if let Some(state) = self.overlays.delete.as_mut() {
+            delete_overlay::move_selection(state, dir);
+            return;
+        }
         if let Some(state) = self.overlays.rewind.as_mut() {
             rewind_overlay::move_selection(state, dir);
             return;
         }
-        if let Some(state) = self.overlays.delete.as_mut() {
-            delete_overlay::move_selection(state, dir);
+        if self.modal_is_open()
+            && (self.overlay_view_width() < 20 || self.overlay_view_height() < 6)
+        {
             return;
         }
         if self.slash_card_open() {

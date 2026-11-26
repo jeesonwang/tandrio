@@ -4225,3 +4225,275 @@ fn duplicate_prompt_short_final_text_and_cancelled_multistep_turn_still_replay()
     assert!(rendered.contains("UNIQUE-SHORT-FINAL-PROMPT"), "{rendered}");
     assert!(rendered.contains("STEP2-UNPERSISTED-TEXT"), "{rendered}");
 }
+
+#[test]
+fn fork_context_all_unclosed_parent_tools_stay_failed_not_running_on_reload_replay() {
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("parent-ask"),
+            ConversationItem::assistant(
+                "",
+                vec![
+                    protocol::ToolCall {
+                        id: "c-parent-bash".into(),
+                        name: "bash".into(),
+                        arguments: r#"{"command":"sleep 5"}"#.into(),
+                    },
+                    protocol::ToolCall {
+                        id: "c-parent-spawn".into(),
+                        name: "spawn_agent".into(),
+                        arguments: r#"{"task_name":"fork_child","message":"hi"}"#.into(),
+                    },
+                ],
+            ),
+            ConversationItem::TurnAborted(protocol::TurnAbortedItem {
+                reason: "fork_boundary".into(),
+            }),
+            ConversationItem::user("child-wakeup"),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 32);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-wake".into(),
+        text: "child-wakeup".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "CHILD-REPLY".into(),
+    }));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let open_view = v.subagent_view_stack.last().expect("open child view");
+
+    assert!(
+        open_view.transcript.entries().iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Tool { call_id: Some(cid), status: ToolStatus::Failed, .. }
+                if cid == "c-parent-bash"
+        )),
+        "inherited parent bash call before fork_boundary must remain Failed, not Running"
+    );
+    assert!(
+        open_view.transcript.entries().iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Tool { call_id: Some(cid), status: ToolStatus::Failed, .. }
+                if cid == "c-parent-spawn"
+        )),
+        "inherited parent spawn_agent call before fork_boundary must not be removed"
+    );
+    assert!(
+        open_view.transcript.entries().iter().any(|e| matches!(
+            e,
+            TranscriptEntry::Assistant { text, .. } if text.contains("CHILD-REPLY")
+        )),
+        "active child reply must still replay"
+    );
+}
+
+#[test]
+fn mid_turn_interjection_cancelled_turn_duplicate_and_persist_sample_replay_align() {
+    // 1. Mid-turn interjection + AgentMessage inside multi-step turn must not split turn_window_end;
+    //    preceding Cancelled turn followed by next turn on disk must align cleanly;
+    //    duplicate prompt ("continue" -> "Done.") already on disk must not eat an unpersisted second "continue" -> "Done."!
+    let reader = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            // Persisted Turn 1: continue -> Done.
+            ConversationItem::user("continue"),
+            ConversationItem::assistant("Done.", vec![]),
+            // Persisted Cancelled Turn 2 (superseded by Turn 3 on disk; no TurnAborted written on cancel).
+            ConversationItem::user("cancelled-old"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c-canc-1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo canc"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c-canc-1", "CANC-OUT"),
+            // Persisted Turn 3: mid-turn AgentMessage + interjection between step1 & final text.
+            ConversationItem::user("multi-step"),
+            ConversationItem::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "c-ms-1".into(),
+                    name: "bash".into(),
+                    arguments: r#"{"command":"echo ms"}"#.into(),
+                }],
+            ),
+            ConversationItem::tool_result("c-ms-1", "MS-OUT"),
+            ConversationItem::AgentMessage(protocol::AgentMessageItem {
+                notice_seq: 1,
+                message_id: "m-mid".into(),
+                sender_session_id: "gc".into(),
+                sender_path: "/root/child/gc".into(),
+                recipient_session_id: "s".into(),
+                recipient_path: "/root/child".into(),
+                kind: protocol::AgentMessageKind::TurnResult,
+                turn_id: Some("t-gc".into()),
+                status: Some(protocol::AgentTurnStatus::Completed),
+                body: "gc-done".into(),
+                truncated: false,
+            }),
+            ConversationItem::interjection_user("mid-steer"),
+            ConversationItem::assistant("FINAL-MULTISTEP-ONCE", vec![]),
+        ]),
+    });
+    let mut v = TuiView::headless_for_test(100, 48);
+    v.bind_subagent_reader(Some(Arc::clone(&reader) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v);
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    let mut unloaded = running_snapshot(AgentStatus::Completed);
+    unloaded.resident = false;
+    v.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded });
+    v.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+
+    // Turn 1: persisted
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p1".into(),
+        text: "continue".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta { text: "Done.".into() }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p1".into(),
+        outcome: TurnOutcome::Completed { final_text: "Done.".into() },
+    }));
+    // Turn 2: cancelled before Turn 3 started
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p2".into(),
+        text: "cancelled-old".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(prepared("c-canc-1", "bash", "echo canc")));
+    v.apply_event(&child_stream_event(finished("c-canc-1", "bash", true, "CANC-OUT")));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p2".into(),
+        outcome: TurnOutcome::Cancelled,
+    }));
+    // Turn 3: multi-step persisted
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p3".into(),
+        text: "multi-step".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(prepared("c-ms-1", "bash", "echo ms")));
+    v.apply_event(&child_stream_event(finished("c-ms-1", "bash", true, "MS-OUT")));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "FINAL-MULTISTEP-ONCE".into(),
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p3".into(),
+        outcome: TurnOutcome::Completed {
+            final_text: "FINAL-MULTISTEP-ONCE".into(),
+        },
+    }));
+    // Turn 4 (unpersisted): same prompt & same short final_text "Done.", PLUS unpersisted promptless Empty wake
+    v.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p4-dup".into(),
+        text: "continue".into(),
+        skill_name: None,
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TextDelta { text: "Done.".into() }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p4-dup".into(),
+        outcome: TurnOutcome::Completed { final_text: "Done.".into() },
+    }));
+    v.apply_event(&child_stream_event(SessionEvent::TurnEnded {
+        prompt_id: "p5-empty-wake".into(),
+        outcome: TurnOutcome::Empty,
+    }));
+
+    v.draw().expect("draw");
+    open_selected_row(&mut v, OPEN_AGENT);
+    let open_view = v.subagent_view_stack.last().expect("open child view");
+
+    let final_ms_count = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text == "FINAL-MULTISTEP-ONCE"))
+        .count();
+    assert_eq!(
+        final_ms_count, 1,
+        "already-persisted multi-step turn with mid-turn AgentMessage/interjection must not duplicate final text"
+    );
+    let multi_step_prompt_count = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "multi-step"))
+        .count();
+    assert_eq!(multi_step_prompt_count, 1, "Turn 3 prompt must appear once");
+    let done_count = open_view
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text == "Done."))
+        .count();
+    assert_eq!(
+        done_count, 2,
+        "unpersisted duplicate Turn 4 (continue -> Done.) must replay instead of matching Turn 1"
+    );
+
+    // 2. persist_sample_response window before TurnEnded/ToolCallPrepared must not duplicate prompt or reply.
+    let reader2 = Arc::new(MockReloadTranscriptReader {
+        items: std::sync::Mutex::new(vec![
+            ConversationItem::user("sample-window"),
+            ConversationItem::assistant("PERSISTED-BEFORE-END", vec![]),
+        ]),
+    });
+    let mut v2 = TuiView::headless_for_test(100, 32);
+    v2.bind_subagent_reader(Some(Arc::clone(&reader2) as Arc<dyn tools::AgentControl>));
+    push_parent_row(&mut v2);
+    v2.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    let mut unloaded2 = running_snapshot(AgentStatus::Completed);
+    unloaded2.resident = false;
+    v2.apply_event(&SessionEvent::SubagentUpdated { snapshot: unloaded2 });
+    v2.apply_event(&SessionEvent::SubagentUpdated {
+        snapshot: running_snapshot(AgentStatus::Running),
+    });
+    v2.apply_event(&child_stream_event(SessionEvent::PromptStarted {
+        prompt_id: "p-win".into(),
+        text: "sample-window".into(),
+        skill_name: None,
+    }));
+    v2.apply_event(&child_stream_event(SessionEvent::TextDelta {
+        text: "PERSISTED-BEFORE-END".into(),
+    }));
+    v2.draw().expect("draw");
+    open_selected_row(&mut v2, OPEN_AGENT);
+    let open2 = v2.subagent_view_stack.last().expect("open child view");
+    let win_user_count = open2
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "sample-window"))
+        .count();
+    let win_asst_count = open2
+        .transcript
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, TranscriptEntry::Assistant { text, .. } if text == "PERSISTED-BEFORE-END"))
+        .count();
+    assert_eq!(win_user_count, 1, "prompt already on disk before TurnEnded must not duplicate");
+    assert_eq!(win_asst_count, 1, "reply already on disk before TurnEnded must not duplicate");
+}

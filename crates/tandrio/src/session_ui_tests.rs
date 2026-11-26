@@ -9810,6 +9810,11 @@ async fn non_actor_exit_delete_error_with_closed_inputs_records_delete_msg_in_ex
         warnings.iter().any(|w| w.contains("disk permission denied")),
         "expected delete failure msg in exit_warnings, got {warnings:?}"
     );
+    assert_eq!(
+        warnings.iter().filter(|w| w.contains("delete failed")).count(),
+        1,
+        "empty session whose /delete just failed must not retry delete_detailed(): {warnings:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

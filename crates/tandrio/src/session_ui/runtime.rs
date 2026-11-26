@@ -105,12 +105,16 @@ impl RouteMemory {
                     .get(&route.route_name)
                     .cloned()
             });
+        let child_resolver = wiring.child_config_resolver();
+        if let Some(ref resolver) = child_resolver {
+            resolver.sync_catalog_provider_origins(&wiring.subagent_origins().providers);
+        }
         let catalog = SharedRouteCatalog {
             inner: Arc::new(Mutex::new(SharedRouteCatalogInner {
                 routes: wiring.routes.clone(),
                 default_thinking_level: wiring.default_thinking_level,
                 origins: wiring.subagent_origins().clone(),
-                child_resolver: wiring.child_config_resolver(),
+                child_resolver,
             })),
         };
         if let Some(startup) = wiring.startup_route.clone() {
@@ -193,6 +197,7 @@ impl RouteMemory {
         guard.origins.providers = providers;
         if let Some(ref resolver) = guard.child_resolver {
             resolver.sync_catalog_routes(&guard.routes);
+            resolver.sync_catalog_provider_origins(&guard.origins.providers);
         }
     }
 

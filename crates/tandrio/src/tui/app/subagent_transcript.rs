@@ -1200,6 +1200,28 @@ impl TuiView {
     }
 }
 
+fn is_real_turn_starter(item: &ConversationItem) -> bool {
+    matches!(item, ConversationItem::User(u) if !u.interjection && !item.is_environment_context())
+}
+
+fn is_turn_starter_item(item: &ConversationItem) -> bool {
+    is_real_turn_starter(item)
+        || matches!(
+            item,
+            ConversationItem::AgentMessage(m) if m.kind == protocol::AgentMessageKind::Followup
+        )
+}
+
+fn starter_matches_prompt(item: &ConversationItem, prompt_text: &str) -> bool {
+    match item {
+        ConversationItem::User(u) if !u.interjection && !item.is_environment_context() => {
+            u.content == prompt_text
+        }
+        ConversationItem::AgentMessage(m) => m.body == prompt_text,
+        _ => false,
+    }
+}
+
 fn replay_post_persisted_mirror_events(
     transcript: &mut TranscriptModel,
     items: &[ConversationItem],
@@ -1217,10 +1239,38 @@ fn replay_post_persisted_mirror_events(
             turn_start = idx + 1;
         }
     }
-    for &(start, end_idx) in turn_ranges.iter().rev() {
-        if turn_slice_already_persisted(items, &events[start..=end_idx]) {
-            replay_start = end_idx + 1;
-            break;
+    let turn_prompts: Vec<Option<&str>> = turn_ranges
+        .iter()
+        .map(|&(start, end_idx)| {
+            events[start..=end_idx].iter().rev().find_map(|ev| match ev {
+                SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+        })
+        .collect();
+    let mut upper_item_bound = items.len();
+    let mut skipped_turn_end_idx: Option<usize> = None;
+    for (r_idx, &(start, end_idx)) in turn_ranges.iter().enumerate().rev() {
+        let same_up_to_here = turn_prompts[r_idx].map_or(0, |prompt| {
+            turn_prompts[..=r_idx]
+                .iter()
+                .filter(|other| **other == Some(prompt))
+                .count()
+        });
+        match check_turn_slice_persisted(
+            &items[..upper_item_bound],
+            &events[start..=end_idx],
+            same_up_to_here,
+        ) {
+            TurnPersistMatch::Persisted => {
+                replay_start = end_idx + 1;
+                skipped_turn_end_idx = Some(r_idx);
+                break;
+            }
+            TurnPersistMatch::UnpersistedAtStarter(pos) => {
+                upper_item_bound = pos;
+            }
+            TurnPersistMatch::Unpersisted => {}
         }
     }
     let replay_slice = &events[replay_start..];
@@ -1235,13 +1285,35 @@ fn replay_post_persisted_mirror_events(
             _ => None,
         })
         .collect();
-    let prepared_only_calls: HashMap<&str, &str> = items
+    let replay_call_ids: HashSet<&str> = replay_slice
+        .iter()
+        .filter_map(|ev| match ev {
+            SessionEvent::ToolCallPrepared { call_id, .. }
+            | SessionEvent::ToolStarted { call_id, .. }
+            | SessionEvent::ToolOutputDelta { call_id, .. }
+            | SessionEvent::ToolFinished { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let last_aborted_start = items
+        .iter()
+        .rposition(|item| matches!(item, ConversationItem::TurnAborted(_)))
+        .map_or(0, |p| p + 1);
+    let active_turn_start = items[last_aborted_start..]
+        .iter()
+        .rposition(is_turn_starter_item)
+        .map_or(last_aborted_start, |rel| last_aborted_start + rel);
+
+    let prepared_only_calls: HashMap<&str, &str> = items[active_turn_start..]
         .iter()
         .flat_map(|item| match item {
             ConversationItem::Assistant(a) => a
                 .tool_calls
                 .iter()
-                .filter(|c| !completed_call_ids.contains(c.id.as_str()))
+                .filter(|c| {
+                    !completed_call_ids.contains(c.id.as_str())
+                        && replay_call_ids.contains(c.id.as_str())
+                })
                 .map(|c| (c.id.as_str(), c.name.as_str()))
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
@@ -1270,17 +1342,88 @@ fn replay_post_persisted_mirror_events(
         _ => false,
     });
     let persisted_step_cutoff = last_persisted_prepared_idx.max(last_persisted_done_idx);
-    let skip_first_prompt = persisted_step_cutoff.is_some()
-        || match (replay_slice.first(), items.last()) {
-            (Some(SessionEvent::PromptStarted { text, .. }), Some(ConversationItem::User(u))) => {
-                u.content == *text
-            }
-            (
-                Some(SessionEvent::PromptStarted { text, .. }),
-                Some(ConversationItem::AgentMessage(m)),
-            ) => m.body == *text,
-            _ => false,
-        };
+
+    let first_turn_end = replay_slice
+        .iter()
+        .position(|ev| matches!(ev, SessionEvent::TurnEnded { .. }))
+        .map_or(replay_slice.len(), |idx| idx + 1);
+    let step_start = persisted_step_cutoff.map_or(0, |cut| (cut + 1).min(first_turn_end));
+    let step_end = replay_slice[step_start..first_turn_end]
+        .iter()
+        .position(|ev| {
+            matches!(
+                ev,
+                SessionEvent::ToolCallPrepared { .. }
+                    | SessionEvent::ToolStarted { .. }
+                    | SessionEvent::ToolFinished { .. }
+                    | SessionEvent::TurnEnded { .. }
+            )
+        })
+        .map_or(first_turn_end, |rel| step_start + rel);
+
+    let mut step_live_text = String::new();
+    let mut step_live_reasoning = String::new();
+    for ev in &replay_slice[step_start..step_end] {
+        match ev {
+            SessionEvent::TextDelta { text } => step_live_text.push_str(text),
+            SessionEvent::ReasoningDelta { text } => step_live_reasoning.push_str(text),
+            _ => {}
+        }
+    }
+
+    let tail_items = &items[active_turn_start..];
+    let after_tool_result = tail_items
+        .iter()
+        .rposition(|item| matches!(item, ConversationItem::ToolResult(_)))
+        .map_or(0, |p| p + 1);
+    let tail_after_results = &tail_items[after_tool_result..];
+    let skipped_same_prompt_count = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { text, .. }) => skipped_turn_end_idx
+            .map_or(0, |end_r_idx| {
+                turn_prompts[..=end_r_idx]
+                    .iter()
+                    .filter(|p| **p == Some(text.as_str()))
+                    .count()
+            }),
+        _ => 0,
+    };
+    let starter_count_on_disk = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { text, .. }) => items[last_aborted_start..]
+            .iter()
+            .filter(|item| starter_matches_prompt(item, text))
+            .count(),
+        _ => 0,
+    };
+    let tail_starter_matches = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { text, .. }) => {
+            starter_count_on_disk > skipped_same_prompt_count
+                && tail_items
+                    .first()
+                    .is_some_and(|item| starter_matches_prompt(item, text))
+        }
+        _ => false,
+    };
+    let response_text_persisted = !step_live_text.is_empty()
+        && tail_after_results.iter().any(|item| {
+            matches!(item, ConversationItem::Assistant(a) if a.content == step_live_text)
+        });
+    let reasoning_persisted = !step_live_reasoning.is_empty()
+        && tail_after_results.iter().any(|item| {
+            matches!(
+                item,
+                ConversationItem::Reasoning(r) if r.text.as_deref() == Some(step_live_reasoning.as_str())
+            )
+        });
+    let starter_matches_for_sample = match replay_slice.first() {
+        Some(SessionEvent::PromptStarted { .. }) => tail_starter_matches,
+        _ => true,
+    };
+    let skip_persisted_step_text =
+        response_text_persisted && (persisted_step_cutoff.is_some() || starter_matches_for_sample);
+    let skip_persisted_step_reasoning =
+        reasoning_persisted && (persisted_step_cutoff.is_some() || starter_matches_for_sample);
+
+    let skip_first_prompt = persisted_step_cutoff.is_some() || tail_starter_matches;
 
     for (idx, event) in replay_slice.iter().enumerate() {
         if idx == 0 && skip_first_prompt && matches!(event, SessionEvent::PromptStarted { .. }) {
@@ -1293,6 +1436,15 @@ fn replay_post_persisted_mirror_events(
             )
         {
             continue;
+        }
+        if idx >= step_start && idx < step_end {
+            if skip_persisted_step_text && matches!(event, SessionEvent::TextDelta { .. }) {
+                continue;
+            }
+            if skip_persisted_step_reasoning && matches!(event, SessionEvent::ReasoningDelta { .. })
+            {
+                continue;
+            }
         }
         match event {
             SessionEvent::ToolCallPrepared { call_id, .. }
@@ -1315,16 +1467,46 @@ fn replay_post_persisted_mirror_events(
     }
 }
 
-fn turn_window_end(items: &[ConversationItem], start: usize) -> usize {
-    items[start..]
-        .iter()
-        .position(|item| {
-            matches!(
-                item,
-                ConversationItem::User(_) | ConversationItem::AgentMessage(_)
-            )
-        })
-        .map_or(items.len(), |rel| start + rel)
+enum TurnPersistMatch {
+    Persisted,
+    UnpersistedAtStarter(usize),
+    Unpersisted,
+}
+
+fn turn_window_end(items: &[ConversationItem], start: usize, turn_call_ids: &[&str]) -> usize {
+    for idx in start..items.len() {
+        if is_real_turn_starter(&items[idx]) {
+            return idx;
+        }
+        if matches!(
+            &items[idx],
+            ConversationItem::AgentMessage(m) if m.kind == protocol::AgentMessageKind::Followup
+        ) {
+            let mut look = idx + 1;
+            let mut has_remaining_turn_call = false;
+            while look < items.len() && !is_real_turn_starter(&items[look]) {
+                let matches_call = match &items[look] {
+                    ConversationItem::ToolResult(tr) => {
+                        turn_call_ids.contains(&tr.tool_call_id.as_str())
+                    }
+                    ConversationItem::Assistant(a) => a
+                        .tool_calls
+                        .iter()
+                        .any(|c| turn_call_ids.contains(&c.id.as_str())),
+                    _ => false,
+                };
+                if matches_call {
+                    has_remaining_turn_call = true;
+                    break;
+                }
+                look += 1;
+            }
+            if !has_remaining_turn_call {
+                return idx;
+            }
+        }
+    }
+    items.len()
 }
 
 fn window_matches_turn(
@@ -1333,6 +1515,8 @@ fn window_matches_turn(
     outcome: &shell::TurnOutcome,
     turn_call_ids: &[&str],
     has_trailing_text: bool,
+    has_later_turn_on_disk: bool,
+    is_promptless_toolless: bool,
 ) -> bool {
     if !turn_call_ids.iter().all(|id| {
         window
@@ -1352,15 +1536,34 @@ fn window_matches_turn(
                 )
             })
         }
-        shell::TurnOutcome::Cancelled => window
-            .iter()
-            .any(|item| matches!(item, ConversationItem::TurnAborted(_))),
+        shell::TurnOutcome::Cancelled => {
+            if has_later_turn_on_disk
+                || window.iter().any(|item| {
+                    matches!(item, ConversationItem::TurnAborted(ab) if ab.reason != "fork_boundary")
+                })
+            {
+                return true;
+            }
+            if has_trailing_text {
+                return window.iter().any(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::Assistant(a)
+                            if a.tool_calls.is_empty() && !a.content.trim().is_empty()
+                    )
+                });
+            }
+            false
+        }
         shell::TurnOutcome::Completed { .. }
         | shell::TurnOutcome::Empty
         | shell::TurnOutcome::Error { .. }
         | shell::TurnOutcome::StationarityEnded
         | shell::TurnOutcome::MaxTurnsReached { .. }
         | shell::TurnOutcome::Steered { .. } => {
+            if is_promptless_toolless {
+                return false;
+            }
             if has_trailing_text {
                 return window.iter().any(|item| {
                     matches!(
@@ -1371,19 +1574,25 @@ fn window_matches_turn(
                 });
             }
             !turn_call_ids.is_empty()
+                || has_later_turn_on_disk
                 || window.iter().any(|item| {
                     matches!(
                         item,
-                        ConversationItem::Assistant(_) | ConversationItem::TurnAborted(_)
+                        ConversationItem::Assistant(_)
+                            | ConversationItem::TurnAborted(_)
                     )
                 })
         }
     }
 }
 
-fn turn_slice_already_persisted(items: &[ConversationItem], turn_slice: &[SessionEvent]) -> bool {
+fn check_turn_slice_persisted(
+    items: &[ConversationItem],
+    turn_slice: &[SessionEvent],
+    same_prompt_count: usize,
+) -> TurnPersistMatch {
     let Some(SessionEvent::TurnEnded { prompt_id, outcome }) = turn_slice.last() else {
-        return false;
+        return TurnPersistMatch::Unpersisted;
     };
 
     let mut turn_call_ids: Vec<&str> = Vec::new();
@@ -1413,24 +1622,29 @@ fn turn_slice_already_persisted(items: &[ConversationItem], turn_slice: &[Sessio
         SessionEvent::PromptStarted { text, .. } => Some(text.as_str()),
         _ => None,
     }) {
-        return items.iter().enumerate().rev().any(|(pos, item)| {
-            let matches_starter = match item {
-                ConversationItem::User(u) => u.content == prompt_text,
-                ConversationItem::AgentMessage(m) => m.body == prompt_text,
-                _ => false,
-            };
-            if !matches_starter {
-                return false;
-            }
-            let end = turn_window_end(items, pos + 1);
-            window_matches_turn(
-                &items[pos + 1..end],
-                prompt_id,
-                outcome,
-                &turn_call_ids,
-                has_trailing_text,
-            )
-        });
+        let matching_positions: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, item)| starter_matches_prompt(item, prompt_text).then_some(pos))
+            .collect();
+        if matching_positions.len() < same_prompt_count.max(1) {
+            return TurnPersistMatch::Unpersisted;
+        }
+        let pos = *matching_positions.last().expect("non-empty positions");
+        let end = turn_window_end(items, pos + 1, &turn_call_ids);
+        let has_later_turn = end < items.len();
+        if window_matches_turn(
+            &items[pos + 1..end],
+            prompt_id,
+            outcome,
+            &turn_call_ids,
+            has_trailing_text,
+            has_later_turn,
+            false,
+        ) {
+            return TurnPersistMatch::Persisted;
+        }
+        return TurnPersistMatch::UnpersistedAtStarter(pos);
     }
 
     if let Some(pos) = items.iter().rposition(|item| {
@@ -1439,14 +1653,20 @@ fn turn_slice_already_persisted(items: &[ConversationItem], turn_slice: &[Sessio
             ConversationItem::AgentMessage(m) if m.turn_id.as_deref() == Some(prompt_id.as_str())
         )
     }) {
-        let end = turn_window_end(items, pos + 1);
-        return window_matches_turn(
+        let end = turn_window_end(items, pos + 1, &turn_call_ids);
+        let has_later_turn = end < items.len();
+        if window_matches_turn(
             &items[pos + 1..end],
             prompt_id,
             outcome,
             &turn_call_ids,
             has_trailing_text,
-        );
+            has_later_turn,
+            false,
+        ) {
+            return TurnPersistMatch::Persisted;
+        }
+        return TurnPersistMatch::UnpersistedAtStarter(pos);
     }
 
     if let Some(first_call_id) = turn_call_ids.first().copied() {
@@ -1458,41 +1678,46 @@ fn turn_slice_already_persisted(items: &[ConversationItem], turn_slice: &[Sessio
             let win_start = items[..=call_pos]
                 .iter()
                 .rposition(|item| {
-                    matches!(
-                        item,
-                        ConversationItem::User(_) | ConversationItem::AgentMessage(_)
-                    )
+                    is_turn_starter_item(item) || matches!(item, ConversationItem::TurnAborted(_))
                 })
                 .map_or(0, |p| p + 1);
-            let win_end = turn_window_end(items, call_pos + 1);
-            return window_matches_turn(
+            let win_end = turn_window_end(items, call_pos + 1, &turn_call_ids);
+            let has_later_turn = win_end < items.len();
+            if window_matches_turn(
                 &items[win_start..win_end],
                 prompt_id,
                 outcome,
                 &turn_call_ids,
                 has_trailing_text,
-            );
+                has_later_turn,
+                false,
+            ) {
+                return TurnPersistMatch::Persisted;
+            }
         }
-        return false;
+        return TurnPersistMatch::Unpersisted;
     }
 
-    // Promptless wake with no tool calls: check only the trailing window in persisted history.
+    // Promptless wake with no tool calls: restrict strictly past last starter and TurnAborted.
     let last_start = items
         .iter()
         .rposition(|item| {
-            matches!(
-                item,
-                ConversationItem::User(_) | ConversationItem::AgentMessage(_)
-            )
+            is_turn_starter_item(item) || matches!(item, ConversationItem::TurnAborted(_))
         })
         .map_or(0, |p| p + 1);
-    window_matches_turn(
+    if window_matches_turn(
         &items[last_start..],
         prompt_id,
         outcome,
         &turn_call_ids,
         has_trailing_text,
-    )
+        false,
+        true,
+    ) {
+        TurnPersistMatch::Persisted
+    } else {
+        TurnPersistMatch::Unpersisted
+    }
 }
 
 fn apply_child_event(transcript: &mut TranscriptModel, event: &SessionEvent) {

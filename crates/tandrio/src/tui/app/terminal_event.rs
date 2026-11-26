@@ -96,7 +96,13 @@ impl TuiView {
                 let _ = self.terminal.resize(Rect::new(0, 0, w, h));
                 None
             }
-            Event::Paste(_) if self.permission.is_some() => None,
+            Event::Paste(_)
+                if self.permission.is_some()
+                    || self.overlays.delete.is_some()
+                    || self.overlays.rewind.is_some() =>
+            {
+                None
+            }
             Event::Paste(text)
                 if self.overlays.resume.is_some()
                     || self.overlays.help.is_some()

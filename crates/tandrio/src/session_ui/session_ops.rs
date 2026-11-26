@@ -613,6 +613,16 @@ pub(crate) async fn handle_exit_with_warnings(
             }
         }
     }
+    shutdown_exit_with_warnings(handle, false).await
+}
+
+pub(crate) async fn shutdown_exit_with_warnings(
+    handle: &SessionHandle,
+    turn_running: bool,
+) -> Vec<String> {
+    if turn_running {
+        wait_cancel_ack(handle).await;
+    }
     match handle.shutdown_tree_with_report().await {
         Ok(report) => format_tree_cleanup_warnings(&report),
         Err(err) => vec![format!("session shutdown failed: {err}")],

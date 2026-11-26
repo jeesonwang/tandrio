@@ -339,24 +339,27 @@ impl TuiView {
             .help
             .as_ref()
             .map(|state| state.session_id.clone());
-        let draw_help = help_session.is_some() && self.permission.is_none();
+        let hide_modals = self.permission.is_some()
+            || self.overlays.delete.is_some()
+            || self.overlays.rewind.is_some();
+        let draw_help = help_session.is_some() && !hide_modals;
         let settings_snapshot = self.overlays.settings.clone();
-        let draw_settings = settings_snapshot.is_some() && self.permission.is_none();
+        let draw_settings = settings_snapshot.is_some() && !hide_modals;
         let skills_state = self.overlays.skills.clone();
-        let draw_skills = skills_state.is_some() && self.permission.is_none();
+        let draw_skills = skills_state.is_some() && !hide_modals;
         let skills_cwd = self.cwd.clone();
         let skills_home = dirs::home_dir();
         let mcps_state = self.overlays.mcps.clone();
-        let draw_mcps = mcps_state.is_some() && self.permission.is_none();
+        let draw_mcps = mcps_state.is_some() && !hide_modals;
         if let Some(picker) = self.overlays.resume.as_mut() {
             if let Some(path) = picker.expanded.clone() {
                 picker.load_transcript(&path);
             }
         }
         let resume_state = self.overlays.resume.clone();
-        let draw_resume = resume_state.is_some() && self.permission.is_none();
+        let draw_resume = resume_state.is_some() && !hide_modals;
         let tasks_state = self.overlays.tasks.clone();
-        let draw_tasks = tasks_state.is_some() && self.permission.is_none();
+        let draw_tasks = tasks_state.is_some() && !hide_modals;
         let tasks_sync_out =
             draw_tasks.then(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
         let tasks_sync_in = tasks_sync_out.clone();

@@ -120,6 +120,7 @@ impl TuiView {
                 OverlayOpen::RewindPicker { points } => {
                     self.cancel_esc_arm();
                     if !points.is_empty() {
+                        self.overlays.delete = None;
                         self.dismiss_rewind_delete_card_peers();
                     }
                     let ack = self.overlays.open(OverlayOpen::RewindPicker { points });
@@ -128,6 +129,7 @@ impl TuiView {
                 }
                 OverlayOpen::RewindConfirm { target, preview } => {
                     self.cancel_esc_arm();
+                    self.overlays.delete = None;
                     self.dismiss_rewind_delete_card_peers();
                     let ack = self
                         .overlays
@@ -137,6 +139,8 @@ impl TuiView {
                 }
                 OverlayOpen::Delete => {
                     self.cancel_esc_arm();
+                    self.overlays.rewind = None;
+                    self.overlays.rewind_background_warning = None;
                     self.dismiss_rewind_delete_card_peers();
                     let ack = self.overlays.open(OverlayOpen::Delete);
                     self.dirty = true;

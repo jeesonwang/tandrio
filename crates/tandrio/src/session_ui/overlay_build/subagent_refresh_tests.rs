@@ -544,3 +544,299 @@ command = "/original-mcp-command"
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reloaded_child_spawning_grandchild_uses_refreshed_catalog_provider_origins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    let parent_path = tmp.path().join("parent.jsonl");
+    std::fs::write(&path, INITIAL_PROVIDER).unwrap();
+    std::fs::write(&parent_path, "").unwrap();
+
+    let cli = Cli::try_parse_from(["tandrio"]).unwrap();
+    let cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &path).unwrap();
+    let mut catalog = cfg.catalog.clone();
+
+    let gc_spawn_call = protocol::ToolCall {
+        id: "c-gc-spawn".into(),
+        name: "spawn_agent".into(),
+        arguments: serde_json::json!({
+            "task_name": "gc",
+            "message": "grandchild task",
+            "agent_type": "default",
+            "model": "b/b-model",
+            "fork_turns": "none"
+        })
+        .to_string(),
+    };
+    let gc_wait_call = protocol::ToolCall {
+        id: "c-gc-wait".into(),
+        name: "wait_agent".into(),
+        arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
+    };
+    let child_batches = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(vec![
+        // 1. c1 initial spawn
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("c1-init", Vec::new()),
+        }])],
+        // 2. c2 initial spawn
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("c2-init", Vec::new()),
+        }])],
+        // 3. c3 initial spawn (evicts LRU c1)
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("c3-init", Vec::new()),
+        }])],
+        // 4. c1 reloaded after /model refresh: spawns gc on added `b/b-model` and waits for gc
+        vec![
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![gc_spawn_call]),
+            }]),
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("", vec![gc_wait_call]),
+            }]),
+            ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                request_id: String::new(),
+                response: ConversationResponse::assistant("c1-after-gc", Vec::new()),
+            }]),
+        ],
+        // 5. gc
+        vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("gc-done", Vec::new()),
+        }])],
+    ])));
+    let root_responses = vec![
+        // Prompt 1: spawn c1 -> wait c1 -> spawn c2 -> wait c2 -> spawn c3 -> wait c3 (evicts c1) -> done
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-spawn-c1".into(),
+                    name: "spawn_agent".into(),
+                    arguments: serde_json::json!({
+                        "task_name": "c1",
+                        "message": "init c1",
+                        "agent_type": "default",
+                        "fork_turns": "none"
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-wait-c1".into(),
+                    name: "wait_agent".into(),
+                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-spawn-c2".into(),
+                    name: "spawn_agent".into(),
+                    arguments: serde_json::json!({
+                        "task_name": "c2",
+                        "message": "fill capacity c2",
+                        "agent_type": "default",
+                        "fork_turns": "none"
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-wait-c2".into(),
+                    name: "wait_agent".into(),
+                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-spawn-c3".into(),
+                    name: "spawn_agent".into(),
+                    arguments: serde_json::json!({
+                        "task_name": "c3",
+                        "message": "evict c1",
+                        "agent_type": "default",
+                        "fork_turns": "none"
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-wait-c3".into(),
+                    name: "wait_agent".into(),
+                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("root-p1-done", Vec::new()),
+        }]),
+        // Prompt 2: wake evicted c1 (reloads c1 using live catalog origins) -> wait c1 -> done
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-send-c1".into(),
+                    name: "send_agent_message".into(),
+                    arguments: serde_json::json!({
+                        "target": "/root/c1",
+                        "message": "spawn gc on b/b-model",
+                        "mode": "queue"
+                    })
+                    .to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant(
+                "",
+                vec![protocol::ToolCall {
+                    id: "r-wait-c1-gc".into(),
+                    name: "wait_agent".into(),
+                    arguments: serde_json::json!({"timeout_ms": 5000}).to_string(),
+                }],
+            ),
+        }]),
+        ScriptedResponse::Events(vec![SamplingEvent::Completed {
+            request_id: String::new(),
+            response: ConversationResponse::assistant("root-p2-done", Vec::new()),
+        }]),
+    ];
+
+    let batches_for_factory = Arc::clone(&child_batches);
+    let wiring = session_wiring_from_app_config(
+        &cfg,
+        tmp.path(),
+        ProviderScope::new(cfg.api, cfg.route_name.clone(), cfg.model.clone()),
+    )
+    .unwrap()
+    .with_max_resident_subagents(2)
+    .with_sampler_override(scripted_handle(root_responses).0)
+    .with_child_sampler_factory(move |_cfg| {
+        let batch = batches_for_factory
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| {
+                vec![ScriptedResponse::Events(vec![SamplingEvent::Completed {
+                    request_id: String::new(),
+                    response: ConversationResponse::assistant("fallback-ok", Vec::new()),
+                }])]
+            });
+        scripted_handle(batch).0
+    });
+    let route = wiring.active_route.clone().unwrap();
+    let sampler = sampler_config_from_route(&route, 60).unwrap();
+    let mut status = status_for(&route);
+    let mut memory = RouteMemory::from_wiring(&wiring, &sampler);
+    let resolver = wiring.child_config_resolver().unwrap();
+
+    let handle = AgentHost::new_session(
+        tmp.path().to_path_buf(),
+        AgentDefinition::builtin(),
+        sampler,
+        Arc::new(AtomicPermission::allow_all()),
+        Some(parent_path.clone()),
+        wiring,
+    )
+    .await
+    .unwrap();
+
+    // 1. Prompt 1 spawns c1, c2, and c3 (evicting LRU c1).
+    let (p1_tx, p1_rx) = tokio::sync::oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "p1".into(),
+        text: "spawn c1, c2, and c3".into(),
+        image_spans: Vec::new(),
+        route: shell::FollowUpRoute::Queue,
+        respond_to: p1_tx,
+    });
+    let o1 = timeout(Duration::from_secs(10), p1_rx).await.unwrap().unwrap();
+    assert!(matches!(o1, shell::TurnOutcome::Completed { .. }), "{o1:?}");
+
+    // 2. Refresh catalog on disk adding provider `b` while keeping `a` unchanged so c1 remains reloadable.
+    let updated_toml = r#"
+providers = [
+  { id = "a", api = "chat_completions", base_url = "https://initial.example/v1", auth_scheme = "none", model_discovery = false, models = [{ id = "a-model" }] },
+  { id = "b", api = "chat_completions", base_url = "https://added-b.example/v1", auth_scheme = "bearer", api_key = "updated-b-secret", model_discovery = false, models = [{ id = "b-model" }] }
+]
+"#;
+    std::fs::write(&path, updated_toml).unwrap();
+    let updated_cfg = load_config_from_path(&cli, &EnvSnapshot::default(), &path).unwrap();
+    model_command(&handle, None, &path, &mut catalog, &mut memory, &mut status).await;
+
+    // 3. Prompt 2 reloads evicted c1, which spawns grandchild `/root/c1/gc` using `b/b-model`.
+    let (p2_tx, p2_rx) = tokio::sync::oneshot::channel();
+    handle.send(SessionCommand::Prompt {
+        prompt_id: "p2".into(),
+        text: "wake c1 to spawn gc".into(),
+        image_spans: Vec::new(),
+        route: shell::FollowUpRoute::Queue,
+        respond_to: p2_tx,
+    });
+    let o2 = timeout(Duration::from_secs(10), p2_rx).await.unwrap().unwrap();
+    assert!(matches!(o2, shell::TurnOutcome::Completed { .. }), "{o2:?}");
+
+    timeout(Duration::from_secs(5), handle.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let store = shell::SubagentStore::open(&parent_path).unwrap();
+    let gc_rec = store
+        .list_meta_paths()
+        .unwrap()
+        .into_iter()
+        .filter_map(|p| {
+            let sid = p.file_name()?.to_str()?.strip_suffix(".meta.json")?;
+            store.read_record(sid).ok()
+        })
+        .find(|rec| rec.canonical_path == "/root/c1/gc")
+        .expect("grandchild /root/c1/gc must be persisted in SubagentStore");
+    assert_eq!(
+        gc_rec.creation_config.provider,
+        updated_cfg.subagent_origins().providers["b"].config_ref,
+        "reloaded child spawning grandchild on refreshed catalog model must persist fresh file origin"
+    );
+    let gc_reloaded = resolver
+        .resolve(&gc_rec.creation_config)
+        .await
+        .expect("grandchild spawned from reloaded child after /model refresh must remain reloadable");
+    assert_eq!(gc_reloaded.route.endpoint.base_url, "https://added-b.example/v1");
+    assert_eq!(
+        gc_reloaded.route.endpoint.api_key.as_deref(),
+        Some("updated-b-secret")
+    );
+}

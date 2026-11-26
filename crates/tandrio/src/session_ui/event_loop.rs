@@ -32,10 +32,10 @@ use super::session_ops::{
     apply_after_cancel, apply_restore_rows, cancellable_busy, clear_replace_ui,
     current_agent_should_drop_permissions, delete_pending, dismiss_delete_overlay,
     drop_agent_permission_asks_for_session, finish_session_loop, handle_exit_with_warnings,
-    host_session_factory,
-    install_prepared_session, maybe_enter_creating_from_cancel, maybe_enter_creating_from_waiting,
-    queue_permission_ask, remember_exit_after_cancel, settle_idle_permissions,
-    take_turn_ended_restore, SessionFactory, SessionReplacePhase, TurnEndedRestore,
+    host_session_factory, install_prepared_session, maybe_enter_creating_from_cancel,
+    maybe_enter_creating_from_waiting, queue_permission_ask, remember_exit_after_cancel,
+    settle_idle_permissions, shutdown_exit_with_warnings, take_turn_ended_restore, SessionFactory,
+    SessionReplacePhase, TurnEndedRestore,
 };
 use super::TerminalEvents;
 
@@ -662,7 +662,7 @@ pub(crate) async fn run_session_loop_with_max_turns<V: SessionView + TerminalEve
                         if input_rx.is_none() && term_rx.is_none() {
                             let mut warnings = vec![msg];
                             warnings.extend(
-                                handle_exit_with_warnings(
+                                shutdown_exit_with_warnings(
                                     &rt.handle,
                                     cancellable_busy(&rt.queue, &rt.compact_rx),
                                 )

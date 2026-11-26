@@ -1,4 +1,6 @@
 use super::*;
+use crate::tui::modal_list::ModalListState;
+use crate::tui::modal_window::ModalWindowState;
 
 impl TuiView {
     pub(super) fn cancel_esc_arm(&mut self) {
@@ -85,7 +87,11 @@ impl TuiView {
     }
 
     pub(super) fn dispatch_key(&mut self, mut key: KeyEvent) -> Option<InputEvent> {
-        if self.permission.is_none() && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+        if self.permission.is_none()
+            && self.overlays.delete.is_none()
+            && self.overlays.rewind.is_none()
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
             let page = self
                 .overlays
                 .details_view_rows(self.overlay_view_width(), self.overlay_view_height())
@@ -425,6 +431,11 @@ impl TuiView {
         self.overlays.rename = None;
         self.overlays.settings = None;
         self.overlays.tasks = None;
+        self.overlays.mcps = None;
+        self.overlays.skills = None;
+        self.overlays.resume = None;
+        self.overlays.modal_list = ModalListState::new();
+        self.overlays.modal_chrome = ModalWindowState::new();
         self.overlays.suspend_queue();
     }
 
