@@ -364,6 +364,30 @@ impl Peer {
         self.wait_id(&id, Duration::from_secs(10)).await
     }
 
+    #[allow(dead_code)]
+    pub async fn call_allowing_close(&mut self, method: &str, params: Value) -> Value {
+        let id = format!("c-{}", self.next_id);
+        self.next_id += 1;
+        match self
+            .try_write_value(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .await
+        {
+            Ok(()) => self.wait_id(&id, Duration::from_secs(10)).await,
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                let _ = self.collect().await;
+                json!({
+                    "error": {"code": -32603, "message": "connection closed"}
+                })
+            }
+            Err(err) => panic!("write frame failed unexpectedly: {err}"),
+        }
+    }
+
     pub async fn wait_id(&mut self, id: &str, budget: Duration) -> Value {
         self.try_wait_id(id, budget)
             .await
@@ -514,6 +538,10 @@ impl Peer {
     }
 
     async fn write_value(&mut self, value: &Value) {
+        self.try_write_value(value).await.expect("write frame");
+    }
+
+    async fn try_write_value(&mut self, value: &Value) -> std::io::Result<()> {
         let mut bytes = serde_json::to_vec(value).expect("serialize frame");
         if self.crlf {
             bytes.extend_from_slice(b"\r\n");
@@ -522,17 +550,12 @@ impl Peer {
         }
         let mid = (bytes.len() / 2).max(1).min(bytes.len());
         self.begin_write();
-        self.writer
-            .write_all(&bytes[..mid])
-            .await
-            .expect("write frame prefix");
+        self.writer.write_all(&bytes[..mid]).await?;
         tokio::task::yield_now().await;
-        self.writer
-            .write_all(&bytes[mid..])
-            .await
-            .expect("write frame suffix");
-        self.writer.flush().await.expect("flush frame");
+        self.writer.write_all(&bytes[mid..]).await?;
+        self.writer.flush().await?;
         self.remember_sent(&bytes);
+        Ok(())
     }
 
     fn trace_text(&self) -> String {

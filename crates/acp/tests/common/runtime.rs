@@ -423,6 +423,11 @@ impl AcpTestRig {
         self.peer.try_shutdown().await
     }
 
+    #[allow(dead_code)]
+    pub async fn call_allowing_close(&mut self, method: &str, params: Value) -> Value {
+        self.peer.call_allowing_close(method, params).await
+    }
+
     pub async fn close_client(&mut self) {
         self.peer.shutdown().await;
     }

@@ -1284,7 +1284,7 @@ async fn assert_frame_limit_and_utf8() {
     };
     let mut gateway = AcpTestRig::start_with(ProtocolFlavor::V2, limits).await;
     let oversized = gateway
-        .call(
+        .call_allowing_close(
             "initialize",
             json!({
                 "protocolVersion": 2,
@@ -1304,7 +1304,9 @@ async fn assert_frame_limit_and_utf8() {
     let init = gateway.initialize().await;
     assert_eq!(init["result"]["protocolVersion"], 2, "{init}");
     gateway.write_raw(b"\xff\xfe sk-live-CANARY\n").await;
-    let follow = gateway.call("session/new", json!({"cwd": 1})).await;
+    let follow = gateway
+        .call_allowing_close("session/new", json!({"cwd": 1}))
+        .await;
     let rendered = serde_json::to_string(&follow).unwrap_or_default();
     assert!(!rendered.contains("sk-live-CANARY"), "{rendered}");
     assert!(!gateway.trace().contains_text("sk-live-CANARY"));
