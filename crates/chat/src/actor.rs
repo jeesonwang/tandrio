@@ -645,6 +645,21 @@ impl ChatPersistence {
     }
 }
 
+fn close_and_drain_close_waiters(cmd_rx: &mut mpsc::UnboundedReceiver<ChatCommand>) {
+    cmd_rx.close();
+    while let Ok(queued) = cmd_rx.try_recv() {
+        match queued {
+            ChatCommand::CloseWriter { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+            ChatCommand::CloseWriterOwned { prepared, reply } => {
+                let _ = reply.send(Ok(prepared));
+            }
+            _ => drop(queued),
+        }
+    }
+}
+
 pub(crate) async fn run(
     // Dropped after `persistence`, so the transcript fd closes before this lease clone.
     _writer_lease: Option<Arc<SessionWriteLease>>,
@@ -863,10 +878,12 @@ pub(crate) async fn run(
                         );
                     }
                 }
-                let _ = reply.send(result);
                 if stop {
+                    close_and_drain_close_waiters(&mut cmd_rx);
+                    let _ = reply.send(result);
                     break;
                 }
+                let _ = reply.send(result);
             }
             ChatCommand::CloseWriter { reply } => {
                 let result = if pending_native.is_some() {
@@ -893,11 +910,11 @@ pub(crate) async fn run(
                             crate::lease::WriterPause::HistoryClose,
                         );
                     }
-                }
-                let _ = reply.send(result);
-                if stop {
+                    close_and_drain_close_waiters(&mut cmd_rx);
+                    let _ = reply.send(result);
                     break;
                 }
+                let _ = reply.send(result);
             }
             ChatCommand::ResumeNativeAppend { request, reply } => {
                 let mut original = request.lock().await;
@@ -4459,6 +4476,43 @@ mod idle_native_display_identity_tests {
             parsed.get("acp_identity"),
             Some(&serde_json::to_value(&binding).unwrap()),
             "append_owned via workspace must persist acp_identity: {out}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_history_cancellation_retry_drains_queued_close_waiter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let chat = crate::ChatStateHandle::spawn(path.clone(), "sys".into())
+            .await
+            .unwrap();
+        let gate =
+            crate::lease::arm_writer_pause_for_test(&path, crate::lease::WriterPause::HistoryClose);
+
+        let first = tokio::spawn({
+            let chat = chat.clone();
+            async move { chat.shutdown_history().await }
+        });
+        gate.wait_entered().await;
+        first.abort();
+        let _ = first.await;
+
+        let second = tokio::spawn({
+            let chat = chat.clone();
+            async move { chat.shutdown_history().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        gate.release();
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), second)
+            .await
+            .expect("second shutdown_history timed out")
+            .unwrap()
+            .expect("queued retry after cancelled CloseWriter must succeed");
+        drop(chat);
+        assert!(
+            crate::SessionWriteLease::acquire(&path).is_ok(),
+            "writer lease must be released after shutdown_history retry"
         );
     }
 }
