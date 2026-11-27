@@ -208,8 +208,32 @@ async fn subagent_announcement_and_idle_transcript_routing() {
         .await
         .unwrap();
         f.release.notify_one();
-        let _ = r.wait_id(&prompt).await;
-        let _ = r.collect().await;
+        let resp = r.wait_id(&prompt).await;
+        assert!(resp.get("result").is_some(), "prompt failed: {resp}");
+        let expect_native_chunk = native || flavor == ProtocolFlavor::V2;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let found = r.trace().frames.iter().any(|v| {
+                    v["method"] == "session/update"
+                        && v.to_string().contains("CHILD ONLY")
+                        && v["params"]["update"]["sessionUpdate"]
+                            .as_str()
+                            .is_some_and(|kind| {
+                                if expect_native_chunk {
+                                    kind == "session_message_chunk"
+                                } else {
+                                    kind.starts_with("tool_call")
+                                }
+                            })
+                });
+                if found {
+                    break;
+                }
+                assert!(!r.trace().closed, "EOF before child transcript arrived");
+                let _ = r.collect().await;
+            }
+        })
+        .await;
         let rows = &r.trace().frames;
         let updates: Vec<_> = rows
             .iter()
