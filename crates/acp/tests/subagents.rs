@@ -230,10 +230,20 @@ async fn subagent_announcement_and_idle_transcript_routing() {
                 .unwrap();
             let text = updates
                 .iter()
-                .position(|v| v.to_string().contains("CHILD ONLY"))
+                .position(|v| {
+                    v["params"]["update"]["sessionUpdate"] == "session_message_chunk"
+                        && v.to_string().contains("CHILD ONLY")
+                })
                 .unwrap();
             assert!(pos < text);
             assert_eq!(updates[text]["params"]["sessionId"], child);
+            assert!(updates
+                .iter()
+                .filter(|v| {
+                    v["params"]["update"]["sessionUpdate"] == "session_message_chunk"
+                        && v.to_string().contains("CHILD ONLY")
+                })
+                .all(|v| v["params"]["sessionId"] == child));
         } else {
             assert!(updates
                 .iter()
